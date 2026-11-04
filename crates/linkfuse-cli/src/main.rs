@@ -196,13 +196,28 @@ fn human_rate(bytes_per_sec: f64) -> String {
     }
 }
 
-fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, header: &str) {
+/// "12±3ms" from the smoothed latency, or the last raw sample, or "-".
+fn latency_text(s: &LinkSnapshot) -> String {
+    match (s.latency, s.rtt_ms) {
+        (Some(l), _) => format!("{:.0}±{:.0}ms", l.srtt_ms, l.jitter_ms),
+        (None, Some(r)) => format!("{r}ms"),
+        (None, None) => "-".into(),
+    }
+}
+
+fn draw(
+    snaps: &[LinkSnapshot],
+    prev: &HashMap<usize, (u64, u64)>,
+    secs: f64,
+    header: &str,
+    game_link: Option<usize>,
+) {
     let mut out = String::from("\x1b[2J\x1b[H");
     out.push_str(header);
     out.push_str("Ctrl+C to stop\n\n");
     out.push_str(&format!(
-        "{:<22} {:<8} {:<5} {:>6} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
-        "LINK", "TYPE", "STATE", "RTT", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "DOWN", "UP", "PUBLIC IP"
+        "  {:<22} {:<8} {:<5} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+        "LINK", "TYPE", "STATE", "LATENCY", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "DOWN", "UP", "PUBLIC IP"
     ));
     let (mut td, mut tu) = (0.0, 0.0);
     for s in snaps {
@@ -213,11 +228,12 @@ fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, he
         tu += ru;
         let state = if !s.present { "GONE" } else if s.up { "UP" } else { "DOWN" };
         out.push_str(&format!(
-            "{:<22} {:<8} {:<5} {:>6} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+            "{} {:<22} {:<8} {:<5} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+            if game_link == Some(s.id) { "*" } else { " " },
             truncate(&s.name, 22),
             s.kind.to_string(),
             state,
-            s.rtt_ms.map_or_else(|| "-".into(), |r| format!("{r}ms")),
+            latency_text(s),
             format!("{} {}", s.weight, if s.weight_manual { "fixed" } else { "auto" }),
             s.active,
             s.total,
@@ -229,6 +245,9 @@ fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, he
         ));
     }
     out.push_str(&format!("\nCombined: down {}  up {}\n", human_rate(td), human_rate(tu)));
+    if game_link.is_some() {
+        out.push_str("* = link used for game traffic (lowest, most stable latency)\n");
+    }
     for w in publicip::shared_line_warnings(snaps) {
         out.push_str(&format!("\n{w}\n"));
     }
@@ -294,11 +313,16 @@ async fn run(
         eprintln!("{w}");
     }
     let header = format!(
-        "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}{}\n",
+        "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}{}{}\n",
         listening.join(", "),
         if cfg.proxy.credentials().is_some() { "   login: on" } else { "" },
         if system {
             "\nSystem mode: ON (all apps' IPv4 internet traffic goes through LinkFuse; ping/tracert don't)"
+        } else {
+            ""
+        },
+        if system && cfg.game.enabled {
+            "\nGame mode: ON (game UDP traffic uses the lowest, most stable latency link)"
         } else {
             ""
         },
@@ -318,7 +342,7 @@ async fn run(
             _ = tick.tick() => {
                 let snaps = table.snapshot();
                 let secs = last.elapsed().as_secs_f64().max(0.001);
-                draw(&snaps, &prev, secs, &header);
+                draw(&snaps, &prev, secs, &header, table.game_link());
                 prev = snaps.iter().map(|s| (s.id, (s.bytes_down, s.bytes_up))).collect();
                 last = Instant::now();
             }

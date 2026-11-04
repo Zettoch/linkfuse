@@ -29,6 +29,31 @@ pub struct Config {
     pub links: LinksConfig,
     pub health: HealthConfig,
     pub system: SystemConfig,
+    pub game: GameConfig,
+}
+
+/// Game mode (whole-system mode only): latency-sensitive UDP flows go to the link with the
+/// lowest, most stable latency instead of being spread by speed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameConfig {
+    pub enabled: bool,
+    /// UDP destination ports that carry bulk data, not game traffic, and so are still spread by
+    /// speed. 443 is QUIC/HTTP3 (YouTube, Google, web downloads).
+    pub bulk_udp_ports: Vec<u16>,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self { enabled: true, bulk_udp_ports: vec![443] }
+    }
+}
+
+impl GameConfig {
+    /// Whether a UDP flow to `port` should use the low-latency link.
+    pub fn is_latency_sensitive_udp(&self, port: u16) -> bool {
+        self.enabled && !self.bulk_udp_ports.contains(&port)
+    }
 }
 
 /// Whole-system mode (virtual adapter) settings.
@@ -326,6 +351,13 @@ impl Config {
         if s.udp_idle_timeout_secs == 0 {
             return invalid("system.udp_idle_timeout_secs must be at least 1");
         }
+        let g = &self.game;
+        if g.bulk_udp_ports.len() > 64 {
+            return invalid("game.bulk_udp_ports may list at most 64 ports");
+        }
+        if g.bulk_udp_ports.contains(&0) {
+            return invalid("game.bulk_udp_ports must not contain port 0");
+        }
         Ok(())
     }
 }
@@ -377,6 +409,20 @@ mod tests {
         assert!(Config::from_toml("[proxy]\nsock_listen = \"127.0.0.1:1\"").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 0").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 1000").is_err());
+    }
+
+    #[test]
+    fn game_section() {
+        let d = Config::default().game;
+        assert!(d.is_latency_sensitive_udp(27015), "CS2 / Source game port");
+        assert!(d.is_latency_sensitive_udp(53), "DNS benefits from low latency too");
+        assert!(!d.is_latency_sensitive_udp(443), "QUIC is bulk");
+        let off = Config::from_toml("[game]\nenabled = false").expect("valid").game;
+        assert!(!off.is_latency_sensitive_udp(27015));
+        let custom = Config::from_toml("[game]\nbulk_udp_ports = [443, 6881]").expect("valid").game;
+        assert!(!custom.is_latency_sensitive_udp(6881));
+        assert!(Config::from_toml("[game]\nbulk_udp_ports = [0]").is_err());
+        assert!(Config::from_toml("[game]\nbulk_udp_ports = [70000]").is_err(), "not a u16");
     }
 
     #[test]

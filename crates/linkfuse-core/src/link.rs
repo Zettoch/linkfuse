@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::iface::{self, Interface, LinkKind};
+use crate::latency::{self, LatCandidate, Latency};
 use crate::policy::DestPolicy;
 use crate::scheduler::{self, Candidate};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -47,6 +48,8 @@ pub struct Link {
     present: AtomicBool,
     up: AtomicBool,
     rtt_ms: AtomicU32,
+    /// Smoothed RTT and jitter from health probes (game mode).
+    latency: RwLock<Option<Latency>>,
     failures: AtomicU32,
     active: AtomicUsize,
     total: AtomicU64,
@@ -56,6 +59,8 @@ pub struct Link {
     last_bytes: AtomicU64,
     rate_bps: AtomicU64,
     peak_bps: AtomicU64,
+    /// Decaying amount of data carried (bytes); tells "untried" apart from "slow".
+    volume: AtomicU64,
     /// Public IP seen by an outside server through this link (see `publicip`).
     public_ip: RwLock<Option<IpAddr>>,
 }
@@ -75,6 +80,7 @@ impl Link {
             // Optimistic until the first health probe says otherwise.
             up: AtomicBool::new(true),
             rtt_ms: AtomicU32::new(RTT_UNKNOWN),
+            latency: RwLock::new(None),
             failures: AtomicU32::new(0),
             active: AtomicUsize::new(0),
             total: AtomicU64::new(0),
@@ -83,6 +89,7 @@ impl Link {
             last_bytes: AtomicU64::new(0),
             rate_bps: AtomicU64::new(0),
             peak_bps: AtomicU64::new(0),
+            volume: AtomicU64::new(0),
             public_ip: RwLock::new(None),
         }
     }
@@ -111,6 +118,17 @@ impl Link {
     }
     pub fn peak_bps(&self) -> u64 {
         self.peak_bps.load(Relaxed)
+    }
+    pub(crate) fn set_volume(&self, bytes: u64) {
+        self.volume.store(bytes, Relaxed);
+    }
+    pub fn volume_bytes(&self) -> u64 {
+        self.volume.load(Relaxed)
+    }
+    /// Forget speed history (the link may be on a different network now).
+    pub(crate) fn reset_rates(&self) {
+        self.set_rates(0, 0);
+        self.set_volume(0);
     }
 
     pub fn public_ip(&self) -> Option<IpAddr> {
@@ -168,6 +186,10 @@ impl Link {
             Some(d) => {
                 let ms = u32::try_from(d.as_millis()).unwrap_or(RTT_UNKNOWN - 1).min(RTT_UNKNOWN - 1);
                 self.rtt_ms.store(ms, Relaxed);
+                {
+                    let mut lat = wr(&self.latency);
+                    *lat = Some(Latency::update(*lat, d.as_secs_f32() * 1000.0));
+                }
                 self.failures.store(0, Relaxed);
                 (!self.up.swap(true, Relaxed)).then_some(true)
             }
@@ -175,12 +197,19 @@ impl Link {
                 let f = self.failures.fetch_add(1, Relaxed).saturating_add(1);
                 if f >= failures_before_down {
                     self.rtt_ms.store(RTT_UNKNOWN, Relaxed);
+                    // Start latency over when it comes back; old samples describe another state.
+                    *wr(&self.latency) = None;
                     self.up.swap(false, Relaxed).then_some(false)
                 } else {
                     None
                 }
             }
         }
+    }
+
+    /// Smoothed latency, if the link has been measured.
+    pub fn latency(&self) -> Option<Latency> {
+        *rd(&self.latency)
     }
 
     pub fn snapshot(&self) -> LinkSnapshot {
@@ -197,6 +226,7 @@ impl Link {
             present: self.is_present(),
             up: self.is_up(),
             rtt_ms: (rtt != RTT_UNKNOWN).then_some(rtt),
+            latency: self.latency(),
             active: self.active(),
             total: self.total.load(Relaxed),
             bytes_up: self.bytes_up.load(Relaxed),
@@ -230,6 +260,7 @@ pub struct LinkSnapshot {
     pub present: bool,
     pub up: bool,
     pub rtt_ms: Option<u32>,
+    pub latency: Option<Latency>,
     pub active: usize,
     pub total: u64,
     pub bytes_up: u64,
@@ -248,7 +279,11 @@ pub struct LinkTable {
     rr: AtomicUsize,
     config: Config,
     dest: DestPolicy,
+    /// Link currently chosen for latency-sensitive (game) traffic; `NO_LINK` if none yet.
+    game_link: AtomicUsize,
 }
+
+const NO_LINK: usize = usize::MAX;
 
 impl LinkTable {
     pub fn new(config: Config) -> Self {
@@ -256,7 +291,50 @@ impl LinkTable {
             allow_private_via_dns: config.proxy.allow_private_dns_targets,
             allow_loopback: false,
         };
-        Self { links: RwLock::new(Vec::new()), rr: AtomicUsize::new(0), config, dest }
+        Self {
+            links: RwLock::new(Vec::new()),
+            rr: AtomicUsize::new(0),
+            config,
+            dest,
+            game_link: AtomicUsize::new(NO_LINK),
+        }
+    }
+
+    /// The link currently used for game traffic, if one has been chosen.
+    pub fn game_link(&self) -> Option<usize> {
+        let id = self.game_link.load(Relaxed);
+        (id != NO_LINK).then_some(id)
+    }
+
+    /// Choose the lowest, most stable latency link for a latency-sensitive flow (game mode).
+    /// Sticks to the previous choice unless another link is clearly better (see `latency`).
+    pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
+        let links = rd(&self.links);
+        let cands: Vec<LatCandidate> = links
+            .iter()
+            .map(|l| {
+                let a = l.addrs();
+                let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
+                LatCandidate {
+                    id: l.id,
+                    score: l.latency().map(|x| x.score()),
+                    eligible: l.is_up() && family_ok && !exclude.contains(&l.id),
+                }
+            })
+            .collect();
+        let chosen = latency::choose(&cands, self.game_link())?;
+        let link = links.get(chosen).cloned()?;
+        let prev = self.game_link.swap(chosen, Relaxed);
+        if prev != chosen {
+            let lat = link.latency();
+            tracing::info!(
+                link = %link.name,
+                srtt_ms = lat.map(|l| l.srtt_ms.round()),
+                jitter_ms = lat.map(|l| l.jitter_ms.round()),
+                "game traffic now uses this link"
+            );
+        }
+        Some(link)
     }
 
     /// Replace the destination policy (tests and embedding only; the CLI uses the config).
@@ -310,7 +388,8 @@ impl LinkTable {
                 if changed || came_back {
                     // Possibly a different network now: re-learn its public IP and speed.
                     l.set_public_ip(None);
-                    l.set_rates(0, 0);
+                    l.reset_rates();
+                    *wr(&l.latency) = None;
                 }
                 if came_back {
                     l.up.store(true, Relaxed);
@@ -416,6 +495,31 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(a.id), "down link skipped");
         }
+    }
+
+    #[test]
+    fn game_link_prefers_low_stable_latency_and_fails_over() {
+        let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let eth = t.add_static("eth", LinkKind::Ethernet, v4, 1);
+        let wifi = t.add_static("wifi", LinkKind::Wifi, v4, 1);
+        assert_eq!(t.game_link(), None);
+        for _ in 0..4 {
+            eth.record_probe(Some(Duration::from_millis(20)), 2);
+            wifi.record_probe(Some(Duration::from_millis(300)), 2);
+        }
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(eth.id));
+        assert_eq!(t.game_link(), Some(eth.id));
+
+        // Ethernet goes down: game traffic moves to Wi-Fi, and its latency history is cleared.
+        eth.record_probe(None, 1);
+        assert!(eth.latency().is_none());
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(wifi.id));
+
+        // Ethernet is back with one good sample: clearly better (20 vs ~300+), so switch back.
+        eth.record_probe(Some(Duration::from_millis(20)), 2);
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(eth.id));
+        assert!(t.pick_low_latency(false, true, &[]).is_none(), "no IPv6 link");
     }
 
     #[test]

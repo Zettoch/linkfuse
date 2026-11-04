@@ -3,7 +3,8 @@
 //! - TCP: dial the real destination with [`LinkTable::dial`] (scheduler, destination policy,
 //!   retries on other links) and relay with the same relay the proxy uses.
 //! - UDP: per flow, a UDP socket bound to the chosen link's address and connected to the
-//!   destination; datagrams are relayed both ways until the flow is idle.
+//!   destination; datagrams are relayed both ways until the flow is idle. With game mode on,
+//!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
 use linkfuse_core::{Link, LinkTable, Target};
@@ -15,6 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 /// Largest UDP payload we relay (IPv4 maximum).
 const MAX_DATAGRAM: usize = 65_507;
@@ -53,34 +55,61 @@ pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, dst: SocketAddr
     }
 }
 
-/// Relay one captured UDP flow. `app` reads/writes whole datagrams.
-pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
-    if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
-        tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
-        return Ok(());
+/// How often a UDP flow checks for idleness and for its link going down.
+const UDP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Choose a link for a UDP flow: game (latency-sensitive) flows get the lowest, most stable
+/// latency link; others are spread by speed like TCP.
+pub fn pick_for_udp(ctx: &FlowCtx, dst: SocketAddr, exclude: &[usize]) -> Option<Arc<Link>> {
+    let game = ctx.table.config().game.is_latency_sensitive_udp(dst.port());
+    if game {
+        ctx.table.pick_low_latency(dst.is_ipv4(), dst.is_ipv6(), exclude)
+    } else {
+        ctx.table.pick(dst.is_ipv4(), dst.is_ipv6(), exclude)
     }
-    let link = ctx
-        .table
-        .pick(dst.is_ipv4(), dst.is_ipv6(), &[])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no usable link is up"))?;
+}
+
+/// The outbound side of a UDP flow: a socket bound to one link, connected to the destination.
+///
+/// UDP flows are deliberately *not* counted in the link's active-connection count: that count
+/// spreads bulk TCP connections, and a DNS lookup or game flow that lingers until its idle
+/// timeout isn't load. (Counting them made downloads avoid the game link.) They still count in
+/// the link's total, bytes and the `max_connections` cap.
+struct Outbound {
+    link: Arc<Link>,
+    sock: UdpSocket,
+}
+
+async fn open_outbound(link: Arc<Link>, dst: SocketAddr) -> io::Result<Outbound> {
     let local = link
         .local_addr_for(dst.ip())
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "link has no address of this family"))?;
     let sock = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
     sock.connect(dst).await?;
-    let _guard = link.begin();
     link.record_connect();
-    relay_datagrams(&mut app, &sock, &link, ctx.udp_idle).await
+    Ok(Outbound { link, sock })
 }
 
-async fn relay_datagrams<S: AsyncRead + AsyncWrite + Unpin>(
-    app: &mut S,
-    sock: &UdpSocket,
-    link: &Link,
-    idle: Duration,
-) -> io::Result<()> {
+/// Relay one captured UDP flow. `app` reads/writes whole datagrams.
+///
+/// The flow stays on its link for its whole life (moving it changes the source address the
+/// server sees, which can drop a game session), **except** when that link goes down: then it
+/// moves to the next-best link, because a dead link would end the session anyway.
+pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
+    if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
+        tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
+        return Ok(());
+    }
+    let link = pick_for_udp(ctx, dst, &[])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no usable link is up"))?;
+    let mut out = open_outbound(link, dst).await?;
+
     let mut from_app = vec![0u8; MAX_DATAGRAM];
     let mut from_net = vec![0u8; MAX_DATAGRAM];
+    let mut last_activity = Instant::now();
+    let mut check = tokio::time::interval(UDP_CHECK_INTERVAL);
+    check.tick().await; // the first tick fires immediately
+
     loop {
         tokio::select! {
             r = app.read(&mut from_app) => {
@@ -93,10 +122,11 @@ async fn relay_datagrams<S: AsyncRead + AsyncWrite + Unpin>(
                 if n == 0 {
                     return Ok(()); // flow closed by the stack
                 }
-                sock.send(&from_app[..n]).await?;
-                link.add_up(n as u64);
+                out.sock.send(&from_app[..n]).await?;
+                out.link.add_up(n as u64);
+                last_activity = Instant::now();
             }
-            r = sock.recv(&mut from_net) => {
+            r = out.sock.recv(&mut from_net) => {
                 let n = r?;
                 // One write = one datagram. Never `write_all`: a short write would otherwise
                 // be "completed" as a second, bogus datagram.
@@ -104,9 +134,25 @@ async fn relay_datagrams<S: AsyncRead + AsyncWrite + Unpin>(
                 if written < n {
                     tracing::debug!(n, written, "UDP datagram larger than the virtual adapter's MTU was cut");
                 }
-                link.add_down(n as u64);
+                out.link.add_down(n as u64);
+                last_activity = Instant::now();
             }
-            () = tokio::time::sleep(idle) => return Ok(()),
+            _ = check.tick() => {
+                if last_activity.elapsed() >= ctx.udp_idle {
+                    return Ok(());
+                }
+                if !out.link.is_up()
+                    && let Some(next) = pick_for_udp(ctx, dst, &[out.link.id])
+                {
+                    match open_outbound(Arc::clone(&next), dst).await {
+                        Ok(new_out) => {
+                            tracing::info!(%dst, from = %out.link.name, to = %next.name, "link down: moved UDP flow");
+                            out = new_out; // drops (closes) the old socket
+                        }
+                        Err(e) => tracing::debug!(%dst, error = %e, "UDP failover failed; will retry"),
+                    }
+                }
+            }
         }
     }
 }
@@ -209,6 +255,74 @@ mod tests {
         let echo = udp_echo().await;
         let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
         udp_flow(IdleTimedOut, echo, &c).await.expect("idle end is not an error");
+    }
+
+    /// Two links that both reach loopback, for choice and failover tests.
+    fn two_link_ctx(udp_idle: Duration) -> (FlowCtx, Arc<Link>, Arc<Link>) {
+        let table = Arc::new(
+            LinkTable::new(Config::default()).with_dest_policy(DestPolicy { allow_loopback: true, ..DestPolicy::default() }),
+        );
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = table.add_static("a", LinkKind::Ethernet, v4, 1);
+        let b = table.add_static("b", LinkKind::Wifi, v4, 1);
+        let c = FlowCtx {
+            table,
+            limits: Arc::new(Semaphore::new(16)),
+            connect_timeout: Duration::from_secs(2),
+            idle: Duration::from_secs(5),
+            udp_idle,
+            own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
+        };
+        (c, a, b)
+    }
+
+    #[test]
+    fn game_udp_uses_lowest_latency_link_and_bulk_udp_does_not() {
+        let (c, a, b) = two_link_ctx(Duration::from_secs(1));
+        for _ in 0..3 {
+            a.record_probe(Some(Duration::from_millis(250)), 2); // laggy
+            b.record_probe(Some(Duration::from_millis(15)), 2); // fast
+        }
+        let game: SocketAddr = "1.2.3.4:27015".parse().expect("addr");
+        let quic: SocketAddr = "1.2.3.4:443".parse().expect("addr");
+        assert_eq!(c.table.game_link(), None);
+        assert!(pick_for_udp(&c, quic, &[]).is_some());
+        assert_eq!(c.table.game_link(), None, "bulk UDP never sets the game link");
+        for _ in 0..5 {
+            assert_eq!(pick_for_udp(&c, game, &[]).map(|l| l.id), Some(b.id), "always the low-latency link");
+        }
+        assert_eq!(c.table.game_link(), Some(b.id));
+    }
+
+    #[tokio::test]
+    async fn udp_flow_moves_to_another_link_when_its_link_goes_down() {
+        let echo = udp_echo().await;
+        let (c, a, b) = two_link_ctx(Duration::from_secs(10));
+        a.record_probe(Some(Duration::from_millis(5)), 2); // a is the game link
+        b.record_probe(Some(Duration::from_millis(50)), 2);
+        let c = Arc::new(c);
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { udp_flow(stack_side, echo, &c).await }
+        });
+
+        let mut buf = [0u8; 64];
+        app.write_all(b"one").await.expect("write");
+        let n = app.read(&mut buf).await.expect("read");
+        assert_eq!(&buf[..n], b"one");
+        assert_eq!((a.snapshot().total, b.snapshot().total), (1, 0), "started on a");
+
+        // Link a dies; within one check interval the flow moves to b and keeps working.
+        a.record_probe(None, 1);
+        tokio::time::sleep(UDP_CHECK_INTERVAL + Duration::from_millis(500)).await;
+        app.write_all(b"two").await.expect("write");
+        let n = app.read(&mut buf).await.expect("read");
+        assert_eq!(&buf[..n], b"two");
+        assert_eq!(b.snapshot().total, 1, "moved to b");
+        assert_eq!(b.snapshot().bytes_down, 3, "reply came back over b");
+        assert_eq!((a.active(), b.active()), (0, 0), "UDP flows don't count as active TCP load");
+        flow.abort();
     }
 
     #[tokio::test]

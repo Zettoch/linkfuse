@@ -155,6 +155,7 @@ mod tests {
             present,
             up: present,
             rtt_ms: None,
+            latency: None,
             active: 0,
             total: 0,
             bytes_up: 0,

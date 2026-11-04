@@ -73,6 +73,12 @@ What happens:
   is not affected.
 - Each captured TCP connection and UDP flow is sent out over a real link, using the same
   scheduler, automatic weights, destination rules and stats as proxy mode.
+- **Game mode** (on by default): game UDP traffic goes to the link with the lowest and most
+  stable latency (`srtt + 2 × jitter` from the health probes), not the fastest one. A game keeps
+  its link for the whole session. It moves only if that link goes down, because changing links
+  mid-match changes your IP and could disconnect you. Bulk UDP (QUIC on port 443) is still spread
+  by speed. The live table marks the game link with `*`. This can't make your best ping lower,
+  but it keeps games off a slow or spiky link.
 - Press **Ctrl+C** to stop. The routes and the adapter are removed. They are never saved, so they
   are also gone after a crash or a reboot.
 
@@ -114,7 +120,9 @@ weight of 3), set a proxy login, and change listen addresses, timeouts and healt
 - **Automatic weights**: every second LinkFuse measures how much each link actually delivers
   and keeps a slowly fading peak (half-life 5 minutes). The fastest link gets weight 10, slower
   links proportionally less (minimum 1). There are no speed tests and no extra data use, so it
-  learns while you use it. Fixed weights in the config override this per link.
+  learns while you use it. A link that hasn't carried real traffic yet (at least 4 MB) counts as
+  untried, not slow, and gets a full share until it has shown its speed. Fixed weights in the
+  config override this per link.
 - **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP (at startup,
   then every 10 minutes). Links with the **same public IP share one internet line**, for example
   Wi-Fi from a router plugged into the same modem as your Ethernet. Combining those can't add

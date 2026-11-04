@@ -52,6 +52,15 @@ mtu = 1500
 # UDP flows (DNS, games, calls, QUIC) close after this long without traffic.
 udp_idle_timeout_secs = 60
 
+[game]
+# Game mode (whole-system mode only): game UDP traffic goes to the link with the lowest, most
+# stable latency (measured by the health probes) instead of being spread by speed. A game keeps
+# its link for the whole session, and moves only if that link goes down.
+enabled = true
+# UDP ports that carry bulk data rather than game traffic, so they're still spread by speed.
+# 443 is QUIC/HTTP3 (YouTube, Google, web downloads).
+bulk_udp_ports = [443]
+
 [health]
 interval_secs = 5
 timeout_secs = 3

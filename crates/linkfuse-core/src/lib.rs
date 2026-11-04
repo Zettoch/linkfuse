@@ -6,6 +6,7 @@ pub mod config;
 pub mod dial;
 pub mod health;
 pub mod iface;
+pub mod latency;
 pub mod link;
 pub mod policy;
 pub mod publicip;

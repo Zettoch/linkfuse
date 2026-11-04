@@ -2,10 +2,15 @@
 //!
 //! Passive: no speed tests and no extra data use. Every second the throughput of each link is
 //! sampled; each link keeps a *decaying peak* (half-life 5 min) of what it has actually
-//! delivered. Weights are proportional to those peaks: the fastest link gets
-//! [`MAX_AUTO_WEIGHT`], slower ones proportionally less, never below 1, so every link keeps
-//! receiving some connections and can show what it can do. Until some link has carried at
-//! least 1 Mbit/s, all links stay at weight 1.
+//! delivered, and a decaying *volume* of how much it has carried. Weights are proportional to
+//! the peaks: the fastest link gets [`MAX_AUTO_WEIGHT`], slower ones proportionally less, never
+//! below 1. Until some link has carried at least 1 Mbit/s, all links stay at weight 1.
+//!
+//! **An untried link is not a slow link.** A low peak only means "slow" if the link actually
+//! carried real traffic ([`MEASURE_BYTES`]); otherwise it may simply never have been given any
+//! (e.g. it only carried DNS). Such links get the full weight so they get a fair chance to show
+//! their speed. Without this, whichever link happened to get the first download would look
+//! fastest and keep all traffic, even if it is the slower one.
 
 use crate::link::LinkTable;
 use std::sync::Arc;
@@ -19,44 +24,69 @@ pub const PEAK_HALF_LIFE_SECS: f64 = 300.0;
 /// Below this observed peak (bytes/s, = 1 Mbit/s) there isn't enough evidence to weight links.
 pub const MIN_SIGNAL_BPS: f64 = 125_000.0;
 pub const MAX_AUTO_WEIGHT: u32 = 10;
+/// A link must have carried this much (decaying volume) before a low peak is taken to mean the
+/// link is slow rather than just unused.
+pub const MEASURE_BYTES: f64 = 4.0 * 1024.0 * 1024.0;
+
+fn decay(v: f64, dt_secs: f64) -> f64 {
+    v * 0.5f64.powf(dt_secs / PEAK_HALF_LIFE_SECS)
+}
 
 /// New decaying peak after `dt_secs` with a fresh sample `current` (bytes/s).
 pub fn decay_peak(peak: f64, current: f64, dt_secs: f64) -> f64 {
-    let decayed = peak * 0.5f64.powf(dt_secs / PEAK_HALF_LIFE_SECS);
-    decayed.max(current)
+    decay(peak, dt_secs).max(current)
+}
+
+/// What the weighting knows about one link.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkLoad {
+    /// Decaying peak throughput, bytes/s.
+    pub peak_bps: f64,
+    /// Decaying amount of data carried, bytes.
+    pub volume_bytes: f64,
 }
 
 /// Weights proportional to peaks, scaled so the fastest is `MAX_AUTO_WEIGHT`, each at least 1.
-pub fn auto_weights(peaks: &[f64]) -> Vec<u32> {
-    let max = peaks.iter().copied().fold(0.0, f64::max);
+/// Links that haven't carried [`MEASURE_BYTES`] yet and aren't the fastest get the full weight
+/// (unknown, so give them a fair chance).
+pub fn auto_weights(links: &[LinkLoad]) -> Vec<u32> {
+    let max = links.iter().map(|l| l.peak_bps).fold(0.0, f64::max);
     if max < MIN_SIGNAL_BPS {
-        return vec![1; peaks.len()];
+        return vec![1; links.len()];
     }
-    peaks
+    links
         .iter()
-        .map(|p| ((p / max) * f64::from(MAX_AUTO_WEIGHT)).round().clamp(1.0, f64::from(MAX_AUTO_WEIGHT)) as u32)
+        .map(|l| {
+            if l.peak_bps < max && l.volume_bytes < MEASURE_BYTES {
+                return MAX_AUTO_WEIGHT;
+            }
+            ((l.peak_bps / max) * f64::from(MAX_AUTO_WEIGHT)).round().clamp(1.0, f64::from(MAX_AUTO_WEIGHT)) as u32
+        })
         .collect()
 }
 
 /// Take one sample for every link and update automatic weights.
 pub fn sample(table: &LinkTable, dt_secs: f64) {
     let links = table.links();
-    let mut peaks = Vec::with_capacity(links.len());
+    let mut loads = Vec::with_capacity(links.len());
     for l in &links {
         let total = l.total_bytes();
         let prev = l.swap_last_bytes(total);
-        let current = total.saturating_sub(prev) as f64 / dt_secs.max(0.001);
+        let delta = total.saturating_sub(prev) as f64;
+        let current = delta / dt_secs.max(0.001);
         let peak = decay_peak(l.peak_bps() as f64, current, dt_secs);
+        let volume = decay(l.volume_bytes() as f64, dt_secs) + delta;
         l.set_rates(current as u64, peak as u64);
-        peaks.push(if l.is_up() { peak } else { 0.0 });
+        l.set_volume(volume as u64);
+        loads.push(LinkLoad { peak_bps: peak, volume_bytes: volume });
     }
     if !table.config().links.auto_weights {
         return;
     }
     // Only links that are up compete; weights of down links don't matter (they're skipped).
     let up: Vec<usize> = (0..links.len()).filter(|&i| links[i].is_up()).collect();
-    let up_peaks: Vec<f64> = up.iter().map(|&i| peaks[i]).collect();
-    for (&i, w) in up.iter().zip(auto_weights(&up_peaks)) {
+    let up_loads: Vec<LinkLoad> = up.iter().map(|&i| loads[i]).collect();
+    for (&i, w) in up.iter().zip(auto_weights(&up_loads)) {
         links[i].set_auto_weight(w);
     }
 }
@@ -95,14 +125,51 @@ mod tests {
         assert_eq!(decay_peak(100.0, 900.0, 1.0), 900.0);
     }
 
+    /// A link that has carried plenty of data, so its peak is trusted.
+    fn busy(peak_bps: f64) -> LinkLoad {
+        LinkLoad { peak_bps, volume_bytes: 100.0 * 1024.0 * 1024.0 }
+    }
+    /// A link that has barely been used (e.g. only DNS).
+    fn untried(peak_bps: f64) -> LinkLoad {
+        LinkLoad { peak_bps, volume_bytes: 2_000.0 }
+    }
+
     #[test]
-    fn weights_are_proportional_with_floor() {
+    fn weights_are_proportional_with_floor_for_measured_links() {
         // 30 Mbit/s vs 3 Mbit/s (in bytes/s) -> 10 vs 1
-        assert_eq!(auto_weights(&[3_750_000.0, 375_000.0]), vec![10, 1]);
-        assert_eq!(auto_weights(&[2_000_000.0, 1_000_000.0]), vec![10, 5]);
-        assert_eq!(auto_weights(&[2_000_000.0, 0.0]), vec![10, 1], "idle link keeps weight 1");
-        assert_eq!(auto_weights(&[50_000.0, 10_000.0]), vec![1, 1], "not enough signal yet");
+        assert_eq!(auto_weights(&[busy(3_750_000.0), busy(375_000.0)]), vec![10, 1]);
+        assert_eq!(auto_weights(&[busy(2_000_000.0), busy(1_000_000.0)]), vec![10, 5]);
+        assert_eq!(auto_weights(&[busy(2_000_000.0), busy(0.0)]), vec![10, 1], "measured, really idle-slow");
+        assert_eq!(auto_weights(&[busy(50_000.0), busy(10_000.0)]), vec![1, 1], "not enough signal yet");
         assert_eq!(auto_weights(&[]), Vec::<u32>::new());
+    }
+
+    /// The live-test bug: the first download landed on the slower Wi-Fi, Ethernet carried only
+    /// DNS, and Ethernet was then treated as slow. An untried link must get a full share.
+    #[test]
+    fn untried_link_is_not_treated_as_slow() {
+        let wifi = busy(400_000.0); // 3.2 Mbit/s, carried a real download
+        let ethernet = untried(200.0); // only a few KB of DNS
+        assert_eq!(auto_weights(&[ethernet, wifi]), vec![10, 10]);
+        // Once Ethernet has carried real traffic, its real speed decides.
+        assert_eq!(auto_weights(&[busy(3_900_000.0), wifi]), vec![10, 1]);
+        // A genuinely slow link that *was* tried keeps a low weight.
+        assert_eq!(auto_weights(&[busy(3_900_000.0), busy(200_000.0)]), vec![10, 1]);
+    }
+
+    #[test]
+    fn volume_accumulates_and_decays() {
+        let t = LinkTable::new(Config::default());
+        let l = t.add_static("s", LinkKind::Wifi, LinkAddrs::default(), 1);
+        l.add_down(1_000_000);
+        sample(&t, 1.0);
+        l.add_down(1_000_000);
+        sample(&t, 1.0);
+        let v = l.volume_bytes() as f64;
+        assert!((1_990_000.0..=2_000_000.0).contains(&v), "about 2 MB, slightly decayed: {v}");
+        sample(&t, PEAK_HALF_LIFE_SECS); // no traffic for one half-life
+        let v2 = l.volume_bytes() as f64;
+        assert!((v2 - v / 2.0).abs() < 2.0, "halved: {v2}");
     }
 
     #[test]
@@ -120,11 +187,14 @@ mod tests {
         };
         t.apply(vec![iface("A", "10.0.0.2"), iface("B", "10.0.1.2")]);
         let links = t.links();
-        links[0].add_down(3_000_000); // 3 MB in 1 s on A
-        links[1].add_down(300_000); // 0.3 MB on B
-        sample(&t, 1.0);
+        // Both carry real traffic for 10 s: A at 3 MB/s, B at 0.5 MB/s (5 MB total, measured).
+        for _ in 0..10 {
+            links[0].add_down(3_000_000);
+            links[1].add_down(500_000);
+            sample(&t, 1.0);
+        }
         assert_eq!(links[0].weight(), 10);
-        assert_eq!(links[1].weight(), 1);
+        assert_eq!(links[1].weight(), 2);
 
         // A manual weight in the config wins over auto.
         let cfg = Config::from_toml("[links.weights]\n\"B\" = 7").expect("valid");

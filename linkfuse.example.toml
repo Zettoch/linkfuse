@@ -1,0 +1,44 @@
+# Copy to %APPDATA%\LinkFuse\linkfuse.toml, or pass --config <file>.
+# (A linkfuse.toml in the current folder is deliberately ignored, so a file planted in a
+# folder like Downloads can't change your settings.)
+# Every setting is optional; the values below are the defaults.
+
+[proxy]
+# SOCKS5 proxy (use "socks5h" / remote DNS in clients). Set to "" to disable.
+socks_listen = "127.0.0.1:1080"
+# HTTP proxy (supports CONNECT for HTTPS). Set to "" to disable.
+http_listen = "127.0.0.1:8080"
+# Hard cap on simultaneous proxied connections.
+max_connections = 1024
+# Listening on a non-loopback address exposes the proxy to your network. Keep false unless you
+# know why. When true, username and password below are required.
+allow_non_local = false
+# Proxy login (SOCKS5 username/password and HTTP Basic). When set, every client must log in.
+# Max 255 bytes each; the username must not contain ':'.
+username = ""
+password = ""
+# Domain names that resolve to private/LAN addresses are blocked (protects against DNS
+# rebinding). Typing a private IP directly (e.g. 192.168.1.1) always works.
+# Loopback (127.x), link-local (169.254.x) and multicast are always blocked.
+allow_private_dns_targets = false
+connect_timeout_secs = 10
+handshake_timeout_secs = 10
+idle_timeout_secs = 300
+
+[links]
+# Adapter names as shown by `linkfuse list`. Empty include = use every usable adapter.
+include = []
+exclude = []
+# How often to rescan adapters (plug/unplug detection).
+refresh_secs = 10
+
+# Relative share of new connections. A link with weight 2 gets ~2x the connections of weight 1.
+[links.weights]
+# "Wi-Fi" = 2
+# "Ethernet" = 3
+
+[health]
+interval_secs = 5
+timeout_secs = 3
+failures_before_down = 2
+targets = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]

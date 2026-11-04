@@ -1,0 +1,346 @@
+//! Configuration file (`linkfuse.toml`). Every field has a safe default.
+
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+/// Refuse config files larger than this (defensive; a real config is a few hundred bytes).
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_WEIGHT: u32 = 100;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("config file is larger than 1 MiB")]
+    TooLarge,
+    #[error("invalid config file: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub proxy: ProxyConfig,
+    pub links: LinksConfig,
+    pub health: HealthConfig,
+}
+
+/// A string that never appears in `Debug` output (so it can't leak into logs).
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "\"\"" } else { "\"***\"" })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// SOCKS5 listen address; empty string disables it.
+    pub socks_listen: String,
+    /// HTTP proxy listen address; empty string disables it.
+    pub http_listen: String,
+    pub max_connections: usize,
+    /// Allow listening on non-loopback addresses. Requires `username` and `password`.
+    pub allow_non_local: bool,
+    /// Proxy login. When set, every client (local or not) must authenticate.
+    pub username: String,
+    pub password: Secret,
+    /// Allow domain names that resolve to private/LAN addresses (off: blocks DNS rebinding).
+    /// Private IPs typed directly (e.g. 192.168.1.1) are always allowed.
+    pub allow_private_dns_targets: bool,
+    pub connect_timeout_secs: u64,
+    pub handshake_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            socks_listen: "127.0.0.1:1080".into(),
+            http_listen: "127.0.0.1:8080".into(),
+            max_connections: 1024,
+            allow_non_local: false,
+            username: String::new(),
+            password: Secret::default(),
+            allow_private_dns_targets: false,
+            connect_timeout_secs: 10,
+            handshake_timeout_secs: 10,
+            idle_timeout_secs: 300,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// Credentials, if configured.
+    pub fn credentials(&self) -> Option<(&str, &str)> {
+        (!self.username.is_empty()).then(|| (self.username.as_str(), self.password.expose()))
+    }
+
+    /// Whether any listener is reachable from other machines.
+    pub fn listens_non_local(&self) -> Result<bool, ConfigError> {
+        Ok([self.socks_addr()?, self.http_addr()?]
+            .into_iter()
+            .flatten()
+            .any(|a| !a.ip().is_loopback()))
+    }
+
+    pub fn socks_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
+        parse_listen("socks_listen", &self.socks_listen)
+    }
+    pub fn http_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
+        parse_listen("http_listen", &self.http_listen)
+    }
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.connect_timeout_secs)
+    }
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.handshake_timeout_secs)
+    }
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs)
+    }
+}
+
+fn parse_listen(field: &str, s: &str) -> Result<Option<SocketAddr>, ConfigError> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse()
+        .map(Some)
+        .map_err(|_| ConfigError::Invalid(format!("proxy.{field} is not a valid ip:port: {s:?}")))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinksConfig {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub weights: HashMap<String, u32>,
+    pub refresh_secs: u64,
+}
+
+impl Default for LinksConfig {
+    fn default() -> Self {
+        Self {
+            include: Vec::new(),
+            exclude: Vec::new(),
+            weights: HashMap::new(),
+            refresh_secs: 10,
+        }
+    }
+}
+
+impl LinksConfig {
+    /// Whether an adapter (by friendly name, case-insensitive) may be used.
+    pub fn allows(&self, name: &str) -> bool {
+        let m = |list: &[String]| list.iter().any(|n| n.eq_ignore_ascii_case(name));
+        (self.include.is_empty() || m(&self.include)) && !m(&self.exclude)
+    }
+
+    pub fn weight_for(&self, name: &str) -> u32 {
+        self.weights
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, w)| *w)
+            .unwrap_or(1)
+    }
+
+    pub fn refresh_interval(&self) -> Duration {
+        Duration::from_secs(self.refresh_secs)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub failures_before_down: u32,
+    pub targets: Vec<SocketAddr>,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 5,
+            timeout_secs: 3,
+            failures_before_down: 2,
+            targets: vec![
+                SocketAddr::from(([1, 1, 1, 1], 443)),
+                SocketAddr::from(([8, 8, 8, 8], 443)),
+                SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 443)),
+            ],
+        }
+    }
+}
+
+impl HealthConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs)
+    }
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+impl Config {
+    /// Load and validate a config file.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        if std::fs::metadata(path)?.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge);
+        }
+        let text = std::fs::read_to_string(path)?;
+        Self::from_toml(&text)
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let cfg: Config = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |m: &str| Err(ConfigError::Invalid(m.to_string()));
+        let p = &self.proxy;
+        let listens = [p.socks_addr()?, p.http_addr()?];
+        if listens.iter().all(Option::is_none) {
+            return invalid("both proxy.socks_listen and proxy.http_listen are disabled");
+        }
+        for addr in listens.into_iter().flatten() {
+            if !addr.ip().is_loopback() && !p.allow_non_local {
+                return Err(ConfigError::Invalid(format!(
+                    "{addr} is not a loopback address; listening on it would expose the proxy to your \
+                     network. Set proxy.allow_non_local = true only if you really want that."
+                )));
+            }
+        }
+        // Login: both or neither; RFC 1929 limits each to 255 bytes; Basic auth forbids ':' in the user.
+        if p.username.is_empty() != p.password.is_empty() {
+            return invalid("proxy.username and proxy.password must be set together");
+        }
+        if p.username.len() > 255 || p.password.expose().len() > 255 {
+            return invalid("proxy.username and proxy.password must be at most 255 bytes");
+        }
+        if p.username.contains(':') || p.username.chars().chain(p.password.expose().chars()).any(char::is_control) {
+            return invalid("proxy.username must not contain ':' and neither may contain control characters");
+        }
+        if p.listens_non_local()? && p.credentials().is_none() {
+            return invalid(
+                "listening on a non-loopback address requires proxy.username and proxy.password, \
+                 otherwise anyone on your network could use your connections",
+            );
+        }
+        if p.max_connections == 0 || p.max_connections > 65_536 {
+            return invalid("proxy.max_connections must be between 1 and 65536");
+        }
+        if p.connect_timeout_secs == 0 || p.handshake_timeout_secs == 0 || p.idle_timeout_secs == 0 {
+            return invalid("proxy timeouts must be at least 1 second");
+        }
+        if self.links.refresh_secs == 0 {
+            return invalid("links.refresh_secs must be at least 1");
+        }
+        if let Some((n, w)) = self.links.weights.iter().find(|(_, w)| **w == 0 || **w > MAX_WEIGHT) {
+            return Err(ConfigError::Invalid(format!(
+                "links.weights.{n:?} = {w}: weights must be between 1 and {MAX_WEIGHT}"
+            )));
+        }
+        let h = &self.health;
+        if h.interval_secs == 0 || h.timeout_secs == 0 || h.failures_before_down == 0 {
+            return invalid("health interval, timeout and failures_before_down must be at least 1");
+        }
+        if h.targets.is_empty() {
+            return invalid("health.targets must not be empty");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        Config::default().validate().expect("default config must validate");
+    }
+
+    #[test]
+    fn example_file_parses() {
+        let text = include_str!("../../../linkfuse.example.toml");
+        let cfg = Config::from_toml(text).expect("example config must parse");
+        assert_eq!(cfg.proxy.max_connections, 1024);
+    }
+
+    #[test]
+    fn rejects_non_loopback_listen() {
+        let err = Config::from_toml("[proxy]\nsocks_listen = \"0.0.0.0:1080\"").expect_err("must fail");
+        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(
+            Config::from_toml("[proxy]\nsocks_listen = \"0.0.0.0:1080\"\nallow_non_local = true").is_err(),
+            "non-local without a login must be refused"
+        );
+        Config::from_toml(
+            "[proxy]\nsocks_listen = \"0.0.0.0:1080\"\nallow_non_local = true\nusername = \"me\"\npassword = \"pw\"",
+        )
+        .expect("explicit opt-in with a login is allowed");
+    }
+
+    #[test]
+    fn login_rules() {
+        assert!(Config::from_toml("[proxy]\nusername = \"me\"").is_err(), "password missing");
+        assert!(Config::from_toml("[proxy]\npassword = \"pw\"").is_err(), "username missing");
+        assert!(Config::from_toml("[proxy]\nusername = \"a:b\"\npassword = \"pw\"").is_err());
+        assert!(Config::from_toml("[proxy]\nusername = \"a\"\npassword = \"p\\nw\"").is_err());
+        let cfg = Config::from_toml("[proxy]\nusername = \"me\"\npassword = \"hunter2\"").expect("valid");
+        assert_eq!(cfg.proxy.credentials(), Some(("me", "hunter2")));
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("hunter2"), "password must not appear in Debug output");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_bad_weights() {
+        assert!(Config::from_toml("[proxy]\nsock_listen = \"127.0.0.1:1\"").is_err());
+        assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 0").is_err());
+        assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 1000").is_err());
+    }
+
+    #[test]
+    fn rejects_both_listeners_disabled() {
+        assert!(Config::from_toml("[proxy]\nsocks_listen = \"\"\nhttp_listen = \"\"").is_err());
+    }
+
+    #[test]
+    fn include_exclude_and_weights_are_case_insensitive() {
+        let cfg = Config::from_toml(
+            "[links]\ninclude = [\"wi-fi\", \"Ethernet\"]\nexclude = [\"ethernet\"]\n[links.weights]\n\"WI-FI\" = 3",
+        )
+        .expect("valid");
+        assert!(cfg.links.allows("Wi-Fi"));
+        assert!(!cfg.links.allows("Ethernet"));
+        assert!(!cfg.links.allows("Cellular"));
+        assert_eq!(cfg.links.weight_for("wi-fi"), 3);
+        assert_eq!(cfg.links.weight_for("Other"), 1);
+    }
+}

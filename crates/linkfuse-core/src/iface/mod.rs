@@ -1,0 +1,214 @@
+//! Network adapter discovery.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+#[cfg(windows)]
+mod windows;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the OS returned error {0} while listing network adapters")]
+    Os(u32),
+    #[error("listing network adapters is not implemented on this platform yet")]
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkKind {
+    Ethernet,
+    Wifi,
+    /// USB tethering from a phone (RNDIS / Apple Mobile Device Ethernet) or a USB network adapter.
+    Usb,
+    Cellular,
+    /// Loopback, tunnels, VPNs and hypervisor switches. Never used as a link.
+    Virtual,
+    Other,
+}
+
+impl std::fmt::Display for LinkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LinkKind::Ethernet => "Ethernet",
+            LinkKind::Wifi => "Wi-Fi",
+            LinkKind::Usb => "USB",
+            LinkKind::Cellular => "Cellular",
+            LinkKind::Virtual => "Virtual",
+            LinkKind::Other => "Other",
+        })
+    }
+}
+
+/// One network adapter as reported by the OS.
+#[derive(Debug, Clone)]
+pub struct Interface {
+    /// OS interface index (IPv4).
+    pub index: u32,
+    /// Friendly name, e.g. "Wi-Fi" or "Ethernet 2". Used as the link's identity.
+    pub name: String,
+    /// Driver description, e.g. "Intel(R) Wi-Fi 6 AX201 160MHz".
+    pub description: String,
+    pub kind: LinkKind,
+    pub up: bool,
+    pub addrs: Vec<IpAddr>,
+    pub gateways: Vec<IpAddr>,
+}
+
+impl Interface {
+    /// First IPv4 address that can reach the internet (has an IPv4 gateway, not link-local).
+    pub fn usable_v4(&self) -> Option<Ipv4Addr> {
+        if !self.gateways.iter().any(|g| matches!(g, IpAddr::V4(v) if !v.is_unspecified())) {
+            return None;
+        }
+        self.addrs.iter().find_map(|a| match a {
+            IpAddr::V4(v) if !v.is_loopback() && !v.is_link_local() && !v.is_unspecified() => Some(*v),
+            _ => None,
+        })
+    }
+
+    /// First global IPv6 address, if the adapter also has an IPv6 gateway.
+    pub fn usable_v6(&self) -> Option<Ipv6Addr> {
+        if !self.gateways.iter().any(|g| matches!(g, IpAddr::V6(v) if !v.is_unspecified())) {
+            return None;
+        }
+        self.addrs.iter().find_map(|a| match a {
+            IpAddr::V6(v) if is_global_v6(v) => Some(*v),
+            _ => None,
+        })
+    }
+
+    /// Whether this adapter can be used as a LinkFuse link.
+    pub fn is_usable(&self) -> bool {
+        self.up
+            && self.kind != LinkKind::Virtual
+            && (self.usable_v4().is_some() || self.usable_v6().is_some())
+    }
+}
+
+fn is_global_v6(v: &Ipv6Addr) -> bool {
+    let s = v.segments()[0];
+    !v.is_loopback()
+        && !v.is_unspecified()
+        && !v.is_multicast()
+        && (s & 0xffc0) != 0xfe80 // link-local
+        && (s & 0xfe00) != 0xfc00 // unique local
+}
+
+/// Classify an adapter from its IANA ifType and driver description.
+pub fn classify(if_type: u32, description: &str) -> LinkKind {
+    const ETHERNET: u32 = 6;
+    const LOOPBACK: u32 = 24;
+    const IEEE80211: u32 = 71;
+    const TUNNEL: u32 = 131;
+    const WWANPP: u32 = 243;
+    const WWANPP2: u32 = 244;
+
+    let d = description.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| d.contains(w));
+    let is_virtual = has(&[
+        "hyper-v", "virtualbox", "vmware", "virtual", "tap-", "tap adapter", "wintun", "wireguard",
+        "vpn", "loopback", "tailscale", "zerotier", "npcap",
+    ]);
+    let is_usb = has(&["rndis", "remote ndis", "apple mobile device", "usb"]);
+
+    match if_type {
+        LOOPBACK | TUNNEL => LinkKind::Virtual,
+        IEEE80211 => LinkKind::Wifi,
+        WWANPP | WWANPP2 => LinkKind::Cellular,
+        _ if is_virtual => LinkKind::Virtual,
+        // Bluetooth PAN (phone Bluetooth tethering) reports itself as Ethernet.
+        _ if has(&["bluetooth"]) => LinkKind::Other,
+        ETHERNET if is_usb => LinkKind::Usb,
+        ETHERNET => LinkKind::Ethernet,
+        _ => LinkKind::Other,
+    }
+}
+
+/// Make an OS-provided label safe to print: replaces control characters (terminal escape
+/// sequences) and invisible bidi/zero-width characters (display spoofing) with '?', and caps
+/// the length.
+pub fn sanitize_label(s: &str) -> String {
+    let bad = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
+    s.chars().take(256).map(|c| if bad(c) { '?' } else { c }).collect()
+}
+
+/// List all network adapters.
+pub fn list() -> Result<Vec<Interface>, Error> {
+    #[cfg(windows)]
+    {
+        windows::list()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface(addrs: &[&str], gws: &[&str]) -> Interface {
+        Interface {
+            index: 1,
+            name: "Wi-Fi".into(),
+            description: "Intel Wi-Fi".into(),
+            kind: LinkKind::Wifi,
+            up: true,
+            addrs: addrs.iter().map(|a| a.parse().expect("ip")).collect(),
+            gateways: gws.iter().map(|a| a.parse().expect("ip")).collect(),
+        }
+    }
+
+    #[test]
+    fn classify_common_adapters() {
+        assert_eq!(classify(71, "Intel(R) Wi-Fi 6 AX201"), LinkKind::Wifi);
+        assert_eq!(classify(6, "Realtek PCIe GbE Family Controller"), LinkKind::Ethernet);
+        assert_eq!(classify(6, "Remote NDIS based Internet Sharing Device"), LinkKind::Usb);
+        assert_eq!(classify(6, "Apple Mobile Device Ethernet"), LinkKind::Usb);
+        assert_eq!(classify(6, "Hyper-V Virtual Ethernet Adapter"), LinkKind::Virtual);
+        assert_eq!(classify(53, "WireGuard Tunnel"), LinkKind::Virtual);
+        assert_eq!(classify(24, "Software Loopback Interface 1"), LinkKind::Virtual);
+        assert_eq!(classify(243, "Mobile Broadband"), LinkKind::Cellular);
+        assert_eq!(classify(6, "Bluetooth Device (Personal Area Network)"), LinkKind::Other);
+    }
+
+    #[test]
+    fn sanitize_strips_escapes_and_bidi() {
+        assert_eq!(sanitize_label("Wi-Fi 2"), "Wi-Fi 2");
+        assert_eq!(sanitize_label("evil\x1b[2J\x07name"), "evil?[2J?name");
+        assert_eq!(sanitize_label("a\u{202E}b\u{200B}c"), "a?b?c");
+        assert_eq!(sanitize_label(&"x".repeat(1000)).len(), 256);
+    }
+
+    #[test]
+    fn usable_needs_gateway_and_routable_address() {
+        assert_eq!(
+            iface(&["192.168.1.20"], &["192.168.1.1"]).usable_v4(),
+            Some(Ipv4Addr::new(192, 168, 1, 20))
+        );
+        assert!(iface(&["192.168.1.20"], &[]).usable_v4().is_none());
+        assert!(iface(&["169.254.3.4"], &["192.168.1.1"]).usable_v4().is_none());
+        assert!(!iface(&["169.254.3.4"], &[]).is_usable());
+    }
+
+    #[test]
+    fn v6_skips_link_local_and_ula() {
+        let i = iface(&["fe80::1", "fd00::5", "2001:db8::7"], &["fe80::1"]);
+        assert_eq!(i.usable_v6(), Some("2001:db8::7".parse().expect("ip")));
+        assert!(iface(&["fe80::1"], &["fe80::1"]).usable_v6().is_none());
+    }
+
+    #[test]
+    fn down_or_virtual_is_not_usable() {
+        let mut i = iface(&["10.0.0.2"], &["10.0.0.1"]);
+        assert!(i.is_usable());
+        i.up = false;
+        assert!(!i.is_usable());
+        i.up = true;
+        i.kind = LinkKind::Virtual;
+        assert!(!i.is_usable());
+    }
+}

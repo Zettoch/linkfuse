@@ -1,0 +1,17 @@
+//! LinkFuse core: discovers network links (Wi-Fi, Ethernet, USB tethering, cellular),
+//! opens TCP connections pinned to a chosen link, monitors link health and decides which
+//! link each new connection should use.
+
+pub mod config;
+pub mod dial;
+pub mod health;
+pub mod iface;
+pub mod link;
+pub mod policy;
+pub mod scheduler;
+
+pub use config::Config;
+pub use dial::{Dialed, Target};
+pub use iface::{Interface, LinkKind};
+pub use link::{Link, LinkSnapshot, LinkTable};
+pub use policy::DestPolicy;

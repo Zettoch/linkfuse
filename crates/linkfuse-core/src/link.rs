@@ -1,0 +1,376 @@
+//! Live link state shared between the proxy, health checker and UI.
+
+use crate::config::Config;
+use crate::iface::{self, Interface, LinkKind};
+use crate::policy::DestPolicy;
+use crate::scheduler::{self, Candidate};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+const RTT_UNKNOWN: u32 = u32::MAX;
+
+// Lock poisoning only happens if a thread panicked while holding the lock; the data inside
+// (plain addresses / a Vec of Arcs) is still consistent, so keep going.
+fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+fn wr<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkAddrs {
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+}
+
+impl LinkAddrs {
+    fn of(i: &Interface) -> Self {
+        Self { v4: i.usable_v4(), v6: i.usable_v6() }
+    }
+}
+
+/// One internet connection (adapter) that traffic can be sent through.
+#[derive(Debug)]
+pub struct Link {
+    pub id: usize,
+    pub name: String,
+    pub kind: LinkKind,
+    addrs: RwLock<LinkAddrs>,
+    weight: AtomicU32,
+    present: AtomicBool,
+    up: AtomicBool,
+    rtt_ms: AtomicU32,
+    failures: AtomicU32,
+    active: AtomicUsize,
+    total: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+}
+
+impl Link {
+    pub fn new(id: usize, name: String, kind: LinkKind, addrs: LinkAddrs, weight: u32) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            addrs: RwLock::new(addrs),
+            weight: AtomicU32::new(weight.max(1)),
+            present: AtomicBool::new(true),
+            // Optimistic until the first health probe says otherwise.
+            up: AtomicBool::new(true),
+            rtt_ms: AtomicU32::new(RTT_UNKNOWN),
+            failures: AtomicU32::new(0),
+            active: AtomicUsize::new(0),
+            total: AtomicU64::new(0),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+        }
+    }
+
+    pub fn addrs(&self) -> LinkAddrs {
+        *rd(&self.addrs)
+    }
+
+    /// Local address on this link of the same family as `remote`.
+    pub fn local_addr_for(&self, remote: IpAddr) -> Option<IpAddr> {
+        let a = self.addrs();
+        match remote {
+            IpAddr::V4(_) => a.v4.map(IpAddr::V4),
+            IpAddr::V6(_) => a.v6.map(IpAddr::V6),
+        }
+    }
+
+    pub fn is_present(&self) -> bool {
+        self.present.load(Relaxed)
+    }
+    pub fn is_up(&self) -> bool {
+        self.is_present() && self.up.load(Relaxed)
+    }
+    pub fn weight(&self) -> u32 {
+        self.weight.load(Relaxed)
+    }
+    pub fn active(&self) -> usize {
+        self.active.load(Relaxed)
+    }
+
+    /// Mark a connection as in use on this link until the guard is dropped.
+    pub fn begin(self: &Arc<Self>) -> ActiveGuard {
+        self.active.fetch_add(1, Relaxed);
+        ActiveGuard(Arc::clone(self))
+    }
+
+    pub fn add_up(&self, n: u64) {
+        self.bytes_up.fetch_add(n, Relaxed);
+    }
+    pub fn add_down(&self, n: u64) {
+        self.bytes_down.fetch_add(n, Relaxed);
+    }
+    pub(crate) fn record_connect(&self) {
+        self.total.fetch_add(1, Relaxed);
+    }
+
+    /// Apply a health probe result. Returns `Some(new_state)` if up/down changed.
+    pub fn record_probe(&self, rtt: Option<Duration>, failures_before_down: u32) -> Option<bool> {
+        match rtt {
+            Some(d) => {
+                let ms = u32::try_from(d.as_millis()).unwrap_or(RTT_UNKNOWN - 1).min(RTT_UNKNOWN - 1);
+                self.rtt_ms.store(ms, Relaxed);
+                self.failures.store(0, Relaxed);
+                (!self.up.swap(true, Relaxed)).then_some(true)
+            }
+            None => {
+                let f = self.failures.fetch_add(1, Relaxed).saturating_add(1);
+                if f >= failures_before_down {
+                    self.rtt_ms.store(RTT_UNKNOWN, Relaxed);
+                    self.up.swap(false, Relaxed).then_some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> LinkSnapshot {
+        let a = self.addrs();
+        let rtt = self.rtt_ms.load(Relaxed);
+        LinkSnapshot {
+            id: self.id,
+            name: self.name.clone(),
+            kind: self.kind,
+            v4: a.v4,
+            v6: a.v6,
+            weight: self.weight(),
+            present: self.is_present(),
+            up: self.is_up(),
+            rtt_ms: (rtt != RTT_UNKNOWN).then_some(rtt),
+            active: self.active(),
+            total: self.total.load(Relaxed),
+            bytes_up: self.bytes_up.load(Relaxed),
+            bytes_down: self.bytes_down.load(Relaxed),
+        }
+    }
+}
+
+/// Decrements the link's active-connection count when dropped.
+#[derive(Debug)]
+pub struct ActiveGuard(Arc<Link>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkSnapshot {
+    pub id: usize,
+    pub name: String,
+    pub kind: LinkKind,
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+    pub weight: u32,
+    pub present: bool,
+    pub up: bool,
+    pub rtt_ms: Option<u32>,
+    pub active: usize,
+    pub total: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+/// All known links. Links are never removed (ids stay stable); unplugged ones are marked absent.
+#[derive(Debug)]
+pub struct LinkTable {
+    links: RwLock<Vec<Arc<Link>>>,
+    rr: AtomicUsize,
+    config: Config,
+    dest: DestPolicy,
+}
+
+impl LinkTable {
+    pub fn new(config: Config) -> Self {
+        let dest = DestPolicy {
+            allow_private_via_dns: config.proxy.allow_private_dns_targets,
+            allow_loopback: false,
+        };
+        Self { links: RwLock::new(Vec::new()), rr: AtomicUsize::new(0), config, dest }
+    }
+
+    /// Replace the destination policy (tests and embedding only; the CLI uses the config).
+    pub fn with_dest_policy(mut self, dest: DestPolicy) -> Self {
+        self.dest = dest;
+        self
+    }
+
+    pub fn dest_policy(&self) -> DestPolicy {
+        self.dest
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn links(&self) -> Vec<Arc<Link>> {
+        rd(&self.links).clone()
+    }
+
+    pub fn snapshot(&self) -> Vec<LinkSnapshot> {
+        rd(&self.links).iter().map(|l| l.snapshot()).collect()
+    }
+
+    /// Rescan the OS adapters and update the table.
+    pub fn refresh(&self) -> Result<(), iface::Error> {
+        let found = iface::list()?;
+        self.apply(found);
+        Ok(())
+    }
+
+    /// Update the table from a list of adapters (separate from `refresh` for testing).
+    pub fn apply(&self, found: Vec<Interface>) {
+        let usable: Vec<Interface> = found
+            .into_iter()
+            .filter(|i| i.is_usable() && self.config.links.allows(&i.name))
+            .collect();
+        let mut links = wr(&self.links);
+
+        for l in links.iter() {
+            if !usable.iter().any(|i| i.name == l.name) && l.present.swap(false, Relaxed) {
+                l.up.store(false, Relaxed);
+                tracing::info!(link = %l.name, "connection disappeared");
+            }
+        }
+        for i in usable {
+            let addrs = LinkAddrs::of(&i);
+            if let Some(l) = links.iter().find(|l| l.name == i.name) {
+                *wr(&l.addrs) = addrs;
+                if !l.present.swap(true, Relaxed) {
+                    l.up.store(true, Relaxed);
+                    l.failures.store(0, Relaxed);
+                    tracing::info!(link = %l.name, "connection is back");
+                }
+            } else {
+                let id = links.len();
+                tracing::info!(link = %i.name, kind = %i.kind, "new connection found");
+                let weight = self.config.links.weight_for(&i.name);
+                links.push(Arc::new(Link::new(id, i.name, i.kind, addrs, weight)));
+            }
+        }
+    }
+
+    /// Add a link that is not backed by a discovered adapter (manual setups and tests).
+    pub fn add_static(&self, name: &str, kind: LinkKind, addrs: LinkAddrs, weight: u32) -> Arc<Link> {
+        let mut links = wr(&self.links);
+        let link = Arc::new(Link::new(links.len(), name.to_string(), kind, addrs, weight));
+        links.push(Arc::clone(&link));
+        link
+    }
+
+    /// Choose a link for a new connection to a target that has IPv4 and/or IPv6 addresses.
+    pub fn pick(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
+        let links = rd(&self.links);
+        let cands: Vec<Candidate> = links
+            .iter()
+            .map(|l| {
+                let a = l.addrs();
+                let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
+                Candidate {
+                    id: l.id,
+                    weight: l.weight(),
+                    active: l.active(),
+                    eligible: l.is_up() && family_ok && !exclude.contains(&l.id),
+                }
+            })
+            .collect();
+        let rr = self.rr.fetch_add(1, Relaxed);
+        scheduler::choose(&cands, rr).and_then(|id| links.get(id).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, ip: &str) -> Interface {
+        Interface {
+            index: 0,
+            name: name.into(),
+            description: String::new(),
+            kind: LinkKind::Ethernet,
+            up: true,
+            addrs: vec![ip.parse().expect("ip")],
+            gateways: vec!["10.0.0.1".parse().expect("ip")],
+        }
+    }
+
+    #[test]
+    fn apply_adds_removes_and_restores() {
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), adapter("Ethernet", "10.0.1.2")]);
+        assert_eq!(t.links().len(), 2);
+
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2")]);
+        let s = t.snapshot();
+        assert!(s[0].up && !s[1].present && !s[1].up);
+
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), adapter("Ethernet", "10.0.1.9")]);
+        let s = t.snapshot();
+        assert_eq!(s.len(), 2, "ids are stable; no duplicate link");
+        assert!(s[1].up);
+        assert_eq!(s[1].v4, Some(Ipv4Addr::new(10, 0, 1, 9)));
+    }
+
+    #[test]
+    fn apply_respects_exclude() {
+        let cfg = Config::from_toml("[links]\nexclude = [\"Ethernet\"]").expect("valid");
+        let t = LinkTable::new(cfg);
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), adapter("Ethernet", "10.0.1.2")]);
+        assert_eq!(t.links().len(), 1);
+    }
+
+    #[test]
+    fn pick_spreads_and_respects_family_and_state() {
+        let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = t.add_static("a", LinkKind::Ethernet, v4, 1);
+        let b = t.add_static("b", LinkKind::Wifi, v4, 1);
+
+        let g1 = t.pick(true, false, &[]).expect("link").begin();
+        let second = t.pick(true, false, &[]).expect("link");
+        assert_ne!(g1.0.id, second.id, "second connection goes to the idle link");
+
+        assert!(t.pick(false, true, &[]).is_none(), "no link has IPv6");
+        assert_eq!(t.pick(true, false, &[a.id]).map(|l| l.id), Some(b.id));
+
+        b.record_probe(None, 1);
+        drop(g1);
+        for _ in 0..5 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(a.id), "down link skipped");
+        }
+    }
+
+    #[test]
+    fn probe_threshold() {
+        let l = Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), 1);
+        assert_eq!(l.record_probe(None, 2), None);
+        assert!(l.is_up());
+        assert_eq!(l.record_probe(None, 2), Some(false));
+        assert!(!l.is_up());
+        assert_eq!(l.record_probe(Some(Duration::from_millis(30)), 2), Some(true));
+        assert_eq!(l.snapshot().rtt_ms, Some(30));
+    }
+
+    #[test]
+    fn active_guard_counts() {
+        let l = Arc::new(Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), 1));
+        let g = l.begin();
+        let g2 = l.begin();
+        assert_eq!(l.active(), 2);
+        drop(g);
+        drop(g2);
+        assert_eq!(l.active(), 0);
+    }
+}

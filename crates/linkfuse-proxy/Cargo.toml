@@ -1,0 +1,19 @@
+[package]
+name = "linkfuse-proxy"
+description = "LinkFuse local SOCKS5 and HTTP proxy that spreads connections across links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linkfuse-core = { path = "../linkfuse-core" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util", "net"] }

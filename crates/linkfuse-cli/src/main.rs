@@ -3,15 +3,13 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use linkfuse_core::dial::{connect_from, resolve};
-use linkfuse_core::{Config, Link, LinkSnapshot, LinkTable, Target, health, iface};
+use linkfuse_core::{Config, LinkSnapshot, LinkTable, health, iface, publicip, rates};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_serve};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser)]
 #[command(name = "linkfuse", version, about = "Combine several internet connections (load-balancing proxy)")]
@@ -143,32 +141,6 @@ fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).chain(['…']).collect() }
 }
 
-/// Ask a public "what is my IP" service through one link, over plain HTTP (only the IP is returned).
-async fn public_ip_via(link: &Link) -> Result<(IpAddr, Duration)> {
-    const HOST: &str = "api.ipify.org";
-    let timeout = Duration::from_secs(8);
-    let addrs = resolve(&Target::Domain(HOST.into(), 80), timeout).await?;
-    let (local, remote) = addrs
-        .iter()
-        .find_map(|a| link.local_addr_for(a.ip()).map(|l| (l, *a)))
-        .context("link has no address family the test server supports")?;
-
-    let start = Instant::now();
-    let mut s = connect_from(local, remote, timeout).await?;
-    let connect_time = start.elapsed();
-    s.write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nUser-Agent: linkfuse\r\n\r\n").as_bytes())
-        .await?;
-    let mut body = Vec::new();
-    tokio::time::timeout(timeout, (&mut s).take(8 * 1024).read_to_end(&mut body)).await??;
-    let text = String::from_utf8_lossy(&body);
-    let ip = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .and_then(|b| b.trim().parse::<IpAddr>().ok())
-        .context("unexpected response from test server")?;
-    Ok((ip, connect_time))
-}
-
 async fn test(cfg: Config, only: Option<String>) -> Result<()> {
     let table = LinkTable::new(cfg);
     table.refresh().context("listing network adapters")?;
@@ -182,15 +154,19 @@ async fn test(cfg: Config, only: Option<String>) -> Result<()> {
     }
     let mut ok = 0;
     for link in &links {
-        match public_ip_via(link).await {
+        match publicip::lookup(link).await {
             Ok((ip, t)) => {
                 ok += 1;
+                link.set_public_ip(Some(ip));
                 println!("{:<28} OK    public IP {ip:<16} connect {} ms", link.name, t.as_millis());
             }
-            Err(e) => println!("{:<28} FAIL  {e:#}", link.name),
+            Err(e) => println!("{:<28} FAIL  {e}", link.name),
         }
     }
     println!("\n{ok}/{} link(s) working.", links.len());
+    for w in publicip::shared_line_warnings(&table.snapshot()) {
+        println!("\n{w}");
+    }
     Ok(())
 }
 
@@ -219,8 +195,8 @@ fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, he
     out.push_str(header);
     out.push_str("Ctrl+C to stop\n\n");
     out.push_str(&format!(
-        "{:<24} {:<9} {:<6} {:>7} {:>6} {:>7} {:>13} {:>13} {:>10} {:>10}\n",
-        "LINK", "TYPE", "STATE", "RTT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "DOWN", "UP"
+        "{:<22} {:<8} {:<5} {:>6} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+        "LINK", "TYPE", "STATE", "RTT", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "DOWN", "UP", "PUBLIC IP"
     ));
     let (mut td, mut tu) = (0.0, 0.0);
     for s in snaps {
@@ -231,20 +207,25 @@ fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, he
         tu += ru;
         let state = if !s.present { "GONE" } else if s.up { "UP" } else { "DOWN" };
         out.push_str(&format!(
-            "{:<24} {:<9} {:<6} {:>7} {:>6} {:>7} {:>13} {:>13} {:>10} {:>10}\n",
-            truncate(&s.name, 24),
+            "{:<22} {:<8} {:<5} {:>6} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+            truncate(&s.name, 22),
             s.kind.to_string(),
             state,
-            s.rtt_ms.map_or_else(|| "-".into(), |r| format!("{r} ms")),
+            s.rtt_ms.map_or_else(|| "-".into(), |r| format!("{r}ms")),
+            format!("{} {}", s.weight, if s.weight_manual { "fixed" } else { "auto" }),
             s.active,
             s.total,
             human_rate(rd),
             human_rate(ru),
             human_bytes(s.bytes_down),
             human_bytes(s.bytes_up),
+            s.public_ip.map_or_else(|| "checking…".into(), |ip| ip.to_string()),
         ));
     }
     out.push_str(&format!("\nCombined: down {}  up {}\n", human_rate(td), human_rate(tu)));
+    for w in publicip::shared_line_warnings(snaps) {
+        out.push_str(&format!("\n{w}\n"));
+    }
     print!("{out}");
 }
 
@@ -269,6 +250,8 @@ async fn run(
         bail!("no usable internet connection found. Run `linkfuse list --all` to see why.");
     }
     let _health = health::spawn(Arc::clone(&table));
+    let _rates = rates::spawn(Arc::clone(&table));
+    let _public_ip = publicip::spawn(Arc::clone(&table));
     let ctx = Arc::new(ProxyCtx::from_table(Arc::clone(&table)));
 
     let mut listening = Vec::new();

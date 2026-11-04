@@ -32,7 +32,13 @@ exclude = []
 # How often to rescan adapters (plug/unplug detection).
 refresh_secs = 10
 
-# Relative share of new connections. A link with weight 2 gets ~2x the connections of weight 1.
+# Automatic weights: faster links get more connections, based on the throughput each link has
+# actually delivered (no speed tests, no extra data). Links listed in [links.weights] below
+# keep their fixed weight instead.
+auto_weights = true
+
+# Fixed share of new connections (1-100). A link with weight 2 gets ~2x the connections of
+# weight 1. Setting one here turns automatic weighting off for that link.
 [links.weights]
 # "Wi-Fi" = 2
 # "Ethernet" = 3
@@ -42,3 +48,7 @@ interval_secs = 5
 timeout_secs = 3
 failures_before_down = 2
 targets = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]
+# Check each link's public IP (via api.ipify.org, plain HTTP; only your IP comes back) to warn
+# when two links share one internet line. Set false to never contact that service.
+public_ip_check = true
+public_ip_interval_secs = 600

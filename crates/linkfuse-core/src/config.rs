@@ -137,7 +137,10 @@ fn parse_listen(field: &str, s: &str) -> Result<Option<SocketAddr>, ConfigError>
 pub struct LinksConfig {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// Fixed weights by adapter name. A link listed here is never auto-weighted.
     pub weights: HashMap<String, u32>,
+    /// Give faster links more connections, based on measured throughput.
+    pub auto_weights: bool,
     pub refresh_secs: u64,
 }
 
@@ -147,6 +150,7 @@ impl Default for LinksConfig {
             include: Vec::new(),
             exclude: Vec::new(),
             weights: HashMap::new(),
+            auto_weights: true,
             refresh_secs: 10,
         }
     }
@@ -159,12 +163,9 @@ impl LinksConfig {
         (self.include.is_empty() || m(&self.include)) && !m(&self.exclude)
     }
 
-    pub fn weight_for(&self, name: &str) -> u32 {
-        self.weights
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, w)| *w)
-            .unwrap_or(1)
+    /// The fixed weight configured for an adapter (case-insensitive), if any.
+    pub fn manual_weight(&self, name: &str) -> Option<u32> {
+        self.weights.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, w)| *w)
     }
 
     pub fn refresh_interval(&self) -> Duration {
@@ -179,6 +180,10 @@ pub struct HealthConfig {
     pub timeout_secs: u64,
     pub failures_before_down: u32,
     pub targets: Vec<SocketAddr>,
+    /// Ask api.ipify.org (plain HTTP, only your IP is returned) for each link's public IP, to
+    /// detect links that share one internet line.
+    pub public_ip_check: bool,
+    pub public_ip_interval_secs: u64,
 }
 
 impl Default for HealthConfig {
@@ -187,6 +192,8 @@ impl Default for HealthConfig {
             interval_secs: 5,
             timeout_secs: 3,
             failures_before_down: 2,
+            public_ip_check: true,
+            public_ip_interval_secs: 600,
             targets: vec![
                 SocketAddr::from(([1, 1, 1, 1], 443)),
                 SocketAddr::from(([8, 8, 8, 8], 443)),
@@ -199,6 +206,9 @@ impl Default for HealthConfig {
 impl HealthConfig {
     pub fn interval(&self) -> Duration {
         Duration::from_secs(self.interval_secs)
+    }
+    pub fn public_ip_interval(&self) -> Duration {
+        Duration::from_secs(self.public_ip_interval_secs)
     }
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs)
@@ -273,6 +283,9 @@ impl Config {
         if h.targets.is_empty() {
             return invalid("health.targets must not be empty");
         }
+        if h.public_ip_interval_secs < 60 {
+            return invalid("health.public_ip_interval_secs must be at least 60");
+        }
         Ok(())
     }
 }
@@ -340,7 +353,7 @@ mod tests {
         assert!(cfg.links.allows("Wi-Fi"));
         assert!(!cfg.links.allows("Ethernet"));
         assert!(!cfg.links.allows("Cellular"));
-        assert_eq!(cfg.links.weight_for("wi-fi"), 3);
-        assert_eq!(cfg.links.weight_for("Other"), 1);
+        assert_eq!(cfg.links.manual_weight("wi-fi"), Some(3));
+        assert_eq!(cfg.links.manual_weight("Other"), None);
     }
 }

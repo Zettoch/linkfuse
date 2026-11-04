@@ -40,7 +40,10 @@ pub struct Link {
     pub name: String,
     pub kind: LinkKind,
     addrs: RwLock<LinkAddrs>,
+    /// Weight the scheduler uses: the manual weight if set, otherwise the automatic one.
     weight: AtomicU32,
+    /// Weight from the config file; when set, automatic weighting leaves this link alone.
+    manual_weight: Option<u32>,
     present: AtomicBool,
     up: AtomicBool,
     rtt_ms: AtomicU32,
@@ -49,16 +52,25 @@ pub struct Link {
     total: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
+    /// Throughput bookkeeping for automatic weights (bytes/s; see `rates`).
+    last_bytes: AtomicU64,
+    rate_bps: AtomicU64,
+    peak_bps: AtomicU64,
+    /// Public IP seen by an outside server through this link (see `publicip`).
+    public_ip: RwLock<Option<IpAddr>>,
 }
 
 impl Link {
-    pub fn new(id: usize, name: String, kind: LinkKind, addrs: LinkAddrs, weight: u32) -> Self {
+    /// `manual_weight`: a fixed weight from the config, or `None` for automatic weighting.
+    pub fn new(id: usize, name: String, kind: LinkKind, addrs: LinkAddrs, manual_weight: Option<u32>) -> Self {
+        let manual_weight = manual_weight.map(|w| w.max(1));
         Self {
             id,
             name,
             kind,
             addrs: RwLock::new(addrs),
-            weight: AtomicU32::new(weight.max(1)),
+            weight: AtomicU32::new(manual_weight.unwrap_or(1)),
+            manual_weight,
             present: AtomicBool::new(true),
             // Optimistic until the first health probe says otherwise.
             up: AtomicBool::new(true),
@@ -68,7 +80,44 @@ impl Link {
             total: AtomicU64::new(0),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
+            last_bytes: AtomicU64::new(0),
+            rate_bps: AtomicU64::new(0),
+            peak_bps: AtomicU64::new(0),
+            public_ip: RwLock::new(None),
         }
+    }
+
+    pub fn is_weight_manual(&self) -> bool {
+        self.manual_weight.is_some()
+    }
+
+    /// Set the automatic weight. Ignored for links with a manual weight.
+    pub fn set_auto_weight(&self, w: u32) {
+        if self.manual_weight.is_none() {
+            self.weight.store(w.max(1), Relaxed);
+        }
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes_up.load(Relaxed).wrapping_add(self.bytes_down.load(Relaxed))
+    }
+    /// Swap in the new byte total and return the previous one.
+    pub(crate) fn swap_last_bytes(&self, total: u64) -> u64 {
+        self.last_bytes.swap(total, Relaxed)
+    }
+    pub(crate) fn set_rates(&self, current_bps: u64, peak_bps: u64) {
+        self.rate_bps.store(current_bps, Relaxed);
+        self.peak_bps.store(peak_bps, Relaxed);
+    }
+    pub fn peak_bps(&self) -> u64 {
+        self.peak_bps.load(Relaxed)
+    }
+
+    pub fn public_ip(&self) -> Option<IpAddr> {
+        *rd(&self.public_ip)
+    }
+    pub fn set_public_ip(&self, ip: Option<IpAddr>) {
+        *wr(&self.public_ip) = ip;
     }
 
     pub fn addrs(&self) -> LinkAddrs {
@@ -144,6 +193,7 @@ impl Link {
             v4: a.v4,
             v6: a.v6,
             weight: self.weight(),
+            weight_manual: self.is_weight_manual(),
             present: self.is_present(),
             up: self.is_up(),
             rtt_ms: (rtt != RTT_UNKNOWN).then_some(rtt),
@@ -151,6 +201,9 @@ impl Link {
             total: self.total.load(Relaxed),
             bytes_up: self.bytes_up.load(Relaxed),
             bytes_down: self.bytes_down.load(Relaxed),
+            rate_bps: self.rate_bps.load(Relaxed),
+            peak_bps: self.peak_bps(),
+            public_ip: self.public_ip(),
         }
     }
 }
@@ -173,6 +226,7 @@ pub struct LinkSnapshot {
     pub v4: Option<Ipv4Addr>,
     pub v6: Option<Ipv6Addr>,
     pub weight: u32,
+    pub weight_manual: bool,
     pub present: bool,
     pub up: bool,
     pub rtt_ms: Option<u32>,
@@ -180,6 +234,11 @@ pub struct LinkSnapshot {
     pub total: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Throughput over the last sample (bytes/s, both directions).
+    pub rate_bps: u64,
+    /// Decaying peak throughput (bytes/s); basis for the automatic weight.
+    pub peak_bps: u64,
+    pub public_ip: Option<IpAddr>,
 }
 
 /// All known links. Links are never removed (ids stay stable); unplugged ones are marked absent.
@@ -246,8 +305,14 @@ impl LinkTable {
         for i in usable {
             let addrs = LinkAddrs::of(&i);
             if let Some(l) = links.iter().find(|l| l.name == i.name) {
-                *wr(&l.addrs) = addrs;
-                if !l.present.swap(true, Relaxed) {
+                let changed = std::mem::replace(&mut *wr(&l.addrs), addrs) != addrs;
+                let came_back = !l.present.swap(true, Relaxed);
+                if changed || came_back {
+                    // Possibly a different network now: re-learn its public IP and speed.
+                    l.set_public_ip(None);
+                    l.set_rates(0, 0);
+                }
+                if came_back {
                     l.up.store(true, Relaxed);
                     l.failures.store(0, Relaxed);
                     tracing::info!(link = %l.name, "connection is back");
@@ -255,16 +320,17 @@ impl LinkTable {
             } else {
                 let id = links.len();
                 tracing::info!(link = %i.name, kind = %i.kind, "new connection found");
-                let weight = self.config.links.weight_for(&i.name);
-                links.push(Arc::new(Link::new(id, i.name, i.kind, addrs, weight)));
+                let manual = self.config.links.manual_weight(&i.name);
+                links.push(Arc::new(Link::new(id, i.name, i.kind, addrs, manual)));
             }
         }
     }
 
     /// Add a link that is not backed by a discovered adapter (manual setups and tests).
+    /// It gets a fixed (manual) weight.
     pub fn add_static(&self, name: &str, kind: LinkKind, addrs: LinkAddrs, weight: u32) -> Arc<Link> {
         let mut links = wr(&self.links);
-        let link = Arc::new(Link::new(links.len(), name.to_string(), kind, addrs, weight));
+        let link = Arc::new(Link::new(links.len(), name.to_string(), kind, addrs, Some(weight)));
         links.push(Arc::clone(&link));
         link
     }
@@ -354,7 +420,7 @@ mod tests {
 
     #[test]
     fn probe_threshold() {
-        let l = Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), 1);
+        let l = Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), None);
         assert_eq!(l.record_probe(None, 2), None);
         assert!(l.is_up());
         assert_eq!(l.record_probe(None, 2), Some(false));
@@ -365,7 +431,7 @@ mod tests {
 
     #[test]
     fn active_guard_counts() {
-        let l = Arc::new(Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), 1));
+        let l = Arc::new(Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), None));
         let g = l.begin();
         let g2 = l.begin();
         assert_eq!(l.active(), 2);

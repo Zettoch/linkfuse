@@ -80,6 +80,22 @@ weight of 3), set a proxy login, and change listen addresses, timeouts and healt
   every 10 s, so plugging and unplugging is picked up automatically.
 - **Scheduling**: weighted least-connections. If a connection fails on one link, it is retried on
   up to two other links.
+- **Automatic weights**: every second LinkFuse measures how much each link actually delivers
+  and keeps a slowly fading peak (half-life 5 minutes). The fastest link gets weight 10, slower
+  links proportionally less (minimum 1). There are no speed tests and no extra data use, so it
+  learns while you use it. Fixed weights in the config override this per link.
+- **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP (at startup,
+  then every 10 minutes). Links with the **same public IP share one internet line**, for example
+  Wi-Fi from a router plugged into the same modem as your Ethernet. Combining those can't add
+  speed, so `test` and `run` warn about it. Turn the check off with
+  `health.public_ip_check = false`.
+
+### Will combining help me?
+
+Only if the links are **different internet connections**: a different ISP, a second
+subscription, or mobile data via phone tethering. Run `linkfuse test`: if the links show
+different public IPs, combining adds speed. If they show the same IP, they share one line, and
+the total can't go above that line's speed.
 
 ## Security
 

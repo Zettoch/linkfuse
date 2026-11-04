@@ -68,8 +68,10 @@ fn is_idle(last: &AtomicU64, idle: Duration) -> bool {
     now_secs().saturating_sub(last.load(Relaxed)) >= idle.as_secs()
 }
 
-/// Relay both directions until either side closes or nothing moves for `idle` (CONNECT, SOCKS).
-pub async fn run(mut client: TcpStream, dialed: Dialed, idle: Duration) {
+/// Relay both directions until either side closes or nothing moves for `idle`.
+/// `client` is the app side: a proxy client socket (CONNECT, SOCKS) or a captured system-mode
+/// connection.
+pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Dialed, idle: Duration) {
     let Dialed { stream, link, guard } = dialed;
     let last = Arc::new(AtomicU64::new(now_secs()));
     let mut upstream = Counted { inner: stream, link: Arc::clone(&link), last_activity: Arc::clone(&last) };

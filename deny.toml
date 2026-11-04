@@ -2,6 +2,10 @@
 
 [graph]
 all-features = false
+# Only check what we actually build and ship. (tun-rs's Linux-only netlink dependencies, e.g.
+# the unmaintained `paste` macro crate, are never compiled for Windows.) Add targets here when
+# porting to Linux/Android.
+targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 version = 2

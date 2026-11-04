@@ -1,0 +1,53 @@
+//! LinkFuse whole-system mode (Windows).
+//!
+//! Creates the `LinkFuse` Wintun virtual adapter, routes IPv4 internet traffic to it
+//! (`0.0.0.0/1` + `128.0.0.0/1`), and terminates captured connections in a userspace TCP/IP
+//! stack (`ipstack`). Each connection is then dialed over a real link with the normal
+//! scheduler, destination policy and stats.
+//!
+//! LinkFuse's own outbound sockets are bound to each physical adapter's address, and Windows'
+//! strong-host model sends them through that adapter, so they never loop back into LinkFuse.
+//!
+//! Not captured: IPv6 (keeps its normal route) and ICMP (ping/tracert through the tunnel fail).
+
+#![forbid(unsafe_code)]
+
+pub mod dll;
+pub mod flows;
+pub mod pipe;
+pub mod routes;
+#[cfg(windows)]
+mod system;
+
+#[cfg(windows)]
+pub use system::{SystemMode, start};
+
+pub const ADAPTER_NAME: &str = "LinkFuse";
+/// Contains "Wintun", so LinkFuse's own adapter discovery classifies it as virtual and never
+/// uses it as a link.
+pub const ADAPTER_DESCRIPTION: &str = "LinkFuse Wintun adapter";
+
+#[derive(Debug, thiserror::Error)]
+pub enum SystemError {
+    #[error(transparent)]
+    Dll(#[from] dll::DllError),
+    #[error("whole-system mode needs administrator rights. Run the terminal as administrator and try again")]
+    NotElevated,
+    #[error("cannot create the LinkFuse virtual adapter: {0}")]
+    Adapter(std::io::Error),
+    #[error("cannot add routes: {0}")]
+    Routes(std::io::Error),
+    #[error("cannot start the TCP/IP stack: {0}")]
+    Stack(String),
+    #[error(
+        "the system-mode address range {0} overlaps your network link {1}; set [system] address to a different range"
+    )]
+    AddressClash(String, String),
+    #[error("whole-system mode is only available on Windows")]
+    Unsupported,
+}
+
+#[cfg(not(windows))]
+pub async fn start(_table: std::sync::Arc<linkfuse_core::LinkTable>) -> Result<(), SystemError> {
+    Err(SystemError::Unsupported)
+}

@@ -28,6 +28,32 @@ pub struct Config {
     pub proxy: ProxyConfig,
     pub links: LinksConfig,
     pub health: HealthConfig,
+    pub system: SystemConfig,
+}
+
+/// Whole-system mode (virtual adapter) settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemConfig {
+    /// IPv4 address of the LinkFuse virtual adapter. The default is in 198.18.0.0/15, a range
+    /// reserved for benchmarking, so it doesn't clash with home or office networks.
+    pub address: std::net::Ipv4Addr,
+    pub prefix_len: u8,
+    pub mtu: u16,
+    /// UDP flows (DNS, games, calls, QUIC) are closed after this long without traffic.
+    pub udp_idle_timeout_secs: u64,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self { address: std::net::Ipv4Addr::new(198, 18, 0, 1), prefix_len: 30, mtu: 1500, udp_idle_timeout_secs: 60 }
+    }
+}
+
+impl SystemConfig {
+    pub fn udp_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.udp_idle_timeout_secs)
+    }
 }
 
 /// A string that never appears in `Debug` output (so it can't leak into logs).
@@ -286,6 +312,20 @@ impl Config {
         if h.public_ip_interval_secs < 60 {
             return invalid("health.public_ip_interval_secs must be at least 60");
         }
+        let s = &self.system;
+        let a = s.address;
+        if a.is_loopback() || a.is_unspecified() || a.is_multicast() || a.is_broadcast() || a.is_link_local() {
+            return invalid("system.address must be a normal unicast IPv4 address");
+        }
+        if !(8..=30).contains(&s.prefix_len) {
+            return invalid("system.prefix_len must be between 8 and 30");
+        }
+        if !(1280..=9000).contains(&s.mtu) {
+            return invalid("system.mtu must be between 1280 and 9000");
+        }
+        if s.udp_idle_timeout_secs == 0 {
+            return invalid("system.udp_idle_timeout_secs must be at least 1");
+        }
         Ok(())
     }
 }
@@ -337,6 +377,26 @@ mod tests {
         assert!(Config::from_toml("[proxy]\nsock_listen = \"127.0.0.1:1\"").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 0").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 1000").is_err());
+    }
+
+    #[test]
+    fn system_section_validation() {
+        let cfg = Config::from_toml("[system]\naddress = \"198.18.0.1\"\nprefix_len = 30\nmtu = 1500").expect("valid");
+        assert_eq!(cfg.system.mtu, 1500);
+        for bad in [
+            "[system]\naddress = \"127.0.0.1\"",
+            "[system]\naddress = \"0.0.0.0\"",
+            "[system]\naddress = \"224.0.0.1\"",
+            "[system]\naddress = \"169.254.1.1\"",
+            "[system]\nprefix_len = 31",
+            "[system]\nprefix_len = 4",
+            "[system]\nmtu = 500",
+            "[system]\nmtu = 65000",
+            "[system]\nudp_idle_timeout_secs = 0",
+            "[system]\naddress = \"not-an-ip\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "should reject {bad:?}");
+        }
     }
 
     #[test]

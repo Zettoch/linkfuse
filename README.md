@@ -3,14 +3,20 @@
 Combine several internet connections on one computer: Wi-Fi + Ethernet, two Wi-Fi adapters,
 phone USB tethering, and so on.
 
-**Phase 1 (this version): load-balancing mode, Windows, command line.**
-LinkFuse runs a local proxy. Every new connection goes out through a different network adapter,
-weighted by link health and your configured weights. Anything that opens many connections at once
-gets the combined speed: browsers, download managers with multiple segments, torrent clients,
-game launchers.
+**This version: load-balancing mode, Windows, command line.**
+Every new connection goes out through a different network adapter, weighted by link health and
+measured speed. Anything that opens many connections at once gets the combined speed: browsers,
+download managers with multiple segments, torrent clients, game launchers. Apps can use it two
+ways:
 
-> **Known limits:** UDP is not proxied (games, voice calls and QUIC use their normal route), and
-> chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
+- **Proxy mode** (`linkfuse run`): apps that are set to use the local SOCKS5/HTTP proxy.
+- **Whole-system mode** (`linkfuse run --system`, needs administrator rights): every app,
+  TCP and UDP, with no proxy settings.
+
+> **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
+> QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
+> Whole-system mode captures IPv4 only (IPv6 keeps its normal route), and `ping`/`tracert` don't
+> go through it.
 >
 > A *single* connection (one plain download, one video stream, a speed test that
 > uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
@@ -46,11 +52,36 @@ By default the proxies listen on:
 | SOCKS5 | `127.0.0.1:1080` | Browsers (Firefox has built-in SOCKS settings), torrent clients, `curl --socks5-hostname` |
 | HTTP   | `127.0.0.1:8080` | Windows system proxy, download managers, `curl -x` |
 
-### Send the whole system through LinkFuse
+### Whole-system mode (every app, no proxy settings)
 
-Go to **Settings → Network & internet → Proxy → Manual proxy setup**, set the address to
-`127.0.0.1` and the port to `8080`. Apps that follow the Windows proxy setting (Edge, Chrome,
-many others) will then use LinkFuse. Turn the setting off when you stop LinkFuse.
+One-time setup: Wintun is the virtual network adapter driver from the WireGuard project.
+1. Download `wintun-0.14.1.zip` from <https://www.wintun.net>.
+2. Copy `wintun/bin/amd64/wintun.dll` next to `linkfuse.exe`.
+
+LinkFuse only loads the DLL from that exact folder, and only if its SHA-256 matches the official,
+WireGuard-LLC-signed 0.14.1 build. Any other file is refused.
+
+Then, in a terminal **run as administrator**:
+
+```bash
+linkfuse run --system
+```
+
+What happens:
+- LinkFuse creates a `LinkFuse` virtual adapter (198.18.0.1) and adds two temporary routes
+  (`0.0.0.0/1`, `128.0.0.0/1`) that send IPv4 internet traffic to it. Your LAN (router, printers)
+  is not affected.
+- Each captured TCP connection and UDP flow is sent out over a real link, using the same
+  scheduler, automatic weights, destination rules and stats as proxy mode.
+- Press **Ctrl+C** to stop. The routes and the adapter are removed. They are never saved, so they
+  are also gone after a crash or a reboot.
+
+### Proxy mode for apps that follow the Windows proxy setting
+
+Instead of whole-system mode, you can go to **Settings → Network & internet → Proxy → Manual
+proxy setup**, and set the address to `127.0.0.1` and the port to `8080`. Apps that follow the
+Windows proxy setting (Edge, Chrome, many others) will then use LinkFuse. Turn the setting off
+when you stop LinkFuse.
 
 ### Quick check
 
@@ -135,7 +166,7 @@ cargo deny check
 ## Roadmap
 
 1. ✅ Load-balancing proxy (Windows, CLI)
-2. Whole-system capture without proxy settings (Wintun virtual adapter)
+2. ✅ Whole-system mode (Wintun virtual adapter, TCP + UDP)
 3. Bonding mode: multipath encrypted tunnel (QUIC/TLS 1.3) to your own server, so even one
    connection gets the combined speed, with seamless failover
 4. Android app (VpnService + Wi-Fi + cellular)

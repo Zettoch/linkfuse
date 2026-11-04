@@ -46,6 +46,10 @@ enum Cmd {
         /// Print logs instead of the live table
         #[arg(long)]
         no_ui: bool,
+        /// Whole-system mode: send every app's IPv4 internet traffic through LinkFuse via a
+        /// virtual adapter (needs administrator rights and wintun.dll next to linkfuse.exe)
+        #[arg(long)]
+        system: bool,
     },
 }
 
@@ -86,6 +90,8 @@ async fn main() -> Result<()> {
     let quiet_ui = matches!(cli.cmd, Cmd::Run { no_ui: false, .. });
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // Colour codes only on a real terminal, not in redirected log files.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| if quiet_ui { "warn".into() } else { "info".into() }),
@@ -96,7 +102,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::List { all } => list(&cfg, all, &source),
         Cmd::Test { iface } => test(cfg, iface).await,
-        Cmd::Run { socks, http, no_ui } => run(cfg, &source, socks, http, no_ui).await,
+        Cmd::Run { socks, http, no_ui, system } => run(cfg, &source, socks, http, no_ui, system).await,
     }
 }
 
@@ -235,6 +241,7 @@ async fn run(
     socks: Option<SocketAddr>,
     http: Option<SocketAddr>,
     no_ui: bool,
+    system: bool,
 ) -> Result<()> {
     if let Some(a) = socks {
         cfg.proxy.socks_listen = a.to_string();
@@ -267,15 +274,34 @@ async fn run(
             .with_context(|| format!("starting HTTP proxy on {addr}"))?;
         listening.push(format!("HTTP {a}"));
     }
-    tracing::info!(listening = ?listening, links = table.links().len(), config = source, "LinkFuse running");
+    // Whole-system mode. Kept alive until this function returns; dropping it removes the
+    // routes and the virtual adapter.
+    #[cfg(windows)]
+    let _system = if system {
+        let s = linkfuse_tun::start(Arc::clone(&table)).await.context("starting whole-system mode")?;
+        Some(s)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    if system {
+        bail!("whole-system mode is only available on Windows");
+    }
+
+    tracing::info!(listening = ?listening, links = table.links().len(), config = source, system, "LinkFuse running");
     let warning = exposure_warning(&cfg);
     if let Some(w) = &warning {
         eprintln!("{w}");
     }
     let header = format!(
-        "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}\n",
+        "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}{}\n",
         listening.join(", "),
         if cfg.proxy.credentials().is_some() { "   login: on" } else { "" },
+        if system {
+            "\nSystem mode: ON (all apps' IPv4 internet traffic goes through LinkFuse; ping/tracert don't)"
+        } else {
+            ""
+        },
         warning.map(|w| format!("\n{w}")).unwrap_or_default(),
     );
 

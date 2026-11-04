@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-cli"]
+members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-tun", "crates/linkfuse-cli"]
 
 [workspace.package]
 version = "0.1.0"

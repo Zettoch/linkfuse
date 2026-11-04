@@ -158,7 +158,7 @@ impl Link {
     pub fn add_down(&self, n: u64) {
         self.bytes_down.fetch_add(n, Relaxed);
     }
-    pub(crate) fn record_connect(&self) {
+    pub fn record_connect(&self) {
         self.total.fetch_add(1, Relaxed);
     }
 

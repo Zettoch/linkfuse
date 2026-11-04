@@ -43,6 +43,15 @@ auto_weights = true
 # "Wi-Fi" = 2
 # "Ethernet" = 3
 
+[system]
+# Whole-system mode (`linkfuse run --system`): address of the LinkFuse virtual adapter.
+# 198.18.0.0/15 is reserved for benchmarking, so it doesn't clash with home/office networks.
+address = "198.18.0.1"
+prefix_len = 30
+mtu = 1500
+# UDP flows (DNS, games, calls, QUIC) close after this long without traffic.
+udp_idle_timeout_secs = 60
+
 [health]
 interval_secs = 5
 timeout_secs = 3

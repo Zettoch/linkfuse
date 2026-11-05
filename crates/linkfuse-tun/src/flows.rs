@@ -1,4 +1,4 @@
-//! Handling connections captured by the virtual adapter.
+﻿//! Handling connections captured by the virtual adapter.
 //!
 //! - TCP: dial the real destination with [`LinkTable::dial`] (scheduler, destination policy,
 //!   retries on other links) and relay with the same relay the proxy uses.
@@ -7,6 +7,7 @@
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
+use linkfuse_core::link::{FlowKind, UdpGuard};
 use linkfuse_core::{Link, LinkTable, Target};
 use linkfuse_proxy::relay;
 use std::io;
@@ -59,25 +60,25 @@ pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, dst: SocketAddr
 const UDP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Choose a link for a UDP flow: game (latency-sensitive) flows get the lowest, most stable
-/// latency link; others are spread by speed like TCP.
+/// latency link; others are spread like TCP, but balanced by UDP flow count.
 pub fn pick_for_udp(ctx: &FlowCtx, dst: SocketAddr, exclude: &[usize]) -> Option<Arc<Link>> {
     let game = ctx.table.config().game.is_latency_sensitive_udp(dst.port());
     if game {
         ctx.table.pick_low_latency(dst.is_ipv4(), dst.is_ipv6(), exclude)
     } else {
-        ctx.table.pick(dst.is_ipv4(), dst.is_ipv6(), exclude)
+        ctx.table.pick_kind(FlowKind::Udp, dst.is_ipv4(), dst.is_ipv6(), exclude)
     }
 }
 
 /// The outbound side of a UDP flow: a socket bound to one link, connected to the destination.
 ///
-/// UDP flows are deliberately *not* counted in the link's active-connection count: that count
-/// spreads bulk TCP connections, and a DNS lookup or game flow that lingers until its idle
-/// timeout isn't load. (Counting them made downloads avoid the game link.) They still count in
-/// the link's total, bytes and the `max_connections` cap.
+/// UDP flows are counted separately from TCP connections (`udp_active`): a DNS lookup or game
+/// flow that lingers until its idle timeout isn't bulk load, so it must not push downloads off
+/// a link, but new UDP flows should still spread out among themselves.
 struct Outbound {
     link: Arc<Link>,
     sock: UdpSocket,
+    _flow: UdpGuard,
 }
 
 async fn open_outbound(link: Arc<Link>, dst: SocketAddr) -> io::Result<Outbound> {
@@ -87,14 +88,24 @@ async fn open_outbound(link: Arc<Link>, dst: SocketAddr) -> io::Result<Outbound>
     let sock = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
     sock.connect(dst).await?;
     link.record_connect();
-    Ok(Outbound { link, sock })
+    let flow = link.begin_udp();
+    Ok(Outbound { link, sock, _flow: flow })
+}
+
+/// Why a UDP flow should leave its link.
+enum MoveReason {
+    /// The health monitor marked the link down.
+    LinkDown,
+    /// Sending or receiving failed in a way that points at the link (e.g. its address vanished).
+    SocketError(io::Error),
 }
 
 /// Relay one captured UDP flow. `app` reads/writes whole datagrams.
 ///
 /// The flow stays on its link for its whole life (moving it changes the source address the
-/// server sees, which can drop a game session), **except** when that link goes down: then it
-/// moves to the next-best link, because a dead link would end the session anyway.
+/// server sees, which can drop a game session), **except** when that link goes down or its
+/// socket breaks: then it moves to the next-best link at once, because a dead link would end
+/// the session anyway.
 pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
     if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
         tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
@@ -111,7 +122,7 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
     check.tick().await; // the first tick fires immediately
 
     loop {
-        tokio::select! {
+        let reason = tokio::select! {
             r = app.read(&mut from_app) => {
                 let n = match r {
                     Ok(n) => n,
@@ -122,37 +133,68 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
                 if n == 0 {
                     return Ok(()); // flow closed by the stack
                 }
-                out.sock.send(&from_app[..n]).await?;
-                out.link.add_up(n as u64);
                 last_activity = Instant::now();
-            }
-            r = out.sock.recv(&mut from_net) => {
-                let n = r?;
-                // One write = one datagram. Never `write_all`: a short write would otherwise
-                // be "completed" as a second, bogus datagram.
-                let written = app.write(&from_net[..n]).await?;
-                if written < n {
-                    tracing::debug!(n, written, "UDP datagram larger than the virtual adapter's MTU was cut");
+                match out.sock.send(&from_app[..n]).await {
+                    Ok(_) => {
+                        out.link.add_up(n as u64);
+                        None
+                    }
+                    Err(e) => Some(MoveReason::SocketError(e)),
                 }
-                out.link.add_down(n as u64);
-                last_activity = Instant::now();
             }
+            r = out.sock.recv(&mut from_net) => match r {
+                Ok(n) => {
+                    // One write = one datagram. Never `write_all`: a short write would otherwise
+                    // be "completed" as a second, bogus datagram.
+                    let written = app.write(&from_net[..n]).await?;
+                    if written < n {
+                        tracing::debug!(n, written, "UDP datagram larger than the virtual adapter's MTU was cut");
+                    }
+                    out.link.add_down(n as u64);
+                    last_activity = Instant::now();
+                    None
+                }
+                // Windows reports an ICMP "port unreachable" from the destination as a reset on
+                // the next receive. That's about the destination, not the link: keep going.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => None,
+                Err(e) => Some(MoveReason::SocketError(e)),
+            },
             _ = check.tick() => {
                 if last_activity.elapsed() >= ctx.udp_idle {
                     return Ok(());
                 }
-                if !out.link.is_up()
-                    && let Some(next) = pick_for_udp(ctx, dst, &[out.link.id])
-                {
-                    match open_outbound(Arc::clone(&next), dst).await {
-                        Ok(new_out) => {
-                            tracing::info!(%dst, from = %out.link.name, to = %next.name, "link down: moved UDP flow");
-                            out = new_out; // drops (closes) the old socket
-                        }
-                        Err(e) => tracing::debug!(%dst, error = %e, "UDP failover failed; will retry"),
-                    }
-                }
+                (!out.link.is_up()).then_some(MoveReason::LinkDown)
             }
+        };
+        let Some(reason) = reason else { continue };
+
+        if let MoveReason::SocketError(e) = &reason {
+            ctx.table.report_problem(&out.link);
+            if linkfuse_core::dial::is_address_gone(e) {
+                ctx.table.request_refresh(); // the adapter's address is gone (unplugged?)
+            }
+        }
+        let moved = match pick_for_udp(ctx, dst, &[out.link.id]) {
+            Some(next) => match open_outbound(Arc::clone(&next), dst).await {
+                Ok(new_out) => {
+                    let why = match &reason {
+                        MoveReason::LinkDown => "link down".to_string(),
+                        MoveReason::SocketError(e) => format!("socket error: {e}"),
+                    };
+                    tracing::info!(%dst, from = %out.link.name, to = %next.name, %why, "moved UDP flow");
+                    out = new_out; // drops (closes) the old socket
+                    true
+                }
+                Err(e) => {
+                    tracing::debug!(%dst, error = %e, "UDP failover failed");
+                    false
+                }
+            },
+            None => false,
+        };
+        // Nowhere to go: a down link is retried at the next check; a broken socket can't be.
+        if !moved && let MoveReason::SocketError(e) = reason {
+            return Err(e);
         }
     }
 }
@@ -322,6 +364,7 @@ mod tests {
         assert_eq!(b.snapshot().total, 1, "moved to b");
         assert_eq!(b.snapshot().bytes_down, 3, "reply came back over b");
         assert_eq!((a.active(), b.active()), (0, 0), "UDP flows don't count as active TCP load");
+        assert_eq!((a.udp_active(), b.udp_active()), (0, 1), "counted as one UDP flow, on b");
         flow.abort();
     }
 

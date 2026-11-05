@@ -1,23 +1,66 @@
 //! Background health monitor: rescans adapters and probes each link.
+//!
+//! Goal: notice a dead link within seconds, without spending much (mobile) data.
+//! - Adapters are rescanned every `links.refresh_secs` (default 2 s), and at once when a socket
+//!   reports that its local address vanished (`LinkTable::request_refresh`). An unplugged phone
+//!   is noticed in about 0-2 s.
+//! - Each link gets a normal probe every `health.interval_secs` (default 5 s): one TCP connect
+//!   to one target (a handshake, no data), rotating through the targets.
+//! - If a probe fails, a *confirmation* probe runs 1 s later against all targets at once; a
+//!   second failure marks the link down.
+//! - If traffic shows a problem (connections failing, or a link sending without receiving
+//!   anything for 2 s: see `rates`), a confirmation probe runs immediately, and a single failure
+//!   marks the link down. A link that dies silently while in use is caught in about 2-4 s.
+//! - New and reconnected links are probed at once and carry traffic only after passing.
 
 use crate::dial::connect_from;
 use crate::link::{Link, LinkTable};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 
-/// Probe a link: time a TCP connect to the first reachable target (no data is sent).
-pub async fn probe(link: &Link, targets: &[SocketAddr], timeout: Duration) -> Option<Duration> {
-    for t in targets {
-        let Some(local) = link.local_addr_for(t.ip()) else { continue };
-        let start = Instant::now();
-        if connect_from(local, *t, timeout).await.is_ok() {
-            return Some(start.elapsed());
+/// How often the monitor looks at its schedule.
+const TICK: Duration = Duration::from_millis(500);
+/// Delay before the confirmation probe after a failed normal probe.
+const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+
+/// Probe a link: time a TCP connect (no data is sent). With `race`, all targets of a family the
+/// link has are tried at once and the first answer wins; otherwise only `targets[start]` (or
+/// the next usable one) is tried.
+pub async fn probe(link: &Link, targets: &[SocketAddr], timeout: Duration, race: bool, start: usize) -> Option<Duration> {
+    let usable: Vec<(std::net::IpAddr, SocketAddr)> =
+        targets.iter().filter_map(|t| link.local_addr_for(t.ip()).map(|l| (l, *t))).collect();
+    if usable.is_empty() {
+        return None;
+    }
+    let begin = Instant::now();
+    if !race {
+        let (local, target) = usable[start % usable.len()];
+        return connect_from(local, target, timeout).await.ok().map(|_| begin.elapsed());
+    }
+    let mut set = JoinSet::new();
+    for (local, target) in usable {
+        set.spawn(async move { connect_from(local, target, timeout).await.is_ok() });
+    }
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            return Some(begin.elapsed()); // dropping `set` aborts the other attempts
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    /// Scheduled probe: one target.
+    Normal,
+    /// After a failed normal probe: all targets; second failure in a row marks the link down.
+    Confirm,
+    /// Traffic suggests the link died: all targets; one failure marks it down.
+    Urgent,
 }
 
 /// Spawn the monitor. It runs until the returned handle is aborted or the runtime shuts down.
@@ -25,37 +68,115 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let health = table.config().health.clone();
         let refresh_every = table.config().links.refresh_interval();
-        let mut tick = tokio::time::interval(health.interval());
+        let interval = health.interval();
+        let timeout = health.timeout();
+        let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_refresh = Instant::now();
+        // Per link id: when it's due and which kind of probe; and which probes are running.
+        let mut due: HashMap<usize, (Instant, ProbeKind)> = HashMap::new();
+        let mut running: HashSet<usize> = HashSet::new();
+        let mut probes: JoinSet<(Arc<Link>, ProbeKind, Option<Duration>)> = JoinSet::new();
+        let mut rotate = 0usize;
 
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = table.woken() => {}
+                Some(res) = probes.join_next(), if !probes.is_empty() => {
+                    let Ok((link, kind, rtt)) = res else { continue };
+                    running.remove(&link.id);
+                    let threshold = match kind {
+                        ProbeKind::Urgent => 1,
+                        _ => health.failures_before_down,
+                    };
+                    match link.record_probe(rtt, threshold) {
+                        Some(true) => tracing::info!(link = %link.name, "link is UP"),
+                        Some(false) => tracing::warn!(link = %link.name, "link is DOWN"),
+                        None => {}
+                    }
+                    let next = match (rtt.is_some(), kind, link.is_up()) {
+                        (true, _, _) => (Instant::now() + interval, ProbeKind::Normal),
+                        // Failed and still counted as up: confirm soon against all targets.
+                        (false, ProbeKind::Normal, true) => (Instant::now() + CONFIRM_DELAY, ProbeKind::Confirm),
+                        // Down (or failed confirmation): keep checking for recovery.
+                        (false, _, _) => (Instant::now() + interval, ProbeKind::Normal),
+                    };
+                    due.insert(link.id, next);
+                }
+            }
 
-            if last_refresh.elapsed() >= refresh_every {
-                last_refresh = Instant::now();
+            let now = Instant::now();
+            if table.take_refresh_wanted() || now.duration_since(last_refresh) >= refresh_every {
+                last_refresh = now;
                 if let Err(e) = table.refresh() {
                     tracing::warn!(error = %e, "adapter rescan failed");
                 }
             }
 
-            let mut probes = JoinSet::new();
             for link in table.links().into_iter().filter(|l| l.is_present()) {
-                let targets = health.targets.clone();
-                let timeout = health.timeout();
-                probes.spawn(async move {
-                    let rtt = probe(&link, &targets, timeout).await;
-                    (link, rtt)
-                });
-            }
-            while let Some(res) = probes.join_next().await {
-                let Ok((link, rtt)) = res else { continue };
-                match link.record_probe(rtt, health.failures_before_down) {
-                    Some(true) => tracing::info!(link = %link.name, "link is UP"),
-                    Some(false) => tracing::warn!(link = %link.name, "link is DOWN"),
-                    None => {}
+                if running.contains(&link.id) {
+                    continue;
                 }
+                let kind = if link.take_suspect() && link.is_up() {
+                    ProbeKind::Urgent
+                } else if link.is_pending() {
+                    ProbeKind::Normal // new or reconnected: probe right away
+                } else {
+                    match due.get(&link.id) {
+                        Some((at, k)) if *at <= now => *k,
+                        None => ProbeKind::Normal,
+                        Some(_) => continue,
+                    }
+                };
+                running.insert(link.id);
+                due.remove(&link.id);
+                let targets = health.targets.clone();
+                let start = rotate;
+                rotate = rotate.wrapping_add(1);
+                probes.spawn(async move {
+                    let rtt = probe(&link, &targets, timeout, kind != ProbeKind::Normal, start).await;
+                    (link, kind, rtt)
+                });
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iface::LinkKind;
+    use crate::link::LinkAddrs;
+    use std::net::Ipv4Addr;
+
+    fn lo_link() -> Link {
+        Link::new(0, "lo".into(), LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, None)
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_against_a_listening_target() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let good = l.local_addr().expect("addr");
+        let rtt = probe(&lo_link(), &[good], Duration::from_secs(2), false, 0).await;
+        assert!(rtt.is_some());
+    }
+
+    #[tokio::test]
+    async fn race_probe_succeeds_if_any_target_answers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let good = l.local_addr().expect("addr");
+        // A closed port (refused) first, then the listening one.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+        let rtt = probe(&lo_link(), &[closed, good], Duration::from_secs(3), true, 0).await;
+        assert!(rtt.is_some(), "one good target is enough when racing");
+    }
+
+    #[tokio::test]
+    async fn probe_without_matching_family_fails_fast() {
+        let v6_only: SocketAddr = "[2606:4700:4700::1111]:443".parse().expect("addr");
+        let start = Instant::now();
+        assert!(probe(&lo_link(), &[v6_only], Duration::from_secs(5), true, 0).await.is_none());
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
 }

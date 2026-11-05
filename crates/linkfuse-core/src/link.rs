@@ -49,11 +49,24 @@ pub struct Link {
     manual_weight: Option<u32>,
     present: AtomicBool,
     up: AtomicBool,
+    /// Whether a health probe has completed since the link appeared (or came back). Until then
+    /// the link is "pending" and gets traffic only if no other link is up.
+    probed: AtomicBool,
+    /// Traffic suggests the link may have died; the health monitor checks it right away.
+    suspect: AtomicBool,
     rtt_ms: AtomicU32,
     /// Smoothed RTT and jitter from health probes (game mode).
     latency: RwLock<Option<Latency>>,
     failures: AtomicU32,
+    /// Active TCP connections (what the scheduler balances bulk traffic by).
     active: AtomicUsize,
+    /// Active UDP flows (system mode); balanced separately from TCP.
+    udp_active: AtomicUsize,
+    /// Stall detection: byte counters at the last sample and how many samples in a row the link
+    /// sent without receiving anything.
+    stall_last_up: AtomicU64,
+    stall_last_down: AtomicU64,
+    stall_samples: AtomicU32,
     total: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
@@ -85,12 +98,19 @@ impl Link {
             weight: AtomicU32::new(manual_weight.unwrap_or(1)),
             manual_weight,
             present: AtomicBool::new(true),
-            // Optimistic until the first health probe says otherwise.
+            // Usable right away; links found by adapter discovery are switched to "pending"
+            // (see `LinkTable::apply`) until their first health probe passes.
             up: AtomicBool::new(true),
+            probed: AtomicBool::new(true),
+            suspect: AtomicBool::new(false),
             rtt_ms: AtomicU32::new(RTT_UNKNOWN),
             latency: RwLock::new(None),
             failures: AtomicU32::new(0),
             active: AtomicUsize::new(0),
+            udp_active: AtomicUsize::new(0),
+            stall_last_up: AtomicU64::new(0),
+            stall_last_down: AtomicU64::new(0),
+            stall_samples: AtomicU32::new(0),
             total: AtomicU64::new(0),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
@@ -107,6 +127,56 @@ impl Link {
 
     pub fn is_weight_manual(&self) -> bool {
         self.manual_weight.is_some()
+    }
+
+    /// Present but not health-checked yet.
+    pub fn is_pending(&self) -> bool {
+        self.is_present() && !self.probed.load(Relaxed)
+    }
+    /// Hold back traffic until the next health probe passes (new or reconnected link).
+    pub fn mark_pending(&self) {
+        self.probed.store(false, Relaxed);
+        self.up.store(false, Relaxed);
+        self.failures.store(0, Relaxed);
+        self.suspect.store(false, Relaxed);
+    }
+    /// Flag the link for an immediate health check. Returns true if it wasn't flagged already.
+    pub fn set_suspect(&self) -> bool {
+        !self.suspect.swap(true, Relaxed)
+    }
+    /// Take (and clear) the suspect flag.
+    pub fn take_suspect(&self) -> bool {
+        self.suspect.swap(false, Relaxed)
+    }
+
+    pub fn udp_active(&self) -> usize {
+        self.udp_active.load(Relaxed)
+    }
+    /// Count a UDP flow on this link until the guard is dropped.
+    pub fn begin_udp(self: &Arc<Self>) -> UdpGuard {
+        self.udp_active.fetch_add(1, Relaxed);
+        UdpGuard(Arc::clone(self))
+    }
+
+    /// Stall detection, called once per second: true when the link has had flows that sent
+    /// data but received nothing for `stall_samples_needed` samples in a row (a link that died
+    /// silently: still plugged in, no answers). The counter restarts after reporting.
+    pub(crate) fn note_traffic_sample(&self, stall_samples_needed: u32) -> bool {
+        let up = self.bytes_up.load(Relaxed);
+        let down = self.bytes_down.load(Relaxed);
+        let du = up.saturating_sub(self.stall_last_up.swap(up, Relaxed));
+        let dd = down.saturating_sub(self.stall_last_down.swap(down, Relaxed));
+        let busy = self.active() + self.udp_active() > 0;
+        if busy && du > 0 && dd == 0 {
+            let n = self.stall_samples.fetch_add(1, Relaxed) + 1;
+            if n >= stall_samples_needed {
+                self.stall_samples.store(0, Relaxed);
+                return true;
+            }
+        } else {
+            self.stall_samples.store(0, Relaxed);
+        }
+        false
     }
 
     /// Set the automatic weight. Ignored for links with a manual weight.
@@ -220,6 +290,7 @@ impl Link {
 
     /// Apply a health probe result. Returns `Some(new_state)` if up/down changed.
     pub fn record_probe(&self, rtt: Option<Duration>, failures_before_down: u32) -> Option<bool> {
+        self.probed.store(true, Relaxed);
         match rtt {
             Some(d) => {
                 let ms = u32::try_from(d.as_millis()).unwrap_or(RTT_UNKNOWN - 1).min(RTT_UNKNOWN - 1);
@@ -289,6 +360,23 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Decrements the link's UDP flow count when dropped.
+#[derive(Debug)]
+pub struct UdpGuard(Arc<Link>);
+
+impl Drop for UdpGuard {
+    fn drop(&mut self) {
+        self.0.udp_active.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Which counter the scheduler balances a new flow by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkSnapshot {
     pub id: usize,
@@ -331,6 +419,9 @@ pub struct LinkTable {
     /// Today's usage from earlier runs, by lowercase adapter name; applied to links as they
     /// appear (a phone may be plugged in after LinkFuse starts).
     restored_usage: RwLock<HashMap<String, u64>>,
+    /// Wakes the health monitor early (a link looks dead, or an adapter may have vanished).
+    wake: tokio::sync::Notify,
+    refresh_wanted: AtomicBool,
 }
 
 const NO_LINK: usize = usize::MAX;
@@ -348,7 +439,32 @@ impl LinkTable {
             dest,
             game_link: AtomicUsize::new(NO_LINK),
             restored_usage: RwLock::new(HashMap::new()),
+            wake: tokio::sync::Notify::new(),
+            refresh_wanted: AtomicBool::new(false),
         }
+    }
+
+    /// A connection or flow on `link` failed in a way that suggests the link itself is broken:
+    /// ask the health monitor to check it now instead of at its next scheduled probe.
+    pub fn report_problem(&self, link: &Link) {
+        if link.set_suspect() {
+            tracing::debug!(link = %link.name, "link reported as possibly broken");
+        }
+        self.wake.notify_one();
+    }
+
+    /// An adapter address seems to have disappeared: rescan adapters now.
+    pub fn request_refresh(&self) {
+        self.refresh_wanted.store(true, Relaxed);
+        self.wake.notify_one();
+    }
+
+    /// For the health monitor: wait for `report_problem` / `request_refresh`.
+    pub(crate) async fn woken(&self) {
+        self.wake.notified().await;
+    }
+    pub(crate) fn take_refresh_wanted(&self) -> bool {
+        self.refresh_wanted.swap(false, Relaxed)
     }
 
     /// Today's usage saved by an earlier run (lowercase adapter name -> bytes). Applied to
@@ -381,21 +497,13 @@ impl LinkTable {
     /// Sticks to the previous choice unless another link is clearly better (see `latency`).
     pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        // First without links over their daily cap; if that leaves nothing, allow them.
-        let chosen = [false, true].into_iter().find_map(|allow_capped| {
+        let chosen = SELECTION_PASSES.into_iter().find_map(|pass| {
             let cands: Vec<LatCandidate> = links
                 .iter()
-                .map(|l| {
-                    let a = l.addrs();
-                    let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
-                    LatCandidate {
-                        id: l.id,
-                        score: l.latency().map(|x| x.score()),
-                        eligible: l.is_up()
-                            && family_ok
-                            && !exclude.contains(&l.id)
-                            && (allow_capped || !l.is_capped()),
-                    }
+                .map(|l| LatCandidate {
+                    id: l.id,
+                    score: l.latency().map(|x| x.score()),
+                    eligible: pass.allows(l, want_v4, want_v6, exclude),
                 })
                 .collect();
             latency::choose(&cands, self.game_link())
@@ -454,7 +562,7 @@ impl LinkTable {
         for l in links.iter() {
             if !usable.iter().any(|i| i.name == l.name) && l.present.swap(false, Relaxed) {
                 l.up.store(false, Relaxed);
-                tracing::info!(link = %l.name, "connection disappeared");
+                tracing::warn!(link = %l.name, "connection disappeared (unplugged or disabled)");
             }
         }
         for i in usable {
@@ -463,15 +571,15 @@ impl LinkTable {
                 let changed = std::mem::replace(&mut *wr(&l.addrs), addrs) != addrs;
                 let came_back = !l.present.swap(true, Relaxed);
                 if changed || came_back {
-                    // Possibly a different network now: re-learn its public IP and speed.
+                    // Possibly a different network now: re-learn its public IP and speed, and
+                    // hold back traffic until a health probe confirms it works.
                     l.set_public_ip(None);
                     l.reset_rates();
                     *wr(&l.latency) = None;
+                    l.mark_pending();
                 }
                 if came_back {
-                    l.up.store(true, Relaxed);
-                    l.failures.store(0, Relaxed);
-                    tracing::info!(link = %l.name, "connection is back");
+                    tracing::info!(link = %l.name, "connection is back (checking it before use)");
                 }
             } else {
                 let id = links.len();
@@ -482,6 +590,7 @@ impl LinkTable {
                 if let Some(used) = rd(&self.restored_usage).get(&link.name.to_lowercase()) {
                     link.restore_usage(*used);
                 }
+                link.mark_pending(); // no traffic until the first health probe passes
                 links.push(Arc::new(link));
             }
         }
@@ -498,32 +607,57 @@ impl LinkTable {
 
     /// Choose a link for a new connection to a target that has IPv4 and/or IPv6 addresses.
     pub fn pick(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
+        self.pick_kind(FlowKind::Tcp, want_v4, want_v6, exclude)
+    }
+
+    /// Choose a link for a new flow, balancing TCP connections and UDP flows separately.
+    pub fn pick_kind(&self, kind: FlowKind, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
         let rr = self.rr.fetch_add(1, Relaxed);
-        // First without links over their daily cap; if that leaves nothing, allow them, since a
-        // capped link is better than no internet.
-        [false, true]
+        SELECTION_PASSES
             .into_iter()
-            .find_map(|allow_capped| {
+            .find_map(|pass| {
                 let cands: Vec<Candidate> = links
                     .iter()
-                    .map(|l| {
-                        let a = l.addrs();
-                        let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
-                        Candidate {
-                            id: l.id,
-                            weight: l.weight(),
-                            active: l.active(),
-                            eligible: l.is_up()
-                                && family_ok
-                                && !exclude.contains(&l.id)
-                                && (allow_capped || !l.is_capped()),
-                        }
+                    .map(|l| Candidate {
+                        id: l.id,
+                        weight: l.weight(),
+                        active: match kind {
+                            FlowKind::Tcp => l.active(),
+                            FlowKind::Udp => l.udp_active(),
+                        },
+                        eligible: pass.allows(l, want_v4, want_v6, exclude),
                     })
                     .collect();
                 scheduler::choose(&cands, rr)
             })
             .and_then(|id| links.get(id).cloned())
+    }
+}
+
+/// Link selection is tried in passes, each a little less strict, until one finds a link:
+/// 1. working links under their daily cap;
+/// 2. working links over their cap (better than no internet);
+/// 3. links not health-checked yet, only when nothing else works (e.g. the first milliseconds
+///    after start, before any probe has finished).
+#[derive(Debug, Clone, Copy)]
+struct SelectionPass {
+    allow_capped: bool,
+    allow_pending: bool,
+}
+
+const SELECTION_PASSES: [SelectionPass; 3] = [
+    SelectionPass { allow_capped: false, allow_pending: false },
+    SelectionPass { allow_capped: true, allow_pending: false },
+    SelectionPass { allow_capped: true, allow_pending: true },
+];
+
+impl SelectionPass {
+    fn allows(self, l: &Link, want_v4: bool, want_v6: bool, exclude: &[usize]) -> bool {
+        let a = l.addrs();
+        let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
+        let state_ok = l.is_up() || (self.allow_pending && l.is_pending());
+        state_ok && family_ok && !exclude.contains(&l.id) && (self.allow_capped || !l.is_capped())
     }
 }
 
@@ -543,11 +677,19 @@ mod tests {
         }
     }
 
+    fn probe_ok(l: &Link) {
+        l.record_probe(Some(Duration::from_millis(10)), 2);
+    }
+
     #[test]
     fn apply_adds_removes_and_restores() {
         let t = LinkTable::new(Config::default());
         t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), adapter("Ethernet", "10.0.1.2")]);
         assert_eq!(t.links().len(), 2);
+        // New links wait for their first health probe.
+        assert!(t.links().iter().all(|l| l.is_pending() && !l.is_up()));
+        t.links().iter().for_each(|l| probe_ok(l));
+        assert!(t.links().iter().all(|l| l.is_up() && !l.is_pending()));
 
         t.apply(vec![adapter("Wi-Fi", "10.0.0.2")]);
         let s = t.snapshot();
@@ -556,8 +698,77 @@ mod tests {
         t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), adapter("Ethernet", "10.0.1.9")]);
         let s = t.snapshot();
         assert_eq!(s.len(), 2, "ids are stable; no duplicate link");
-        assert!(s[1].up);
-        assert_eq!(s[1].v4, Some(Ipv4Addr::new(10, 0, 1, 9)));
+        assert!(!s[1].up, "back, but held until it passes a probe");
+        assert!(t.links()[1].is_pending());
+        probe_ok(&t.links()[1]);
+        assert!(t.links()[1].is_up());
+        assert_eq!(t.snapshot()[1].v4, Some(Ipv4Addr::new(10, 0, 1, 9)));
+    }
+
+    #[test]
+    fn pending_links_are_used_only_when_nothing_else_works() {
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![adapter("Home", "10.0.0.2"), adapter("Phone", "10.0.1.2")]);
+        let (home, phone) = (Arc::clone(&t.links()[0]), Arc::clone(&t.links()[1]));
+        // Nothing checked yet (first milliseconds after start): pending links still carry traffic.
+        assert!(t.pick(true, false, &[]).is_some());
+        // Home passes its probe, the phone (dead) hasn't answered yet: only home is used.
+        probe_ok(&home);
+        for _ in 0..6 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id));
+            assert_eq!(t.pick_kind(FlowKind::Udp, true, false, &[]).map(|l| l.id), Some(home.id));
+            assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(home.id));
+        }
+        assert!(phone.is_pending());
+    }
+
+    #[test]
+    fn tcp_and_udp_are_balanced_separately() {
+        let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = t.add_static("a", LinkKind::Ethernet, v4, 1);
+        let b = t.add_static("b", LinkKind::Wifi, v4, 1);
+        // Many UDP flows on a must not push TCP away from it...
+        let _udp: Vec<_> = (0..10).map(|_| a.begin_udp()).collect();
+        let first_tcp = t.pick(true, false, &[]).expect("link");
+        let _g = first_tcp.begin();
+        let second_tcp = t.pick(true, false, &[]).expect("link");
+        assert_ne!(first_tcp.id, second_tcp.id, "TCP alternates regardless of UDP load");
+        // ...and new UDP flows spread to the link with fewer UDP flows.
+        assert_eq!(t.pick_kind(FlowKind::Udp, true, false, &[]).map(|l| l.id), Some(b.id));
+        assert_eq!((a.udp_active(), b.udp_active()), (10, 0));
+    }
+
+    #[test]
+    fn stall_detection_needs_sending_without_receiving() {
+        let l = Arc::new(Link::new(0, "x".into(), LinkKind::Usb, LinkAddrs::default(), None));
+        let _flow = l.begin_udp();
+        l.add_up(100);
+        assert!(!l.note_traffic_sample(2), "one quiet second is not enough");
+        l.add_up(100);
+        assert!(l.note_traffic_sample(2), "two seconds of sending with no reply");
+        // Replies arriving reset it.
+        l.add_up(100);
+        l.add_down(50);
+        assert!(!l.note_traffic_sample(2));
+        l.add_up(100);
+        assert!(!l.note_traffic_sample(2));
+        // No flows at all: never a stall, whatever the counters do.
+        let idle = Link::new(1, "y".into(), LinkKind::Usb, LinkAddrs::default(), None);
+        idle.add_up(100);
+        assert!(!idle.note_traffic_sample(1));
+    }
+
+    #[test]
+    fn suspect_flag_and_wakeups() {
+        let t = LinkTable::new(Config::default());
+        let l = t.add_static("x", LinkKind::Usb, LinkAddrs::default(), 1);
+        t.report_problem(&l);
+        assert!(l.take_suspect());
+        assert!(!l.take_suspect(), "cleared once taken");
+        t.request_refresh();
+        assert!(t.take_refresh_wanted());
+        assert!(!t.take_refresh_wanted());
     }
 
     #[test]

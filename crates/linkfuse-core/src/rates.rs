@@ -24,6 +24,8 @@ pub const PEAK_HALF_LIFE_SECS: f64 = 300.0;
 /// Below this observed peak (bytes/s, = 1 Mbit/s) there isn't enough evidence to weight links.
 pub const MIN_SIGNAL_BPS: f64 = 125_000.0;
 pub const MAX_AUTO_WEIGHT: u32 = 10;
+/// Seconds of "sending, receiving nothing" (with flows open) before a link is checked early.
+pub const STALL_SAMPLES: u32 = 2;
 /// A link must have carried this much (decaying volume) before a low peak is taken to mean the
 /// link is slow rather than just unused.
 pub const MEASURE_BYTES: f64 = 4.0 * 1024.0 * 1024.0;
@@ -79,6 +81,11 @@ pub fn sample(table: &LinkTable, dt_secs: f64) {
         l.set_rates(current as u64, peak as u64);
         l.set_volume(volume as u64);
         loads.push(LinkLoad { peak_bps: peak, volume_bytes: volume });
+        // Sending but hearing nothing back for a couple of seconds: have it checked now.
+        if l.is_up() && l.note_traffic_sample(STALL_SAMPLES) {
+            tracing::info!(link = %l.name, "traffic sent but nothing received for 2 s; checking the link");
+            table.report_problem(l);
+        }
     }
     if !table.config().links.auto_weights {
         return;
@@ -186,6 +193,8 @@ mod tests {
             gateways: vec!["10.0.0.1".parse().expect("ip")],
         };
         t.apply(vec![iface("A", "10.0.0.2"), iface("B", "10.0.1.2")]);
+        // Discovered links start pending; a passed probe makes them eligible.
+        t.links().iter().for_each(|l| { l.record_probe(Some(std::time::Duration::from_millis(5)), 2); });
         let links = t.links();
         // Both carry real traffic for 10 s: A at 3 MB/s, B at 0.5 MB/s (5 MB total, measured).
         for _ in 0..10 {
@@ -200,6 +209,8 @@ mod tests {
         let cfg = Config::from_toml("[links.weights]\n\"B\" = 7").expect("valid");
         let t = LinkTable::new(cfg);
         t.apply(vec![iface("A", "10.0.0.2"), iface("B", "10.0.1.2")]);
+        // Discovered links start pending; a passed probe makes them eligible.
+        t.links().iter().for_each(|l| { l.record_probe(Some(std::time::Duration::from_millis(5)), 2); });
         let links = t.links();
         links[0].add_down(3_000_000);
         sample(&t, 1.0);
@@ -210,6 +221,8 @@ mod tests {
         let cfg = Config::from_toml("[links]\nauto_weights = false").expect("valid");
         let t = LinkTable::new(cfg);
         t.apply(vec![iface("A", "10.0.0.2"), iface("B", "10.0.1.2")]);
+        // Discovered links start pending; a passed probe makes them eligible.
+        t.links().iter().for_each(|l| { l.record_probe(Some(std::time::Duration::from_millis(5)), 2); });
         let links = t.links();
         links[0].add_down(3_000_000);
         sample(&t, 1.0);

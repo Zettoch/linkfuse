@@ -29,8 +29,8 @@ idle_timeout_secs = 300
 # Adapter names as shown by `linkfuse list`. Empty include = use every usable adapter.
 include = []
 exclude = []
-# How often to rescan adapters (plug/unplug detection).
-refresh_secs = 10
+# How often to rescan adapters (plug/unplug detection). Cheap: a local Windows call.
+refresh_secs = 2
 
 # Automatic weights: faster links get more connections, based on the throughput each link has
 # actually delivered (no speed tests, no extra data). Links listed in [links.weights] below
@@ -74,7 +74,7 @@ bulk_udp_ports = [443]
 
 [health]
 interval_secs = 5
-timeout_secs = 3
+timeout_secs = 2
 failures_before_down = 2
 targets = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]
 # Check each link's public IP (via api.ipify.org, plain HTTP; only your IP comes back) to warn

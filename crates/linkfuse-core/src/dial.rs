@@ -11,6 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::task::JoinSet;
 
 /// How many different links to try before giving up on a connection.
 const MAX_LINK_ATTEMPTS: usize = 3;
@@ -104,6 +105,21 @@ impl LinkTable {
     }
 
     async fn dial_inner(&self, target: &Target, timeout: Duration) -> io::Result<Dialed> {
+        self.dial_with(target, timeout, connect_from).await
+    }
+
+    /// `dial` with the connect function supplied (tests use a fake one to simulate dead links).
+    ///
+    /// Links are raced: the best link is tried first; if it hasn't connected within
+    /// [`RACE_DELAY`], the next link is tried in parallel, and the first connection wins (the
+    /// others are cancelled). A failed attempt starts the next link at once. Errors that point at
+    /// the link itself (timeouts, vanished address, network unreachable) are reported so the
+    /// health monitor checks that link immediately.
+    async fn dial_with<C, F>(&self, target: &Target, timeout: Duration, connector: C) -> io::Result<Dialed>
+    where
+        C: Fn(IpAddr, SocketAddr, Duration) -> F + Clone + Send + Sync + 'static,
+        F: std::future::Future<Output = io::Result<TcpStream>> + Send + 'static,
+    {
         let mut addrs = resolve(target, timeout).await?;
         let via_dns = matches!(target, Target::Domain(..));
         let policy = self.dest_policy();
@@ -122,38 +138,106 @@ impl LinkTable {
         let want_v4 = addrs.iter().any(SocketAddr::is_ipv4);
         let want_v6 = addrs.iter().any(SocketAddr::is_ipv6);
 
-        let mut tried = Vec::new();
-        let mut last_err = None;
-        for _ in 0..MAX_LINK_ATTEMPTS {
-            let Some(link) = self.pick(want_v4, want_v6, &tried) else { break };
+        let mut tried: Vec<usize> = Vec::new();
+        let mut set: JoinSet<Attempt> = JoinSet::new();
+        // Start an attempt on the next best link not tried yet; false if there is none.
+        let launch = |tried: &mut Vec<usize>, set: &mut JoinSet<Attempt>| -> bool {
+            if tried.len() >= MAX_LINK_ATTEMPTS {
+                return false;
+            }
+            let Some(link) = self.pick(want_v4, want_v6, tried) else { return false };
             tried.push(link.id);
             // Count the connection as active *before* connecting so concurrent picks spread out.
             let guard = link.begin();
-
-            let candidates = addrs
+            let candidates: Vec<(IpAddr, SocketAddr)> = addrs
                 .iter()
                 .filter_map(|a| link.local_addr_for(a.ip()).map(|l| (l, *a)))
-                .take(MAX_ADDRS_PER_LINK);
-            for (local, remote) in candidates {
-                match connect_from(local, remote, timeout).await {
-                    Ok(stream) => {
+                .take(MAX_ADDRS_PER_LINK)
+                .collect();
+            let connector = connector.clone();
+            set.spawn(async move {
+                let mut err = io::Error::new(io::ErrorKind::Unsupported, "link has no address of the destination's family");
+                for (local, remote) in candidates {
+                    match connector(local, remote, timeout).await {
+                        Ok(stream) => return (link, guard, Ok(stream)),
+                        Err(e) => {
+                            let refused = e.kind() == io::ErrorKind::ConnectionRefused;
+                            err = e;
+                            if refused {
+                                break;
+                            }
+                        }
+                    }
+                }
+                (link, guard, Err(err))
+            });
+            true
+        };
+
+        if !launch(&mut tried, &mut set) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "no usable link is up"));
+        }
+        let mut can_launch = true;
+        let mut last_err = None;
+        loop {
+            tokio::select! {
+                res = set.join_next() => match res {
+                    Some(Ok((link, guard, Ok(stream)))) => {
                         link.record_connect();
                         tracing::debug!(%target, link = %link.name, "connected");
-                        return Ok(Dialed { stream, link, guard });
+                        return Ok(Dialed { stream, link, guard }); // dropping `set` cancels the rest
                     }
-                    Err(e) => {
+                    Some(Ok((link, _guard, Err(e)))) => {
                         tracing::debug!(%target, link = %link.name, error = %e, "connect failed");
                         // The target itself refused: another link won't help.
                         if e.kind() == io::ErrorKind::ConnectionRefused {
                             return Err(e);
                         }
+                        if is_link_error(&e) {
+                            self.report_problem(&link);
+                            if is_address_gone(&e) {
+                                self.request_refresh(); // the adapter's address is gone (unplugged?)
+                            }
+                        }
                         last_err = Some(e);
+                        if can_launch && !launch(&mut tried, &mut set) {
+                            can_launch = false;
+                        }
+                        if set.is_empty() {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => break,
+                },
+                () = tokio::time::sleep(RACE_DELAY), if can_launch => {
+                    if !launch(&mut tried, &mut set) {
+                        can_launch = false;
                     }
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no usable link is up")))
     }
+}
+
+/// Start the next link in parallel if the current attempt hasn't connected after this long.
+pub const RACE_DELAY: Duration = Duration::from_millis(1500);
+
+type Attempt = (Arc<Link>, ActiveGuard, io::Result<TcpStream>);
+
+/// Whether a connect error points at the link rather than the destination.
+fn is_link_error(e: &io::Error) -> bool {
+    is_address_gone(e)
+        || matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::NetworkUnreachable | io::ErrorKind::NetworkDown)
+}
+
+/// Whether an error means the socket's local address no longer exists (adapter unplugged).
+/// Windows reports this as WSAEADDRNOTAVAIL (10049) on bind/connect, and, as seen in live
+/// testing, WSAEINVAL (10022) on sending from a socket whose adapter was just removed.
+pub fn is_address_gone(e: &io::Error) -> bool {
+    const WSAEINVAL: i32 = 10022;
+    e.kind() == io::ErrorKind::AddrNotAvailable || (cfg!(windows) && e.raw_os_error() == Some(WSAEINVAL))
 }
 
 #[cfg(test)]
@@ -232,5 +316,72 @@ mod tests {
             let err = t.dial(&target, Duration::from_secs(2)).await.expect_err("must be blocked");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{target}");
         }
+    }
+
+    /// Two loopback "links" with different source addresses, so a fake connector can treat
+    /// one as dead. Link `slow` has the higher weight, so it is tried first.
+    fn race_table() -> (LinkTable, Arc<Link>, Arc<Link>) {
+        let t = LinkTable::new(Config::default())
+            .with_dest_policy(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+        let slow = t.add_static("slow", LinkKind::Usb, LinkAddrs { v4: Some(Ipv4Addr::new(127, 0, 0, 2)), v6: None }, 10);
+        let fast = t.add_static("fast", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::new(127, 0, 0, 3)), v6: None }, 1);
+        (t, slow, fast)
+    }
+
+    const DEAD_SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+    #[test]
+    fn address_gone_errors() {
+        assert!(is_address_gone(&io::Error::from(io::ErrorKind::AddrNotAvailable)));
+        #[cfg(windows)]
+        assert!(is_address_gone(&io::Error::from_raw_os_error(10022)), "WSAEINVAL after unplug");
+        assert!(!is_address_gone(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(is_link_error(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!is_link_error(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+    }
+
+    #[tokio::test]
+    async fn a_silently_dead_link_is_raced_after_the_delay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, fast) = race_table();
+        // "slow" never answers (a dead link); "fast" connects for real.
+        let connector = |local: IpAddr, remote: SocketAddr, _timeout: Duration| async move {
+            if local == DEAD_SOURCE {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "never answers"))
+            } else {
+                TcpStream::connect(remote).await
+            }
+        };
+        let start = std::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
+        let took = start.elapsed();
+        assert_eq!(d.link.id, fast.id, "the second link won");
+        assert!(took >= RACE_DELAY && took < RACE_DELAY + Duration::from_secs(1), "took {took:?}");
+        drop(d);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(slow.active(), 0, "the cancelled attempt released its count");
+    }
+
+    #[tokio::test]
+    async fn a_failing_link_moves_on_at_once_and_is_reported() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, fast) = race_table();
+        // "slow" fails immediately, the way a socket on a vanished adapter address does.
+        let connector = |local: IpAddr, remote: SocketAddr, _timeout: Duration| async move {
+            if local == DEAD_SOURCE {
+                Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
+            } else {
+                TcpStream::connect(remote).await
+            }
+        };
+        let start = std::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
+        assert_eq!(d.link.id, fast.id);
+        assert!(start.elapsed() < Duration::from_millis(500), "no waiting for the race delay");
+        assert!(slow.take_suspect(), "the broken link was reported");
+        assert!(t.take_refresh_wanted(), "and an adapter rescan requested");
     }
 }

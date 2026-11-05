@@ -138,11 +138,23 @@ weight of 3), set a proxy login, and change listen addresses, timeouts and healt
   virtual/VPN/hypervisor adapter, and has an address plus a default gateway.
 - **Pinning**: each outbound socket is bound to the chosen adapter's IP. Windows' strong-host
   model then sends it through that adapter. No admin rights or drivers are needed.
-- **Health**: every 5 s each link opens a test TCP connection (no data is sent) to 1.1.1.1 /
-  8.8.8.8. After 2 failures in a row the link is marked DOWN and skipped. Adapters are rescanned
-  every 10 s, so plugging and unplugging is picked up automatically.
-- **Scheduling**: weighted least-connections. If a connection fails on one link, it is retried on
-  up to two other links.
+- **Health**: LinkFuse aims to notice a dead link within seconds while using little data.
+  - Every 5 s each link opens one test TCP connection (a handshake, no data) to 1.1.1.1 or
+    8.8.8.8, rotating between them. If it fails, a confirmation check 1 s later tries all test
+    servers at once, and a second failure marks the link DOWN.
+  - If traffic shows trouble, the link is checked **immediately**, and one failed check marks it
+    down. Trouble means a connection on the link fails, or the link has been sending for 2 s
+    without receiving anything, which is what a silently dead link looks like.
+  - Adapters are rescanned every 2 s, and immediately when a socket reports that its address is
+    gone, so an unplugged phone is noticed in about 0–2 s.
+  - New and reconnected links get traffic only after their first check passes.
+- **Scheduling**: weighted least-connections. TCP connections and UDP flows are balanced
+  separately. A new connection starts on the best link. If it hasn't connected within 1.5 s,
+  the next link is tried in parallel and the first to connect wins. A failed attempt moves to
+  the next link at once.
+- **Failover**: UDP flows (games, calls, DNS) move to another link as soon as theirs goes down
+  or their socket breaks. TCP connections already open on a dead link can't move (that needs a
+  bonding server); apps reconnect, and the new connection uses a working link.
 - **Automatic weights**: every second LinkFuse measures how much each link actually delivers
   and keeps a slowly fading peak (half-life 5 minutes). The fastest link gets weight 10, slower
   links proportionally less (minimum 1). There are no speed tests and no extra data use, so it

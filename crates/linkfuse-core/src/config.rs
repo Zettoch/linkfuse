@@ -227,7 +227,7 @@ impl Default for LinksConfig {
             weights: HashMap::new(),
             auto_weights: true,
             data_caps: HashMap::new(),
-            refresh_secs: 10,
+            refresh_secs: 2,
         }
     }
 }
@@ -277,7 +277,7 @@ impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             interval_secs: 5,
-            timeout_secs: 3,
+            timeout_secs: 2,
             failures_before_down: 2,
             public_ip_check: true,
             public_ip_interval_secs: 600,

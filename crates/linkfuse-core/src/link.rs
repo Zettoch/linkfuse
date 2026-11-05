@@ -5,6 +5,7 @@ use crate::iface::{self, Interface, LinkKind};
 use crate::latency::{self, LatCandidate, Latency};
 use crate::policy::DestPolicy;
 use crate::scheduler::{self, Candidate};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
@@ -12,6 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 const RTT_UNKNOWN: u32 = u32::MAX;
+const NO_CAP: u64 = u64::MAX;
 
 // Lock poisoning only happens if a thread panicked while holding the lock; the data inside
 // (plain addresses / a Vec of Arcs) is still consistent, so keep going.
@@ -61,6 +63,12 @@ pub struct Link {
     peak_bps: AtomicU64,
     /// Decaying amount of data carried (bytes); tells "untried" apart from "slow".
     volume: AtomicU64,
+    /// Daily data cap in bytes; `NO_CAP` when unlimited.
+    cap: AtomicU64,
+    /// Bytes used earlier today that aren't in this session's counters (restored from disk).
+    used_base: AtomicU64,
+    /// `total_bytes()` at the start of today's counting (session start or midnight).
+    day_start_total: AtomicU64,
     /// Public IP seen by an outside server through this link (see `publicip`).
     public_ip: RwLock<Option<IpAddr>>,
 }
@@ -90,6 +98,9 @@ impl Link {
             rate_bps: AtomicU64::new(0),
             peak_bps: AtomicU64::new(0),
             volume: AtomicU64::new(0),
+            cap: AtomicU64::new(NO_CAP),
+            used_base: AtomicU64::new(0),
+            day_start_total: AtomicU64::new(0),
             public_ip: RwLock::new(None),
         }
     }
@@ -129,6 +140,33 @@ impl Link {
     pub(crate) fn reset_rates(&self) {
         self.set_rates(0, 0);
         self.set_volume(0);
+    }
+
+    /// Set or clear the daily data cap (bytes).
+    pub fn set_data_cap(&self, cap: Option<u64>) {
+        self.cap.store(cap.unwrap_or(NO_CAP), Relaxed);
+    }
+    pub fn data_cap(&self) -> Option<u64> {
+        let c = self.cap.load(Relaxed);
+        (c != NO_CAP).then_some(c)
+    }
+    /// Bytes carried today (upload + download), including usage restored from earlier runs.
+    pub fn used_today(&self) -> u64 {
+        let session = self.total_bytes().saturating_sub(self.day_start_total.load(Relaxed));
+        self.used_base.load(Relaxed).saturating_add(session)
+    }
+    /// Whether the link has reached its daily cap.
+    pub fn is_capped(&self) -> bool {
+        self.data_cap().is_some_and(|c| self.used_today() >= c)
+    }
+    /// Add usage recorded earlier today (from the usage file).
+    pub fn restore_usage(&self, bytes: u64) {
+        self.used_base.store(bytes, Relaxed);
+    }
+    /// Start counting a new day from zero.
+    pub fn start_new_day(&self) {
+        self.day_start_total.store(self.total_bytes(), Relaxed);
+        self.used_base.store(0, Relaxed);
     }
 
     pub fn public_ip(&self) -> Option<IpAddr> {
@@ -234,6 +272,9 @@ impl Link {
             rate_bps: self.rate_bps.load(Relaxed),
             peak_bps: self.peak_bps(),
             public_ip: self.public_ip(),
+            used_today: self.used_today(),
+            data_cap: self.data_cap(),
+            capped: self.is_capped(),
         }
     }
 }
@@ -270,6 +311,12 @@ pub struct LinkSnapshot {
     /// Decaying peak throughput (bytes/s); basis for the automatic weight.
     pub peak_bps: u64,
     pub public_ip: Option<IpAddr>,
+    /// Bytes carried today (local time), including earlier runs.
+    pub used_today: u64,
+    /// Daily cap in bytes, if any.
+    pub data_cap: Option<u64>,
+    /// Daily cap reached: no new connections unless every other link is down.
+    pub capped: bool,
 }
 
 /// All known links. Links are never removed (ids stay stable); unplugged ones are marked absent.
@@ -281,6 +328,9 @@ pub struct LinkTable {
     dest: DestPolicy,
     /// Link currently chosen for latency-sensitive (game) traffic; `NO_LINK` if none yet.
     game_link: AtomicUsize,
+    /// Today's usage from earlier runs, by lowercase adapter name; applied to links as they
+    /// appear (a phone may be plugged in after LinkFuse starts).
+    restored_usage: RwLock<HashMap<String, u64>>,
 }
 
 const NO_LINK: usize = usize::MAX;
@@ -297,6 +347,27 @@ impl LinkTable {
             config,
             dest,
             game_link: AtomicUsize::new(NO_LINK),
+            restored_usage: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Today's usage saved by an earlier run (lowercase adapter name -> bytes). Applied to
+    /// existing links now and to links that appear later.
+    pub fn restore_usage(&self, usage: HashMap<String, u64>) {
+        let usage: HashMap<String, u64> = usage.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+        for l in rd(&self.links).iter() {
+            if let Some(b) = usage.get(&l.name.to_lowercase()) {
+                l.restore_usage(*b);
+            }
+        }
+        *wr(&self.restored_usage) = usage;
+    }
+
+    /// Midnight: every link starts counting today's usage from zero.
+    pub fn start_new_day(&self) {
+        wr(&self.restored_usage).clear();
+        for l in rd(&self.links).iter() {
+            l.start_new_day();
         }
     }
 
@@ -310,19 +381,25 @@ impl LinkTable {
     /// Sticks to the previous choice unless another link is clearly better (see `latency`).
     pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        let cands: Vec<LatCandidate> = links
-            .iter()
-            .map(|l| {
-                let a = l.addrs();
-                let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
-                LatCandidate {
-                    id: l.id,
-                    score: l.latency().map(|x| x.score()),
-                    eligible: l.is_up() && family_ok && !exclude.contains(&l.id),
-                }
-            })
-            .collect();
-        let chosen = latency::choose(&cands, self.game_link())?;
+        // First without links over their daily cap; if that leaves nothing, allow them.
+        let chosen = [false, true].into_iter().find_map(|allow_capped| {
+            let cands: Vec<LatCandidate> = links
+                .iter()
+                .map(|l| {
+                    let a = l.addrs();
+                    let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
+                    LatCandidate {
+                        id: l.id,
+                        score: l.latency().map(|x| x.score()),
+                        eligible: l.is_up()
+                            && family_ok
+                            && !exclude.contains(&l.id)
+                            && (allow_capped || !l.is_capped()),
+                    }
+                })
+                .collect();
+            latency::choose(&cands, self.game_link())
+        })?;
         let link = links.get(chosen).cloned()?;
         let prev = self.game_link.swap(chosen, Relaxed);
         if prev != chosen {
@@ -400,7 +477,12 @@ impl LinkTable {
                 let id = links.len();
                 tracing::info!(link = %i.name, kind = %i.kind, "new connection found");
                 let manual = self.config.links.manual_weight(&i.name);
-                links.push(Arc::new(Link::new(id, i.name, i.kind, addrs, manual)));
+                let link = Link::new(id, i.name, i.kind, addrs, manual);
+                link.set_data_cap(self.config.links.data_cap_bytes(&link.name));
+                if let Some(used) = rd(&self.restored_usage).get(&link.name.to_lowercase()) {
+                    link.restore_usage(*used);
+                }
+                links.push(Arc::new(link));
             }
         }
     }
@@ -417,21 +499,31 @@ impl LinkTable {
     /// Choose a link for a new connection to a target that has IPv4 and/or IPv6 addresses.
     pub fn pick(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        let cands: Vec<Candidate> = links
-            .iter()
-            .map(|l| {
-                let a = l.addrs();
-                let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
-                Candidate {
-                    id: l.id,
-                    weight: l.weight(),
-                    active: l.active(),
-                    eligible: l.is_up() && family_ok && !exclude.contains(&l.id),
-                }
-            })
-            .collect();
         let rr = self.rr.fetch_add(1, Relaxed);
-        scheduler::choose(&cands, rr).and_then(|id| links.get(id).cloned())
+        // First without links over their daily cap; if that leaves nothing, allow them, since a
+        // capped link is better than no internet.
+        [false, true]
+            .into_iter()
+            .find_map(|allow_capped| {
+                let cands: Vec<Candidate> = links
+                    .iter()
+                    .map(|l| {
+                        let a = l.addrs();
+                        let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
+                        Candidate {
+                            id: l.id,
+                            weight: l.weight(),
+                            active: l.active(),
+                            eligible: l.is_up()
+                                && family_ok
+                                && !exclude.contains(&l.id)
+                                && (allow_capped || !l.is_capped()),
+                        }
+                    })
+                    .collect();
+                scheduler::choose(&cands, rr)
+            })
+            .and_then(|id| links.get(id).cloned())
     }
 }
 
@@ -495,6 +587,52 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(a.id), "down link skipped");
         }
+    }
+
+    #[test]
+    fn daily_cap_stops_new_traffic_but_stays_as_last_resort() {
+        let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 100); // phone strongly preferred
+        phone.set_data_cap(Some(1_000));
+
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id), "under cap: normal choice");
+        phone.add_down(600);
+        phone.add_up(400); // exactly 1000 bytes: cap reached (upload counts too)
+        assert!(phone.is_capped());
+        for _ in 0..5 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id), "capped: skipped");
+        }
+        // Game traffic also avoids the capped link, even if it has the best latency.
+        phone.record_probe(Some(Duration::from_millis(5)), 2);
+        home.record_probe(Some(Duration::from_millis(80)), 2);
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(home.id));
+
+        // Home goes down: the capped phone is still used rather than no internet.
+        home.record_probe(None, 1);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(phone.id));
+
+        // A new day resets usage.
+        t.start_new_day();
+        assert_eq!(phone.used_today(), 0);
+        assert!(!phone.is_capped());
+    }
+
+    #[test]
+    fn usage_is_restored_for_existing_and_later_links() {
+        let cfg = Config::from_toml("[links.data_caps]\n\"Phone\" = 1").expect("valid"); // 1 MiB
+        let t = LinkTable::new(cfg);
+        t.restore_usage(HashMap::from([("PHONE".to_string(), 2 * 1024 * 1024)]));
+        // The phone is plugged in after the restore: it still gets today's usage and its cap.
+        t.apply(vec![adapter("Phone", "10.0.0.2")]);
+        let phone = &t.links()[0];
+        assert_eq!(phone.data_cap(), Some(1024 * 1024));
+        assert_eq!(phone.used_today(), 2 * 1024 * 1024);
+        assert!(phone.is_capped());
+        let s = phone.snapshot();
+        assert!(s.capped && s.used_today == 2 * 1024 * 1024);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! LinkFuse whole-system mode (Windows).
+﻿//! LinkFuse whole-system mode (Windows).
 //!
 //! Creates the `LinkFuse` Wintun virtual adapter, routes IPv4 internet traffic to it
 //! (`0.0.0.0/1` + `128.0.0.0/1`), and terminates captured connections in a userspace TCP/IP
@@ -8,7 +8,9 @@
 //! LinkFuse's own outbound sockets are bound to each physical adapter's address, and Windows'
 //! strong-host model sends them through that adapter, so they never loop back into LinkFuse.
 //!
-//! Not captured: IPv6 (keeps its normal route) and ICMP (ping/tracert through the tunnel fail).
+//! IPv6: by default (`[system] ipv6 = "block"`) IPv6 internet traffic is also routed here and
+//! refused at once (see `v6block`), so apps use IPv4 and nothing bypasses LinkFuse. With
+//! `ipv6 = "pass"` it keeps its normal route. IPv4 ICMP (ping/tracert) is not forwarded.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +18,7 @@ pub mod dll;
 pub mod flows;
 pub mod pipe;
 pub mod routes;
+pub mod v6block;
 #[cfg(windows)]
 mod system;
 
@@ -51,3 +54,4 @@ pub enum SystemError {
 pub async fn start(_table: std::sync::Arc<linkfuse_core::LinkTable>) -> Result<(), SystemError> {
     Err(SystemError::Unsupported)
 }
+

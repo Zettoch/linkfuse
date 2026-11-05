@@ -3,7 +3,8 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use linkfuse_core::{Config, LinkSnapshot, LinkTable, health, iface, publicip, rates};
+use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::{Config, LinkSnapshot, LinkTable, clock, health, iface, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_serve};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -58,6 +59,16 @@ enum Cmd {
 fn default_config_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(appdata).join("LinkFuse").join("linkfuse.toml"))
+}
+
+/// Where today's data usage is kept (for daily caps), next to the per-user config.
+fn usage_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(appdata).join("LinkFuse").join("usage.toml"))
+}
+
+fn mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
 }
 
 /// Load the config. Returns it with a description of where it came from.
@@ -140,6 +151,17 @@ fn list(cfg: &Config, all: bool, source: &str) -> Result<()> {
     if usable < 2 {
         println!("Tip: connect a second network (Ethernet, phone USB tethering, a USB Wi-Fi adapter) to combine links.");
     }
+    // A cap only works if its name matches the adapter (Windows may rename an adapter when a
+    // phone is plugged into a different USB port), so say clearly whether each one matched.
+    let mut caps: Vec<_> = cfg.links.data_caps.iter().collect();
+    caps.sort();
+    for (name, mib_per_day) in caps {
+        let found = ifaces.iter().any(|i| i.name.eq_ignore_ascii_case(name));
+        println!(
+            "Data cap: {name:?} = {mib_per_day} MiB/day{}",
+            if found { "" } else { "  (NO adapter with this name right now: check the name above)" }
+        );
+    }
     Ok(())
 }
 
@@ -177,7 +199,7 @@ async fn test(cfg: Config, only: Option<String>) -> Result<()> {
 }
 
 fn human_bytes(b: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b as f64;
     let mut i = 0;
     while v >= 1024.0 && i < U.len() - 1 {
@@ -216,8 +238,8 @@ fn draw(
     out.push_str(header);
     out.push_str("Ctrl+C to stop\n\n");
     out.push_str(&format!(
-        "  {:<22} {:<8} {:<5} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
-        "LINK", "TYPE", "STATE", "LATENCY", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "DOWN", "UP", "PUBLIC IP"
+        "  {:<22} {:<8} {:<6} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>14}  {}\n",
+        "LINK", "TYPE", "STATE", "LATENCY", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "TODAY", "PUBLIC IP"
     ));
     let (mut td, mut tu) = (0.0, 0.0);
     for s in snaps {
@@ -226,9 +248,21 @@ fn draw(
         let ru = s.bytes_up.saturating_sub(pu) as f64 / secs;
         td += rd;
         tu += ru;
-        let state = if !s.present { "GONE" } else if s.up { "UP" } else { "DOWN" };
+        let state = if !s.present {
+            "GONE"
+        } else if !s.up {
+            "DOWN"
+        } else if s.capped {
+            "CAPPED"
+        } else {
+            "UP"
+        };
+        let today = match s.data_cap {
+            Some(cap) => format!("{}/{} MiB", mib(s.used_today), mib(cap)),
+            None => human_bytes(s.used_today),
+        };
         out.push_str(&format!(
-            "{} {:<22} {:<8} {:<5} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>9} {:>9}  {}\n",
+            "{} {:<22} {:<8} {:<6} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>14}  {}\n",
             if game_link == Some(s.id) { "*" } else { " " },
             truncate(&s.name, 22),
             s.kind.to_string(),
@@ -239,14 +273,20 @@ fn draw(
             s.total,
             human_rate(rd),
             human_rate(ru),
-            human_bytes(s.bytes_down),
-            human_bytes(s.bytes_up),
+            today,
             s.public_ip.map_or_else(|| "checking…".into(), |ip| ip.to_string()),
         ));
     }
     out.push_str(&format!("\nCombined: down {}  up {}\n", human_rate(td), human_rate(tu)));
     if game_link.is_some() {
         out.push_str("* = link used for game traffic (lowest, most stable latency)\n");
+    }
+    for s in snaps.iter().filter(|s| s.present && s.capped) {
+        out.push_str(&format!(
+            "{} reached its daily cap ({} MiB): used only if other links go down. Resets at midnight.\n",
+            s.name,
+            s.data_cap.map(mib).unwrap_or(0)
+        ));
     }
     for w in publicip::shared_line_warnings(snaps) {
         out.push_str(&format!("\n{w}\n"));
@@ -271,10 +311,15 @@ async fn run(
     cfg.validate()?;
 
     let table = Arc::new(LinkTable::new(cfg.clone()));
+    let usage_file = usage_path();
+    if let Some(p) = &usage_file {
+        usage::restore(&table, p); // before discovery, so links pick up today's usage at once
+    }
     table.refresh().context("listing network adapters")?;
     if table.links().is_empty() {
         bail!("no usable internet connection found. Run `linkfuse list --all` to see why.");
     }
+    let _usage = usage_file.clone().map(|p| usage::spawn(Arc::clone(&table), p));
     let _health = health::spawn(Arc::clone(&table));
     let _rates = rates::spawn(Arc::clone(&table));
     let _public_ip = publicip::spawn(Arc::clone(&table));
@@ -316,10 +361,14 @@ async fn run(
         "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}{}{}\n",
         listening.join(", "),
         if cfg.proxy.credentials().is_some() { "   login: on" } else { "" },
-        if system {
-            "\nSystem mode: ON (all apps' IPv4 internet traffic goes through LinkFuse; ping/tracert don't)"
-        } else {
-            ""
+        match (system, cfg.system.ipv6) {
+            (false, _) => "",
+            (true, Ipv6Mode::Block) => {
+                "\nSystem mode: ON (all apps' internet traffic goes through LinkFuse; IPv6 is refused so apps use IPv4; ping/tracert don't)"
+            }
+            (true, Ipv6Mode::Pass) => {
+                "\nSystem mode: ON (all apps' IPv4 internet traffic goes through LinkFuse; IPv6 bypasses it; ping/tracert don't)"
+            }
         },
         if system && cfg.game.enabled {
             "\nGame mode: ON (game UDP traffic uses the lowest, most stable latency link)"
@@ -329,8 +378,18 @@ async fn run(
         warning.map(|w| format!("\n{w}")).unwrap_or_default(),
     );
 
+    // Save today's usage one last time on exit (the background task saves every 30 s).
+    let save_usage = || {
+        if let Some(p) = &usage_file
+            && let Err(e) = usage::save(p, &usage::snapshot(&table, clock::today()))
+        {
+            eprintln!("warning: could not save data usage: {e}");
+        }
+    };
+
     if no_ui {
         tokio::signal::ctrl_c().await?;
+        save_usage();
         return Ok(());
     }
 
@@ -348,6 +407,7 @@ async fn run(
             }
             r = tokio::signal::ctrl_c() => {
                 r?;
+                save_usage();
                 println!("\nStopping LinkFuse.");
                 return Ok(());
             }

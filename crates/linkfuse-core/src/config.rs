@@ -67,11 +67,31 @@ pub struct SystemConfig {
     pub mtu: u16,
     /// UDP flows (DNS, games, calls, QUIC) are closed after this long without traffic.
     pub udp_idle_timeout_secs: u64,
+    /// What system mode does with IPv6 internet traffic.
+    pub ipv6: Ipv6Mode,
+}
+
+/// IPv6 handling in system mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ipv6Mode {
+    /// Capture IPv6 internet traffic and refuse it at once (TCP reset / ICMPv6 "prohibited"), so
+    /// apps fall back to IPv4, which LinkFuse balances and caps. Nothing bypasses LinkFuse.
+    #[default]
+    Block,
+    /// Leave IPv6 alone: it uses Windows' normal route and bypasses LinkFuse.
+    Pass,
 }
 
 impl Default for SystemConfig {
     fn default() -> Self {
-        Self { address: std::net::Ipv4Addr::new(198, 18, 0, 1), prefix_len: 30, mtu: 1500, udp_idle_timeout_secs: 60 }
+        Self {
+            address: std::net::Ipv4Addr::new(198, 18, 0, 1),
+            prefix_len: 30,
+            mtu: 1500,
+            udp_idle_timeout_secs: 60,
+            ipv6: Ipv6Mode::Block,
+        }
     }
 }
 
@@ -192,6 +212,10 @@ pub struct LinksConfig {
     pub weights: HashMap<String, u32>,
     /// Give faster links more connections, based on measured throughput.
     pub auto_weights: bool,
+    /// Daily data caps in MiB by adapter name (e.g. a phone on mobile data). Once a link has
+    /// carried this much today (local time, upload + download), it gets no new connections
+    /// unless every other link is down.
+    pub data_caps: HashMap<String, u64>,
     pub refresh_secs: u64,
 }
 
@@ -202,10 +226,14 @@ impl Default for LinksConfig {
             exclude: Vec::new(),
             weights: HashMap::new(),
             auto_weights: true,
+            data_caps: HashMap::new(),
             refresh_secs: 10,
         }
     }
 }
+
+/// Largest daily cap accepted (MiB): 10 TiB.
+const MAX_DATA_CAP_MIB: u64 = 10 * 1024 * 1024;
 
 impl LinksConfig {
     /// Whether an adapter (by friendly name, case-insensitive) may be used.
@@ -217,6 +245,14 @@ impl LinksConfig {
     /// The fixed weight configured for an adapter (case-insensitive), if any.
     pub fn manual_weight(&self, name: &str) -> Option<u32> {
         self.weights.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, w)| *w)
+    }
+
+    /// The daily data cap for an adapter in bytes (case-insensitive), if any.
+    pub fn data_cap_bytes(&self, name: &str) -> Option<u64> {
+        self.data_caps
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, mib)| mib.saturating_mul(1024 * 1024))
     }
 
     pub fn refresh_interval(&self) -> Duration {
@@ -322,6 +358,11 @@ impl Config {
         if self.links.refresh_secs == 0 {
             return invalid("links.refresh_secs must be at least 1");
         }
+        if let Some((n, c)) = self.links.data_caps.iter().find(|(_, c)| **c == 0 || **c > MAX_DATA_CAP_MIB) {
+            return Err(ConfigError::Invalid(format!(
+                "links.data_caps.{n:?} = {c}: caps are in MiB per day and must be between 1 and {MAX_DATA_CAP_MIB}"
+            )));
+        }
         if let Some((n, w)) = self.links.weights.iter().find(|(_, w)| **w == 0 || **w > MAX_WEIGHT) {
             return Err(ConfigError::Invalid(format!(
                 "links.weights.{n:?} = {w}: weights must be between 1 and {MAX_WEIGHT}"
@@ -409,6 +450,18 @@ mod tests {
         assert!(Config::from_toml("[proxy]\nsock_listen = \"127.0.0.1:1\"").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 0").is_err());
         assert!(Config::from_toml("[links.weights]\n\"Wi-Fi\" = 1000").is_err());
+    }
+
+    #[test]
+    fn data_caps_and_ipv6_mode() {
+        let cfg = Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid");
+        assert_eq!(cfg.links.data_cap_bytes("ethernet 3"), Some(1024 * 1024 * 1024));
+        assert_eq!(cfg.links.data_cap_bytes("Ethernet 2"), None);
+        assert!(Config::from_toml("[links.data_caps]\n\"x\" = 0").is_err());
+        assert!(Config::from_toml("[links.data_caps]\n\"x\" = 99999999999").is_err());
+        assert_eq!(Config::default().system.ipv6, Ipv6Mode::Block);
+        assert_eq!(Config::from_toml("[system]\nipv6 = \"pass\"").expect("valid").system.ipv6, Ipv6Mode::Pass);
+        assert!(Config::from_toml("[system]\nipv6 = \"maybe\"").is_err());
     }
 
     #[test]

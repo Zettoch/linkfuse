@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+etherparse = "0.20.3"
 ipstack = "1.0.1"
 linkfuse-core = { path = "../linkfuse-core" }
 linkfuse-proxy = { path = "../linkfuse-proxy" }

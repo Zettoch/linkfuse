@@ -20,6 +20,8 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 pub struct PipeStats {
     pub dropped_in: AtomicU64,
     pub dropped_out: AtomicU64,
+    /// IPv6 packets answered with a refusal (system mode, ipv6 = "block").
+    pub v6_refused: AtomicU64,
 }
 
 #[derive(Debug)]

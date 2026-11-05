@@ -2,6 +2,7 @@
 //! opens TCP connections pinned to a chosen link, monitors link health and decides which
 //! link each new connection should use.
 
+pub mod clock;
 pub mod config;
 pub mod dial;
 pub mod health;
@@ -12,6 +13,7 @@ pub mod policy;
 pub mod publicip;
 pub mod rates;
 pub mod scheduler;
+pub mod usage;
 
 pub use config::Config;
 pub use dial::{Dialed, Target};

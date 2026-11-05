@@ -578,6 +578,7 @@ dependencies = [
 name = "linkfuse-tun"
 version = "0.1.0"
 dependencies = [
+ "etherparse",
  "ipstack",
  "linkfuse-core",
  "linkfuse-proxy",

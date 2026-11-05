@@ -3,16 +3,22 @@
 use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::{PacketPipe, PipeStats};
 use crate::routes::RouteGuard;
-use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll};
+use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
+use linkfuse_core::config::Ipv6Mode;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Packets buffered between the adapter and the stack, per direction.
 const PIPE_DEPTH: usize = 1024;
+/// The adapter's IPv6 address in block mode: a fixed unique-local (ULA, fc00::/7) address,
+/// never routed on the internet.
+const ADAPTER_V6: Ipv6Addr = Ipv6Addr::new(0xfd4c, 0x696e, 0x6b46, 0, 0, 0, 0, 1);
 
 /// Aborts its tasks when dropped (a dropped `JoinHandle` alone would leave them running).
 #[derive(Debug, Default)]
@@ -69,15 +75,18 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         .ok_or_else(|| SystemError::Adapter(std::io::Error::other("wintun.dll path is not valid Unicode")))?
         .to_string();
 
-    let device = DeviceBuilder::new()
+    let block_v6 = sys.ipv6 == Ipv6Mode::Block;
+    let mut builder = DeviceBuilder::new()
         .name(ADAPTER_NAME)
         .description(ADAPTER_DESCRIPTION)
         .ipv4(sys.address, sys.prefix_len, None)
         .mtu(sys.mtu)
-        .wintun_file(dll_str)
-        .build_async()
-        .map_err(adapter_error)?;
-    let device = Arc::new(device);
+        .wintun_file(dll_str);
+    if block_v6 {
+        // A private (ULA) address so Windows can route IPv6 to the adapter, where it's refused.
+        builder = builder.ipv6(ADAPTER_V6, 64u8);
+    }
+    let device = Arc::new(builder.build_async().map_err(adapter_error)?);
     let if_index = device.if_index().map_err(SystemError::Adapter)?;
     tracing::info!(if_index, address = %sys.address, "LinkFuse adapter created");
 
@@ -88,6 +97,8 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     let mut tasks = Tasks::default();
 
     let reader = Arc::clone(&device);
+    let reply_tx = out_tx.clone();
+    let reader_stats = Arc::clone(&stats);
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
     tasks.0.push(tokio::spawn(async move {
         let mut buf = vec![0u8; buf_len];
@@ -95,7 +106,16 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
             match reader.recv(&mut buf).await {
                 Ok(0) => continue,
                 Ok(n) => {
-                    if in_tx.send(buf[..n].to_vec()).await.is_err() {
+                    let pkt = &buf[..n];
+                    if block_v6 && v6block::is_ipv6(pkt) {
+                        // Refuse here; IPv6 never reaches the stack or a real link.
+                        if let Some(reply) = v6block::reject(pkt) {
+                            reader_stats.v6_refused.fetch_add(1, Relaxed);
+                            let _ = reply_tx.try_send(reply);
+                        }
+                        continue;
+                    }
+                    if in_tx.send(pkt.to_vec()).await.is_err() {
                         return;
                     }
                 }
@@ -135,8 +155,12 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     tasks.0.push(tokio::spawn(serve(stack, ctx)));
 
     // Routes last, once everything above is ready to carry traffic.
-    let routes = RouteGuard::add_split_default(if_index).map_err(SystemError::Routes)?;
-    tracing::info!("system routes added: all IPv4 internet traffic now goes through LinkFuse");
+    let routes = RouteGuard::add_split_default(if_index, block_v6).map_err(SystemError::Routes)?;
+    if block_v6 {
+        tracing::info!("system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 is refused so apps use IPv4");
+    } else {
+        tracing::info!("system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 uses its normal route");
+    }
 
     Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device, if_index, stats })
 }

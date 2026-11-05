@@ -15,8 +15,12 @@ ways:
 
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
-> Whole-system mode captures IPv4 only (IPv6 keeps its normal route), and `ping`/`tracert` don't
-> go through it.
+> In whole-system mode, IPv6 is refused by default so apps use IPv4 (`[system] ipv6 = "pass"`
+> lets it bypass LinkFuse instead), and `ping`/`tracert` don't go through it. Apps that insist
+> on trying IPv6 first (curl, for example) take about 200 ms longer to connect to dual-stack
+> sites, because Windows retries a refused IPv6 attempt before they give up on it. Apps using
+> Windows' normal resolver weren't offered IPv6 for these sites in testing, so they connect as
+> fast as without LinkFuse.
 >
 > A *single* connection (one plain download, one video stream, a speed test that
 > uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
@@ -136,6 +140,27 @@ subscription, or mobile data via phone tethering. Run `linkfuse test`: if the li
 different public IPs, combining adds speed. If they show the same IP, they share one line, and
 the total can't go above that line's speed.
 
+### Mobile data: daily caps
+
+A phone on mobile data is often the *faster* link, so automatic weights will send a lot of
+traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
+
+```toml
+[links.data_caps]
+"Ethernet 3" = 1024   # MiB per day; the name comes from `linkfuse list`
+```
+
+- Upload and download both count, per local calendar day. The count is kept across restarts in
+  `%APPDATA%\LinkFuse\usage.toml`.
+- Once the cap is reached the table shows **CAPPED**, and the link gets no new connections
+  unless every other link is down. Connections already running on it finish, so the total can
+  go a little over.
+- Only traffic LinkFuse carries is counted. Its own health checks add a few MB per day.
+- Outside whole-system mode, Windows itself may still send other apps' traffic over the phone,
+  because it often prefers it as the default route. LinkFuse can't count or cap that.
+- `linkfuse list` shows whether each cap matches an adapter. Windows may rename the phone's
+  adapter if you plug it into a different USB port.
+
 ## Security
 
 - **Local only by default.** The proxy listens on loopback and rejects non-local clients.
@@ -153,9 +178,15 @@ the total can't go above that line's speed.
 - **Plain HTTP forwards exactly one request per connection.** The `Host` header always comes
   from the URL, hop-by-hop headers are removed, and only `Content-Length` bytes of body are sent.
   A pipelined second request can never reach the first site.
-- `unsafe` is denied across the workspace. The only exception is the small, documented adapter
-  listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses bounded, unaligned
-  reads. Adapter names are stripped of control and bidi characters before they are displayed.
+- `unsafe` is denied across the workspace, with two small, documented exceptions:
+  - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
+    bounded, unaligned reads;
+  - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers.
+
+  Adapter names are stripped of control and bidi characters before they are displayed.
+- **IPv6 in whole-system mode** is refused by LinkFuse itself (TCP reset / ICMPv6
+  "prohibited", never in reply to multicast, resets or ICMP errors), so no app traffic bypasses
+  LinkFuse's balancing, caps and destination rules.
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,

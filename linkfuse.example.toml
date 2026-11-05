@@ -37,6 +37,14 @@ refresh_secs = 10
 # keep their fixed weight instead.
 auto_weights = true
 
+# Daily data caps in MiB, by adapter name, for links that cost money per GB (e.g. phone USB
+# tethering on mobile data). Counts upload + download per local calendar day, kept across
+# restarts in %APPDATA%\LinkFuse\usage.toml. Once reached, the link gets no new connections
+# unless every other link is down. Names must match `linkfuse list`, which shows whether each
+# cap matched an adapter.
+[links.data_caps]
+# "Ethernet 3" = 1024
+
 # Fixed share of new connections (1-100). A link with weight 2 gets ~2x the connections of
 # weight 1. Setting one here turns automatic weighting off for that link.
 [links.weights]
@@ -51,6 +59,9 @@ prefix_len = 30
 mtu = 1500
 # UDP flows (DNS, games, calls, QUIC) close after this long without traffic.
 udp_idle_timeout_secs = 60
+# IPv6 internet traffic: "block" = capture it and refuse it at once, so apps use IPv4 (which
+# LinkFuse balances and caps); "pass" = leave it alone (it bypasses LinkFuse).
+ipv6 = "block"
 
 [game]
 # Game mode (whole-system mode only): game UDP traffic goes to the link with the lowest, most

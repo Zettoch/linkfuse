@@ -163,6 +163,9 @@ mod tests {
             rate_bps: 0,
             peak_bps: 0,
             public_ip: ip.map(|s| s.parse().expect("ip")),
+            used_today: 0,
+            data_cap: None,
+            capped: false,
         }
     }
 

@@ -568,7 +568,8 @@ impl LinkTable {
         for i in usable {
             let addrs = LinkAddrs::of(&i);
             if let Some(l) = links.iter().find(|l| l.name == i.name) {
-                let changed = std::mem::replace(&mut *wr(&l.addrs), addrs) != addrs;
+                let old = std::mem::replace(&mut *wr(&l.addrs), addrs);
+                let changed = old != addrs;
                 let came_back = !l.present.swap(true, Relaxed);
                 if changed || came_back {
                     // Possibly a different network now: re-learn its public IP and speed, and
@@ -580,6 +581,13 @@ impl LinkTable {
                 }
                 if came_back {
                     tracing::info!(link = %l.name, "connection is back (checking it before use)");
+                } else if changed {
+                    // E.g. a phone dropping its mobile IPv6 address when mobile data goes off.
+                    tracing::warn!(
+                        link = %l.name,
+                        old_v4 = ?old.v4, new_v4 = ?addrs.v4, old_v6 = ?old.v6, new_v6 = ?addrs.v6,
+                        "link addresses changed: holding it back until it passes a check"
+                    );
                 }
             } else {
                 let id = links.len();
@@ -679,6 +687,29 @@ mod tests {
 
     fn probe_ok(l: &Link) {
         l.record_probe(Some(Duration::from_millis(10)), 2);
+    }
+
+    #[test]
+    fn address_change_holds_a_working_link_back_until_rechecked() {
+        // Like a phone dropping its mobile IPv6 address when mobile data is switched off.
+        let mut phone = adapter("Phone", "10.0.0.2");
+        phone.addrs.push("2001:db8::5".parse().expect("ip"));
+        phone.gateways.push("fe80::1".parse().expect("ip"));
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![phone.clone()]);
+        let l = Arc::clone(&t.links()[0]);
+        probe_ok(&l);
+        assert!(l.is_up() && l.addrs().v6.is_some());
+
+        phone.addrs.retain(|a| a.is_ipv4());
+        t.apply(vec![phone.clone()]);
+        assert!(l.is_present() && l.is_pending() && !l.is_up(), "held back after the change");
+        assert_eq!(l.addrs().v6, None);
+
+        // Same addresses again: no change, stays as the last probe left it.
+        probe_ok(&l);
+        t.apply(vec![phone]);
+        assert!(l.is_up(), "an unchanged rescan doesn't disturb a working link");
     }
 
     #[test]

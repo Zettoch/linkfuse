@@ -90,9 +90,15 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
                         ProbeKind::Urgent => 1,
                         _ => health.failures_before_down,
                     };
+                    let was_pending = link.is_pending();
                     match link.record_probe(rtt, threshold) {
                         Some(true) => tracing::info!(link = %link.name, "link is UP"),
                         Some(false) => tracing::warn!(link = %link.name, "link is DOWN"),
+                        // A held-back link (new, reconnected or changed) failed its check: it was
+                        // never "up", so there's no up->down change, but say so.
+                        None if was_pending && rtt.is_none() => {
+                            tracing::warn!(link = %link.name, "link failed its check: not used until it passes");
+                        }
                         None => {}
                     }
                     let next = match (rtt.is_some(), kind, link.is_up()) {

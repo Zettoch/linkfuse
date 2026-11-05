@@ -40,6 +40,28 @@ cargo build --release
 
 The binary is `target/release/linkfuse.exe`.
 
+## Install for everyday use (desktop shortcut)
+
+1. Copy `linkfuse.exe`, `wintun.dll` and Wintun's `LICENSE.txt` into
+   `C:\Program Files\LinkFuse` (needs administrator).
+
+   Use Program Files on purpose: LinkFuse runs as administrator, so it must live where only
+   administrators can change it. In a normal user folder, any program running as you could
+   replace it and get admin rights the next time you start LinkFuse.
+2. Create a desktop shortcut to `C:\Program Files\LinkFuse\linkfuse.exe` with the arguments
+   `--log --pause-on-error run --system`, and under *Advanced* tick **Run as administrator**.
+
+Double-click it and click Yes: the live table opens. **Close the window to stop.** LinkFuse
+then saves today's data usage and removes its routes and adapter (Windows allows about 5 s for
+this, and it takes well under 1 s).
+- `--log` writes logs to `%LOCALAPPDATA%\LinkFuse\linkfuse.log` (replaced on each start).
+- `--pause-on-error` keeps the window open if something goes wrong, so you can read the error.
+
+Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Write that file with a normal
+editor such as Notepad. Files written by programs started from a *packaged* (Microsoft Store /
+MSIX) app may be redirected by Windows into that app's private folder, where LinkFuse won't see
+them.
+
 ## Usage
 
 ```bash

@@ -76,9 +76,10 @@ pub fn shared_line_warnings(snaps: &[LinkSnapshot]) -> Vec<String> {
     shared_lines(snaps)
         .into_iter()
         .map(|(ip, names)| {
+            // Two lines, so it fits a standard 120-column terminal.
             format!(
-                "Note: {} share one internet line (same public IP {ip}). Combining them won't add speed; \
-                 use a different internet source (e.g. phone tethering) for that.",
+                "Note: {} share one internet line (same public IP {ip}).\n      Combining them won't add \
+                 speed; use a different internet source (e.g. phone tethering) for that.",
                 names.join(" and ")
             )
         })

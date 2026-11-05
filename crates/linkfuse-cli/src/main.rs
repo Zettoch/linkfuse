@@ -18,8 +18,65 @@ struct Cli {
     /// Config file (default: %APPDATA%\LinkFuse\linkfuse.toml if it exists)
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
+    /// If LinkFuse stops with an error, keep the window open until Enter is pressed
+    /// (used by the desktop shortcut, so errors can be read)
+    #[arg(long, global = true)]
+    pause_on_error: bool,
+    /// Write logs to %LOCALAPPDATA%\LinkFuse\linkfuse.log (replaced each start) instead of
+    /// the console
+    #[arg(long, global = true)]
+    log: bool,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Ways LinkFuse is asked to stop. On Windows this includes the console window being closed,
+/// logging off and shutting down: Windows then gives the process about 5 seconds, which is
+/// enough to save usage and remove the routes and adapter cleanly.
+struct StopSignals {
+    #[cfg(windows)]
+    inner: (
+        tokio::signal::windows::CtrlC,
+        tokio::signal::windows::CtrlBreak,
+        tokio::signal::windows::CtrlClose,
+        tokio::signal::windows::CtrlLogoff,
+        tokio::signal::windows::CtrlShutdown,
+    ),
+}
+
+impl StopSignals {
+    /// Register now, so a stop request that arrives early isn't missed.
+    fn new() -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows as w;
+            Ok(Self { inner: (w::ctrl_c()?, w::ctrl_break()?, w::ctrl_close()?, w::ctrl_logoff()?, w::ctrl_shutdown()?) })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    /// Wait for a stop request; returns what it was.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(windows)]
+        {
+            let (c, b, close, logoff, shutdown) = &mut self.inner;
+            tokio::select! {
+                _ = c.recv() => "Ctrl+C",
+                _ = b.recv() => "Ctrl+Break",
+                _ = close.recv() => "window closed",
+                _ = logoff.recv() => "logging off",
+                _ = shutdown.recv() => "shutting down",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl+C"
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -67,6 +124,26 @@ fn usage_path() -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join("LinkFuse").join("usage.toml"))
 }
 
+/// Log file for `--log`: per-user, local (not roaming), replaced on each start so it can't grow
+/// without limit.
+fn log_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("LinkFuse").join("linkfuse.log"))
+}
+
+fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    match std::fs::File::create(path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("warning: cannot write log file {}: {e}", path.display());
+            None
+        }
+    }
+}
+
 fn mib(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
@@ -99,22 +176,42 @@ fn exposure_warning(cfg: &Config) -> Option<String> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let quiet_ui = matches!(cli.cmd, Cmd::Run { no_ui: false, .. });
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        // Colour codes only on a real terminal, not in redirected log files.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| if quiet_ui { "warn".into() } else { "info".into() }),
-        )
-        .init();
-
-    let (cfg, source) = load_config(cli.config)?;
-    match cli.cmd {
-        Cmd::List { all } => list(&cfg, all, &source),
-        Cmd::Test { iface } => test(cfg, iface).await,
-        Cmd::Run { socks, http, no_ui, system } => run(cfg, &source, socks, http, no_ui, system).await,
+    let filter = |default: &str| {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into())
+    };
+    // With --log, all logs go to the log file (info level) and the console stays clean.
+    let log_file = if cli.log { log_path().and_then(|p| open_log(&p)) } else { None };
+    match log_file {
+        Some(file) => tracing_subscriber::fmt()
+            .with_writer(std::sync::Mutex::new(file))
+            .with_ansi(false)
+            .with_env_filter(filter("info"))
+            .init(),
+        None => tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            // Colour codes only on a real terminal, not in redirected log files.
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .with_env_filter(filter(if quiet_ui { "warn" } else { "info" }))
+            .init(),
     }
+
+    let pause_on_error = cli.pause_on_error;
+    let result = async {
+        let (cfg, source) = load_config(cli.config)?;
+        match cli.cmd {
+            Cmd::List { all } => list(&cfg, all, &source),
+            Cmd::Test { iface } => test(cfg, iface).await,
+            Cmd::Run { socks, http, no_ui, system } => run(cfg, &source, socks, http, no_ui, system).await,
+        }
+    }
+    .await;
+    if let Err(e) = &result
+        && pause_on_error
+    {
+        eprintln!("\nError: {e:#}\n\nPress Enter to close this window.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    result
 }
 
 fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
@@ -209,9 +306,12 @@ fn human_bytes(b: u64) -> String {
     if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
+/// At most 12 characters (fits the table): "999.9 Mbit/s", then Gbit/s.
 fn human_rate(bytes_per_sec: f64) -> String {
     let bits = bytes_per_sec * 8.0;
-    if bits >= 1e6 {
+    if bits >= 999.95e6 {
+        format!("{:.1} Gbit/s", bits / 1e9)
+    } else if bits >= 999.5e3 {
         format!("{:.1} Mbit/s", bits / 1e6)
     } else {
         format!("{:.0} kbit/s", bits / 1e3)
@@ -219,27 +319,44 @@ fn human_rate(bytes_per_sec: f64) -> String {
 }
 
 /// "12±3ms" from the smoothed latency, or the last raw sample, or "-".
+/// At most 11 characters (fits the table); very high values show as ">9999ms".
 fn latency_text(s: &LinkSnapshot) -> String {
     match (s.latency, s.rtt_ms) {
+        (Some(l), _) if l.srtt_ms >= 9999.5 || l.jitter_ms >= 9999.5 => ">9999ms".into(),
         (Some(l), _) => format!("{:.0}±{:.0}ms", l.srtt_ms, l.jitter_ms),
+        (None, Some(r)) if r > 9999 => ">9999ms".into(),
         (None, Some(r)) => format!("{r}ms"),
         (None, None) => "-".into(),
     }
 }
 
-fn draw(
+/// Write to the console, ignoring errors: `print!` panics if the console has gone away (window
+/// closed), which would abort the clean shutdown that is about to run.
+fn console(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+fn draw(snaps: &[LinkSnapshot], prev: &HashMap<usize, (u64, u64)>, secs: f64, header: &str, game_link: Option<usize>) {
+    console(&format!("\x1b[2J\x1b[H{}", render(snaps, prev, secs, header, game_link)));
+}
+
+fn render(
     snaps: &[LinkSnapshot],
     prev: &HashMap<usize, (u64, u64)>,
     secs: f64,
     header: &str,
     game_link: Option<usize>,
-) {
-    let mut out = String::from("\x1b[2J\x1b[H");
+) -> String {
+    let mut out = String::new();
     out.push_str(header);
     out.push_str("Ctrl+C to stop\n\n");
+    // Kept under 120 columns so it fits a standard terminal window without wrapping.
     out.push_str(&format!(
-        "  {:<22} {:<8} {:<6} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>14}  {}\n",
-        "LINK", "TYPE", "STATE", "LATENCY", "WEIGHT", "ACTIVE", "TOTAL", "DOWN/s", "UP/s", "TODAY", "PUBLIC IP"
+        "  {:<15} {:<8} {:<6} {:>11} {:>9} {:>6} {:>12} {:>12} {:>13}  {}\n",
+        "LINK", "TYPE", "STATE", "LATENCY", "WEIGHT", "ACTIVE", "DOWN/s", "UP/s", "TODAY", "PUBLIC IP"
     ));
     let (mut td, mut tu) = (0.0, 0.0);
     for s in snaps {
@@ -262,15 +379,14 @@ fn draw(
             None => human_bytes(s.used_today),
         };
         out.push_str(&format!(
-            "{} {:<22} {:<8} {:<6} {:>10} {:>9} {:>6} {:>6} {:>13} {:>13} {:>14}  {}\n",
+            "{} {:<15} {:<8} {:<6} {:>11} {:>9} {:>6} {:>12} {:>12} {:>13}  {}\n",
             if game_link == Some(s.id) { "*" } else { " " },
-            truncate(&s.name, 22),
+            truncate(&s.name, 15),
             s.kind.to_string(),
             state,
             latency_text(s),
             format!("{} {}", s.weight, if s.weight_manual { "fixed" } else { "auto" }),
             s.active,
-            s.total,
             human_rate(rd),
             human_rate(ru),
             today,
@@ -283,15 +399,15 @@ fn draw(
     }
     for s in snaps.iter().filter(|s| s.present && s.capped) {
         out.push_str(&format!(
-            "{} reached its daily cap ({} MiB): used only if other links go down. Resets at midnight.\n",
-            s.name,
+            "{} reached its daily cap ({} MiB).\n  It's used only if other links go down; the count resets at midnight.\n",
+            truncate(&s.name, 40),
             s.data_cap.map(mib).unwrap_or(0)
         ));
     }
     for w in publicip::shared_line_warnings(snaps) {
         out.push_str(&format!("\n{w}\n"));
     }
-    print!("{out}");
+    out
 }
 
 async fn run(
@@ -309,6 +425,8 @@ async fn run(
         cfg.proxy.http_listen = a.to_string();
     }
     cfg.validate()?;
+    // Registered first, so closing the window even during startup is handled cleanly.
+    let mut stop = StopSignals::new().context("listening for stop requests")?;
 
     let table = Arc::new(LinkTable::new(cfg.clone()));
     let usage_file = usage_path();
@@ -338,10 +456,10 @@ async fn run(
             .with_context(|| format!("starting HTTP proxy on {addr}"))?;
         listening.push(format!("HTTP {a}"));
     }
-    // Whole-system mode. Kept alive until this function returns; dropping it removes the
-    // routes and the virtual adapter.
+    // Whole-system mode. Kept alive until LinkFuse stops; dropping it removes the routes and
+    // the virtual adapter.
     #[cfg(windows)]
-    let _system = if system {
+    let system_mode = if system {
         let s = linkfuse_tun::start(Arc::clone(&table)).await.context("starting whole-system mode")?;
         Some(s)
     } else {
@@ -363,54 +481,127 @@ async fn run(
         if cfg.proxy.credentials().is_some() { "   login: on" } else { "" },
         match (system, cfg.system.ipv6) {
             (false, _) => "",
-            (true, Ipv6Mode::Block) => {
-                "\nSystem mode: ON (all apps' internet traffic goes through LinkFuse; IPv6 is refused so apps use IPv4; ping/tracert don't)"
-            }
-            (true, Ipv6Mode::Pass) => {
-                "\nSystem mode: ON (all apps' IPv4 internet traffic goes through LinkFuse; IPv6 bypasses it; ping/tracert don't)"
-            }
+            (true, Ipv6Mode::Block) => "\nSystem mode: ON - every app's traffic goes through LinkFuse (IPv6 refused, apps use IPv4)",
+            (true, Ipv6Mode::Pass) => "\nSystem mode: ON - every app's IPv4 traffic goes through LinkFuse (IPv6 bypasses it)",
         },
-        if system && cfg.game.enabled {
-            "\nGame mode: ON (game UDP traffic uses the lowest, most stable latency link)"
-        } else {
-            ""
-        },
+        if system && cfg.game.enabled { "\nGame mode: ON - game traffic uses the lowest-latency link (marked *)" } else { "" },
         warning.map(|w| format!("\n{w}")).unwrap_or_default(),
     );
 
-    // Save today's usage one last time on exit (the background task saves every 30 s).
+    // Save today's usage one last time on exit (the background task saves every 5 s).
+    // Logged, not printed: the console may already be gone when this runs.
     let save_usage = || {
-        if let Some(p) = &usage_file
-            && let Err(e) = usage::save(p, &usage::snapshot(&table, clock::today()))
-        {
-            eprintln!("warning: could not save data usage: {e}");
+        if let Some(p) = &usage_file {
+            match usage::save(p, &usage::snapshot(&table, clock::today())) {
+                Ok(()) => tracing::info!("data usage saved"),
+                Err(e) => tracing::warn!(error = %e, "could not save data usage"),
+            }
         }
     };
 
-    if no_ui {
-        tokio::signal::ctrl_c().await?;
-        save_usage();
-        return Ok(());
-    }
-
-    let mut prev: HashMap<usize, (u64, u64)> = HashMap::new();
-    let mut last = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let snaps = table.snapshot();
-                let secs = last.elapsed().as_secs_f64().max(0.001);
-                draw(&snaps, &prev, secs, &header, table.game_link());
-                prev = snaps.iter().map(|s| (s.id, (s.bytes_down, s.bytes_up))).collect();
-                last = Instant::now();
-            }
-            r = tokio::signal::ctrl_c() => {
-                r?;
-                save_usage();
-                println!("\nStopping LinkFuse.");
-                return Ok(());
+    let reason = if no_ui {
+        stop.recv().await
+    } else {
+        console("\x1b]0;LinkFuse\x07"); // window title
+        let mut prev: HashMap<usize, (u64, u64)> = HashMap::new();
+        let mut last = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let snaps = table.snapshot();
+                    let secs = last.elapsed().as_secs_f64().max(0.001);
+                    draw(&snaps, &prev, secs, &header, table.game_link());
+                    prev = snaps.iter().map(|s| (s.id, (s.bytes_down, s.bytes_up))).collect();
+                    last = Instant::now();
+                }
+                r = stop.recv() => break r,
             }
         }
+    };
+
+    // Orderly shutdown (also when the window is closed: Windows allows ~5 s for this).
+    tracing::info!(reason, "stopping LinkFuse");
+    save_usage();
+    #[cfg(windows)]
+    drop(system_mode); // removes the routes, then the virtual adapter
+    tracing::info!("LinkFuse stopped cleanly");
+    if !no_ui {
+        console(&format!("\nLinkFuse stopped ({reason}).\n"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkfuse_core::LinkKind;
+    use linkfuse_core::latency::Latency;
+
+    /// Width the live table must fit in (a standard terminal window is 120 columns; one is
+    /// left spare so a full line doesn't wrap).
+    const TABLE_WIDTH: usize = 119;
+
+    /// The widest realistic row: long name, every column at its maximum width.
+    fn worst_case() -> LinkSnapshot {
+        LinkSnapshot {
+            id: 0,
+            name: "Local Area Connection* 10 (very long name)".into(),
+            kind: LinkKind::Ethernet,
+            v4: None,
+            v6: None,
+            weight: 100,
+            weight_manual: true,
+            present: true,
+            up: true,
+            rtt_ms: Some(9999),
+            latency: Some(Latency { srtt_ms: 3000.0, jitter_ms: 3000.0 }),
+            active: 65_536,
+            total: u64::MAX,
+            bytes_up: 0,
+            bytes_down: 0,
+            rate_bps: 0,
+            peak_bps: 0,
+            public_ip: Some("255.255.255.255".parse().expect("ip")),
+            used_today: 9_999 * 1024 * 1024,
+            data_cap: Some(9_999 * 1024 * 1024),
+            capped: true,
+        }
+    }
+
+    #[test]
+    fn live_table_fits_a_standard_terminal() {
+        let s = worst_case();
+        // Previous counters at zero and current at 999.9 Mbit/s over 1 s.
+        let mut now = s.clone();
+        now.bytes_down = 124_987_500;
+        now.bytes_up = 124_987_500;
+        let prev = HashMap::from([(0, (0, 0))]);
+        let out = render(&[now], &prev, 1.0, "", Some(0));
+        for line in out.lines() {
+            assert!(line.chars().count() <= TABLE_WIDTH, "{} chars: {line:?}", line.chars().count());
+        }
+        assert!(out.contains("CAPPED") && out.contains("100 fixed") && out.contains("3000±3000ms"));
+    }
+
+    #[test]
+    fn rate_and_latency_text_stay_short() {
+        for (bps, want) in [
+            (0.0, "0 kbit/s"),
+            (124_000.0, "992 kbit/s"),
+            (124_990.0, "1.0 Mbit/s"),
+            (124_987_500.0, "999.9 Mbit/s"),
+            (125_000_000.0, "1.0 Gbit/s"),
+        ] {
+            let got = human_rate(bps);
+            assert_eq!(got, want);
+            assert!(got.chars().count() <= 12);
+        }
+        let mut s = worst_case();
+        s.latency = Some(Latency { srtt_ms: 15_000.0, jitter_ms: 20.0 });
+        assert_eq!(latency_text(&s), ">9999ms");
+        s.latency = None;
+        s.rtt_ms = Some(25_000);
+        assert_eq!(latency_text(&s), ">9999ms");
     }
 }

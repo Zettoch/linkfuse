@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
-pub const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+pub const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

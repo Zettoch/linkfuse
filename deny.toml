@@ -24,6 +24,9 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    # Permissive font licences: the fonts bundled in the window (egui's epaint_default_fonts).
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 
 [licenses.private]

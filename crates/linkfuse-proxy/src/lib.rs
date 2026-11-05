@@ -96,10 +96,21 @@ pub(crate) async fn with_timeout<T, E: From<io::Error>>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake timed out"))?
 }
 
-/// Convenience used by the CLI.
+/// Bind and serve in the background. The listener lives as long as the server task, so the
+/// address is never freed (fine for tests and one-shot programs). Use [`bind_and_spawn`] to be
+/// able to stop the server.
 pub async fn bind_and_serve(addr: SocketAddr, proto: Protocol, ctx: Arc<ProxyCtx>) -> io::Result<SocketAddr> {
+    bind_and_spawn(addr, proto, ctx).await.map(|(local, _task)| local)
+}
+
+/// Bind and serve in the background; aborting the returned task closes the listener and frees
+/// the port (already accepted connections finish on their own).
+pub async fn bind_and_spawn(
+    addr: SocketAddr,
+    proto: Protocol,
+    ctx: Arc<ProxyCtx>,
+) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
-    tokio::spawn(serve(listener, proto, ctx));
-    Ok(local)
+    Ok((local, tokio::spawn(serve(listener, proto, ctx))))
 }

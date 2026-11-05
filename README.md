@@ -3,7 +3,7 @@
 Combine several internet connections on one computer: Wi-Fi + Ethernet, two Wi-Fi adapters,
 phone USB tethering, and so on.
 
-**This version: load-balancing mode, Windows, command line.**
+**This version: load-balancing mode, Windows, desktop window + command line.**
 Every new connection goes out through a different network adapter, weighted by link health and
 measured speed. Anything that opens many connections at once gets the combined speed: browsers,
 download managers with multiple segments, torrent clients, game launchers. Apps can use it two
@@ -16,7 +16,8 @@ ways:
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
 > In whole-system mode, IPv6 is refused by default so apps use IPv4 (`[system] ipv6 = "pass"`
-> lets it bypass LinkFuse instead), and `ping`/`tracert` don't go through it. Apps that insist
+> lets it bypass LinkFuse instead, and `ipv6 = "route"` carries it through LinkFuse over the
+> links that have IPv6), and `ping`/`tracert` don't go through it. Apps that insist
 > on trying IPv6 first (curl, for example) take about 200 ms longer to connect to dual-stack
 > sites, because Windows retries a refused IPv6 attempt before they give up on it. Apps using
 > Windows' normal resolver weren't offered IPv6 for these sites in testing, so they connect as
@@ -38,29 +39,45 @@ ways:
 cargo build --release
 ```
 
-The binary is `target/release/linkfuse.exe`.
+This builds two programs in `target/release/`:
+- `linkfuse-gui.exe`: the LinkFuse window (for everyday use);
+- `linkfuse.exe`: the command-line app (scripts, `list`, `test`, troubleshooting).
 
 ## Install for everyday use (desktop shortcut)
 
-1. Copy `linkfuse.exe`, `wintun.dll` and Wintun's `LICENSE.txt` into
+1. Copy `linkfuse-gui.exe`, `linkfuse.exe`, `wintun.dll` and Wintun's `LICENSE.txt` into
    `C:\Program Files\LinkFuse` (needs administrator).
 
    Use Program Files on purpose: LinkFuse runs as administrator, so it must live where only
    administrators can change it. In a normal user folder, any program running as you could
    replace it and get admin rights the next time you start LinkFuse.
-2. Create a desktop shortcut to `C:\Program Files\LinkFuse\linkfuse.exe` with the arguments
-   `--log --pause-on-error run --system`, and under *Advanced* tick **Run as administrator**.
+2. Create a desktop shortcut to `C:\Program Files\LinkFuse\linkfuse-gui.exe`, and under
+   *Advanced* tick **Run as administrator**.
 
-Double-click it and click Yes: the live table opens. **Close the window to stop.** LinkFuse
-then saves today's data usage and removes its routes and adapter (Windows allows about 5 s for
-this, and it takes well under 1 s).
-- `--log` writes logs to `%LOCALAPPDATA%\LinkFuse\linkfuse.log` (replaced on each start).
-- `--pause-on-error` keeps the window open if something goes wrong, so you can read the error.
+Double-click it and click Yes: the LinkFuse window opens and starts whole-system mode.
+- **Status**: Start/Stop, the combined speed, and one card per link (state, latency, weight,
+  download/upload speed with a 2-minute graph, today's data use against its cap, public IP;
+  `GAME` marks the link used for game traffic).
+- **Settings**: IPv6 mode (Block / Route / Pass), game mode, automatic weights and daily data
+  caps. *Save* changes only those settings in `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your
+  comments and every other setting, after checking the result is valid; the previous file is
+  kept as `linkfuse.toml.bak`. *Save and restart LinkFuse* applies them at once.
+- **Log**: the latest log lines (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced
+  on each start).
 
-Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Write that file with a normal
-editor such as Notepad. Files written by programs started from a *packaged* (Microsoft Store /
-MSIX) app may be redirected by Windows into that app's private folder, where LinkFuse won't see
-them.
+**Close the window to stop.** LinkFuse then saves today's data usage and removes its routes and
+adapter (well under 1 s). Untick *Whole-system mode* (or start with `linkfuse-gui.exe --proxy`)
+to use proxy mode only, which needs no administrator rights. Only one LinkFuse can run at a
+time; a second one reports that LinkFuse is already running.
+
+Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Use the Settings screen, or a normal
+editor such as Notepad for the rest. Files written by programs started from a *packaged*
+(Microsoft Store / MSIX) app may be redirected by Windows into that app's private folder, where
+LinkFuse won't see them.
+
+The console app works as before; for a desktop shortcut to it instead, use
+`linkfuse.exe --log --pause-on-error run --system` (*Run as administrator*). `--log` writes to
+`%LOCALAPPDATA%\LinkFuse\linkfuse.log`; `--pause-on-error` keeps the window open on errors.
 
 ## Usage
 
@@ -218,13 +235,24 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers.
 
   Adapter names are stripped of control and bidi characters before they are displayed.
-- **IPv6 in whole-system mode** is refused by LinkFuse itself (TCP reset / ICMPv6
-  "prohibited", never in reply to multicast, resets or ICMP errors), so no app traffic bypasses
-  LinkFuse's balancing, caps and destination rules.
+- **IPv6 in whole-system mode** (`[system] ipv6`):
+  - `"block"` (default): refused by LinkFuse itself (TCP reset / ICMPv6 "prohibited", never in
+    reply to multicast, resets or ICMP errors), so apps use IPv4 and no app traffic bypasses
+    LinkFuse's balancing, caps and destination rules.
+  - `"route"`: IPv6 goes through LinkFuse too, but only over links that have an IPv6 address
+    (for example a phone on mobile data), and it counts toward their daily data caps. While no
+    such link is up and under its cap, new IPv6 TCP connections get a reset and new IPv6 UDP
+    flows are dropped, so apps fall back to IPv4; connections already open are never cut.
+  - `"pass"`: IPv6 keeps Windows' normal route and bypasses LinkFuse (no balancing, caps or
+    destination rules for it).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,
   overall-dial and idle timeouts plus a connection cap.
+- **The window runs as administrator** (for whole-system mode), so it is kept simple: egui draws
+  everything itself, with no web engine, scripting, plugins or network access of its own. It
+  reads and writes only `%APPDATA%\LinkFuse\` (settings, usage) and its log in
+  `%LOCALAPPDATA%\LinkFuse\`, never a file in the current folder.
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each
   release, run:
@@ -242,5 +270,5 @@ cargo deny check
 2. ✅ Whole-system mode (Wintun virtual adapter, TCP + UDP)
 3. Bonding mode: multipath encrypted tunnel (QUIC/TLS 1.3) to your own server, so even one
    connection gets the combined speed, with seamless failover
-4. Android app (VpnService + Wi-Fi + cellular)
-5. Desktop GUI
+4. ✅ Desktop window (Windows)
+5. Android app (VpnService + Wi-Fi + cellular)

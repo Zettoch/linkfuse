@@ -3,9 +3,9 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use linkfuse_core::config::Ipv6Mode;
-use linkfuse_core::{Config, LinkSnapshot, LinkTable, clock, health, iface, publicip, rates, usage};
-use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_serve};
+use linkfuse_core::{Config, LinkSnapshot, LinkTable, iface, publicip};
+use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
+use linkfuse_engine::{Engine, EngineOptions, exposure_warning, load_config, mode_text, paths};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -111,66 +111,6 @@ enum Cmd {
     },
 }
 
-/// Per-user config location. Never the current folder: a config file planted in a folder you
-/// happen to run LinkFuse from (Downloads, a cloned repo) must not be able to change settings.
-fn default_config_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("LinkFuse").join("linkfuse.toml"))
-}
-
-/// Where today's data usage is kept (for daily caps), next to the per-user config.
-fn usage_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("LinkFuse").join("usage.toml"))
-}
-
-/// Log file for `--log`: per-user, local (not roaming), replaced on each start so it can't grow
-/// without limit.
-fn log_path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("LinkFuse").join("linkfuse.log"))
-}
-
-fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok()?;
-    }
-    match std::fs::File::create(path) {
-        Ok(f) => Some(f),
-        Err(e) => {
-            eprintln!("warning: cannot write log file {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-fn mib(bytes: u64) -> u64 {
-    bytes / (1024 * 1024)
-}
-
-/// Load the config. Returns it with a description of where it came from.
-fn load_config(explicit: Option<PathBuf>) -> Result<(Config, String)> {
-    let path = explicit.or_else(|| default_config_path().filter(|p| p.is_file()));
-    if PathBuf::from("linkfuse.toml").is_file() && path.as_deref() != Some(std::path::Path::new("linkfuse.toml")) {
-        eprintln!(
-            "note: ignoring ./linkfuse.toml in the current folder. Move it to {} or pass --config.",
-            default_config_path().map_or_else(|| "%APPDATA%\\LinkFuse\\".into(), |p| p.display().to_string())
-        );
-    }
-    match path {
-        Some(p) => {
-            let cfg = Config::load(&p).with_context(|| format!("loading {}", p.display()))?;
-            Ok((cfg, p.display().to_string()))
-        }
-        None => Ok((Config::default(), "built-in defaults".into())),
-    }
-}
-
-fn exposure_warning(cfg: &Config) -> Option<String> {
-    cfg.proxy.listens_non_local().ok()?.then(|| {
-        "WARNING: the proxy is reachable from other devices on your network (login required).".to_string()
-    })
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -180,7 +120,13 @@ async fn main() -> Result<()> {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into())
     };
     // With --log, all logs go to the log file (info level) and the console stays clean.
-    let log_file = if cli.log { log_path().and_then(|p| open_log(&p)) } else { None };
+    let log_file = if cli.log {
+        paths::log_path().and_then(|p| {
+            paths::open_log(&p).map_err(|e| eprintln!("warning: cannot write log file {}: {e}", p.display())).ok()
+        })
+    } else {
+        None
+    };
     match log_file {
         Some(file) => tracing_subscriber::fmt()
             .with_writer(std::sync::Mutex::new(file))
@@ -197,7 +143,10 @@ async fn main() -> Result<()> {
 
     let pause_on_error = cli.pause_on_error;
     let result = async {
-        let (cfg, source) = load_config(cli.config)?;
+        let (cfg, source, note) = load_config(cli.config)?;
+        if let Some(n) = note {
+            eprintln!("{n}");
+        }
         match cli.cmd {
             Cmd::List { all } => list(&cfg, all, &source),
             Cmd::Test { iface } => test(cfg, iface).await,
@@ -295,41 +244,6 @@ async fn test(cfg: Config, only: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn human_bytes(b: u64) -> String {
-    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
-}
-
-/// At most 12 characters (fits the table): "999.9 Mbit/s", then Gbit/s.
-fn human_rate(bytes_per_sec: f64) -> String {
-    let bits = bytes_per_sec * 8.0;
-    if bits >= 999.95e6 {
-        format!("{:.1} Gbit/s", bits / 1e9)
-    } else if bits >= 999.5e3 {
-        format!("{:.1} Mbit/s", bits / 1e6)
-    } else {
-        format!("{:.0} kbit/s", bits / 1e3)
-    }
-}
-
-/// "12±3ms" from the smoothed latency, or the last raw sample, or "-".
-/// At most 11 characters (fits the table); very high values show as ">9999ms".
-fn latency_text(s: &LinkSnapshot) -> String {
-    match (s.latency, s.rtt_ms) {
-        (Some(l), _) if l.srtt_ms >= 9999.5 || l.jitter_ms >= 9999.5 => ">9999ms".into(),
-        (Some(l), _) => format!("{:.0}±{:.0}ms", l.srtt_ms, l.jitter_ms),
-        (None, Some(r)) if r > 9999 => ">9999ms".into(),
-        (None, Some(r)) => format!("{r}ms"),
-        (None, None) => "-".into(),
-    }
-}
-
 /// Write to the console, ignoring errors: `print!` panics if the console has gone away (window
 /// closed), which would abort the clean shutdown that is about to run.
 fn console(text: &str) {
@@ -365,15 +279,7 @@ fn render(
         let ru = s.bytes_up.saturating_sub(pu) as f64 / secs;
         td += rd;
         tu += ru;
-        let state = if !s.present {
-            "GONE"
-        } else if !s.up {
-            "DOWN"
-        } else if s.capped {
-            "CAPPED"
-        } else {
-            "UP"
-        };
+        let state = state_text(s);
         let today = match s.data_cap {
             Some(cap) => format!("{}/{} MiB", mib(s.used_today), mib(cap)),
             None => human_bytes(s.used_today),
@@ -424,80 +330,24 @@ async fn run(
     if let Some(a) = http {
         cfg.proxy.http_listen = a.to_string();
     }
-    cfg.validate()?;
     // Registered first, so closing the window even during startup is handled cleanly.
     let mut stop = StopSignals::new().context("listening for stop requests")?;
+    let engine = Engine::start(cfg, source.to_string(), EngineOptions { system }).await?;
+    let cfg = engine.config();
+    let table = Arc::clone(engine.table());
 
-    let table = Arc::new(LinkTable::new(cfg.clone()));
-    let usage_file = usage_path();
-    if let Some(p) = &usage_file {
-        usage::restore(&table, p); // before discovery, so links pick up today's usage at once
-    }
-    table.refresh().context("listing network adapters")?;
-    if table.links().is_empty() {
-        bail!("no usable internet connection found. Run `linkfuse list --all` to see why.");
-    }
-    let _usage = usage_file.clone().map(|p| usage::spawn(Arc::clone(&table), p));
-    let _health = health::spawn(Arc::clone(&table));
-    let _rates = rates::spawn(Arc::clone(&table));
-    let _public_ip = publicip::spawn(Arc::clone(&table));
-    let ctx = Arc::new(ProxyCtx::from_table(Arc::clone(&table)));
-
-    let mut listening = Vec::new();
-    if let Some(addr) = cfg.proxy.socks_addr()? {
-        let a = bind_and_serve(addr, Protocol::Socks5, Arc::clone(&ctx))
-            .await
-            .with_context(|| format!("starting SOCKS5 proxy on {addr}"))?;
-        listening.push(format!("SOCKS5 {a}"));
-    }
-    if let Some(addr) = cfg.proxy.http_addr()? {
-        let a = bind_and_serve(addr, Protocol::Http, Arc::clone(&ctx))
-            .await
-            .with_context(|| format!("starting HTTP proxy on {addr}"))?;
-        listening.push(format!("HTTP {a}"));
-    }
-    // Whole-system mode. Kept alive until LinkFuse stops; dropping it removes the routes and
-    // the virtual adapter.
-    #[cfg(windows)]
-    let system_mode = if system {
-        let s = linkfuse_tun::start(Arc::clone(&table)).await.context("starting whole-system mode")?;
-        Some(s)
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    if system {
-        bail!("whole-system mode is only available on Windows");
-    }
-
-    tracing::info!(listening = ?listening, links = table.links().len(), config = source, system, "LinkFuse running");
-    let warning = exposure_warning(&cfg);
+    let warning = exposure_warning(cfg);
     if let Some(w) = &warning {
         eprintln!("{w}");
     }
     let header = format!(
         "LinkFuse — load-balancing proxy   ({})\nConfig: {source}{}{}{}{}\n",
-        listening.join(", "),
+        engine.listening().join(", "),
         if cfg.proxy.credentials().is_some() { "   login: on" } else { "" },
-        match (system, cfg.system.ipv6) {
-            (false, _) => "",
-            (true, Ipv6Mode::Block) => "\nSystem mode: ON - every app's traffic goes through LinkFuse (IPv6 refused, apps use IPv4)",
-            (true, Ipv6Mode::Pass) => "\nSystem mode: ON - every app's IPv4 traffic goes through LinkFuse (IPv6 bypasses it)",
-        },
+        if system { format!("\n{}", mode_text(cfg, true)) } else { String::new() },
         if system && cfg.game.enabled { "\nGame mode: ON - game traffic uses the lowest-latency link (marked *)" } else { "" },
         warning.map(|w| format!("\n{w}")).unwrap_or_default(),
     );
-
-    // Save today's usage one last time on exit (the background task saves every 5 s).
-    // Logged, not printed: the console may already be gone when this runs.
-    let save_usage = || {
-        if let Some(p) = &usage_file {
-            match usage::save(p, &usage::snapshot(&table, clock::today())) {
-                Ok(()) => tracing::info!("data usage saved"),
-                Err(e) => tracing::warn!(error = %e, "could not save data usage"),
-            }
-        }
-    };
 
     let reason = if no_ui {
         stop.recv().await
@@ -520,12 +370,9 @@ async fn run(
         }
     };
 
-    // Orderly shutdown (also when the window is closed: Windows allows ~5 s for this).
-    tracing::info!(reason, "stopping LinkFuse");
-    save_usage();
-    #[cfg(windows)]
-    drop(system_mode); // removes the routes, then the virtual adapter
-    tracing::info!("LinkFuse stopped cleanly");
+    // Orderly shutdown (also when the window is closed: Windows allows ~5 s for this): saves
+    // usage (logged, not printed: the console may already be gone), removes routes and adapter.
+    engine.stop(reason);
     if !no_ui {
         console(&format!("\nLinkFuse stopped ({reason}).\n"));
     }

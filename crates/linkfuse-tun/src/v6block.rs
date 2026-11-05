@@ -26,6 +26,16 @@ pub fn is_ipv6(packet: &[u8]) -> bool {
     packet.first().is_some_and(|b| b >> 4 == 6)
 }
 
+/// Whether this raw IPv6 packet opens a new TCP connection (SYN without ACK).
+pub fn is_tcp_syn(packet: &[u8]) -> bool {
+    match SlicedPacket::from_ip(packet) {
+        Ok(SlicedPacket { net: Some(NetSlice::Ipv6(_)), transport: Some(TransportSlice::Tcp(tcp)), .. }) => {
+            tcp.syn() && !tcp.ack()
+        }
+        _ => false,
+    }
+}
+
 fn no_reply_address(a: &Ipv6Addr) -> bool {
     a.is_multicast() || a.is_unspecified() || (a.segments()[0] & 0xffc0) == 0xfe80
 }

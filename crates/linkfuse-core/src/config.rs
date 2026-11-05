@@ -81,6 +81,17 @@ pub enum Ipv6Mode {
     Block,
     /// Leave IPv6 alone: it uses Windows' normal route and bypasses LinkFuse.
     Pass,
+    /// Capture IPv6 and carry it through LinkFuse over the links that have IPv6 (counted toward
+    /// their daily caps). When no such link is up and under its cap, new IPv6 connections are
+    /// refused (TCP reset) so apps fall back to IPv4; established ones are never cut.
+    Route,
+}
+
+impl Ipv6Mode {
+    /// Whether system mode captures IPv6 on its adapter (block and route do; pass doesn't).
+    pub fn captures(self) -> bool {
+        matches!(self, Self::Block | Self::Route)
+    }
 }
 
 impl Default for SystemConfig {

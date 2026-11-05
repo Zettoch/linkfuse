@@ -544,6 +544,12 @@ impl LinkTable {
         rd(&self.links).iter().map(|l| l.snapshot()).collect()
     }
 
+    /// Whether some link can take new IPv6 traffic: up, has an IPv6 address, and under its
+    /// daily cap. (Unlike `pick`, a capped link doesn't count: IPv4 is the fallback here.)
+    pub fn has_usable_v6(&self) -> bool {
+        rd(&self.links).iter().any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped())
+    }
+
     /// Rescan the OS adapters and update the table.
     pub fn refresh(&self) -> Result<(), iface::Error> {
         let found = iface::list()?;
@@ -860,6 +866,31 @@ mod tests {
         t.start_new_day();
         assert_eq!(phone.used_today(), 0);
         assert!(!phone.is_capped());
+    }
+
+    #[test]
+    fn has_usable_v6_needs_an_up_uncapped_link_with_ipv6() {
+        let t = LinkTable::new(Config::default());
+        let home = t.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, 1);
+        assert!(!t.has_usable_v6(), "no link has IPv6");
+        let phone = t.add_static(
+            "phone",
+            LinkKind::Usb,
+            LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: Some(Ipv6Addr::LOCALHOST) },
+            1,
+        );
+        assert!(t.has_usable_v6());
+
+        phone.set_data_cap(Some(100));
+        phone.add_down(100);
+        assert!(!t.has_usable_v6(), "capped: IPv6 not offered even as a last resort");
+        t.start_new_day();
+        assert!(t.has_usable_v6());
+
+        phone.record_probe(None, 1);
+        assert!(!phone.is_up());
+        assert!(!t.has_usable_v6(), "phone down");
+        assert!(home.is_up(), "an IPv4-only link being up doesn't help");
     }
 
     #[test]

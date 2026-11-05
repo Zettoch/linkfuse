@@ -16,9 +16,35 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Packets buffered between the adapter and the stack, per direction.
 const PIPE_DEPTH: usize = 1024;
-/// The adapter's IPv6 address in block mode: a fixed unique-local (ULA, fc00::/7) address,
+/// The adapter's IPv6 address in block and route modes: a fixed unique-local (ULA, fc00::/7) address,
 /// never routed on the internet.
 const ADAPTER_V6: Ipv6Addr = Ipv6Addr::new(0xfd4c, 0x696e, 0x6b46, 0, 0, 0, 0, 1);
+
+/// What the adapter reader does with one captured packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inbound {
+    /// Hand it to the TCP/IP stack.
+    Stack,
+    /// Answer it with a refusal (`v6block::reject`); it never reaches the stack.
+    Refuse,
+}
+
+/// Decide what to do with a captured packet. `v6_usable` is asked only for a new IPv6 TCP
+/// connection in route mode, so the link table is consulted once per SYN, not per packet.
+///
+/// Route mode refuses only new IPv6 TCP connections (SYN) while no link can carry IPv6, so apps
+/// fall back to IPv4; every other IPv6 packet passes, so established connections are never cut
+/// (new UDP flows are dropped later, in `flows::udp_flow`).
+fn classify(mode: Ipv6Mode, pkt: &[u8], v6_usable: impl FnOnce() -> bool) -> Inbound {
+    if !v6block::is_ipv6(pkt) {
+        return Inbound::Stack;
+    }
+    match mode {
+        Ipv6Mode::Block => Inbound::Refuse,
+        Ipv6Mode::Route if v6block::is_tcp_syn(pkt) && !v6_usable() => Inbound::Refuse,
+        Ipv6Mode::Route | Ipv6Mode::Pass => Inbound::Stack,
+    }
+}
 
 /// Aborts its tasks when dropped (a dropped `JoinHandle` alone would leave them running).
 #[derive(Debug, Default)]
@@ -75,15 +101,17 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         .ok_or_else(|| SystemError::Adapter(std::io::Error::other("wintun.dll path is not valid Unicode")))?
         .to_string();
 
-    let block_v6 = sys.ipv6 == Ipv6Mode::Block;
+    let v6_mode = sys.ipv6;
+    let capture_v6 = v6_mode.captures();
     let mut builder = DeviceBuilder::new()
         .name(ADAPTER_NAME)
         .description(ADAPTER_DESCRIPTION)
         .ipv4(sys.address, sys.prefix_len, None)
         .mtu(sys.mtu)
         .wintun_file(dll_str);
-    if block_v6 {
-        // A private (ULA) address so Windows can route IPv6 to the adapter, where it's refused.
+    if capture_v6 {
+        // A private (ULA) address so Windows can route IPv6 to the adapter (where it's refused
+        // in block mode, or carried over links that have IPv6 in route mode).
         builder = builder.ipv6(ADAPTER_V6, 64u8);
     }
     let device = Arc::new(builder.build_async().map_err(adapter_error)?);
@@ -99,6 +127,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     let reader = Arc::clone(&device);
     let reply_tx = out_tx.clone();
     let reader_stats = Arc::clone(&stats);
+    let reader_table = Arc::clone(&table);
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
     tasks.0.push(tokio::spawn(async move {
         let mut buf = vec![0u8; buf_len];
@@ -107,8 +136,8 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
                 Ok(0) => continue,
                 Ok(n) => {
                     let pkt = &buf[..n];
-                    if block_v6 && v6block::is_ipv6(pkt) {
-                        // Refuse here; IPv6 never reaches the stack or a real link.
+                    if classify(v6_mode, pkt, || reader_table.has_usable_v6()) == Inbound::Refuse {
+                        // Refused here; this packet never reaches the stack or a real link.
                         if let Some(reply) = v6block::reject(pkt) {
                             reader_stats.v6_refused.fetch_add(1, Relaxed);
                             let _ = reply_tx.try_send(reply);
@@ -155,11 +184,17 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     tasks.0.push(tokio::spawn(serve(stack, ctx)));
 
     // Routes last, once everything above is ready to carry traffic.
-    let routes = RouteGuard::add_split_default(if_index, block_v6).map_err(SystemError::Routes)?;
-    if block_v6 {
-        tracing::info!("system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 is refused so apps use IPv4");
-    } else {
-        tracing::info!("system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 uses its normal route");
+    let routes = RouteGuard::add_split_default(if_index, capture_v6).map_err(SystemError::Routes)?;
+    match v6_mode {
+        Ipv6Mode::Block => tracing::info!(
+            "system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 is refused so apps use IPv4"
+        ),
+        Ipv6Mode::Route => tracing::info!(
+            "system routes added: IPv4 and IPv6 internet traffic go through LinkFuse; IPv6 uses the links that have it"
+        ),
+        Ipv6Mode::Pass => tracing::info!(
+            "system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 uses its normal route"
+        ),
     }
 
     Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device, if_index, stats })
@@ -210,5 +245,47 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
             // ICMP and other protocols are not forwarded.
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use etherparse::{PacketBuilder, PacketBuilderStep, TcpHeader};
+
+    const APP: [u8; 16] = [0xfd, 0x4c, 0x69, 0x6e, 0x6b, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const SITE: [u8; 16] = [0x20, 0x01, 0x48, 0x60, 0x48, 0x2b, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e];
+
+    fn v6_tcp(flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+        let mut v = Vec::new();
+        flags(PacketBuilder::ipv6(APP, SITE, 64).tcp(50_000, 443, 1_000, 64_240)).write(&mut v, &[1]).expect("build");
+        v
+    }
+
+    #[test]
+    fn route_mode_gates_only_new_ipv6_tcp_connections() {
+        let syn = v6_tcp(|b| b.syn());
+        assert_eq!(classify(Ipv6Mode::Route, &syn, || true), Inbound::Stack, "IPv6 link available");
+        assert_eq!(classify(Ipv6Mode::Route, &syn, || false), Inbound::Refuse, "none: reset, apps use IPv4");
+
+        // Established connections are never cut, even with no usable IPv6 link.
+        for pkt in [v6_tcp(|b| b.syn().ack(1)), v6_tcp(|b| b.ack(1)), v6_tcp(|b| b.ack(1).psh()), v6_tcp(|b| b.fin())] {
+            assert_eq!(classify(Ipv6Mode::Route, &pkt, || false), Inbound::Stack);
+        }
+        let mut udp = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).udp(53_000, 443).write(&mut udp, &[1]).expect("build");
+        assert_eq!(classify(Ipv6Mode::Route, &udp, || false), Inbound::Stack, "UDP is gated in udp_flow");
+    }
+
+    #[test]
+    fn ipv4_is_never_gated_and_block_refuses_all_ipv6() {
+        let mut v4 = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 1], [1, 1, 1, 1], 64).tcp(1, 2, 3, 4).syn().write(&mut v4, &[]).expect("build");
+        for mode in [Ipv6Mode::Block, Ipv6Mode::Pass, Ipv6Mode::Route] {
+            assert_eq!(classify(mode, &v4, || false), Inbound::Stack);
+        }
+        assert_eq!(classify(Ipv6Mode::Block, &v6_tcp(|b| b.syn()), || true), Inbound::Refuse);
+        assert_eq!(classify(Ipv6Mode::Block, &v6_tcp(|b| b.ack(1)), || true), Inbound::Refuse);
+        assert_eq!(classify(Ipv6Mode::Pass, &v6_tcp(|b| b.syn()), || false), Inbound::Stack);
     }
 }

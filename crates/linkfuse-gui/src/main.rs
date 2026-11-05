@@ -1,0 +1,64 @@
+﻿//! `linkfuse-gui`: the LinkFuse desktop window.
+//!
+//! The window runs on the main thread; LinkFuse itself runs on a tokio runtime, driven by one
+//! controller task (see `controller`). Closing the window stops LinkFuse cleanly.
+#![forbid(unsafe_code)]
+// No console window behind the app (release builds; debug builds keep it for panics).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod controller;
+mod history;
+mod logbuf;
+
+use anyhow::{Context, Result};
+use eframe::egui;
+use linkfuse_engine::paths;
+use std::sync::{Arc, Mutex};
+
+fn main() -> Result<()> {
+    // `--proxy`: start in proxy mode only (no administrator rights needed). Other arguments are
+    // ignored.
+    let system = !std::env::args().skip(1).any(|a| a == "--proxy");
+    let lines = logbuf::LogLines::default();
+    let file = paths::gui_log_path().and_then(|p| paths::open_log(&p).ok()).map(|f| Arc::new(Mutex::new(f)));
+    tracing_subscriber::fmt()
+        .with_writer(logbuf::Tee { file, lines: lines.clone() })
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("linkfuse")
+        .build()
+        .context("starting the async runtime")?;
+    let shared = controller::SharedState::default();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("LinkFuse")
+            .with_inner_size([760.0, 680.0])
+            .with_min_inner_size([560.0, 420.0]),
+        ..Default::default()
+    };
+    let rt = runtime.handle().clone();
+    let result = eframe::run_native(
+        "LinkFuse",
+        options,
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            rt.spawn(controller::run(rx, Arc::clone(&shared), move || ctx.request_repaint()));
+            Ok(Box::new(app::LinkFuseApp::new(tx, shared, lines, system)))
+        }),
+    );
+    if let Err(e) = &result {
+        tracing::error!("the window could not be shown: {e}");
+    }
+    // Normally the controller already stopped LinkFuse in `on_exit`. If the window failed, dropping
+    // the runtime drops the engine, which still removes routes and the adapter.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    tracing::info!("LinkFuse window closed");
+    result.map_err(|e| anyhow::anyhow!("the window could not be shown: {e}"))
+}

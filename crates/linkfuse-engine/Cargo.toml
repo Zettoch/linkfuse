@@ -1,0 +1,22 @@
+[package]
+name = "linkfuse-engine"
+description = "LinkFuse engine: starts, monitors and stops everything (shared by the CLI and the GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+linkfuse-core = { path = "../linkfuse-core" }
+linkfuse-proxy = { path = "../linkfuse-proxy" }
+linkfuse-tun = { path = "../linkfuse-tun" }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+toml_edit = "0.25.18"
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }

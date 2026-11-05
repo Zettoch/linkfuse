@@ -1,0 +1,287 @@
+//! LinkFuse engine: everything needed to run LinkFuse, shared by the CLI and the GUI.
+//!
+//! [`Engine::start`] discovers links, restores today's data usage, starts the background tasks
+//! (health checks, automatic weights, public-IP checks, usage saving), the local proxies and,
+//! optionally, whole-system mode. [`Engine::stop`] saves usage, removes the routes and virtual
+//! adapter, and stops every task and listener, so it can be started again in the same process.
+#![forbid(unsafe_code)]
+
+pub mod format;
+pub mod paths;
+pub mod settings;
+
+use anyhow::{Context, Result, bail};
+use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::{Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
+use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+/// Options that aren't part of the config file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineOptions {
+    /// Whole-system mode (virtual adapter; needs administrator rights).
+    pub system: bool,
+}
+
+/// A running LinkFuse.
+pub struct Engine {
+    table: Arc<LinkTable>,
+    config: Config,
+    source: String,
+    system: bool,
+    listening: Vec<String>,
+    usage_file: Option<PathBuf>,
+    /// Background tasks and proxy listeners; aborted on stop.
+    tasks: Vec<JoinHandle<()>>,
+    #[cfg(windows)]
+    system_mode: Option<linkfuse_tun::SystemMode>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine").field("system", &self.system).field("listening", &self.listening).finish_non_exhaustive()
+    }
+}
+
+/// A point-in-time view for displays.
+#[derive(Debug, Clone)]
+pub struct EngineStatus {
+    pub links: Vec<LinkSnapshot>,
+    pub game_link: Option<usize>,
+}
+
+impl Engine {
+    /// Start LinkFuse. Must be called inside a tokio runtime.
+    pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
+        config.validate()?;
+        #[cfg(windows)]
+        if opts.system && another_instance_running() {
+            bail!("LinkFuse is already running (its virtual adapter exists). Stop the other LinkFuse first.");
+        }
+        let table = Arc::new(LinkTable::new(config.clone()));
+        let usage_file = paths::usage_path();
+        if let Some(p) = &usage_file {
+            usage::restore(&table, p); // before discovery, so links pick up today's usage at once
+        }
+        table.refresh().context("listing network adapters")?;
+        if table.links().is_empty() {
+            bail!("no usable internet connection found. Run `linkfuse list --all` to see why.");
+        }
+
+        // From here on, anything started is owned by `engine`, so an error below stops it again.
+        let mut engine = Engine {
+            table: Arc::clone(&table),
+            config: config.clone(),
+            source,
+            system: opts.system,
+            listening: Vec::new(),
+            usage_file: usage_file.clone(),
+            tasks: Vec::new(),
+            #[cfg(windows)]
+            system_mode: None,
+        };
+        if let Some(p) = usage_file {
+            engine.tasks.push(usage::spawn(Arc::clone(&table), p));
+        }
+        engine.tasks.push(health::spawn(Arc::clone(&table)));
+        engine.tasks.push(rates::spawn(Arc::clone(&table)));
+        if let Some(t) = publicip::spawn(Arc::clone(&table)) {
+            engine.tasks.push(t);
+        }
+
+        let ctx = Arc::new(ProxyCtx::from_table(Arc::clone(&table)));
+        let proxies = [(config.proxy.socks_addr()?, Protocol::Socks5, "SOCKS5"), (config.proxy.http_addr()?, Protocol::Http, "HTTP")];
+        for (addr, proto, label) in proxies {
+            let Some(addr) = addr else { continue };
+            match bind_and_spawn(addr, proto, Arc::clone(&ctx)).await {
+                Ok((local, task)) => {
+                    engine.tasks.push(task);
+                    engine.listening.push(format!("{label} {local}"));
+                }
+                Err(e) => {
+                    engine.stop_inner(false);
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("starting the {label} proxy on {addr} (is LinkFuse already running?)"));
+                }
+            }
+        }
+
+        if opts.system {
+            #[cfg(windows)]
+            match linkfuse_tun::start(Arc::clone(&table)).await {
+                Ok(s) => engine.system_mode = Some(s),
+                Err(e) => {
+                    engine.stop_inner(false);
+                    return Err(anyhow::Error::new(e)).context("starting whole-system mode");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                engine.stop_inner(false);
+                bail!("whole-system mode is only available on Windows");
+            }
+        }
+        tracing::info!(
+            listening = ?engine.listening,
+            links = table.links().len(),
+            config = %engine.source,
+            system = opts.system,
+            "LinkFuse running"
+        );
+        Ok(engine)
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        EngineStatus { links: self.table.snapshot(), game_link: self.table.game_link() }
+    }
+
+    pub fn table(&self) -> &Arc<LinkTable> {
+        &self.table
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    /// Where the config came from (a path, or "built-in defaults").
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn system(&self) -> bool {
+        self.system
+    }
+    /// The proxies' addresses, e.g. "SOCKS5 127.0.0.1:1080".
+    pub fn listening(&self) -> &[String] {
+        &self.listening
+    }
+
+    /// Save today's usage now.
+    pub fn save_usage(&self) {
+        if let Some(p) = &self.usage_file {
+            match usage::save(p, &usage::snapshot(&self.table, clock::today())) {
+                Ok(()) => tracing::info!("data usage saved"),
+                Err(e) => tracing::warn!(error = %e, "could not save data usage"),
+            }
+        }
+    }
+
+    /// Stop everything: save usage, remove routes and the virtual adapter (blocking, well under a
+    /// second), stop background tasks and close the proxy listeners.
+    pub fn stop(mut self, reason: &str) {
+        tracing::info!(reason, "stopping LinkFuse");
+        self.stop_inner(true);
+        tracing::info!("LinkFuse stopped cleanly");
+    }
+
+    fn stop_inner(&mut self, save: bool) {
+        if save {
+            self.save_usage();
+        }
+        #[cfg(windows)]
+        drop(self.system_mode.take()); // removes the routes, then the virtual adapter
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for Engine {
+    /// Safety net: if an `Engine` is dropped without `stop`, still remove routes/adapter and stop
+    /// tasks (usage was saved within the last 5 s by the background task).
+    fn drop(&mut self) {
+        self.stop_inner(false);
+    }
+}
+
+/// Whether a LinkFuse virtual adapter already exists (another instance is in system mode).
+#[cfg(windows)]
+fn another_instance_running() -> bool {
+    linkfuse_core::iface::list()
+        .map(|all| all.iter().any(|i| i.name.eq_ignore_ascii_case(linkfuse_tun::ADAPTER_NAME)))
+        .unwrap_or(false)
+}
+
+/// One line describing system mode, for headers and status displays.
+pub fn mode_text(cfg: &Config, system: bool) -> &'static str {
+    match (system, cfg.system.ipv6) {
+        (false, _) => "Proxy mode: apps set to use the local proxy go through LinkFuse",
+        (true, Ipv6Mode::Block) => "System mode: ON - every app's traffic goes through LinkFuse (IPv6 refused, apps use IPv4)",
+        (true, Ipv6Mode::Pass) => "System mode: ON - every app's IPv4 traffic goes through LinkFuse (IPv6 bypasses it)",
+        (true, Ipv6Mode::Route) => {
+            "System mode: ON - every app's traffic goes through LinkFuse (IPv6 via links that have it)"
+        }
+    }
+}
+
+/// A warning if the proxy is reachable from other devices.
+pub fn exposure_warning(cfg: &Config) -> Option<String> {
+    cfg.proxy.listens_non_local().ok()?.then(|| {
+        "WARNING: the proxy is reachable from other devices on your network (login required).".to_string()
+    })
+}
+
+/// Load the config: an explicit path, else `%APPDATA%\LinkFuse\linkfuse.toml` if it exists, else
+/// defaults. Returns the config, where it came from, and an optional note to show the user.
+pub fn load_config(explicit: Option<PathBuf>) -> Result<(Config, String, Option<String>)> {
+    let path = explicit.or_else(|| paths::config_path().filter(|p| p.is_file()));
+    let note = (PathBuf::from("linkfuse.toml").is_file() && path.as_deref() != Some(std::path::Path::new("linkfuse.toml")))
+        .then(|| {
+            format!(
+                "note: ignoring ./linkfuse.toml in the current folder. Move it to {} or pass --config.",
+                paths::config_path().map_or_else(|| "%APPDATA%\\LinkFuse\\".into(), |p| p.display().to_string())
+            )
+        });
+    match path {
+        Some(p) => {
+            let cfg = Config::load(&p).with_context(|| format!("loading {}", p.display()))?;
+            Ok((cfg, p.display().to_string(), note))
+        }
+        None => Ok((Config::default(), "built-in defaults".into(), note)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Proxy mode on ephemeral loopback ports: no admin rights needed.
+    fn test_config() -> Config {
+        Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_stop_start_again_in_one_process() {
+        // Needs at least one real network link on the machine running the tests.
+        let e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
+        assert_eq!(e.listening().len(), 2);
+        let socks: std::net::SocketAddr = e.listening()[0].trim_start_matches("SOCKS5 ").parse().expect("addr");
+        assert!(tokio::net::TcpStream::connect(socks).await.is_ok(), "proxy is listening");
+        assert!(!e.status().links.is_empty());
+        e.stop("test");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(tokio::net::TcpStream::connect(socks).await.is_err(), "listener closed after stop");
+        // A second start in the same process works (nothing left behind).
+        let e2 = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("restart");
+        e2.stop("test");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_taken_port_is_a_clear_error() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = taken.local_addr().expect("addr").port();
+        let cfg = Config::from_toml(&format!("[proxy]\nsocks_listen = \"127.0.0.1:{port}\"\nhttp_listen = \"\"")).expect("valid");
+        let err = Engine::start(cfg, "test".into(), EngineOptions::default()).await.expect_err("port in use");
+        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+    }
+
+    #[test]
+    fn mode_texts() {
+        let mut cfg = Config::default();
+        assert!(mode_text(&cfg, false).starts_with("Proxy mode"));
+        assert!(mode_text(&cfg, true).contains("IPv6 refused"));
+        cfg.system.ipv6 = Ipv6Mode::Pass;
+        assert!(mode_text(&cfg, true).contains("bypasses"));
+        cfg.system.ipv6 = Ipv6Mode::Route;
+        assert!(mode_text(&cfg, true).contains("links that have it"));
+    }
+}

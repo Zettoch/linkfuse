@@ -7,6 +7,7 @@
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
+use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::link::{FlowKind, UdpGuard};
 use linkfuse_core::{Link, LinkTable, Target};
 use linkfuse_proxy::relay;
@@ -109,6 +110,12 @@ enum MoveReason {
 pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
     if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
         tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
+        return Ok(());
+    }
+    // Route mode with no link able to carry IPv6: drop the new flow quietly, so apps retry over
+    // IPv4. (New IPv6 TCP connections get a reset in the adapter reader instead.)
+    if dst.is_ipv6() && ctx.table.config().system.ipv6 == Ipv6Mode::Route && !ctx.table.has_usable_v6() {
+        tracing::debug!(%dst, "system-mode IPv6 UDP flow dropped: no link has usable IPv6");
         return Ok(());
     }
     let link = pick_for_udp(ctx, dst, &[])
@@ -374,6 +381,18 @@ mod tests {
         let c = ctx(DestPolicy::default()); // loopback not allowed
         let (_app, stack_side) = tokio::io::duplex(4096);
         udp_flow(stack_side, echo, &c).await.expect("returns quietly");
+        assert_eq!(c.table.snapshot()[0].total, 0, "nothing was opened");
+    }
+
+    #[tokio::test]
+    async fn route_mode_drops_ipv6_udp_when_no_link_has_usable_ipv6() {
+        let cfg = Config::from_toml("[system]\nipv6 = \"route\"").expect("valid");
+        let table = Arc::new(LinkTable::new(cfg));
+        table.add_static("lo", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, 1);
+        let c = FlowCtx { table, ..ctx(DestPolicy::default()) };
+        let (_app, stack_side) = tokio::io::duplex(4096);
+        let dst: SocketAddr = "[2606:4700:4700::1111]:443".parse().expect("addr");
+        udp_flow(stack_side, dst, &c).await.expect("dropped quietly, not an error");
         assert_eq!(c.table.snapshot()[0].total, 0, "nothing was opened");
     }
 

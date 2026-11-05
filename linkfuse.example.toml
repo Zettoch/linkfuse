@@ -59,8 +59,12 @@ prefix_len = 30
 mtu = 1500
 # UDP flows (DNS, games, calls, QUIC) close after this long without traffic.
 udp_idle_timeout_secs = 60
-# IPv6 internet traffic: "block" = capture it and refuse it at once, so apps use IPv4 (which
-# LinkFuse balances and caps); "pass" = leave it alone (it bypasses LinkFuse).
+# IPv6 internet traffic:
+#   "block" = capture it and refuse it at once, so apps use IPv4 (which LinkFuse balances and caps);
+#   "route" = carry it through LinkFuse over the links that have IPv6 (counted toward their data
+#             caps); while none is up and under its cap, new IPv6 connections are refused so
+#             apps use IPv4, and open ones are left alone;
+#   "pass"  = leave it alone (it bypasses LinkFuse).
 ipv6 = "block"
 
 [game]

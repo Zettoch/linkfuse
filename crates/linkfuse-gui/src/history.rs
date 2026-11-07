@@ -2,9 +2,11 @@
 
 use linkfuse_core::LinkSnapshot;
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Samples kept per link: 2 minutes at one sample every 0.5 s.
+/// How often a sample is taken (the window's status updates)...
+pub const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// ...and how many are kept per link: 2 minutes.
 pub const SAMPLES: usize = 240;
 
 /// One speed sample, bytes per second.
@@ -51,12 +53,9 @@ impl History {
         self.rates.get(&id).into_iter().flatten().copied()
     }
 
-    pub fn current(&self, id: usize) -> Rate {
-        self.rates.get(&id).and_then(|h| h.back().copied()).unwrap_or_default()
-    }
-
-    pub fn combined(&self) -> Rate {
-        self.rates.values().filter_map(|h| h.back()).fold(Rate::default(), |a, r| Rate { down: a.down + r.down, up: a.up + r.up })
+    /// When the newest sample was taken.
+    pub fn last_sample(&self) -> Option<Instant> {
+        self.last
     }
 }
 
@@ -65,6 +64,10 @@ mod tests {
     use super::*;
     use linkfuse_core::LinkKind;
     use std::time::Duration;
+
+    fn current(h: &History, id: usize) -> Rate {
+        h.rates(id).last().unwrap_or_default()
+    }
 
     fn snap(id: usize, down: u64, up: u64) -> LinkSnapshot {
         LinkSnapshot {
@@ -96,10 +99,10 @@ mod tests {
         let mut h = History::default();
         let t0 = Instant::now();
         h.push(&[snap(0, 0, 0), snap(1, 0, 0)], t0);
-        assert_eq!(h.current(0), Rate::default(), "first sample has nothing to compare with");
+        assert_eq!(current(&h, 0), Rate::default(), "first sample has nothing to compare with");
         h.push(&[snap(0, 1000, 500), snap(1, 2000, 0)], t0 + Duration::from_millis(500));
-        assert_eq!(h.current(0), Rate { down: 2000.0, up: 1000.0 });
-        assert_eq!(h.combined(), Rate { down: 6000.0, up: 1000.0 });
+        assert_eq!(current(&h, 0), Rate { down: 2000.0, up: 1000.0 });
+        assert_eq!(current(&h, 1), Rate { down: 4000.0, up: 0.0 });
         for i in 0..1000u64 {
             h.push(&[snap(0, 1000 + i, 500)], t0 + Duration::from_millis(1000 + i * 500));
         }
@@ -113,9 +116,9 @@ mod tests {
         let t0 = Instant::now();
         h.push(&[snap(0, 5000, 5000)], t0);
         h.push(&[snap(0, 10, 10)], t0 + Duration::from_secs(1));
-        assert_eq!(h.current(0), Rate::default());
+        assert_eq!(current(&h, 0), Rate::default());
         // Same instant twice: no division by zero.
         h.push(&[snap(0, 20, 20)], t0 + Duration::from_secs(1));
-        assert_eq!(h.current(0), Rate::default());
+        assert_eq!(current(&h, 0), Rate::default());
     }
 }

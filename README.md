@@ -55,22 +55,28 @@ This builds two programs in `target/release/`:
 2. Create a desktop shortcut to `C:\Program Files\LinkFuse\linkfuse-gui.exe`, and under
    *Advanced* tick **Run as administrator**.
 
-Double-click it and click Yes: the LinkFuse window opens and starts whole-system mode.
-- **Status**: Start/Stop, the combined speed, and one card per link (state, latency, weight,
-  download/upload speed with a 2-minute graph, today's data use against its cap, public IP;
-  `GAME` marks the link used for game traffic).
-- **Settings**: IPv6 mode (Block / Route / Pass), which connections LinkFuse may use (untick
-  one, for example Wi-Fi that shares a line with your Ethernet), game mode, automatic weights,
-  notifications and daily data caps. *Save* changes only those settings in
-  `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your comments and every other setting, after
-  checking the result is valid; the previous file is kept as `linkfuse.toml.bak`. *Save and
-  restart LinkFuse* applies them at once.
-- **Log**: the latest log lines (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced
-  on each start and kept under 5 MiB).
+Double-click it and click Yes: the LinkFuse window opens and starts whole-system mode. The
+window uses LinkFuse's own dark look (the colours of its icon), with short animations.
+- **Overview**: the power button (start or stop LinkFuse) with the mode (*Whole system* or
+  *Proxy only*, changeable while LinkFuse is off), the combined download and upload, and a
+  2-minute graph where each connection's download is stacked in its own colour, so you can see
+  them add up. Below it, a card per connection: its state, speed with a small graph, latency,
+  weight, public IP and today's data use (against its cap, if it has one); *Game* marks the
+  connection used for game traffic.
+- **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
+  shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
+  daily data caps, notifications and start when I log in. Changes collect in a bar at the
+  bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
+  your comments and every other setting, after checking the result is valid (the previous file
+  is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
+  them.
+- **Log**: the latest log lines in your local time, coloured by level, with a *Copy* button
+  (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced on each start and kept under
+  5 MiB).
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
-reported. Turn them off under *Settings → Notifications* or in the tray menu (at once, no
+reported. Turn them off under *Settings → App* or in the tray menu (at once, no
 restart); switching them back on shows one notification to confirm. With `linkfuse.png`
 installed, they carry the LinkFuse icon.
 
@@ -94,13 +100,13 @@ The menu always shows the current state, including changes made in the window or
 settings file. Only one LinkFuse window runs at a time: opening it again (for example from the
 desktop shortcut while it sits in the tray) brings the running one to the front.
 
-**Start when you log in:** tick it under *Settings → Startup*. LinkFuse then starts in the
+**Start when you log in:** switch it on under *Settings → App* (or in the tray menu). LinkFuse then starts in the
 tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
 isn't ready yet it keeps trying for 3 minutes. This creates a Windows scheduled task named
 `LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest privileges, for your account
 only. Because that task runs LinkFuse as administrator, the option is offered only for a copy
 in Program Files (admin-only); for a copy anywhere else, a program running as you could replace
-it and gain administrator rights at your next login. Untick it to remove the task.
+it and gain administrator rights at your next login. Switch it off to remove the task.
 
 Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Use the Settings screen, or a normal
 editor such as Notepad for the rest. Files written by programs started from a *packaged*

@@ -9,18 +9,30 @@
 
 mod app;
 mod autostart;
+mod charts;
 mod controller;
 mod history;
 mod instance;
 mod logbuf;
 mod notify;
+mod theme;
 mod tray;
+mod widgets;
 
 use anyhow::{Context, Result};
 use eframe::egui;
 use linkfuse_engine::logfile::LogFile;
 use linkfuse_engine::paths;
 use std::sync::Arc;
+
+/// Log times in the user's own time zone (what the clock on the taskbar shows).
+struct LocalTime;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", linkfuse_core::clock::now_local())
+    }
+}
 
 fn main() -> Result<()> {
     // Before anything else (even the log file): if a LinkFuse window is already running, ask it
@@ -44,6 +56,7 @@ fn main() -> Result<()> {
     let file = paths::gui_log_path().and_then(|p| LogFile::create(&p).ok());
     tracing_subscriber::fmt()
         .with_writer(logbuf::Tee { file, lines: lines.clone() })
+        .with_timer(LocalTime)
         .with_ansi(false)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -67,8 +80,8 @@ fn main() -> Result<()> {
             .with_title("LinkFuse")
             // Title bar, taskbar and Alt+Tab (eframe scales it to the sizes Windows asks for).
             .with_icon(Arc::new(egui::IconData { rgba: linkfuse_icon::app_rgba(256), width: 256, height: 256 }))
-            .with_inner_size([760.0, 680.0])
-            .with_min_inner_size([560.0, 420.0])
+            .with_inner_size([940.0, 760.0])
+            .with_min_inner_size([640.0, 520.0])
             .with_visible(!opts.tray_only),
         ..Default::default()
     };

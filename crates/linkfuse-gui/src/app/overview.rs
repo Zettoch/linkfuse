@@ -1,0 +1,363 @@
+//! The Overview screen: the power button with LinkFuse's state and combined speed, then a card
+//! per connection.
+
+use super::LinkFuseApp;
+use crate::charts::{self, Series};
+use crate::controller::{Phase, RunInfo, lock};
+use crate::history::Rate;
+use crate::theme::{self, *};
+use crate::widgets::{self, Power, Tone};
+use eframe::egui::{Align, Color32, Id, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
+use linkfuse_core::{LinkSnapshot, publicip};
+use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
+use std::time::{Duration, Instant};
+
+/// What the Overview shows, copied out of the shared state so it isn't locked while drawing.
+struct View {
+    phase: Phase,
+    error: Option<String>,
+    info: Option<RunInfo>,
+    links: Vec<LinkSnapshot>,
+    game_link: Option<usize>,
+    /// Each link's recent speeds (same order as `links`), oldest first.
+    rates: Vec<Vec<Rate>>,
+    last_sample: Option<Instant>,
+}
+
+impl View {
+    fn take(app: &LinkFuseApp) -> Self {
+        let s = lock(&app.shared);
+        let links: Vec<LinkSnapshot> = s.status.as_ref().map(|st| st.links.clone()).unwrap_or_default();
+        let rates = links.iter().map(|l| s.history.rates(l.id).collect()).collect();
+        Self {
+            phase: s.phase,
+            error: s.error.clone(),
+            info: s.info.clone(),
+            game_link: s.status.as_ref().and_then(|st| st.game_link),
+            links,
+            rates,
+            last_sample: s.history.last_sample(),
+        }
+    }
+
+    fn game_mode(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.system && i.config.game.enabled)
+    }
+
+    /// The newest combined speed.
+    fn total(&self) -> Rate {
+        self.rates.iter().filter_map(|r| r.last()).fold(Rate::default(), |a, r| Rate { down: a.down + r.down, up: a.up + r.up })
+    }
+}
+
+/// The big line and the one under it.
+fn headline(v: &View) -> (&'static str, String) {
+    match v.phase {
+        Phase::Running => {
+            let present = v.links.iter().filter(|l| l.present).count();
+            let up = v.links.iter().filter(|l| l.present && l.up).count();
+            let how = if v.info.as_ref().is_some_and(|i| i.system) {
+                "every app's traffic goes through LinkFuse".to_string()
+            } else {
+                let listening = v.info.as_ref().map(|i| i.listening.join(" · ")).unwrap_or_default();
+                format!("apps set to use the proxy ({listening})")
+            };
+            ("LinkFuse is on", format!("{up} of {present} connections up · {how}"))
+        }
+        Phase::Starting => ("Starting…", "Finding your connections and checking them.".into()),
+        Phase::Stopping => ("Stopping…", "Removing LinkFuse's routes and virtual adapter.".into()),
+        Phase::Stopped if v.error.is_some() => ("LinkFuse couldn't start", "See why below, then try again.".into()),
+        Phase::Stopped => ("LinkFuse is off", "Your connections work separately. Press the button to combine them.".into()),
+    }
+}
+
+/// A connection's state as a word, its colour, and whether it's still being checked.
+fn link_state(s: &LinkSnapshot) -> (&'static str, Color32, bool) {
+    match state_text(s) {
+        "UP" => ("Up", GREEN, false),
+        "CAPPED" => ("Capped", AMBER, false),
+        "GONE" => ("Disconnected", TEXT_DIM, false),
+        _ if s.rtt_ms.is_none() && s.latency.is_none() => ("Checking", AMBER, true),
+        _ => ("Down", RED, false),
+    }
+}
+
+/// A speed that eases to new values; `down` picks the arrow.
+fn speed(ui: &mut Ui, id: Id, bytes_per_sec: f64, down: bool, color: Color32, size: f32) {
+    let shown = ui.ctx().animate_value_with_time(id, bytes_per_sec as f32, 0.4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(size * 0.55, size), Sense::hover());
+        widgets::arrow(ui.painter(), rect.center(), down, size * 0.5, color);
+        ui.label(RichText::new(human_rate(f64::from(shown))).font(semibold(size)).color(TEXT));
+    });
+}
+
+impl LinkFuseApp {
+    pub(super) fn overview_ui(&mut self, ui: &mut Ui, _phase: Phase) {
+        let v = View::take(self);
+        widgets::centred(ui, MAX_CONTENT, |ui| {
+            self.hero(ui, &v);
+            ui.add_space(GAP * 1.5);
+            if v.links.is_empty() {
+                self.resting(ui, &v);
+            } else {
+                connections(ui, &v, self.screen_since);
+            }
+        });
+        if v.phase == Phase::Running {
+            // The graphs scroll smoothly between samples.
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    /// The top card: power button, state, mode, and while running the combined speed and graph.
+    fn hero(&mut self, ui: &mut Ui, v: &View) {
+        widgets::card(ui, Id::unique("hero"), |ui| {
+            ui.horizontal(|ui| {
+                let power = match v.phase {
+                    Phase::Running => Power::On,
+                    Phase::Stopped => Power::Off,
+                    Phase::Starting | Phase::Stopping => Power::Busy,
+                };
+                let label = if v.phase == Phase::Running { "Stop LinkFuse" } else { "Start LinkFuse" };
+                let pressed = widgets::power_button(ui, power, label).on_hover_text(label).clicked();
+                if pressed {
+                    self.start_or_stop(v.phase);
+                }
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    let (title, detail) = headline(v);
+                    ui.label(RichText::new(title).font(semibold(22.0)).color(TEXT));
+                    ui.label(RichText::new(detail).color(TEXT_DIM));
+                    ui.add_space(6.0);
+                    let enabled = v.phase == Phase::Stopped;
+                    let mut system = self.system;
+                    let modes = [(true, "Whole system"), (false, "Proxy only")];
+                    if widgets::segmented(ui, Id::unique("mode"), &modes, &mut system, enabled) {
+                        self.system = system;
+                    }
+                    let hint = match (enabled, system) {
+                        (false, _) => "Stop LinkFuse to change the mode.",
+                        (true, true) => "Every app, without proxy settings. Needs administrator rights.",
+                        (true, false) => "Only apps set to use LinkFuse's local proxy. No administrator rights needed.",
+                    };
+                    ui.label(RichText::new(hint).small().color(TEXT_FAINT));
+                });
+            });
+            if let Some(err) = &v.error {
+                ui.add_space(GAP);
+                widgets::banner(ui, Tone::Error, err, 1.0);
+            }
+            if v.phase == Phase::Running && !v.links.is_empty() {
+                ui.add_space(GAP + 4.0);
+                self.totals(ui, v);
+            }
+        });
+    }
+
+    /// Combined download and upload, how many links are up, and the fused graph.
+    fn totals(&self, ui: &mut Ui, v: &View) {
+        let total = v.total();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 28.0;
+            ui.vertical(|ui| {
+                widgets::section_label(ui, "Download");
+                speed(ui, Id::unique("total-down"), total.down, true, CYAN, 24.0);
+            });
+            ui.vertical(|ui| {
+                widgets::section_label(ui, "Upload");
+                speed(ui, Id::unique("total-up"), total.up, false, MINT, 24.0);
+            });
+            if v.game_mode()
+                && let Some(game) = v.links.iter().find(|l| Some(l.id) == v.game_link)
+            {
+                ui.vertical(|ui| {
+                    widgets::section_label(ui, "Game traffic");
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&game.name).font(semibold(16.0)).color(AMBER));
+                });
+            }
+        });
+        ui.add_space(10.0);
+        let series: Vec<Series<'_>> =
+            v.rates.iter().enumerate().map(|(i, r)| Series { color: theme::series(i), rates: r }).collect();
+        charts::fuse_chart(ui, 150.0, &series, charts::scroll(v.last_sample));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for (i, l) in v.links.iter().enumerate() {
+                widgets::legend(ui, &format!("{} download", l.name), theme::series(i));
+            }
+            widgets::legend(ui, "Upload (all)", MINT);
+        });
+    }
+
+    /// The screen's lower half while LinkFuse is off or starting: the mark, quietly.
+    fn resting(&self, ui: &mut Ui, v: &View) {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            let breathe = if v.phase == Phase::Starting { 0.5 + 0.5 * (widgets::pulse_phase(ui, 1.6) * std::f32::consts::TAU).sin() } else { 0.0 };
+            let (rect, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::hover());
+            let tint = theme::mix(LINE_STRONG, CYAN, breathe * 0.6);
+            ui.painter().image(self.mark.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+            ui.add_space(8.0);
+            let (line, sub) = match v.phase {
+                Phase::Starting => ("Getting ready…", "Your connections will appear here in a moment."),
+                _ => ("Ready to combine your connections", "Press the power button to use all of them at once."),
+            };
+            ui.label(RichText::new(line).font(semibold(16.0)).color(TEXT_DIM));
+            ui.label(RichText::new(sub).color(TEXT_FAINT));
+        });
+    }
+}
+
+/// A card per connection, two per row when there's room, and any warnings under them.
+fn connections(ui: &mut Ui, v: &View, since: Instant) {
+    widgets::section_label(ui, "Connections");
+    ui.add_space(2.0);
+    let cols = if ui.available_width() >= 720.0 { 2 } else { 1 };
+    let shift = charts::scroll(v.last_sample);
+    let indices: Vec<usize> = (0..v.links.len()).collect();
+    for row in indices.chunks(cols) {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.columns(cols, |columns| {
+            for (col, &i) in row.iter().enumerate() {
+                link_card(&mut columns[col], v, i, since, shift);
+            }
+        });
+        ui.add_space(GAP - 8.0);
+    }
+    for s in v.links.iter().filter(|s| s.present && s.capped) {
+        let text = format!(
+            "{} reached its daily cap ({} MiB). It's used only if your other connections go down; the count \
+             starts again at midnight.",
+            s.name,
+            s.data_cap.map(mib).unwrap_or(0)
+        );
+        widgets::banner(ui, Tone::Warning, &text, 1.0);
+        ui.add_space(8.0);
+    }
+    for w in publicip::shared_line_warnings(&v.links) {
+        let text = w.split_whitespace().collect::<Vec<_>>().join(" ");
+        widgets::banner(ui, Tone::Info, text.trim_start_matches("Note: "), 1.0);
+        ui.add_space(8.0);
+    }
+}
+
+fn link_card(ui: &mut Ui, v: &View, i: usize, since: Instant, shift: f32) {
+    let s = &v.links[i];
+    let color = theme::series(i);
+    let appear = widgets::appear(ui, since, 0.06 + 0.07 * i as f32, 0.32);
+    ui.scope(|ui| {
+        ui.multiply_opacity(appear);
+        widgets::card(ui, Id::unique(("link", s.id)), |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 22.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, color);
+                ui.label(RichText::new(&s.name).font(semibold(15.5)).color(TEXT));
+                widgets::pill(ui, &s.kind.to_string(), TEXT_DIM, false, false);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (word, c, checking) = link_state(s);
+                    widgets::pill(ui, word, c, true, checking);
+                    if v.game_mode() && v.game_link == Some(s.id) {
+                        widgets::pill(ui, "Game", AMBER, false, false)
+                            .on_hover_text("Game traffic uses this connection: lowest, steadiest latency.");
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let now = v.rates[i].last().copied().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                speed(ui, Id::unique(("down", s.id)), now.down, true, color, 17.0);
+                speed(ui, Id::unique(("up", s.id)), now.up, false, TEXT_DIM, 14.0);
+            });
+            ui.add_space(4.0);
+            charts::sparkline(ui, 54.0, color, &v.rates[i], shift);
+            ui.add_space(6.0);
+            let weight = if s.weight_manual { "fixed" } else { "auto" };
+            detail_row(ui, &[
+                ("Latency", latency_text(s)),
+                ("Weight", format!("{} · {weight}", s.weight)),
+                ("Open", s.active.to_string()),
+            ]);
+            detail_row(ui, &[("Public IP", s.public_ip.map_or_else(|| "checking…".into(), |ip| ip.to_string()))]);
+            ui.add_space(4.0);
+            match s.data_cap {
+                Some(cap) if cap > 0 => {
+                    let frac = (s.used_today as f64 / cap as f64) as f32;
+                    detail_row(ui, &[("Today", format!("{} of {} MiB ({:.0}%)", mib(s.used_today), mib(cap), frac.min(1.0) * 100.0))]);
+                    widgets::progress(ui, Id::unique(("cap", s.id)), frac, if s.capped { AMBER } else { color });
+                }
+                _ => detail_row(ui, &[("Today", human_bytes(s.used_today))]),
+            }
+        });
+    });
+}
+
+/// Small "Label value" pairs on one line.
+fn detail_row(ui: &mut Ui, items: &[(&str, String)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (k, (label, value)) in items.iter().enumerate() {
+            if k > 0 {
+                ui.label(RichText::new("  ·  ").small().color(LINE_STRONG));
+            }
+            ui.label(RichText::new(*label).small().color(TEXT_FAINT));
+            ui.label(RichText::new(value).small().color(TEXT_DIM));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkfuse_core::LinkKind;
+
+    fn snap(present: bool, up: bool, capped: bool, rtt: Option<u32>) -> LinkSnapshot {
+        LinkSnapshot {
+            id: 0,
+            name: "Ethernet 3".into(),
+            kind: LinkKind::Usb,
+            v4: None,
+            v6: None,
+            weight: 1,
+            weight_manual: false,
+            present,
+            up,
+            rtt_ms: rtt,
+            latency: None,
+            active: 0,
+            total: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            peak_bps: 0,
+            public_ip: None,
+            used_today: 0,
+            data_cap: None,
+            capped,
+        }
+    }
+
+    #[test]
+    fn connection_states_read_plainly() {
+        assert_eq!(link_state(&snap(true, true, false, Some(20))).0, "Up");
+        assert_eq!(link_state(&snap(true, true, true, Some(20))).0, "Capped");
+        assert_eq!(link_state(&snap(false, false, false, None)).0, "Disconnected");
+        let (word, _, checking) = link_state(&snap(true, false, false, None));
+        assert_eq!((word, checking), ("Checking", true), "no answer yet: still checking");
+        assert_eq!(link_state(&snap(true, false, false, Some(900))).0, "Down");
+    }
+
+    #[test]
+    fn headlines() {
+        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, rates: vec![], last_sample: None };
+        assert_eq!(headline(&v).0, "LinkFuse is off");
+        v.error = Some("no usable internet connection found".into());
+        assert_eq!(headline(&v).0, "LinkFuse couldn't start");
+        v.phase = Phase::Starting;
+        assert_eq!(headline(&v).0, "Starting…");
+    }
+}

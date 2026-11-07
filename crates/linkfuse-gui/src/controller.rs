@@ -6,12 +6,12 @@
 use crate::history::History;
 use crate::notify::{Toasts, Watcher};
 use linkfuse_core::Config;
-use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, load_config, mode_text, problem};
+use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, load_config, problem};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const TICK: Duration = Duration::from_millis(500);
+const TICK: Duration = crate::history::SAMPLE_EVERY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -24,9 +24,7 @@ pub enum Phase {
 /// Facts about the running engine that don't change while it runs.
 #[derive(Debug, Clone)]
 pub struct RunInfo {
-    pub mode: &'static str,
     pub listening: Vec<String>,
-    pub source: String,
     pub system: bool,
     pub config: Config,
 }
@@ -160,9 +158,7 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
         Ok(e) => {
             s.phase = Phase::Running;
             s.info = Some(RunInfo {
-                mode: mode_text(e.config(), e.system()),
                 listening: e.listening().to_vec(),
-                source: e.source().to_string(),
                 system: e.system(),
                 config: e.config().clone(),
             });

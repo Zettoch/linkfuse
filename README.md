@@ -277,9 +277,18 @@ cargo deny check
 
 ## Roadmap
 
+Done:
+
 1. ✅ Load-balancing proxy (Windows, CLI)
 2. ✅ Whole-system mode (Wintun virtual adapter, TCP + UDP)
-3. Bonding mode: multipath encrypted tunnel (QUIC/TLS 1.3) to your own server, so even one
-   connection gets the combined speed, with seamless failover
-4. ✅ Desktop window (Windows)
-5. Android app (VpnService + Wi-Fi + cellular)
+3. ✅ Desktop window with tray icon and start at login (Windows)
+
+Planned:
+
+- **Bonding mode (coming in a future version):** a multipath encrypted tunnel (QUIC/TLS 1.3)
+  to your own server, so even a single download or video stream gets the combined speed, with
+  seamless failover. It needs a small always-on server outside your home: a VPS, or a free
+  cloud tier such as Oracle Cloud Always Free (sign-up needs a credit card or a debit card that
+  works like one). Until then, use a download manager with multi-part downloads to get the
+  combined speed for big files.
+- Android app (VpnService + Wi-Fi + cellular)

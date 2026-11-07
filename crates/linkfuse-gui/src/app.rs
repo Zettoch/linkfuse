@@ -354,7 +354,7 @@ impl LinkFuseApp {
                 self.refresh_saved(true);
                 match change {
                     Change::Notifications(on) => {
-                        let _ = self.commands.send(Command::SetNotifications(on));
+                        let _ = self.commands.send(Command::SetNotifications { on, announce: on });
                     }
                     _ if phase == Phase::Running => {
                         let _ = self.commands.send(Command::Restart { system: self.system });
@@ -745,9 +745,11 @@ impl LinkFuseApp {
         if let Some(restart) = action {
             form.message = Some(match path.as_deref().map(|p| settings::save(p, &form.edit)) {
                 Some(Ok(_)) => {
+                    let was_on = form.saved.notifications;
                     form.saved = form.edit.clone();
                     saved = true;
-                    let _ = self.commands.send(Command::SetNotifications(form.saved.notifications));
+                    let on = form.saved.notifications;
+                    let _ = self.commands.send(Command::SetNotifications { on, announce: on && !was_on });
                     if restart {
                         let _ = self.commands.send(Command::Restart { system: self.system });
                         (true, "Saved. LinkFuse is restarting with the new settings.".into())

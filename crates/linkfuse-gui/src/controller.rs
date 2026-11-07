@@ -59,8 +59,9 @@ pub enum Command {
     Stop,
     /// Stop (if running) and start again, e.g. after saving settings.
     Restart { system: bool },
-    /// Windows notifications on or off (applies at once; no restart needed).
-    SetNotifications(bool),
+    /// Windows notifications on or off (applies at once; no restart needed). `announce`: the user
+    /// just switched them on, so show one saying so.
+    SetNotifications { on: bool, announce: bool },
     /// Stop and end the controller; `done` is signalled once everything is cleaned up.
     Quit { done: std::sync::mpsc::Sender<()> },
 }
@@ -96,12 +97,20 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         watcher = Watcher::default();
                         notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
                     }
-                    Command::SetNotifications(on) => {
+                    Command::SetNotifications { on, announce } => {
                         if on && !notify {
                             // Start fresh: no messages about what changed while they were off.
                             watcher = Watcher::default();
                         }
                         notify = on;
+                        if on && announce {
+                            toasts.show(
+                                "LinkFuse".into(),
+                                "Notifications are on. LinkFuse will tell you when a connection stops working, \
+                                 comes back, or reaches its daily data cap."
+                                    .into(),
+                            );
+                        }
                     }
                     Command::Quit { done } => {
                         stop(&mut engine, &shared, "LinkFuse quit", &repaint);

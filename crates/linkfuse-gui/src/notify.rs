@@ -108,7 +108,9 @@ impl Toasts {
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                let mut registered = false;
+                // Register LinkFuse's name and icon before the first notification: Windows keeps
+                // the look an app had at its first notification.
+                let mut registered = sys::register();
                 while let Ok((title, text)) = rx.recv() {
                     if !registered {
                         registered = sys::register();
@@ -138,55 +140,84 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-fn toast_xml(title: &str, text: &str) -> String {
+/// The notification: a title, a line of text and, when there is one, LinkFuse's logo (`logo` is a
+/// `file:///` URI).
+fn toast_xml(title: &str, text: &str, logo: Option<&str>) -> String {
+    let image = logo
+        .map(|uri| format!(r#"<image placement="appLogoOverride" hint-crop="none" src="{}"/>"#, xml_escape(uri)))
+        .unwrap_or_default();
     format!(
-        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{image}</binding></visual></toast>"#,
         xml_escape(title),
         xml_escape(text)
     )
 }
 
+/// A local file as a `file:///` URI, as notifications take images: `C:\Program Files\x.png` becomes
+/// `file:///C:/Program%20Files/x.png`.
+fn file_uri(path: &std::path::Path) -> String {
+    let mut out = String::from("file:///");
+    for b in path.to_string_lossy().replace('\\', "/").bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => out.push(char::from(b)),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 mod sys {
-    use super::toast_xml;
+    use super::{file_uri, toast_xml};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::core::HSTRING;
 
-    /// LinkFuse's app id for notifications, registered under the user's own registry hive.
-    const APP_ID: &str = "LinkFuse.LinkFuse";
+    /// LinkFuse's app id for notifications, registered under the user's own registry hive. Until
+    /// LinkFuse had an icon it was `LinkFuse.LinkFuse`; Windows keeps the look an app id had at
+    /// its first notification, so the icon needed a new id, registered before its first one.
+    const APP_ID: &str = "LinkFuse.App";
+    const OLD_APP_ID: &str = "LinkFuse.LinkFuse";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// Register the app id with the name (and icon) Windows shows on notifications (once per
-    /// run; harmless to repeat). Uses the system's own reg.exe with fixed arguments.
-    pub fn register() -> bool {
+    /// `linkfuse.png` next to the program, when it was installed with it.
+    fn icon_file() -> Option<PathBuf> {
+        let png = std::env::current_exe().ok()?.parent()?.join("linkfuse.png");
+        png.is_file().then_some(png)
+    }
+
+    /// The system's own reg.exe (never one found on PATH), with fixed arguments.
+    fn reg(args: &[&str]) -> bool {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let reg = root.join("System32").join("reg.exe");
+        std::process::Command::new(root.join("System32").join("reg.exe"))
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Register the app id with the name and icon Windows shows on notifications (harmless to
+    /// repeat), and remove the old id's registration.
+    pub fn register() -> bool {
         let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
-        let set = |value: &str, data: &str| {
-            std::process::Command::new(&reg)
-                .args(["add", &key, "/v", value, "/t", "REG_SZ", "/d", data, "/f"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-        let named = set("DisplayName", "LinkFuse");
-        // The icon: linkfuse.png next to the program, when it was installed with it.
-        let icon = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("linkfuse.png")));
-        if let Some(png) = icon.filter(|p| p.is_file())
-            && !set("IconUri", &png.display().to_string())
+        let named = reg(&["add", &key, "/v", "DisplayName", "/t", "REG_SZ", "/d", "LinkFuse", "/f"]);
+        if let Some(png) = icon_file()
+            && !reg(&["add", &key, "/v", "IconUri", "/t", "REG_SZ", "/d", &png.display().to_string(), "/f"])
         {
             tracing::warn!("could not register LinkFuse's icon for Windows notifications");
         }
+        // Fails harmlessly once it's gone.
+        let _ = reg(&["delete", &format!(r"HKCU\Software\Classes\AppUserModelId\{OLD_APP_ID}"), "/f"]);
         named
     }
 
     pub fn show(title: &str, text: &str) -> windows::core::Result<()> {
+        let logo = icon_file().map(|p| file_uri(&p));
         let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(toast_xml(title, text)))?;
+        doc.LoadXml(&HSTRING::from(toast_xml(title, text, logo.as_deref())))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)
     }
@@ -279,8 +310,18 @@ mod tests {
 
     #[test]
     fn notification_text_is_escaped() {
-        let xml = toast_xml("LinkFuse", "Wi-Fi <5GHz> & \"home\"");
+        let xml = toast_xml("LinkFuse", "Wi-Fi <5GHz> & \"home\"", None);
         assert!(xml.contains("Wi-Fi &lt;5GHz&gt; &amp; &quot;home&quot;"));
         assert!(!xml.contains("<5GHz>"));
+        assert!(!xml.contains("<image"), "no logo without the icon file");
+    }
+
+    #[test]
+    fn the_logo_is_a_file_uri() {
+        let uri = file_uri(std::path::Path::new(r"C:\Program Files\LinkFuse\linkfuse.png"));
+        assert_eq!(uri, "file:///C:/Program%20Files/LinkFuse/linkfuse.png");
+        assert_eq!(file_uri(std::path::Path::new(r"D:\Apps & Tools\x.png")), "file:///D:/Apps%20%26%20Tools/x.png");
+        let xml = toast_xml("LinkFuse", "Ethernet 3 is working again.", Some(&uri));
+        assert!(xml.contains(r#"<image placement="appLogoOverride" hint-crop="none" src="file:///C:/Program%20Files/LinkFuse/linkfuse.png"/>"#));
     }
 }

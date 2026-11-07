@@ -347,6 +347,28 @@ mod tests {
         e2.stop("test");
     }
 
+    /// Needs the internet: `cargo test -p linkfuse-engine -- --ignored public_ips`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the internet"]
+    async fn public_ips_are_known_within_seconds_of_starting() {
+        let e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
+        let started = std::time::Instant::now();
+        loop {
+            let links = e.status().links;
+            let up: Vec<_> = links.iter().filter(|l| l.up).collect();
+            if !up.is_empty() && up.iter().all(|l| l.public_ip.is_some()) {
+                let names: Vec<_> = up.iter().map(|l| l.name.as_str()).collect();
+                println!("links up, with their public IP: {names:?}");
+                break;
+            }
+            let known: Vec<_> = links.iter().map(|l| (l.name.as_str(), l.up, l.public_ip.is_some())).collect();
+            assert!(started.elapsed() < Duration::from_secs(5), "not known after 5 s (name, up, known): {known:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("public IPs of every link that is up known after {:?}", started.elapsed());
+        e.stop("test");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_taken_port_is_a_clear_error() {
         let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");

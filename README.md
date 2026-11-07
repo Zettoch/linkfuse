@@ -71,7 +71,8 @@ Double-click it and click Yes: the LinkFuse window opens and starts whole-system
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
 reported. Turn them off under *Settings → Notifications* or in the tray menu (at once, no
-restart).
+restart); switching them back on shows one notification to confirm. With `linkfuse.png`
+installed, they carry the LinkFuse icon.
 
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
 running. The tray icon is the LinkFuse mark: green while LinkFuse runs, amber while it starts or
@@ -218,8 +219,9 @@ LAN-sharing feature) keep loading as long as those are off or empty.
   learns while you use it. A link that hasn't carried real traffic yet (at least 4 MB) counts as
   untried, not slow, and gets a full share until it has shown its speed. Fixed weights in the
   config override this per link.
-- **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP (at startup,
-  then every 10 minutes). Links with the **same public IP share one internet line**, for example
+- **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP as soon as
+  the link is up (within about a second of starting, and again when its network changes), then
+  every 10 minutes. Links with the **same public IP share one internet line**, for example
   Wi-Fi from a router plugged into the same modem as your Ethernet. Combining those can't add
   speed, so the window, `test` and `run` warn about it. Turn the check off with
   `health.public_ip_check = false`.
@@ -295,8 +297,9 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
   everything itself, with no web engine, scripting, plugins or network access of its own. It
   reads and writes only `%APPDATA%\LinkFuse\` (settings, usage) and `%LOCALAPPDATA%\LinkFuse\`
   (its log, a lock file that keeps it to one window), never a file in the current folder. For
-  notifications it registers the name "LinkFuse" under
-  `HKCU\Software\Classes\AppUserModelId\LinkFuse.LinkFuse`. The Windows tools it runs (netsh,
+  notifications it registers the name "LinkFuse" and its icon under
+  `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
+  `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,
   schtasks, whoami, reg) are started by full path from System32 with fixed arguments.
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each

@@ -7,6 +7,10 @@
 //! The lookup asks `api.ipify.org` over plain HTTP; the reply contains only your IP. It's used
 //! only for this warning, so a tampered reply can at worst cause a wrong warning. It can be
 //! turned off with `health.public_ip_check = false`.
+//!
+//! A link is looked up as soon as it is up (and again as soon as its network changes), so the
+//! window shows its public IP within about a second of starting; after that, every
+//! `health.public_ip_interval_secs`.
 
 use crate::dial::{Target, connect_from, resolve};
 use crate::link::{Link, LinkSnapshot, LinkTable};
@@ -22,8 +26,36 @@ use tokio::time::Instant;
 pub const SERVICE_HOST: &str = "api.ipify.org";
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE: u64 = 4 * 1024;
-const CHECK_TICK: Duration = Duration::from_secs(30);
-const RETRY_BASE: Duration = Duration::from_secs(60);
+/// How often the checker looks for links to look up: a link that just came up (or whose network
+/// changed) is looked up within this time.
+const WAKE: Duration = Duration::from_millis(250);
+/// After a failed lookup the next try waits this long, doubling with each failure in a row (5,
+/// 10, 20, 40, then 80 s), but never longer than the normal interval.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// The longest interval used, whatever the config says (keeps the time arithmetic in range).
+const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When a link's next lookup is due, and how many lookups in a row have failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Due {
+    at: Instant,
+    failures: u32,
+}
+
+/// Whether a link needs a lookup now: never looked up, its public IP forgotten because its
+/// network changed (unless the last lookup failed: then it waits its turn), or simply due.
+fn is_due(due: Option<&Due>, knows_ip: bool, now: Instant) -> bool {
+    match due {
+        None => true,
+        Some(d) if !knows_ip && d.failures == 0 => true,
+        Some(d) => d.at <= now,
+    }
+}
+
+/// How long to wait after `failures` (at least 1) failed lookups in a row.
+fn retry_after(failures: u32, interval: Duration) -> Duration {
+    RETRY_FIRST.saturating_mul(1 << failures.saturating_sub(1).min(4)).min(interval)
+}
 
 /// Look up the public IP seen through one link. Returns it with the TCP connect time.
 pub async fn lookup(link: &Link) -> io::Result<(IpAddr, Duration)> {
@@ -85,54 +117,78 @@ fn shared_line_warning(ip: IpAddr, names: &[String]) -> String {
     )
 }
 
-/// Spawn the periodic checker, or `None` if disabled in the config.
+type LookupResult = (Arc<Link>, io::Result<(IpAddr, Duration)>);
+
+/// Spawn the checker, or `None` if disabled in the config.
 pub fn spawn(table: Arc<LinkTable>) -> Option<JoinHandle<()>> {
     let cfg = table.config().health.clone();
     if !cfg.public_ip_check {
         return None;
     }
     Some(tokio::spawn(async move {
-        let interval = cfg.public_ip_interval();
-        let mut next_due: HashMap<usize, (Instant, u32)> = HashMap::new(); // id -> (due, failures)
+        let interval = cfg.public_ip_interval().min(MAX_INTERVAL);
+        let mut due: HashMap<usize, Due> = HashMap::new(); // by link id
+        // Lookups under way (task -> link id): one per link at most, each on its own, so a slow
+        // link never holds up the others.
+        let mut lookups: JoinSet<LookupResult> = JoinSet::new();
+        let mut running: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut last_warned: Vec<(IpAddr, Vec<String>)> = Vec::new();
-        let mut tick = tokio::time::interval(CHECK_TICK);
+        let mut wake = tokio::time::interval(WAKE);
+        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
-            let now = Instant::now();
-            let mut checks = JoinSet::new();
-            for link in table.links().into_iter().filter(|l| l.is_up()) {
-                let due = next_due.get(&link.id).is_none_or(|(d, _)| *d <= now) || link.public_ip().is_none();
-                let backing_off = next_due.get(&link.id).is_some_and(|(d, f)| *f > 0 && *d > now);
-                if due && !backing_off {
-                    checks.spawn(async move {
-                        let res = lookup(&link).await;
-                        (link, res)
-                    });
-                }
-            }
-            while let Some(Ok((link, res))) = checks.join_next().await {
-                match res {
-                    Ok((ip, _)) => {
-                        if link.public_ip() != Some(ip) {
-                            tracing::info!(link = %link.name, %ip, "public IP");
+            tokio::select! {
+                _ = wake.tick() => {
+                    let now = Instant::now();
+                    for link in table.links().into_iter().filter(|l| l.is_up()) {
+                        let busy = running.values().any(|id| *id == link.id);
+                        if busy || !is_due(due.get(&link.id), link.public_ip().is_some(), now) {
+                            continue;
                         }
-                        link.set_public_ip(Some(ip));
-                        next_due.insert(link.id, (Instant::now() + interval, 0));
-                    }
-                    Err(e) => {
-                        let fails = next_due.get(&link.id).map_or(0, |(_, f)| *f).saturating_add(1);
-                        let wait = RETRY_BASE.saturating_mul(1 << fails.min(4)).min(interval);
-                        tracing::debug!(link = %link.name, error = %e, "public IP check failed");
-                        next_due.insert(link.id, (Instant::now() + wait, fails));
+                        let id = link.id;
+                        let task = lookups.spawn(async move {
+                            let res = lookup(&link).await;
+                            (link, res)
+                        });
+                        running.insert(task.id(), id);
                     }
                 }
-            }
-            let shared = shared_lines(&table.snapshot());
-            if shared != last_warned {
-                for (ip, names) in &shared {
-                    tracing::warn!("{}", shared_line_warning(*ip, names));
+                Some(done) = lookups.join_next_with_id() => {
+                    let (link, res) = match done {
+                        Ok((task, (link, res))) => {
+                            running.remove(&task);
+                            (link, res)
+                        }
+                        Err(e) => {
+                            // The lookup task failed (a bug): count it as a failed lookup.
+                            if let Some(id) = running.remove(&e.id()) {
+                                let failures = due.get(&id).map_or(0, |d| d.failures).saturating_add(1);
+                                due.insert(id, Due { at: Instant::now() + retry_after(failures, interval), failures });
+                            }
+                            continue;
+                        }
+                    };
+                    match res {
+                        Ok((ip, _)) => {
+                            if link.public_ip() != Some(ip) {
+                                tracing::info!(link = %link.name, %ip, "public IP");
+                            }
+                            link.set_public_ip(Some(ip));
+                            due.insert(link.id, Due { at: Instant::now() + interval, failures: 0 });
+                        }
+                        Err(e) => {
+                            let failures = due.get(&link.id).map_or(0, |d| d.failures).saturating_add(1);
+                            tracing::debug!(link = %link.name, error = %e, "public IP check failed");
+                            due.insert(link.id, Due { at: Instant::now() + retry_after(failures, interval), failures });
+                        }
+                    }
+                    let shared = shared_lines(&table.snapshot());
+                    if shared != last_warned {
+                        for (ip, names) in &shared {
+                            tracing::warn!("{}", shared_line_warning(*ip, names));
+                        }
+                        last_warned = shared;
+                    }
                 }
-                last_warned = shared;
             }
         }
     }))
@@ -166,6 +222,24 @@ mod tests {
             data_cap: None,
             capped: false,
         }
+    }
+
+    #[test]
+    fn links_are_looked_up_at_once_and_failures_back_off() {
+        let now = Instant::now();
+        assert!(is_due(None, false, now), "never looked up: at once");
+        let ok = Due { at: now + Duration::from_secs(600), failures: 0 };
+        assert!(!is_due(Some(&ok), true, now), "known IP: wait for the interval");
+        assert!(is_due(Some(&ok), false, now), "network changed (IP forgotten): at once");
+        assert!(is_due(Some(&Due { at: now, failures: 0 }), true, now), "interval over");
+        let failed = Due { at: now + Duration::from_secs(5), failures: 1 };
+        assert!(!is_due(Some(&failed), false, now), "after a failure, wait the retry time");
+
+        let interval = Duration::from_secs(600);
+        let waits: Vec<u64> = (1..=7).map(|f| retry_after(f, interval).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 80, 80]);
+        assert_eq!(retry_after(3, Duration::from_secs(15)), Duration::from_secs(15), "never longer than the interval");
+        assert_eq!(retry_after(u32::MAX, interval), Duration::from_secs(80));
     }
 
     #[test]

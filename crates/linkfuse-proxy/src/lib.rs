@@ -1,11 +1,10 @@
 //! Local proxy servers (SOCKS5 and HTTP) that send each new connection over a different link.
+//! They only accept clients on this computer.
 
-pub mod auth;
 pub mod http;
 pub mod relay;
 pub mod socks5;
 
-use auth::Credentials;
 use linkfuse_core::LinkTable;
 use std::io;
 use std::net::SocketAddr;
@@ -22,9 +21,6 @@ pub struct ProxyCtx {
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
-    pub allow_non_local: bool,
-    /// When set, every client must log in.
-    pub creds: Option<Credentials>,
 }
 
 impl ProxyCtx {
@@ -35,8 +31,6 @@ impl ProxyCtx {
             connect_timeout: p.connect_timeout(),
             handshake_timeout: p.handshake_timeout(),
             idle_timeout: p.idle_timeout(),
-            allow_non_local: p.allow_non_local,
-            creds: p.credentials().map(|(u, pw)| Credentials::new(u, pw)),
             table: Arc::clone(&table),
         }
     }
@@ -60,8 +54,10 @@ pub async fn serve(listener: TcpListener, proto: Protocol, ctx: Arc<ProxyCtx>) {
                 continue;
             }
         };
-        if !ctx.allow_non_local && !is_local(peer) {
-            tracing::warn!(%peer, "rejected connection from non-local address");
+        // The listener is on loopback (the config allows nothing else); checked again here so a
+        // mistake elsewhere can never open the proxy to the network.
+        if !is_local(peer) {
+            tracing::warn!(%peer, "rejected connection from another computer");
             continue;
         }
         let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
@@ -94,13 +90,6 @@ pub(crate) async fn with_timeout<T, E: From<io::Error>>(
     tokio::time::timeout(d, f)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake timed out"))?
-}
-
-/// Bind and serve in the background. The listener lives as long as the server task, so the
-/// address is never freed (fine for tests and one-shot programs). Use [`bind_and_spawn`] to be
-/// able to stop the server.
-pub async fn bind_and_serve(addr: SocketAddr, proto: Protocol, ctx: Arc<ProxyCtx>) -> io::Result<SocketAddr> {
-    bind_and_spawn(addr, proto, ctx).await.map(|(local, _task)| local)
 }
 
 /// Bind and serve in the background; aborting the returned task closes the listener and frees

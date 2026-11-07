@@ -78,7 +78,7 @@ pub fn sample(table: &LinkTable, dt_secs: f64) {
         let current = delta / dt_secs.max(0.001);
         let peak = decay_peak(l.peak_bps() as f64, current, dt_secs);
         let volume = decay(l.volume_bytes() as f64, dt_secs) + delta;
-        l.set_rates(current as u64, peak as u64);
+        l.set_peak_bps(peak as u64);
         l.set_volume(volume as u64);
         loads.push(LinkLoad { peak_bps: peak, volume_bytes: volume });
         // Sending but hearing nothing back for a couple of seconds: have it checked now.
@@ -184,7 +184,6 @@ mod tests {
         // Links discovered via apply() use automatic weights unless the config fixes them.
         let t = LinkTable::new(Config::default());
         let iface = |name: &str, ip: &str| crate::iface::Interface {
-            index: 0,
             name: name.into(),
             description: String::new(),
             kind: LinkKind::Ethernet,

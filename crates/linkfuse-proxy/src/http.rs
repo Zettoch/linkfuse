@@ -7,7 +7,6 @@
 //! client sends after that (a pipelined request, possibly for another site) is never sent to
 //! this upstream, so one site can't receive another site's request or cookies.
 
-use crate::auth::FAILURE_DELAY;
 use crate::{ProxyCtx, relay, with_timeout};
 use linkfuse_core::Target;
 use std::io;
@@ -28,8 +27,6 @@ pub enum HttpError {
     TooLarge,
     #[error("not supported: {0}")]
     NotImplemented(&'static str),
-    #[error("proxy login missing or wrong")]
-    AuthRequired,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,13 +35,6 @@ pub enum Request {
     Connect(Target),
     /// Forward one plain HTTP request: the rewritten head, then `body_len` body bytes.
     Forward { target: Target, head: Vec<u8>, body_len: u64 },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Parsed {
-    pub req: Request,
-    /// Value of the `Proxy-Authorization` header, if present.
-    pub proxy_auth: Option<String>,
 }
 
 /// Read until the end of the headers. Returns (head, bytes already read past the head).
@@ -101,8 +91,8 @@ fn is_token(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Headers never forwarded to the origin: hop-by-hop ones, our own proxy headers, and `Host`
-/// (always regenerated from the URL).
+/// Headers never forwarded to the origin: hop-by-hop ones, proxy headers (a client's proxy
+/// login must never reach a website), and `Host` (always regenerated from the URL).
 fn is_dropped(name: &str, connection_tokens: &[&str]) -> bool {
     [
         "host", "proxy-connection", "proxy-authorization", "proxy-authenticate", "connection",
@@ -116,7 +106,7 @@ fn is_dropped(name: &str, connection_tokens: &[&str]) -> bool {
 /// One header: (name, trimmed value, full original line).
 type Header<'a> = (&'a str, &'a str, &'a str);
 
-pub fn parse(head: &[u8]) -> Result<Parsed, HttpError> {
+pub fn parse(head: &[u8]) -> Result<Request, HttpError> {
     let text = std::str::from_utf8(head).map_err(|_| HttpError::BadRequest("non-UTF-8 header"))?;
     // A lone CR or LF inside a line could be read as a line break by the origin server
     // (header injection / request smuggling), so refuse it outright.
@@ -153,15 +143,9 @@ pub fn parse(head: &[u8]) -> Result<Parsed, HttpError> {
     }
     let named = |n: &'static str| named(&headers, n);
 
-    let mut auth = named("proxy-authorization");
-    let proxy_auth = auth.next().map(|(_, v, _)| v.to_string());
-    if auth.next().is_some() {
-        return Err(HttpError::BadRequest("duplicate Proxy-Authorization"));
-    }
-
     if method == "CONNECT" {
         let target = parse_authority(uri, None).ok_or(HttpError::BadRequest("invalid CONNECT target"))?;
-        return Ok(Parsed { req: Request::Connect(target), proxy_auth });
+        return Ok(Request::Connect(target));
     }
 
     // Absolute form: http://authority[/path][?query]
@@ -212,14 +196,11 @@ pub fn parse(head: &[u8]) -> Result<Parsed, HttpError> {
         }
     }
     out.push_str("Connection: close\r\n\r\n");
-    Ok(Parsed {
-        req: Request::Forward { target, head: out.into_bytes(), body_len: body_len.unwrap_or(0) },
-        proxy_auth,
-    })
+    Ok(Request::Forward { target, head: out.into_bytes(), body_len: body_len.unwrap_or(0) })
 }
 
-async fn respond(sock: &mut TcpStream, status: &str, extra: &str) {
-    let msg = format!("HTTP/1.1 {status}\r\n{extra}Connection: close\r\nContent-Length: 0\r\n\r\n");
+async fn respond(sock: &mut TcpStream, status: &str) {
+    let msg = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     let _ = sock.write_all(msg.as_bytes()).await;
 }
 
@@ -227,38 +208,24 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
     let (head, rest) = match with_timeout(ctx.handshake_timeout, read_head(&mut sock)).await {
         Ok(x) => x,
         Err(HttpError::TooLarge) => {
-            respond(&mut sock, "431 Request Header Fields Too Large", "").await;
+            respond(&mut sock, "431 Request Header Fields Too Large").await;
             return Err(HttpError::TooLarge);
         }
         Err(e) => return Err(e),
     };
-    let parsed = match parse(&head) {
-        Ok(p) => p,
+    let req = match parse(&head) {
+        Ok(r) => r,
         Err(e) => {
             let status = match e {
                 HttpError::NotImplemented(_) => "501 Not Implemented",
                 _ => "400 Bad Request",
             };
-            respond(&mut sock, status, "").await;
+            respond(&mut sock, status).await;
             return Err(e);
         }
     };
 
-    if let Some(creds) = &ctx.creds
-        && !creds.check_basic(parsed.proxy_auth.as_deref())
-    {
-        // A missing header is a normal first attempt (the client waits for the challenge);
-        // a wrong one is a failed login, which is delayed to slow down guessing.
-        if parsed.proxy_auth.is_some() {
-            tracing::warn!(peer = ?sock.peer_addr().ok(), "HTTP proxy login failed");
-            tokio::time::sleep(FAILURE_DELAY).await;
-        }
-        respond(&mut sock, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"LinkFuse\"\r\n")
-            .await;
-        return Err(HttpError::AuthRequired);
-    }
-
-    let (target, forward) = match parsed.req {
+    let (target, forward) = match req {
         Request::Connect(t) => (t, None),
         Request::Forward { target, head, body_len } => (target, Some((head, body_len))),
     };
@@ -271,7 +238,7 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
                 io::ErrorKind::TimedOut => "504 Gateway Timeout",
                 _ => "502 Bad Gateway",
             };
-            respond(&mut sock, status, "").await;
+            respond(&mut sock, status).await;
             return Err(e.into());
         }
     };
@@ -306,7 +273,7 @@ mod tests {
     use super::*;
 
     fn fwd(req: &str) -> (Target, String, u64) {
-        match parse(req.as_bytes()).expect("parse").req {
+        match parse(req.as_bytes()).expect("parse") {
             Request::Forward { target, head, body_len } => (target, String::from_utf8(head).expect("utf8"), body_len),
             other => panic!("expected forward, got {other:?}"),
         }
@@ -315,29 +282,20 @@ mod tests {
     #[test]
     fn connect() {
         assert_eq!(
-            parse(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").expect("parse").req,
+            parse(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").expect("parse"),
             Request::Connect(Target::Domain("example.com".into(), 443))
         );
         assert_eq!(
-            parse(b"CONNECT [::1]:8443 HTTP/1.1\r\n\r\n").expect("parse").req,
+            parse(b"CONNECT [::1]:8443 HTTP/1.1\r\n\r\n").expect("parse"),
             Request::Connect(Target::Addr("[::1]:8443".parse().expect("addr")))
         );
         assert!(parse(b"CONNECT example.com HTTP/1.1\r\n\r\n").is_err(), "port required");
     }
 
     #[test]
-    fn proxy_auth_is_extracted_and_never_forwarded() {
-        let p = parse(b"GET http://a.com/ HTTP/1.1\r\nProxy-Authorization: Basic abc\r\n\r\n").expect("parse");
-        assert_eq!(p.proxy_auth.as_deref(), Some("Basic abc"));
-        let Request::Forward { head, .. } = p.req else { panic!("forward") };
-        assert!(!String::from_utf8(head).expect("utf8").to_ascii_lowercase().contains("proxy-authorization"));
-
-        let p = parse(b"CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: Basic xyz\r\n\r\n").expect("parse");
-        assert_eq!(p.proxy_auth.as_deref(), Some("Basic xyz"));
-
-        assert!(
-            parse(b"GET http://a.com/ HTTP/1.1\r\nProxy-Authorization: a\r\nProxy-Authorization: b\r\n\r\n").is_err()
-        );
+    fn a_clients_proxy_login_is_never_forwarded() {
+        let (_, head, _) = fwd("GET http://a.com/ HTTP/1.1\r\nProxy-Authorization: Basic abc\r\n\r\n");
+        assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
     }
 
     #[test]

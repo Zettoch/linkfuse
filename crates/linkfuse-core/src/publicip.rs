@@ -73,17 +73,16 @@ pub fn shared_lines(snaps: &[LinkSnapshot]) -> Vec<(IpAddr, Vec<String>)> {
 
 /// Human-readable warning lines for shared lines (empty if none).
 pub fn shared_line_warnings(snaps: &[LinkSnapshot]) -> Vec<String> {
-    shared_lines(snaps)
-        .into_iter()
-        .map(|(ip, names)| {
-            // Two lines, so it fits a standard 120-column terminal.
-            format!(
-                "Note: {} share one internet line (same public IP {ip}).\n      Combining them won't add \
-                 speed; use a different internet source (e.g. phone tethering) for that.",
-                names.join(" and ")
-            )
-        })
-        .collect()
+    shared_lines(snaps).iter().map(|(ip, names)| shared_line_warning(*ip, names)).collect()
+}
+
+fn shared_line_warning(ip: IpAddr, names: &[String]) -> String {
+    // Two lines, so it fits a standard 120-column terminal.
+    format!(
+        "Note: {} share one internet line (same public IP {ip}).\n      Combining them won't add \
+         speed; use a different internet source (e.g. phone tethering) for that.",
+        names.join(" and ")
+    )
 }
 
 /// Spawn the periodic checker, or `None` if disabled in the config.
@@ -130,8 +129,8 @@ pub fn spawn(table: Arc<LinkTable>) -> Option<JoinHandle<()>> {
             }
             let shared = shared_lines(&table.snapshot());
             if shared != last_warned {
-                for line in shared_line_warnings(&table.snapshot()) {
-                    tracing::warn!("{line}");
+                for (ip, names) in &shared {
+                    tracing::warn!("{}", shared_line_warning(*ip, names));
                 }
                 last_warned = shared;
             }
@@ -161,7 +160,6 @@ mod tests {
             total: 0,
             bytes_up: 0,
             bytes_down: 0,
-            rate_bps: 0,
             peak_bps: 0,
             public_ip: ip.map(|s| s.parse().expect("ip")),
             used_today: 0,

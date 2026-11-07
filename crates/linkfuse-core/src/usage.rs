@@ -87,7 +87,7 @@ pub fn restore(table: &LinkTable, path: &Path) {
     table.restore_usage(usage);
 }
 
-/// Background task: roll over at local midnight and save every 30 s.
+/// Background task: roll over at local midnight and save every [`SAVE_INTERVAL`] (5 s).
 pub fn spawn(table: Arc<LinkTable>, path: PathBuf) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut day = clock::today();

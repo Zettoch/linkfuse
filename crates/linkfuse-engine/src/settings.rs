@@ -1,16 +1,17 @@
 //! Changing the settings the GUI controls, in `linkfuse.toml`, without disturbing anything else.
 //!
-//! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights` and the
-//! entries of `[links.data_caps]`. Comments, ordering and every other setting are kept
-//! (`toml_edit`). The result must pass [`Config::from_toml`] before it is written; the file is
-//! written atomically (temp file + rename) and the previous version is kept as `.bak`.
+//! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights`,
+//! `links.exclude`, `notifications.enabled` and the entries of `[links.data_caps]`. Comments,
+//! ordering and every other setting are kept (`toml_edit`). The result must pass
+//! [`Config::from_toml`] before it is written; the file is written atomically (temp file +
+//! rename) and the previous version is kept as `.bak`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
 use linkfuse_core::config::Ipv6Mode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use toml_edit::{DocumentMut, Item, TableLike, Value};
+use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
 /// Refuse to edit config files larger than this (the loader has the same limit).
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -23,6 +24,10 @@ pub struct Settings {
     pub auto_weights: bool,
     /// Daily caps in MiB by adapter name.
     pub data_caps: BTreeMap<String, u64>,
+    /// Adapters LinkFuse must not use (`links.exclude`).
+    pub excluded: BTreeSet<String>,
+    /// Windows notifications from the LinkFuse window.
+    pub notifications: bool,
 }
 
 impl Settings {
@@ -32,8 +37,31 @@ impl Settings {
             game_enabled: cfg.game.enabled,
             auto_weights: cfg.links.auto_weights,
             data_caps: cfg.links.data_caps.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            excluded: cfg.links.exclude.iter().cloned().collect(),
+            notifications: cfg.notifications.enabled,
         }
     }
+
+    /// Whether `name` is switched off (case-insensitive, like the config's own lookup).
+    pub fn is_excluded(&self, name: &str) -> bool {
+        self.excluded.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Switch an adapter on or off.
+    pub fn set_excluded(&mut self, name: &str, off: bool) {
+        self.excluded.retain(|n| !n.eq_ignore_ascii_case(name));
+        if off {
+            self.excluded.insert(name.to_string());
+        }
+    }
+}
+
+/// Set `table.key = v` under the document root, giving `table` its own header if needed.
+fn set_root_value(root: &mut dyn TableLike, table: &str, key: &str, v: Value) -> Result<()> {
+    child_table(root, table)?;
+    make_explicit(root, table);
+    set_value(child_table(root, table)?, key, v);
+    Ok(())
 }
 
 fn ipv6_text(m: Ipv6Mode) -> &'static str {
@@ -102,19 +130,20 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
     let root = doc.as_table_mut() as &mut dyn TableLike;
 
     if changed(&|c| c.ipv6 == s.ipv6) {
-        child_table(root, "system")?;
-        make_explicit(root, "system");
-        set_value(child_table(root, "system")?, "ipv6", ipv6_text(s.ipv6).into());
+        set_root_value(root, "system", "ipv6", ipv6_text(s.ipv6).into())?;
     }
     if changed(&|c| c.game_enabled == s.game_enabled) {
-        child_table(root, "game")?;
-        make_explicit(root, "game");
-        set_value(child_table(root, "game")?, "enabled", s.game_enabled.into());
+        set_root_value(root, "game", "enabled", s.game_enabled.into())?;
     }
     if changed(&|c| c.auto_weights == s.auto_weights) {
-        child_table(root, "links")?;
-        make_explicit(root, "links");
-        set_value(child_table(root, "links")?, "auto_weights", s.auto_weights.into());
+        set_root_value(root, "links", "auto_weights", s.auto_weights.into())?;
+    }
+    if changed(&|c| c.excluded == s.excluded) {
+        let list: Array = s.excluded.iter().map(String::as_str).collect();
+        set_root_value(root, "links", "exclude", Value::Array(list))?;
+    }
+    if changed(&|c| c.notifications == s.notifications) {
+        set_root_value(root, "notifications", "enabled", s.notifications.into())?;
     }
     if changed(&|c| c.data_caps == s.data_caps) {
         let caps = child_table(child_table(root, "links")?, "data_caps")?;
@@ -174,7 +203,29 @@ mod tests {
             game_enabled: false,
             auto_weights: false,
             data_caps: BTreeMap::from([("ethernet 3".to_string(), 2048), ("Wi-Fi".to_string(), 500)]),
+            excluded: BTreeSet::new(),
+            notifications: true,
         }
+    }
+
+    #[test]
+    fn switching_links_off_and_notifications() {
+        let mut s = wanted();
+        s.set_excluded("Wi-Fi", true);
+        s.set_excluded("wi-fi", true); // same adapter, any case: listed once
+        s.notifications = false;
+        assert!(s.is_excluded("WI-FI") && s.excluded.len() == 1);
+        let out = apply(USER_FILE, &s).expect("apply");
+        let cfg = Config::from_toml(&out).expect("valid");
+        assert!(!cfg.links.allows("Wi-Fi") && cfg.links.allows("Ethernet 3"));
+        assert!(!cfg.notifications.enabled);
+        let back = Settings::from_config(&cfg);
+        assert_eq!((back.excluded, back.notifications), (s.excluded.clone(), false), "round trip");
+        assert!(out.contains("# phone"), "comments kept");
+
+        s.set_excluded("Wi-Fi", false);
+        let out = apply(&out, &s).expect("apply");
+        assert!(Config::from_toml(&out).expect("valid").links.allows("Wi-Fi"), "switched back on");
     }
 
     #[test]

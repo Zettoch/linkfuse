@@ -2,7 +2,7 @@
 
 use linkfuse_core::link::LinkAddrs;
 use linkfuse_core::{Config, DestPolicy, LinkKind, LinkTable};
-use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_serve};
+use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +23,11 @@ async fn echo_server() -> SocketAddr {
     addr
 }
 
+/// Start a proxy on a free loopback port; it runs until the test ends.
+async fn bind_and_serve(addr: SocketAddr, proto: Protocol, ctx: Arc<ProxyCtx>) -> std::io::Result<SocketAddr> {
+    bind_and_spawn(addr, proto, ctx).await.map(|(local, _task)| local)
+}
+
 /// The test "internet" is loopback, so these tests opt in to loopback destinations.
 fn setup() -> (Arc<LinkTable>, Arc<ProxyCtx>) {
     setup_with(Config::default(), DestPolicy { allow_loopback: true, ..DestPolicy::default() })
@@ -35,9 +40,6 @@ fn setup_with(cfg: Config, policy: DestPolicy) -> (Arc<LinkTable>, Arc<ProxyCtx>
     (table, ctx)
 }
 
-fn with_login() -> Config {
-    Config::from_toml("[proxy]\nusername = \"me\"\npassword = \"s3cret\"").expect("valid")
-}
 
 /// A fake origin server: records everything it receives in the first 300 ms, then answers.
 async fn capture_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<Vec<u8>>) {
@@ -182,68 +184,6 @@ async fn default_policy_blocks_loopback_via_socks_and_http() {
     let mut out = String::new();
     s.read_to_string(&mut out).await.expect("read");
     assert!(out.starts_with("HTTP/1.1 403"), "got {out:?}");
-}
-
-// ---- Login -------------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread")]
-async fn socks_login_required_and_checked() {
-    let echo = echo_server().await;
-    let (_t, ctx) = setup_with(with_login(), DestPolicy { allow_loopback: true, ..DestPolicy::default() });
-    let proxy = bind_and_serve("127.0.0.1:0".parse().expect("addr"), Protocol::Socks5, ctx).await.expect("serve");
-
-    // No-auth client is refused.
-    let mut s = TcpStream::connect(proxy).await.expect("connect");
-    s.write_all(&[5, 1, 0]).await.expect("greet");
-    let mut r = [0u8; 2];
-    s.read_exact(&mut r).await.expect("reply");
-    assert_eq!(r, [5, 0xFF]);
-
-    // Wrong password is refused (after the anti-guessing delay).
-    let mut s = TcpStream::connect(proxy).await.expect("connect");
-    s.write_all(&[5, 1, 2, 1, 2, b'm', b'e', 3, b'b', b'a', b'd']).await.expect("login");
-    let mut r = [0u8; 4];
-    s.read_exact(&mut r).await.expect("reply");
-    assert_eq!(r, [5, 2, 1, 1], "method accepted, login failed");
-
-    // Correct login works end to end.
-    let mut s = TcpStream::connect(proxy).await.expect("connect");
-    let mut login = vec![5, 1, 2, 1, 2, b'm', b'e', 6];
-    login.extend_from_slice(b"s3cret");
-    s.write_all(&login).await.expect("login");
-    let mut r = [0u8; 4];
-    s.read_exact(&mut r).await.expect("reply");
-    assert_eq!(r, [5, 2, 1, 0]);
-    assert_eq!(socks_connect_v4(&mut s, [127, 0, 0, 1], echo.port()).await, 0);
-    echo_roundtrip(&mut s).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn http_login_required_and_checked() {
-    let echo = echo_server().await;
-    let (_t, ctx) = setup_with(with_login(), DestPolicy { allow_loopback: true, ..DestPolicy::default() });
-    let proxy = bind_and_serve("127.0.0.1:0".parse().expect("addr"), Protocol::Http, ctx).await.expect("serve");
-    let connect = format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n", echo.port());
-
-    for auth in ["", "Proxy-Authorization: Basic bWU6d3Jvbmc=\r\n"] {
-        let mut s = TcpStream::connect(proxy).await.expect("connect");
-        s.write_all(format!("{connect}{auth}\r\n").as_bytes()).await.expect("write");
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.expect("read");
-        assert!(out.starts_with("HTTP/1.1 407"), "got {out:?}");
-        assert!(out.contains("Proxy-Authenticate: Basic"), "challenge header");
-    }
-
-    // base64("me:s3cret") = bWU6czNjcmV0
-    let mut s = TcpStream::connect(proxy).await.expect("connect");
-    s.write_all(format!("{connect}Proxy-Authorization: Basic bWU6czNjcmV0\r\n\r\n").as_bytes())
-        .await
-        .expect("write");
-    let expected = b"HTTP/1.1 200 Connection Established\r\n\r\n";
-    let mut rep = vec![0u8; expected.len()];
-    s.read_exact(&mut rep).await.expect("reply");
-    assert_eq!(rep, expected);
-    echo_roundtrip(&mut s).await;
 }
 
 // ---- Plain-HTTP forwarding ---------------------------------------------------------------

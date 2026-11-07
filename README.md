@@ -58,12 +58,18 @@ Double-click it and click Yes: the LinkFuse window opens and starts whole-system
 - **Status**: Start/Stop, the combined speed, and one card per link (state, latency, weight,
   download/upload speed with a 2-minute graph, today's data use against its cap, public IP;
   `GAME` marks the link used for game traffic).
-- **Settings**: IPv6 mode (Block / Route / Pass), game mode, automatic weights and daily data
-  caps. *Save* changes only those settings in `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your
-  comments and every other setting, after checking the result is valid; the previous file is
-  kept as `linkfuse.toml.bak`. *Save and restart LinkFuse* applies them at once.
+- **Settings**: IPv6 mode (Block / Route / Pass), which connections LinkFuse may use (untick
+  one, for example Wi-Fi that shares a line with your Ethernet), game mode, automatic weights,
+  notifications and daily data caps. *Save* changes only those settings in
+  `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your comments and every other setting, after
+  checking the result is valid; the previous file is kept as `linkfuse.toml.bak`. *Save and
+  restart LinkFuse* applies them at once.
 - **Log**: the latest log lines (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced
-  on each start).
+  on each start and kept under 5 MiB).
+
+**Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
+comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
+reported. Turn them off under *Settings → Notifications*.
 
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
 running. The tray icon is green while LinkFuse runs, orange while it starts or stops, and grey
@@ -71,7 +77,8 @@ when it's stopped; hover it for the status. Click it to bring the window back. T
 LinkFuse, right-click it and choose **Quit LinkFuse**: it then saves today's data usage and
 removes its routes and adapter (well under 1 s). Untick *Whole-system mode* (or start with
 `linkfuse-gui.exe --proxy`) to use proxy mode only, which needs no administrator rights. Only
-one LinkFuse can run at a time; a second one says so and points to the tray icon.
+one LinkFuse window runs at a time: opening it again (for example from the desktop shortcut
+while it sits in the tray) brings the running one to the front.
 
 **Start when you log in:** tick it under *Settings → Startup*. LinkFuse then starts in the
 tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
@@ -86,18 +93,20 @@ editor such as Notepad for the rest. Files written by programs started from a *p
 (Microsoft Store / MSIX) app may be redirected by Windows into that app's private folder, where
 LinkFuse won't see them.
 
-The console app works as before; for a desktop shortcut to it instead, use
-`linkfuse.exe --log --pause-on-error run --system` (*Run as administrator*). `--log` writes to
-`%LOCALAPPDATA%\LinkFuse\linkfuse.log`; `--pause-on-error` keeps the window open on errors.
+## Usage (console app)
 
-## Usage
+The window is the everyday way to use LinkFuse. The console app is for checks and
+troubleshooting:
 
 ```bash
 linkfuse list            # usable adapters (add --all to see every adapter and why it's skipped)
 linkfuse test            # connect through each link and show its public IP
-linkfuse run             # start the proxy with a live per-link table
-linkfuse run --no-ui     # same, but print logs instead
+linkfuse run             # start LinkFuse in the console (logs only; the window shows live speeds)
 ```
+
+`run` also takes `--system` (whole-system mode, as administrator), `--socks` / `--http` (other
+proxy addresses on this computer), `--log` (write logs to `%LOCALAPPDATA%\LinkFuse\linkfuse.log`,
+kept under 5 MiB) and `--pause-on-error` (keep the console open if LinkFuse can't start).
 
 By default the proxies listen on:
 
@@ -131,10 +140,10 @@ What happens:
   stable latency (`srtt + 2 × jitter` from the health probes), not the fastest one. A game keeps
   its link for the whole session. It moves only if that link goes down, because changing links
   mid-match changes your IP and could disconnect you. Bulk UDP (QUIC on port 443) is still spread
-  by speed. The live table marks the game link with `*`. This can't make your best ping lower,
+  by speed. The window marks the game link with `GAME`. This can't make your best ping lower,
   but it keeps games off a slow or spiky link.
-- Press **Ctrl+C** to stop. The routes and the adapter are removed. They are never saved, so they
-  are also gone after a crash or a reboot.
+- When LinkFuse stops (Quit in the tray, or Ctrl+C in the console), the routes and the adapter
+  are removed. They are never saved, so they are also gone after a crash or a reboot.
 
 ### Proxy mode for apps that follow the Windows proxy setting
 
@@ -158,7 +167,9 @@ Copy `linkfuse.example.toml` to `%APPDATA%\LinkFuse\linkfuse.toml`, or pass `--c
 deliberately **ignored**, so a file planted in a folder like Downloads can't change your settings.
 
 You can include or exclude adapters, set per-link weights (for example, give the faster link a
-weight of 3), set a proxy login, and change listen addresses, timeouts and health-check targets.
+weight of 3), and change listen addresses (on this computer), timeouts and health-check targets.
+Older config files that still list `allow_non_local`, `username` or `password` (the removed
+LAN-sharing feature) keep loading as long as those are off or empty.
 
 ## How it works
 
@@ -192,8 +203,12 @@ weight of 3), set a proxy login, and change listen addresses, timeouts and healt
 - **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP (at startup,
   then every 10 minutes). Links with the **same public IP share one internet line**, for example
   Wi-Fi from a router plugged into the same modem as your Ethernet. Combining those can't add
-  speed, so `test` and `run` warn about it. Turn the check off with
+  speed, so the window, `test` and `run` warn about it. Turn the check off with
   `health.public_ip_check = false`.
+- **IPv6 addresses**: when an adapter has several, LinkFuse uses the stable one rather than a
+  temporary privacy address, which Windows replaces about daily. A link whose IPv6 address
+  changes is re-checked but keeps what it has learned; a new IPv4 address means it may be a
+  different network, so its speed and latency are learned again.
 
 ### Will combining help me?
 
@@ -214,7 +229,7 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
 
 - Upload and download both count, per local calendar day. The count is kept across restarts in
   `%APPDATA%\LinkFuse\usage.toml`.
-- Once the cap is reached the table shows **CAPPED**, and the link gets no new connections
+- Once the cap is reached the window shows **CAPPED**, and the link gets no new connections
   unless every other link is down. Connections already running on it finish, so the total can
   go a little over.
 - Only traffic LinkFuse carries is counted. Its own health checks add a few MB per day.
@@ -225,13 +240,9 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
 
 ## Security
 
-- **Local only by default.** The proxy listens on loopback and rejects non-local clients.
-  Exposing it to your LAN needs `allow_non_local = true` **and** a username and password, and
-  LinkFuse then shows a warning while it runs.
-- **Login.** When a login is set, it is enforced for every client: SOCKS5 username/password
-  (RFC 1929) and HTTP `Proxy-Authorization: Basic`. Passwords are compared in constant time,
-  failed logins are delayed by 1 s, and the password never appears in debug output or logs.
-  (HTTP Basic is not encrypted. On a LAN, use SOCKS5 from trusted devices only.)
+- **This computer only.** The proxies listen on loopback (the config refuses any other address)
+  and also reject any client that isn't on this computer. A proxy login a client sends is never
+  passed on to websites.
 - **Destination rules**, checked on every address after DNS:
   - Always blocked: loopback, link-local (including 169.254.169.254), multicast, broadcast and
     reserved ranges, including when disguised as IPv4-mapped or NAT64 IPv6 addresses.
@@ -262,8 +273,11 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
   overall-dial and idle timeouts plus a connection cap.
 - **The window runs as administrator** (for whole-system mode), so it is kept simple: egui draws
   everything itself, with no web engine, scripting, plugins or network access of its own. It
-  reads and writes only `%APPDATA%\LinkFuse\` (settings, usage) and its log in
-  `%LOCALAPPDATA%\LinkFuse\`, never a file in the current folder.
+  reads and writes only `%APPDATA%\LinkFuse\` (settings, usage) and `%LOCALAPPDATA%\LinkFuse\`
+  (its log, a lock file that keeps it to one window), never a file in the current folder. For
+  notifications it registers the name "LinkFuse" under
+  `HKCU\Software\Classes\AppUserModelId\LinkFuse.LinkFuse`. The Windows tools it runs (netsh,
+  schtasks, whoami, reg) are started by full path from System32 with fixed arguments.
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each
   release, run:

@@ -59,6 +59,65 @@ pub fn state_text(s: &LinkSnapshot) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use linkfuse_core::LinkKind;
+    use linkfuse_core::latency::Latency;
+
+    fn link(latency: Option<Latency>, rtt_ms: Option<u32>) -> LinkSnapshot {
+        LinkSnapshot {
+            id: 0,
+            name: "x".into(),
+            kind: LinkKind::Ethernet,
+            v4: None,
+            v6: None,
+            weight: 1,
+            weight_manual: false,
+            present: true,
+            up: true,
+            rtt_ms,
+            latency,
+            active: 0,
+            total: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            peak_bps: 0,
+            public_ip: None,
+            used_today: 0,
+            data_cap: None,
+            capped: false,
+        }
+    }
+
+    #[test]
+    fn rate_and_latency_text_stay_short() {
+        for (bps, want) in [
+            (0.0, "0 kbit/s"),
+            (124_000.0, "992 kbit/s"),
+            (124_990.0, "1.0 Mbit/s"),
+            (124_987_500.0, "999.9 Mbit/s"),
+            (125_000_000.0, "1.0 Gbit/s"),
+        ] {
+            let got = human_rate(bps);
+            assert_eq!(got, want);
+            assert!(got.chars().count() <= 12);
+        }
+        assert_eq!(latency_text(&link(Some(Latency { srtt_ms: 12.4, jitter_ms: 3.0 }), None)), "12±3ms");
+        assert_eq!(latency_text(&link(Some(Latency { srtt_ms: 15_000.0, jitter_ms: 20.0 }), None)), ">9999ms");
+        assert_eq!(latency_text(&link(None, Some(25_000))), ">9999ms");
+        assert_eq!(latency_text(&link(None, Some(40))), "40ms");
+        assert_eq!(latency_text(&link(None, None)), "-");
+    }
+
+    #[test]
+    fn states() {
+        let mut s = link(None, None);
+        assert_eq!(state_text(&s), "UP");
+        s.capped = true;
+        assert_eq!(state_text(&s), "CAPPED");
+        s.up = false;
+        assert_eq!(state_text(&s), "DOWN");
+        s.present = false;
+        assert_eq!(state_text(&s), "GONE");
+    }
 
     #[test]
     fn bytes() {

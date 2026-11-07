@@ -5,31 +5,44 @@
 
 use std::path::PathBuf;
 
+fn appdata(file: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("LinkFuse").join(file))
+}
+
+fn local_appdata(file: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LinkFuse").join(file))
+}
+
 /// `%APPDATA%\LinkFuse\linkfuse.toml`
 pub fn config_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("LinkFuse").join("linkfuse.toml"))
+    appdata("linkfuse.toml")
 }
 
 /// `%APPDATA%\LinkFuse\usage.toml`: today's data usage (for daily caps).
 pub fn usage_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("LinkFuse").join("usage.toml"))
+    appdata("usage.toml")
 }
 
-/// `%LOCALAPPDATA%\LinkFuse\linkfuse.log`: local (not roaming), replaced on each start.
+/// `%LOCALAPPDATA%\LinkFuse\linkfuse.log`: the console app's log (`--log`), replaced on each
+/// start.
 pub fn log_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LinkFuse").join("linkfuse.log"))
+    local_appdata("linkfuse.log")
 }
 
 /// `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`: the window's log (separate, so running the console
 /// app with `--log` at the same time doesn't overwrite it).
 pub fn gui_log_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LinkFuse").join("linkfuse-gui.log"))
+    local_appdata("linkfuse-gui.log")
 }
 
-/// Create (truncate) the log file, creating its folder.
-pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::File::create(path)
+/// `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.lock`: held (locked) by the running window, so a second
+/// copy can tell that one is already open.
+pub fn gui_lock_path() -> Option<PathBuf> {
+    local_appdata("linkfuse-gui.lock")
+}
+
+/// `%LOCALAPPDATA%\LinkFuse\show-window`: a second copy creates this to ask the running window to
+/// come to the front.
+pub fn show_request_path() -> Option<PathBuf> {
+    local_appdata("show-window")
 }

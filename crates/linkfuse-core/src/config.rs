@@ -30,6 +30,21 @@ pub struct Config {
     pub health: HealthConfig,
     pub system: SystemConfig,
     pub game: GameConfig,
+    pub notifications: NotificationsConfig,
+}
+
+/// Windows notifications from the LinkFuse window (a link stops working or comes back, a daily
+/// cap is reached).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Game mode (whole-system mode only): latency-sensitive UDP flows go to the link with the
@@ -112,42 +127,23 @@ impl SystemConfig {
     }
 }
 
-/// A string that never appears in `Debug` output (so it can't leak into logs).
-#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct Secret(String);
-
-impl Secret {
-    pub fn new(s: impl Into<String>) -> Self {
-        Self(s.into())
-    }
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_empty() { "\"\"" } else { "\"***\"" })
-    }
-}
-
+/// The local proxies. They only ever listen on this computer (loopback).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
-    /// SOCKS5 listen address; empty string disables it.
+    /// SOCKS5 listen address (loopback only); empty string disables it.
     pub socks_listen: String,
-    /// HTTP proxy listen address; empty string disables it.
+    /// HTTP proxy listen address (loopback only); empty string disables it.
     pub http_listen: String,
     pub max_connections: usize,
-    /// Allow listening on non-loopback addresses. Requires `username` and `password`.
-    pub allow_non_local: bool,
-    /// Proxy login. When set, every client (local or not) must authenticate.
-    pub username: String,
-    pub password: Secret,
+    /// Settings of the removed LAN-sharing feature. Still accepted while switched off, so older
+    /// config files (which list them with their defaults) keep loading.
+    #[serde(rename = "allow_non_local")]
+    removed_allow_non_local: bool,
+    #[serde(rename = "username")]
+    removed_username: String,
+    #[serde(rename = "password")]
+    removed_password: String,
     /// Allow domain names that resolve to private/LAN addresses (off: blocks DNS rebinding).
     /// Private IPs typed directly (e.g. 192.168.1.1) are always allowed.
     pub allow_private_dns_targets: bool,
@@ -162,9 +158,9 @@ impl Default for ProxyConfig {
             socks_listen: "127.0.0.1:1080".into(),
             http_listen: "127.0.0.1:8080".into(),
             max_connections: 1024,
-            allow_non_local: false,
-            username: String::new(),
-            password: Secret::default(),
+            removed_allow_non_local: false,
+            removed_username: String::new(),
+            removed_password: String::new(),
             allow_private_dns_targets: false,
             connect_timeout_secs: 10,
             handshake_timeout_secs: 10,
@@ -174,19 +170,6 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Credentials, if configured.
-    pub fn credentials(&self) -> Option<(&str, &str)> {
-        (!self.username.is_empty()).then(|| (self.username.as_str(), self.password.expose()))
-    }
-
-    /// Whether any listener is reachable from other machines.
-    pub fn listens_non_local(&self) -> Result<bool, ConfigError> {
-        Ok([self.socks_addr()?, self.http_addr()?]
-            .into_iter()
-            .flatten()
-            .any(|a| !a.ip().is_loopback()))
-    }
-
     pub fn socks_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
         parse_listen("socks_listen", &self.socks_listen)
     }
@@ -244,7 +227,7 @@ impl Default for LinksConfig {
 }
 
 /// Largest daily cap accepted (MiB): 10 TiB.
-const MAX_DATA_CAP_MIB: u64 = 10 * 1024 * 1024;
+pub const MAX_DATA_CAP_MIB: u64 = 10 * 1024 * 1024;
 
 impl LinksConfig {
     /// Whether an adapter (by friendly name, case-insensitive) may be used.
@@ -336,29 +319,19 @@ impl Config {
         if listens.iter().all(Option::is_none) {
             return invalid("both proxy.socks_listen and proxy.http_listen are disabled");
         }
+        if p.removed_allow_non_local || !p.removed_username.is_empty() || !p.removed_password.is_empty() {
+            return invalid(
+                "sharing the proxy with other devices (proxy.allow_non_local, proxy.username, proxy.password) \
+                 was removed; delete those lines from your config file",
+            );
+        }
         for addr in listens.into_iter().flatten() {
-            if !addr.ip().is_loopback() && !p.allow_non_local {
+            if !addr.ip().is_loopback() {
                 return Err(ConfigError::Invalid(format!(
-                    "{addr} is not a loopback address; listening on it would expose the proxy to your \
-                     network. Set proxy.allow_non_local = true only if you really want that."
+                    "{addr} is not a loopback address; the proxies only listen on this computer \
+                     (use 127.0.0.1 or [::1])"
                 )));
             }
-        }
-        // Login: both or neither; RFC 1929 limits each to 255 bytes; Basic auth forbids ':' in the user.
-        if p.username.is_empty() != p.password.is_empty() {
-            return invalid("proxy.username and proxy.password must be set together");
-        }
-        if p.username.len() > 255 || p.password.expose().len() > 255 {
-            return invalid("proxy.username and proxy.password must be at most 255 bytes");
-        }
-        if p.username.contains(':') || p.username.chars().chain(p.password.expose().chars()).any(char::is_control) {
-            return invalid("proxy.username must not contain ':' and neither may contain control characters");
-        }
-        if p.listens_non_local()? && p.credentials().is_none() {
-            return invalid(
-                "listening on a non-loopback address requires proxy.username and proxy.password, \
-                 otherwise anyone on your network could use your connections",
-            );
         }
         if p.max_connections == 0 || p.max_connections > 65_536 {
             return invalid("proxy.max_connections must be between 1 and 65536");
@@ -431,29 +404,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback_listen() {
-        let err = Config::from_toml("[proxy]\nsocks_listen = \"0.0.0.0:1080\"").expect_err("must fail");
-        assert!(matches!(err, ConfigError::Invalid(_)));
-        assert!(
-            Config::from_toml("[proxy]\nsocks_listen = \"0.0.0.0:1080\"\nallow_non_local = true").is_err(),
-            "non-local without a login must be refused"
-        );
-        Config::from_toml(
-            "[proxy]\nsocks_listen = \"0.0.0.0:1080\"\nallow_non_local = true\nusername = \"me\"\npassword = \"pw\"",
-        )
-        .expect("explicit opt-in with a login is allowed");
+    fn proxies_listen_on_this_computer_only() {
+        for bad in ["0.0.0.0:1080", "192.168.1.5:1080", "[::]:1080"] {
+            let err = Config::from_toml(&format!("[proxy]\nsocks_listen = \"{bad}\"")).expect_err(bad);
+            assert!(matches!(err, ConfigError::Invalid(_)));
+        }
+        Config::from_toml("[proxy]\nsocks_listen = \"[::1]:1080\"").expect("IPv6 loopback is fine");
     }
 
     #[test]
-    fn login_rules() {
-        assert!(Config::from_toml("[proxy]\nusername = \"me\"").is_err(), "password missing");
-        assert!(Config::from_toml("[proxy]\npassword = \"pw\"").is_err(), "username missing");
-        assert!(Config::from_toml("[proxy]\nusername = \"a:b\"\npassword = \"pw\"").is_err());
-        assert!(Config::from_toml("[proxy]\nusername = \"a\"\npassword = \"p\\nw\"").is_err());
-        let cfg = Config::from_toml("[proxy]\nusername = \"me\"\npassword = \"hunter2\"").expect("valid");
-        assert_eq!(cfg.proxy.credentials(), Some(("me", "hunter2")));
-        let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("hunter2"), "password must not appear in Debug output");
+    fn removed_sharing_settings_load_only_when_off() {
+        // What the old example file contained: still loads.
+        Config::from_toml("[proxy]\nallow_non_local = false\nusername = \"\"\npassword = \"\"").expect("defaults load");
+        for on in ["allow_non_local = true", "username = \"me\"", "password = \"pw\""] {
+            let err = Config::from_toml(&format!("[proxy]\n{on}")).expect_err(on);
+            assert!(err.to_string().contains("was removed"), "{err}");
+        }
     }
 
     #[test]

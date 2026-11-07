@@ -3,14 +3,15 @@
 use crate::controller::{Command, Phase, SharedState, lock};
 use crate::history::{History, Rate};
 use crate::logbuf::LogLines;
+use crate::autostart;
+use crate::instance;
+use crate::tray::{Tray, TrayAction, TrayState};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2, pos2};
-use linkfuse_core::config::Ipv6Mode;
-use linkfuse_core::{LinkSnapshot, publicip};
+use linkfuse_core::config::{Ipv6Mode, MAX_DATA_CAP_MIB};
+use linkfuse_core::{LinkSnapshot, iface, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
-use crate::autostart;
-use crate::tray::{Tray, TrayAction, TrayState};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,8 +20,8 @@ const RED: Color32 = Color32::from_rgb(210, 70, 60);
 const ORANGE: Color32 = Color32::from_rgb(225, 140, 40);
 const DOWN_COLOR: Color32 = Color32::from_rgb(70, 150, 230);
 const UP_COLOR: Color32 = Color32::from_rgb(230, 120, 60);
-/// Largest daily cap the Settings screen accepts (about 9.5 TiB).
-const MAX_CAP_MIB: u64 = 10_000_000;
+/// How often the window looks for a "show yourself" request from a second copy.
+const SHOW_REQUEST_CHECK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -35,6 +36,10 @@ struct SettingsForm {
     /// What the file held when loaded, to tell whether anything changed.
     saved: Settings,
     message: Option<(bool, String)>,
+    /// Connections Windows has now that could carry internet traffic.
+    adapters: Vec<String>,
+    /// `links.include` from the file: when set, only these adapters can be used.
+    include: Vec<String>,
 }
 
 /// How long a start from the tray at login keeps retrying (the network may not be up yet).
@@ -67,6 +72,7 @@ pub struct LinkFuseApp {
     /// "Start when I log in" (read when the Settings screen opens).
     autostart: Option<autostart::Status>,
     autostart_message: Option<(bool, String)>,
+    next_show_check: Instant,
 }
 
 /// How the window was started.
@@ -116,10 +122,16 @@ impl LinkFuseApp {
             next_retry: now + LOGIN_RETRY_EVERY,
             autostart: None,
             autostart_message: None,
+            next_show_check: now,
         }
     }
 
-    fn show_window(ctx: &egui::Context) {
+    /// Bring the window to the front (centred, after a start off-screen in the tray).
+    fn reveal(&mut self, ctx: &egui::Context) {
+        self.hide_until = None;
+        if std::mem::take(&mut self.offscreen) {
+            centre(ctx);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -131,7 +143,17 @@ impl LinkFuseApp {
         match load_config(None) {
             Ok((cfg, _, _)) => {
                 let s = Settings::from_config(&cfg);
-                self.form = Some(SettingsForm { edit: s.clone(), saved: s, message: None });
+                // Every connection that could be used (switched off ones included), by name.
+                let adapters = iface::list()
+                    .map(|all| all.into_iter().filter(|i| i.is_usable()).map(|i| i.name).collect())
+                    .unwrap_or_default();
+                self.form = Some(SettingsForm {
+                    edit: s.clone(),
+                    saved: s,
+                    message: None,
+                    adapters,
+                    include: cfg.links.include.clone(),
+                });
                 self.form_error = None;
             }
             Err(e) => {
@@ -149,11 +171,18 @@ impl eframe::App for LinkFuseApp {
     /// controller's status updates wake it).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.must_show) {
-            if std::mem::take(&mut self.offscreen) {
-                centre(ctx);
-            }
-            Self::show_window(ctx);
+            self.reveal(ctx);
         }
+        // The desktop shortcut was opened again while this window runs: come to the front.
+        let now = Instant::now();
+        if now >= self.next_show_check {
+            self.next_show_check = now + SHOW_REQUEST_CHECK;
+            if instance::take_show_request(paths::show_request_path().as_deref()) {
+                self.reveal(ctx);
+            }
+        }
+        // Keep looking even while hidden and idle (nothing else would wake the window).
+        ctx.request_repaint_after(SHOW_REQUEST_CHECK);
         if let Some(until) = self.hide_until {
             if Instant::now() >= until {
                 self.hide_until = None;
@@ -162,22 +191,17 @@ impl eframe::App for LinkFuseApp {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        if let Some(tray) = &mut self.tray {
-            for action in tray.actions() {
-                match action {
-                    TrayAction::Show => {
-                        self.hide_until = None;
-                        if std::mem::take(&mut self.offscreen) {
-                            centre(ctx);
-                        }
-                        Self::show_window(ctx);
-                    }
-                    TrayAction::Quit => {
-                        self.quitting = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+        let actions = self.tray.as_ref().map(Tray::actions).unwrap_or_default();
+        for action in actions {
+            match action {
+                TrayAction::Show => self.reveal(ctx),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+        if let Some(tray) = &mut self.tray {
             let (state, tip) = {
                 let s = lock(&self.shared);
                 let up = s.status.as_ref().map_or(0, |st| st.links.iter().filter(|l| l.present && l.up).count());
@@ -313,9 +337,6 @@ impl LinkFuseApp {
             ui.label("Game mode: ON - game traffic uses the lowest-latency link (marked GAME)");
         }
         ui.small(format!("Proxy: {}   ·   Config: {}", info.listening.join(", "), info.source));
-        if let Some(w) = linkfuse_engine::exposure_warning(&info.config) {
-            ui.colored_label(ORANGE, w);
-        }
         let total = shared.history.combined();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -382,9 +403,21 @@ impl LinkFuseApp {
         }
 
         ui.add_space(8.0);
+        ui.label(RichText::new("Connections").strong());
+        ui.small("Untick a connection to keep LinkFuse off it (for example Wi-Fi that shares a line with your Ethernet).");
+        connections_ui(ui, form);
+
+        ui.add_space(8.0);
         ui.label(RichText::new("Balancing").strong());
         ui.checkbox(&mut form.edit.game_enabled, "Game mode: game traffic uses the lowest-latency link");
         ui.checkbox(&mut form.edit.auto_weights, "Automatic weights: faster links get more connections");
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Notifications").strong());
+        ui.checkbox(
+            &mut form.edit.notifications,
+            "Tell me when a connection stops working, comes back, or reaches its daily cap",
+        );
 
         ui.add_space(8.0);
         ui.label(RichText::new("Daily data caps").strong());
@@ -416,7 +449,7 @@ impl LinkFuseApp {
                     }
                 }
                 if let Some(v) = key.as_ref().and_then(|k| form.edit.data_caps.get_mut(k)) {
-                    ui.add(egui::DragValue::new(v).range(1..=MAX_CAP_MIB).speed(16.0).suffix(" MiB per day"));
+                    ui.add(egui::DragValue::new(v).range(1..=MAX_DATA_CAP_MIB).speed(16.0).suffix(" MiB per day"));
                 } else {
                     ui.label("");
                 }
@@ -492,6 +525,41 @@ impl LinkFuseApp {
         }
         if let Some((ok, msg)) = &self.autostart_message {
             ui.colored_label(if *ok { GREEN } else { RED }, msg);
+        }
+    }
+}
+
+/// One "use this connection" checkbox per adapter. The last connection in use can't be switched
+/// off (LinkFuse would have nothing to send traffic through).
+fn connections_ui(ui: &mut egui::Ui, form: &mut SettingsForm) {
+    let mut names = form.adapters.clone();
+    for n in &form.edit.excluded {
+        if !names.iter().any(|a| a.eq_ignore_ascii_case(n)) {
+            names.push(n.clone());
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    if names.is_empty() {
+        ui.small("(No connections found.)");
+        return;
+    }
+    let included = |n: &str| form.include.is_empty() || form.include.iter().any(|i| i.eq_ignore_ascii_case(n));
+    let in_use = names.iter().filter(|n| included(n) && !form.edit.is_excluded(n)).count();
+    for name in names {
+        let connected = form.adapters.iter().any(|a| a.eq_ignore_ascii_case(&name));
+        let mut on = !form.edit.is_excluded(&name);
+        let label = if connected { name.clone() } else { format!("{name} (not connected)") };
+        if !included(&name) {
+            ui.add_enabled(false, egui::Checkbox::new(&mut false, label))
+                .on_disabled_hover_text("Your settings file limits LinkFuse to the connections in links.include.");
+            continue;
+        }
+        let last = on && in_use <= 1;
+        let response = ui
+            .add_enabled(!last, egui::Checkbox::new(&mut on, label))
+            .on_disabled_hover_text("LinkFuse needs at least one connection.");
+        if response.changed() {
+            form.edit.set_excluded(&name, !on);
         }
     }
 }

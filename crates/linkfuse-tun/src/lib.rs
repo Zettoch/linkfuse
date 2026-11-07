@@ -10,7 +10,8 @@
 //!
 //! IPv6: by default (`[system] ipv6 = "block"`) IPv6 internet traffic is also routed here and
 //! refused at once (see `v6block`), so apps use IPv4 and nothing bypasses LinkFuse. With
-//! `ipv6 = "pass"` it keeps its normal route. IPv4 ICMP (ping/tracert) is not forwarded.
+//! `ipv6 = "route"` it is carried over the links that have IPv6; with `ipv6 = "pass"` it keeps
+//! its normal route. ICMP (ping/tracert) is not forwarded.
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +35,7 @@ pub const ADAPTER_DESCRIPTION: &str = "LinkFuse Wintun adapter";
 pub enum SystemError {
     #[error(transparent)]
     Dll(#[from] dll::DllError),
-    #[error("whole-system mode needs administrator rights. Run the terminal as administrator and try again")]
+    #[error("whole-system mode needs administrator rights")]
     NotElevated,
     #[error("cannot create the LinkFuse virtual adapter: {0}")]
     Adapter(std::io::Error),

@@ -41,8 +41,6 @@ impl std::fmt::Display for LinkKind {
 /// One network adapter as reported by the OS.
 #[derive(Debug, Clone)]
 pub struct Interface {
-    /// OS interface index (IPv4).
-    pub index: u32,
     /// Friendly name, e.g. "Wi-Fi" or "Ethernet 2". Used as the link's identity.
     pub name: String,
     /// Driver description, e.g. "Intel(R) Wi-Fi 6 AX201 160MHz".
@@ -152,7 +150,6 @@ mod tests {
 
     fn iface(addrs: &[&str], gws: &[&str]) -> Interface {
         Interface {
-            index: 1,
             name: "Wi-Fi".into(),
             description: "Intel Wi-Fi".into(),
             kind: LinkKind::Wifi,

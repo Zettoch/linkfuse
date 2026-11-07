@@ -1,8 +1,8 @@
-//! Logging for the window: every log line goes to the log file and to a small in-memory list
-//! that the Log screen shows.
+//! Logging for the window: every log line goes to the log file (size-capped, see
+//! `linkfuse_engine::logfile`) and to a small in-memory list that the Log screen shows.
 
+use linkfuse_engine::logfile::LogFile;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -30,27 +30,23 @@ impl LogLines {
     }
 }
 
-/// `tracing_subscriber` writer: the file (if it could be opened) plus [`LogLines`].
+/// `tracing_subscriber` writer: the log file (if it could be opened) plus [`LogLines`].
 #[derive(Clone)]
 pub struct Tee {
-    pub file: Option<Arc<Mutex<File>>>,
+    pub file: Option<Arc<LogFile>>,
     pub lines: LogLines,
 }
 
 impl Write for Tee {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(f) = &self.file {
-            // A failing log file must never break LinkFuse.
-            let _ = f.lock().unwrap_or_else(PoisonError::into_inner).write_all(buf);
+            f.write(buf); // a failing log file must never break LinkFuse
         }
         self.lines.push_text(&String::from_utf8_lossy(buf));
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(f) = &self.file {
-            let _ = f.lock().unwrap_or_else(PoisonError::into_inner).flush();
-        }
         Ok(())
     }
 }

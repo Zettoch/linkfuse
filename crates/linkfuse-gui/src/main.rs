@@ -1,7 +1,8 @@
 ﻿//! `linkfuse-gui`: the LinkFuse desktop window.
 //!
 //! The window runs on the main thread; LinkFuse itself runs on a tokio runtime, driven by one
-//! controller task (see `controller`). Closing the window stops LinkFuse cleanly.
+//! controller task (see `controller`). The window's X hides it to the tray; the tray's Quit
+//! stops LinkFuse cleanly. Only one window runs at a time (see `instance`).
 #![forbid(unsafe_code)]
 // No console window behind the app (release builds; debug builds keep it for panics).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -10,22 +11,37 @@ mod app;
 mod autostart;
 mod controller;
 mod history;
+mod instance;
 mod logbuf;
+mod notify;
 mod tray;
 
 use anyhow::{Context, Result};
 use eframe::egui;
+use linkfuse_engine::logfile::LogFile;
 use linkfuse_engine::paths;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn main() -> Result<()> {
+    // Before anything else (even the log file): if a LinkFuse window is already running, ask it
+    // to come to the front and stop here.
+    let _instance_lock = match instance::acquire(paths::gui_lock_path().as_deref()) {
+        instance::Instance::First(lock) => lock,
+        instance::Instance::Second => {
+            instance::request_show(paths::show_request_path().as_deref());
+            return Ok(());
+        }
+    };
+    // A request left over from an earlier run must not pop the window up.
+    instance::take_show_request(paths::show_request_path().as_deref());
+
     // `--proxy`: start in proxy mode only (no administrator rights needed).
     // `--tray`: start with the window hidden (used by "Start when I log in").
     // Other arguments are ignored.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = app::StartOptions { system: !args.iter().any(|a| a == "--proxy"), tray_only: args.iter().any(|a| a == "--tray") };
     let lines = logbuf::LogLines::default();
-    let file = paths::gui_log_path().and_then(|p| paths::open_log(&p).ok()).map(|f| Arc::new(Mutex::new(f)));
+    let file = paths::gui_log_path().and_then(|p| LogFile::create(&p).ok());
     tracing_subscriber::fmt()
         .with_writer(logbuf::Tee { file, lines: lines.clone() })
         .with_ansi(false)

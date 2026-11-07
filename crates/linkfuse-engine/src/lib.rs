@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod format;
+pub mod logfile;
 pub mod paths;
 pub mod settings;
 
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::{Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -52,13 +54,60 @@ pub struct EngineStatus {
     pub game_link: Option<usize>,
 }
 
+/// Another LinkFuse already has the virtual adapter.
+#[derive(Debug)]
+pub struct AlreadyRunning;
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkFuse is already running")
+    }
+}
+impl std::error::Error for AlreadyRunning {}
+
+/// A proxy port is taken (by another LinkFuse or another program).
+#[derive(Debug)]
+pub struct PortInUse(pub SocketAddr);
+
+impl std::fmt::Display for PortInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "port {} is already in use (by another LinkFuse, or another program)", self.0)
+    }
+}
+impl std::error::Error for PortInUse {}
+
+/// Start failures that need a specific hint for the user (each app words it its own way).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    AlreadyRunning,
+    NeedsAdmin,
+    PortInUse(SocketAddr),
+    Other,
+}
+
+/// Classify an error returned by [`Engine::start`].
+pub fn problem(err: &anyhow::Error) -> Problem {
+    for cause in err.chain() {
+        if cause.is::<AlreadyRunning>() {
+            return Problem::AlreadyRunning;
+        }
+        if let Some(PortInUse(addr)) = cause.downcast_ref::<PortInUse>() {
+            return Problem::PortInUse(*addr);
+        }
+        if matches!(cause.downcast_ref::<linkfuse_tun::SystemError>(), Some(linkfuse_tun::SystemError::NotElevated)) {
+            return Problem::NeedsAdmin;
+        }
+    }
+    Problem::Other
+}
+
 impl Engine {
     /// Start LinkFuse. Must be called inside a tokio runtime.
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
         config.validate()?;
         #[cfg(windows)]
         if opts.system && another_instance_running() {
-            bail!("LinkFuse is already running (its virtual adapter exists). Stop the other LinkFuse first.");
+            return Err(AlreadyRunning.into());
         }
         let table = Arc::new(LinkTable::new(config.clone()));
         let usage_file = paths::usage_path();
@@ -102,8 +151,10 @@ impl Engine {
                 }
                 Err(e) => {
                     engine.stop_inner(false);
-                    return Err(anyhow::Error::new(e))
-                        .with_context(|| format!("starting the {label} proxy on {addr} (is LinkFuse already running?)"));
+                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                        return Err(PortInUse(addr).into());
+                    }
+                    return Err(anyhow::Error::new(e)).with_context(|| format!("starting the {label} proxy on {addr}"));
                 }
             }
         }
@@ -213,13 +264,6 @@ pub fn mode_text(cfg: &Config, system: bool) -> &'static str {
     }
 }
 
-/// A warning if the proxy is reachable from other devices.
-pub fn exposure_warning(cfg: &Config) -> Option<String> {
-    cfg.proxy.listens_non_local().ok()?.then(|| {
-        "WARNING: the proxy is reachable from other devices on your network (login required).".to_string()
-    })
-}
-
 /// Load the config: an explicit path, else `%APPDATA%\LinkFuse\linkfuse.toml` if it exists, else
 /// defaults. Returns the config, where it came from, and an optional note to show the user.
 pub fn load_config(explicit: Option<PathBuf>) -> Result<(Config, String, Option<String>)> {
@@ -271,7 +315,16 @@ mod tests {
         let port = taken.local_addr().expect("addr").port();
         let cfg = Config::from_toml(&format!("[proxy]\nsocks_listen = \"127.0.0.1:{port}\"\nhttp_listen = \"\"")).expect("valid");
         let err = Engine::start(cfg, "test".into(), EngineOptions::default()).await.expect_err("port in use");
-        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+        assert_eq!(problem(&err), Problem::PortInUse(format!("127.0.0.1:{port}").parse().expect("addr")));
+        assert!(err.to_string().contains("already in use"), "{err:#}");
+    }
+
+    #[test]
+    fn problems_are_found_anywhere_in_the_error_chain() {
+        let wrapped = anyhow::Error::new(linkfuse_tun::SystemError::NotElevated).context("starting whole-system mode");
+        assert_eq!(problem(&wrapped), Problem::NeedsAdmin);
+        assert_eq!(problem(&anyhow::Error::new(AlreadyRunning)), Problem::AlreadyRunning);
+        assert_eq!(problem(&anyhow::anyhow!("no usable internet connection found")), Problem::Other);
     }
 
     #[test]

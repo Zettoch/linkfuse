@@ -70,9 +70,9 @@ pub struct Link {
     total: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
-    /// Throughput bookkeeping for automatic weights (bytes/s; see `rates`).
+    /// Throughput bookkeeping for automatic weights (see `rates`): byte total at the last sample
+    /// and the decaying peak (bytes/s).
     last_bytes: AtomicU64,
-    rate_bps: AtomicU64,
     peak_bps: AtomicU64,
     /// Decaying amount of data carried (bytes); tells "untried" apart from "slow".
     volume: AtomicU64,
@@ -115,7 +115,6 @@ impl Link {
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             last_bytes: AtomicU64::new(0),
-            rate_bps: AtomicU64::new(0),
             peak_bps: AtomicU64::new(0),
             volume: AtomicU64::new(0),
             cap: AtomicU64::new(NO_CAP),
@@ -193,8 +192,7 @@ impl Link {
     pub(crate) fn swap_last_bytes(&self, total: u64) -> u64 {
         self.last_bytes.swap(total, Relaxed)
     }
-    pub(crate) fn set_rates(&self, current_bps: u64, peak_bps: u64) {
-        self.rate_bps.store(current_bps, Relaxed);
+    pub(crate) fn set_peak_bps(&self, peak_bps: u64) {
         self.peak_bps.store(peak_bps, Relaxed);
     }
     pub fn peak_bps(&self) -> u64 {
@@ -208,7 +206,7 @@ impl Link {
     }
     /// Forget speed history (the link may be on a different network now).
     pub(crate) fn reset_rates(&self) {
-        self.set_rates(0, 0);
+        self.set_peak_bps(0);
         self.set_volume(0);
     }
 
@@ -340,7 +338,6 @@ impl Link {
             total: self.total.load(Relaxed),
             bytes_up: self.bytes_up.load(Relaxed),
             bytes_down: self.bytes_down.load(Relaxed),
-            rate_bps: self.rate_bps.load(Relaxed),
             peak_bps: self.peak_bps(),
             public_ip: self.public_ip(),
             used_today: self.used_today(),
@@ -394,8 +391,6 @@ pub struct LinkSnapshot {
     pub total: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
-    /// Throughput over the last sample (bytes/s, both directions).
-    pub rate_bps: u64,
     /// Decaying peak throughput (bytes/s); basis for the automatic weight.
     pub peak_bps: u64,
     pub public_ip: Option<IpAddr>,
@@ -575,20 +570,23 @@ impl LinkTable {
             let addrs = LinkAddrs::of(&i);
             if let Some(l) = links.iter().find(|l| l.name == i.name) {
                 let old = std::mem::replace(&mut *wr(&l.addrs), addrs);
-                let changed = old != addrs;
                 let came_back = !l.present.swap(true, Relaxed);
-                if changed || came_back {
-                    // Possibly a different network now: re-learn its public IP and speed, and
-                    // hold back traffic until a health probe confirms it works.
+                let new_network = came_back || old.v4 != addrs.v4;
+                if new_network {
+                    // Possibly a different network now: forget its public IP, speed and latency.
                     l.set_public_ip(None);
                     l.reset_rates();
                     *wr(&l.latency) = None;
+                }
+                if new_network || old.v6 != addrs.v6 {
+                    // Hold back new traffic until a health probe confirms the link works. An IPv6
+                    // change alone (e.g. a phone dropping its mobile IPv6 address when mobile data
+                    // goes off) is re-checked the same way, but keeps what was learned over IPv4.
                     l.mark_pending();
                 }
                 if came_back {
                     tracing::info!(link = %l.name, "connection is back (checking it before use)");
-                } else if changed {
-                    // E.g. a phone dropping its mobile IPv6 address when mobile data goes off.
+                } else if old != addrs {
                     tracing::warn!(
                         link = %l.name,
                         old_v4 = ?old.v4, new_v4 = ?addrs.v4, old_v6 = ?old.v6, new_v6 = ?addrs.v6,
@@ -681,7 +679,6 @@ mod tests {
 
     fn adapter(name: &str, ip: &str) -> Interface {
         Interface {
-            index: 0,
             name: name.into(),
             description: String::new(),
             kind: LinkKind::Ethernet,
@@ -716,6 +713,34 @@ mod tests {
         probe_ok(&l);
         t.apply(vec![phone]);
         assert!(l.is_up(), "an unchanged rescan doesn't disturb a working link");
+    }
+
+    #[test]
+    fn only_an_ipv4_change_forgets_what_was_learned() {
+        let mut phone = adapter("Phone", "10.0.0.2");
+        phone.addrs.push("2001:db8::5".parse().expect("ip"));
+        phone.gateways.push("fe80::1".parse().expect("ip"));
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![phone.clone()]);
+        let l = Arc::clone(&t.links()[0]);
+        probe_ok(&l);
+        l.set_peak_bps(1_000_000);
+        l.set_public_ip(Some("203.0.113.7".parse().expect("ip")));
+
+        // New IPv6 address (e.g. the mobile network renumbered): re-checked, nothing forgotten.
+        phone.addrs[1] = "2001:db8::6".parse().expect("ip");
+        t.apply(vec![phone.clone()]);
+        assert!(l.is_pending(), "re-checked");
+        assert_eq!(l.peak_bps(), 1_000_000, "speed kept");
+        assert!(l.latency().is_some() && l.public_ip().is_some(), "latency and public IP kept");
+
+        // New IPv4 address: possibly another network, so start over.
+        probe_ok(&l);
+        phone.addrs[0] = "10.0.0.3".parse().expect("ip");
+        t.apply(vec![phone]);
+        assert!(l.is_pending());
+        assert_eq!(l.peak_bps(), 0);
+        assert!(l.latency().is_none() && l.public_ip().is_none());
     }
 
     #[test]

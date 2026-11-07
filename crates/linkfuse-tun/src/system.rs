@@ -1,7 +1,7 @@
 //! Starting and stopping whole-system mode (Windows).
 
 use crate::flows::{self, FlowCtx, in_net};
-use crate::pipe::{PacketPipe, PipeStats};
+use crate::pipe::PacketPipe;
 use crate::routes::RouteGuard;
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
@@ -9,7 +9,6 @@ use linkfuse_core::LinkTable;
 use linkfuse_core::config::Ipv6Mode;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tun_rs::{AsyncDevice, DeviceBuilder};
@@ -64,13 +63,11 @@ pub struct SystemMode {
     _routes: RouteGuard,
     _tasks: Tasks,
     _device: Arc<AsyncDevice>,
-    pub if_index: u32,
-    pub stats: Arc<PipeStats>,
 }
 
 impl std::fmt::Debug for SystemMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SystemMode").field("if_index", &self.if_index).finish_non_exhaustive()
+        f.debug_struct("SystemMode").finish_non_exhaustive()
     }
 }
 
@@ -119,14 +116,12 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     tracing::info!(if_index, address = %sys.address, "LinkFuse adapter created");
 
     // Adapter <-> stack packet pipe.
-    let stats = Arc::new(PipeStats::default());
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let mut tasks = Tasks::default();
 
     let reader = Arc::clone(&device);
     let reply_tx = out_tx.clone();
-    let reader_stats = Arc::clone(&stats);
     let reader_table = Arc::clone(&table);
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
     tasks.0.push(tokio::spawn(async move {
@@ -139,7 +134,6 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
                     if classify(v6_mode, pkt, || reader_table.has_usable_v6()) == Inbound::Refuse {
                         // Refused here; this packet never reaches the stack or a real link.
                         if let Some(reply) = v6block::reject(pkt) {
-                            reader_stats.v6_refused.fetch_add(1, Relaxed);
                             let _ = reply_tx.try_send(reply);
                         }
                         continue;
@@ -171,7 +165,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     let mut tcp_cfg = TcpConfig::default();
     tcp_cfg.timeout = cfg.proxy.idle_timeout(); // default 60 s would drop quiet SSH/chat sessions
     ip_cfg.with_tcp_config(tcp_cfg);
-    let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, Arc::clone(&stats)));
+    let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx));
 
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
@@ -197,7 +191,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         ),
     }
 
-    Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device, if_index, stats })
+    Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device })
 }
 
 async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {

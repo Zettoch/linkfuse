@@ -4,19 +4,14 @@
 # Every setting is optional; the values below are the defaults.
 
 [proxy]
+# The proxies only accept programs on this computer, so these must be loopback addresses
+# (127.0.0.1 or [::1]).
 # SOCKS5 proxy (use "socks5h" / remote DNS in clients). Set to "" to disable.
 socks_listen = "127.0.0.1:1080"
 # HTTP proxy (supports CONNECT for HTTPS). Set to "" to disable.
 http_listen = "127.0.0.1:8080"
 # Hard cap on simultaneous proxied connections.
 max_connections = 1024
-# Listening on a non-loopback address exposes the proxy to your network. Keep false unless you
-# know why. When true, username and password below are required.
-allow_non_local = false
-# Proxy login (SOCKS5 username/password and HTTP Basic). When set, every client must log in.
-# Max 255 bytes each; the username must not contain ':'.
-username = ""
-password = ""
 # Domain names that resolve to private/LAN addresses are blocked (protects against DNS
 # rebinding). Typing a private IP directly (e.g. 192.168.1.1) always works.
 # Loopback (127.x), link-local (169.254.x) and multicast are always blocked.
@@ -27,6 +22,7 @@ idle_timeout_secs = 300
 
 [links]
 # Adapter names as shown by `linkfuse list`. Empty include = use every usable adapter.
+# The LinkFuse window's Settings screen switches adapters off by adding them to `exclude`.
 include = []
 exclude = []
 # How often to rescan adapters (plug/unplug detection). Cheap: a local Windows call.
@@ -85,3 +81,8 @@ targets = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]
 # when two links share one internet line. Set false to never contact that service.
 public_ip_check = true
 public_ip_interval_secs = 600
+
+[notifications]
+# Windows notifications from the LinkFuse window when a connection stops working (for 3 s or
+# more), comes back, or reaches its daily data cap.
+enabled = true

@@ -83,7 +83,6 @@ mod tests {
             total: 0,
             bytes_up: up,
             bytes_down: down,
-            rate_bps: 0,
             peak_bps: 0,
             public_ip: None,
             used_today: 0,

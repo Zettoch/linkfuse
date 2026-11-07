@@ -4,8 +4,9 @@
 //! overlap. State the window shows is kept in [`Shared`] behind a mutex and updated twice a second.
 
 use crate::history::History;
+use crate::notify::{Toasts, Watcher};
 use linkfuse_core::Config;
-use linkfuse_engine::{Engine, EngineOptions, EngineStatus, load_config, mode_text};
+use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, load_config, mode_text, problem};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -65,28 +66,32 @@ pub enum Command {
 /// The controller task. `repaint` asks the window to redraw.
 pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, repaint: impl Fn()) {
     let mut engine: Option<Engine> = None;
+    let toasts = Toasts::spawn();
+    let mut watcher = Watcher::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else {
-                    stop(&mut engine, &shared, "window closed", &repaint);
+                    stop(&mut engine, &shared, "LinkFuse quit", &repaint);
                     return;
                 };
                 match cmd {
                     Command::Start { system } => {
                         if engine.is_none() {
                             engine = start(system, &shared, &repaint).await;
+                            watcher = Watcher::default();
                         }
                     }
                     Command::Stop => stop(&mut engine, &shared, "stopped from the window", &repaint),
                     Command::Restart { system } => {
                         stop(&mut engine, &shared, "restarting with new settings", &repaint);
                         engine = start(system, &shared, &repaint).await;
+                        watcher = Watcher::default();
                     }
                     Command::Quit { done } => {
-                        stop(&mut engine, &shared, "window closed", &repaint);
+                        stop(&mut engine, &shared, "LinkFuse quit", &repaint);
                         let _ = done.send(());
                         return;
                     }
@@ -95,8 +100,14 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
             _ = tick.tick() => {
                 if let Some(e) = &engine {
                     let status = e.status();
+                    let now = Instant::now();
+                    if e.config().notifications.enabled {
+                        for (title, text) in watcher.observe(&status.links, now) {
+                            toasts.show(title, text);
+                        }
+                    }
                     let mut s = lock(&shared);
-                    s.history.push(&status.links, Instant::now());
+                    s.history.push(&status.links, now);
                     s.status = Some(status);
                     drop(s);
                     repaint();
@@ -142,7 +153,7 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
         Err(e) => {
             tracing::error!("could not start LinkFuse: {e:#}");
             s.phase = Phase::Stopped;
-            s.error = Some(explain(&format!("{e:#}"), system));
+            s.error = Some(explain(&e));
             None
         }
     };
@@ -166,19 +177,21 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
     repaint();
 }
 
-/// Add a hint for the errors people are likely to hit.
-fn explain(err: &str, system: bool) -> String {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("already running") {
-        "LinkFuse is already running. Look for its icon next to the clock (click ^ if you don't see it) \
-         and choose Show LinkFuse, or Quit LinkFuse before starting it here."
-            .to_string()
-    } else if system && (lower.contains("access is denied") || lower.contains("administrator") || lower.contains("os error 5)")) {
-        "Whole-system mode needs administrator rights. Start LinkFuse from its desktop shortcut (it runs as administrator), \
-         or untick \"Whole-system mode\" to use proxy mode only."
-            .to_string()
-    } else {
-        err.to_string()
+/// What the window says when LinkFuse can't start.
+fn explain(err: &anyhow::Error) -> String {
+    match problem(err) {
+        // Another window can't be the cause (only one runs at a time), so it's the console app.
+        Problem::AlreadyRunning => "LinkFuse is already running in a console window (linkfuse.exe). Stop it there \
+                                   (Ctrl+C), then press Start."
+            .to_string(),
+        Problem::NeedsAdmin => "Whole-system mode needs administrator rights. Start LinkFuse from its desktop shortcut \
+                                (it runs as administrator), or untick \"Whole-system mode\" to use proxy mode only."
+            .to_string(),
+        Problem::PortInUse(addr) => format!(
+            "Another program is using {addr}, which LinkFuse's proxy needs. Quit that program (or a LinkFuse \
+             running in a console window), then press Start."
+        ),
+        Problem::Other => format!("{err:#}"),
     }
 }
 
@@ -187,10 +200,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_hint_only_for_system_mode_permission_errors() {
-        assert!(explain("starting whole-system mode: Access is denied. (os error 5)", true).contains("administrator rights"));
-        assert!(!explain("starting whole-system mode: Access is denied. (os error 5)", false).contains("administrator rights"));
-        assert_eq!(explain("no usable internet connection found", true), "no usable internet connection found");
-        assert!(explain("LinkFuse is already running (its virtual adapter exists).", true).contains("next to the clock"));
+    fn known_problems_get_a_hint_others_their_message() {
+        let admin = anyhow::Error::new(linkfuse_tun::SystemError::NotElevated).context("starting whole-system mode");
+        assert!(explain(&admin).contains("desktop shortcut"));
+        assert!(explain(&anyhow::Error::new(linkfuse_engine::AlreadyRunning)).contains("console window"));
+        let port = anyhow::Error::new(linkfuse_engine::PortInUse("127.0.0.1:1080".parse().expect("addr")));
+        assert!(explain(&port).contains("127.0.0.1:1080"));
+        assert_eq!(explain(&anyhow::anyhow!("no usable internet connection found")), "no usable internet connection found");
     }
 }

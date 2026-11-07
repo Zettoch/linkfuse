@@ -15,7 +15,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
-    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, IpSuffixOriginRandom, NL_DAD_STATE,
+    NL_SUFFIX_ORIGIN, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
 };
 
 /// Upper bound on adapters we will walk, in case the list is ever malformed.
@@ -65,7 +66,6 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
         }
         let name = sanitize_label(&unsafe { pwstr_lossy(a.FriendlyName) });
         let description = sanitize_label(&unsafe { pwstr_lossy(a.Description) });
-        let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
 
         let mut addrs = Vec::new();
         let mut u = a.FirstUnicastAddress;
@@ -74,10 +74,13 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
                 break;
             }
             if let Some(ip) = unsafe { sockaddr_to_ip(&ua.Address) } {
-                addrs.push(ip);
+                addrs.push((address_rank(ua.DadState, ua.SuffixOrigin), ip));
             }
             u = ua.Next;
         }
+        // Best address first (stable sort keeps the OS order within a rank).
+        addrs.sort_by_key(|(rank, _)| *rank);
+        let addrs = addrs.into_iter().map(|(_, ip)| ip).collect();
 
         let mut gateways = Vec::new();
         let mut g = a.FirstGatewayAddress;
@@ -92,7 +95,6 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
         }
 
         out.push(Interface {
-            index,
             kind: classify(a.IfType, &description),
             name,
             description,
@@ -103,6 +105,21 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
         p = a.Next;
     }
     out
+}
+
+/// How good an address is as a link's source address (lower is better):
+/// 0. in use and stable (IPv4, or a stable IPv6 address);
+/// 1. in use but temporary (an IPv6 privacy address: Windows replaces it about daily);
+/// 2. anything else (being phased out, or still being checked for duplicates).
+///
+/// Preferring the stable one means a link's address doesn't change every time Windows rotates
+/// its temporary IPv6 addresses.
+fn address_rank(dad: NL_DAD_STATE, suffix: NL_SUFFIX_ORIGIN) -> u8 {
+    match (dad == IpDadStatePreferred, suffix == IpSuffixOriginRandom) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, _) => 2,
+    }
 }
 
 /// Longest adapter label we will read (UTF-16 units); real ones are < 256.

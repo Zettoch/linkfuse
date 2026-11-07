@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros"] }
+tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
 toml = "1.2.0"
 tracing = "0.1.44"
 

@@ -1671,10 +1671,12 @@ dependencies = [
  "eframe",
  "linkfuse-core",
  "linkfuse-engine",
+ "linkfuse-tun",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows 0.62.2",
 ]
 
 [[package]]

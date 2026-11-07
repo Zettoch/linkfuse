@@ -18,6 +18,7 @@ use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 /// Options that aren't part of the config file.
@@ -216,11 +217,29 @@ impl Engine {
         }
     }
 
-    /// Stop everything: save usage, remove routes and the virtual adapter (blocking, well under a
-    /// second), stop background tasks and close the proxy listeners.
+    /// Stop everything: save usage, remove routes and the virtual adapter, stop background tasks
+    /// and close the proxy listeners. Blocks until Windows has removed the adapter (normally well
+    /// under a second), so LinkFuse can start again right away.
     pub fn stop(mut self, reason: &str) {
         tracing::info!(reason, "stopping LinkFuse");
+        #[cfg(windows)]
+        let had_adapter = self.system_mode.is_some();
         self.stop_inner(true);
+        // Windows removes the virtual adapter a moment after LinkFuse lets go of it (once the
+        // stopped tasks have let go too). Starting again before that would find the adapter and
+        // take it for another LinkFuse, so wait until it's gone.
+        #[cfg(windows)]
+        if had_adapter {
+            let started = Instant::now();
+            if wait_until(ADAPTER_REMOVAL_LIMIT, || !another_instance_running()) {
+                tracing::info!(ms = started.elapsed().as_millis() as u64, "virtual adapter removed");
+            } else {
+                tracing::warn!(
+                    "the virtual adapter was still there {} s after stopping",
+                    ADAPTER_REMOVAL_LIMIT.as_secs()
+                );
+            }
+        }
         tracing::info!("LinkFuse stopped cleanly");
     }
 
@@ -241,6 +260,25 @@ impl Drop for Engine {
     /// tasks (usage was saved within the last 5 s by the background task).
     fn drop(&mut self) {
         self.stop_inner(false);
+    }
+}
+
+/// How long [`Engine::stop`] waits for Windows to remove the virtual adapter.
+#[cfg(windows)]
+const ADAPTER_REMOVAL_LIMIT: Duration = Duration::from_secs(10);
+
+/// Check `done` every 50 ms until it is true (returns true) or `limit` has passed (returns false).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -317,6 +355,23 @@ mod tests {
         let err = Engine::start(cfg, "test".into(), EngineOptions::default()).await.expect_err("port in use");
         assert_eq!(problem(&err), Problem::PortInUse(format!("127.0.0.1:{port}").parse().expect("addr")));
         assert!(err.to_string().contains("already in use"), "{err:#}");
+    }
+
+    #[test]
+    fn waiting_ends_when_done_or_at_the_limit() {
+        let start = Instant::now();
+        assert!(wait_until(Duration::from_secs(5), || true));
+        assert!(start.elapsed() < Duration::from_millis(40), "done at once: no waiting");
+        let mut checks = 0;
+        assert!(wait_until(Duration::from_secs(5), || {
+            checks += 1;
+            checks == 3
+        }));
+        assert_eq!(checks, 3);
+        let start = Instant::now();
+        assert!(!wait_until(Duration::from_millis(120), || false));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(120) && took < Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

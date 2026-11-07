@@ -1,8 +1,8 @@
 //! Windows adapter listing via `GetAdaptersAddresses` (iphlpapi).
 //!
-//! This is the only module in LinkFuse that uses `unsafe`. Every unsafe block only reads the
-//! linked list the OS wrote into our own, correctly sized and aligned buffer, and that buffer
-//! stays alive for the whole parse.
+//! One of the three small places in LinkFuse that use `unsafe` (with `clock::today` and
+//! `desktop`). Every unsafe block here only reads the linked list the OS wrote into our own,
+//! correctly sized and aligned buffer, and that buffer stays alive for the whole parse.
 #![allow(unsafe_code)]
 
 use super::{Error, Interface, classify, sanitize_label};

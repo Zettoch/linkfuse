@@ -1,0 +1,18 @@
+[package]
+name = "linkfuse-icongen"
+description = "Writes the icon files in assets/icons (SVG, PNG, ICO) from linkfuse-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "linkfuse-icongen"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+linkfuse-icon = { path = "../linkfuse-icon" }
+png = "0.18.1"

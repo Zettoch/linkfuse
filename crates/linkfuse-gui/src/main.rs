@@ -65,6 +65,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: viewport
             .with_title("LinkFuse")
+            // Title bar, taskbar and Alt+Tab (eframe scales it to the sizes Windows asks for).
+            .with_icon(Arc::new(egui::IconData { rgba: linkfuse_icon::app_rgba(256), width: 256, height: 256 }))
             .with_inner_size([760.0, 680.0])
             .with_min_inner_size([560.0, 420.0])
             .with_visible(!opts.tray_only),

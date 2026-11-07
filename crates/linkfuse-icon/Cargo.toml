@@ -1,0 +1,10 @@
+[package]
+name = "linkfuse-icon"
+description = "The LinkFuse mark and icons, drawn in code (window, tray, .exe icon and the files in assets/icons)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

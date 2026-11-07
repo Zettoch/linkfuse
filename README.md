@@ -46,7 +46,8 @@ This builds two programs in `target/release/`:
 ## Install for everyday use (desktop shortcut)
 
 1. Copy `linkfuse-gui.exe`, `linkfuse.exe`, `wintun.dll` and Wintun's `LICENSE.txt` into
-   `C:\Program Files\LinkFuse` (needs administrator).
+   `C:\Program Files\LinkFuse` (needs administrator), and `assets\icons\linkfuse-256.png` as
+   `linkfuse.png` (optional: the icon Windows shows on LinkFuse's notifications).
 
    Use Program Files on purpose: LinkFuse runs as administrator, so it must live where only
    administrators can change it. In a normal user folder, any program running as you could
@@ -69,16 +70,28 @@ Double-click it and click Yes: the LinkFuse window opens and starts whole-system
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
-reported. Turn them off under *Settings → Notifications*.
+reported. Turn them off under *Settings → Notifications* or in the tray menu (at once, no
+restart).
 
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
-running. The tray icon is green while LinkFuse runs, orange while it starts or stops, and grey
-when it's stopped; hover it for the status. Click it to bring the window back. To stop
-LinkFuse, right-click it and choose **Quit LinkFuse**: it then saves today's data usage and
-removes its routes and adapter (well under 1 s). Untick *Whole-system mode* (or start with
-`linkfuse-gui.exe --proxy`) to use proxy mode only, which needs no administrator rights. Only
-one LinkFuse window runs at a time: opening it again (for example from the desktop shortcut
-while it sits in the tray) brings the running one to the front.
+running. The tray icon is the LinkFuse mark: green while LinkFuse runs, amber while it starts or
+stops, and white (dark taskbar) or grey (light taskbar) when it's stopped; it follows the
+taskbar's theme and display scale by itself. Hover it for the status; click it to bring the
+window back. Right-click it for the menu:
+- **Start** and **Stop**, and **Whole-system mode** (changeable while stopped). Untick it, or
+  start with `linkfuse-gui.exe --proxy`, to use proxy mode only, which needs no administrator
+  rights.
+- **Settings**: notifications, start when I log in, game mode, automatic weights, IPv6 (Block /
+  Route / Pass) and which connections to use, one click each. They are saved like the Settings
+  screen saves them. While LinkFuse runs, changing game mode, weights, IPv6 or the connections
+  restarts it (a second or two; open connections reconnect), and the menu says so.
+  *All settings…* opens the Settings screen.
+- **Quit LinkFuse**: stops LinkFuse, saving today's data usage and removing its routes and
+  adapter (well under 1 s).
+
+The menu always shows the current state, including changes made in the window or in the
+settings file. Only one LinkFuse window runs at a time: opening it again (for example from the
+desktop shortcut while it sits in the tray) brings the running one to the front.
 
 **Start when you log in:** tick it under *Settings → Startup*. LinkFuse then starts in the
 tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
@@ -92,6 +105,11 @@ Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Use the Settings scre
 editor such as Notepad for the rest. Files written by programs started from a *packaged*
 (Microsoft Store / MSIX) app may be redirected by Windows into that app's private folder, where
 LinkFuse won't see them.
+
+**The icon:** two strands, two internet links, come together into one band twice as thick,
+the combined connection. It is drawn in code (`crates/linkfuse-icon`), and the files in
+`assets/icons` (SVG, PNG from 16 to 512 px, the ICO built into both .exe files, and the tray
+variants) are generated from it; see `assets/icons/README.md` for the colours.
 
 ## Usage (console app)
 
@@ -251,10 +269,12 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
 - **Plain HTTP forwards exactly one request per connection.** The `Host` header always comes
   from the URL, hop-by-hop headers are removed, and only `Content-Length` bytes of body are sent.
   A pipelined second request can never reach the first site.
-- `unsafe` is denied across the workspace, with two small, documented exceptions:
+- `unsafe` is denied across the workspace, with three small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
     bounded, unaligned reads;
-  - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers.
+  - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
+  - one read-only registry call in `crates/linkfuse-core/src/desktop.rs` (whether the taskbar
+    is light or dark, for the tray icon's colour), into a 4-byte value of fixed size.
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):

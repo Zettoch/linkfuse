@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>LinkFuse</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="16" x2="0" y2="496" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#17213B"/><stop offset="1" stop-color="#0A0F1C"/></linearGradient>
+    <radialGradient id="glow" cx="290.1333" cy="256" r="288" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3BE38B" stop-opacity="0.26"/><stop offset="1" stop-color="#3BE38B" stop-opacity="0"/></radialGradient>
+    <linearGradient id="upper" x1="9" y1="0" x2="19" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#2CD4F2"/><stop offset="1" stop-color="#C4FFE6"/></linearGradient>
+    <linearGradient id="lower" x1="9" y1="0" x2="19" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3BE38B"/><stop offset="1" stop-color="#C4FFE6"/></linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tile)"/>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#glow)"/>
+  <g transform="translate(51.2 51.2) scale(17.0667)">
+    <path d="M14 9.5H18V9A3 3 0 0 1 18 15V14.5H14Z" fill="url(#lower)"/>
+    <path d="M14 9.5H18V9A3 3 0 0 1 21 12H14Z" fill="url(#upper)"/>
+    <path d="M4.5 4.5C9 4.5 9 10.5 13.5 10.5H18" fill="none" stroke="url(#upper)" stroke-width="3" stroke-linecap="round"/>
+    <path d="M4.5 19.5C9 19.5 9 13.5 13.5 13.5H18" fill="none" stroke="url(#lower)" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-tun", "crates/linkfuse-engine", "crates/linkfuse-cli", "crates/linkfuse-gui"]
+members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-tun", "crates/linkfuse-engine", "crates/linkfuse-cli", "crates/linkfuse-gui", "crates/linkfuse-icon", "crates/linkfuse-icongen"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
-# Only the small, reviewed OS-binding module may opt out (see crates/linkfuse-core/src/iface/windows.rs).
+# Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list),
+# clock.rs (local date) and desktop.rs (taskbar theme).
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
@@ -23,3 +24,7 @@ unwrap_used = "warn"
 lto = true
 codegen-units = 1
 strip = true
+
+# Icons are drawn pixel by pixel: keep that fast in debug builds and tests too.
+[profile.dev.package.linkfuse-icon]
+opt-level = 3

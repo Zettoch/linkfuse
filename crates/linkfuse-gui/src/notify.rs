@@ -159,17 +159,29 @@ mod sys {
     const APP_ID: &str = "LinkFuse.LinkFuse";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// Register the app id with the name Windows shows on notifications (once per run; harmless
-    /// to repeat). Uses the system's own reg.exe with fixed arguments.
+    /// Register the app id with the name (and icon) Windows shows on notifications (once per
+    /// run; harmless to repeat). Uses the system's own reg.exe with fixed arguments.
     pub fn register() -> bool {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let reg = root.join("System32").join("reg.exe");
         let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
-        std::process::Command::new(root.join("System32").join("reg.exe"))
-            .args(["add", &key, "/v", "DisplayName", "/t", "REG_SZ", "/d", "LinkFuse", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        let set = |value: &str, data: &str| {
+            std::process::Command::new(&reg)
+                .args(["add", &key, "/v", value, "/t", "REG_SZ", "/d", data, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let named = set("DisplayName", "LinkFuse");
+        // The icon: linkfuse.png next to the program, when it was installed with it.
+        let icon = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("linkfuse.png")));
+        if let Some(png) = icon.filter(|p| p.is_file())
+            && !set("IconUri", &png.display().to_string())
+        {
+            tracing::warn!("could not register LinkFuse's icon for Windows notifications");
+        }
+        named
     }
 
     pub fn show(title: &str, text: &str) -> windows::core::Result<()> {

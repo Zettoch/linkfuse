@@ -1,19 +1,87 @@
-//! The LinkFuse icon next to the clock: shows whether LinkFuse runs, brings the window back, and
-//! has the only Quit (the window's X just hides it).
+//! The LinkFuse icon next to the clock, and its menu.
+//!
+//! The icon is the LinkFuse mark, drawn at the tray's exact size: green while LinkFuse runs, amber
+//! while it starts or stops, and white (dark taskbar) or grey (light taskbar) when it's stopped.
+//! A left click opens the window. The right-click menu starts and stops LinkFuse, switches the
+//! main settings, and has the only Quit (the window's X just hides the window).
+//!
+//! [`TrayModel::new`] works out everything the tray shows from the app's state (tested without a
+//! tray); [`Tray::show`] puts it on screen, changing only what changed.
 
+use crate::autostart;
+use crate::controller::Phase;
 use eframe::egui;
+use linkfuse_core::config::Ipv6Mode;
+use linkfuse_engine::settings::Settings;
+use linkfuse_icon::palette;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const ICON_SIZE: u32 = 32;
 /// Windows shows at most 127 characters of a tray tooltip.
 const MAX_TOOLTIP_CHARS: usize = 120;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a click in the tray asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    ShowSettings,
+    Start,
+    Stop,
+    ToggleSystem,
+    ToggleNotifications,
+    ToggleAutostart,
+    ToggleGame,
+    ToggleAutoWeights,
+    Ipv6(Ipv6Mode),
+    /// Switch a connection (by adapter name) on or off.
+    ToggleLink(String),
     Quit,
+}
+
+/// Menu item ids.
+mod id {
+    pub const STATUS: &str = "status";
+    pub const SHOW: &str = "show";
+    pub const START: &str = "start";
+    pub const STOP: &str = "stop";
+    pub const SYSTEM: &str = "system";
+    pub const SETTINGS_MENU: &str = "settings-menu";
+    pub const NOTIFICATIONS: &str = "notifications";
+    pub const AUTOSTART: &str = "autostart";
+    pub const NOTE: &str = "note";
+    pub const GAME: &str = "game";
+    pub const WEIGHTS: &str = "weights";
+    pub const IPV6_MENU: &str = "ipv6-menu";
+    pub const IPV6_BLOCK: &str = "ipv6-block";
+    pub const IPV6_ROUTE: &str = "ipv6-route";
+    pub const IPV6_PASS: &str = "ipv6-pass";
+    pub const LINKS_MENU: &str = "links-menu";
+    pub const NO_LINKS: &str = "no-links";
+    /// Followed by the adapter's name.
+    pub const LINK: &str = "link:";
+    pub const ALL_SETTINGS: &str = "all-settings";
+    pub const QUIT: &str = "quit";
+}
+
+/// The action for a clicked menu item (`None` for items that only show something).
+pub fn action_for(item_id: &str) -> Option<TrayAction> {
+    Some(match item_id {
+        id::SHOW => TrayAction::Show,
+        id::ALL_SETTINGS => TrayAction::ShowSettings,
+        id::START => TrayAction::Start,
+        id::STOP => TrayAction::Stop,
+        id::SYSTEM => TrayAction::ToggleSystem,
+        id::NOTIFICATIONS => TrayAction::ToggleNotifications,
+        id::AUTOSTART => TrayAction::ToggleAutostart,
+        id::GAME => TrayAction::ToggleGame,
+        id::WEIGHTS => TrayAction::ToggleAutoWeights,
+        id::IPV6_BLOCK => TrayAction::Ipv6(Ipv6Mode::Block),
+        id::IPV6_ROUTE => TrayAction::Ipv6(Ipv6Mode::Route),
+        id::IPV6_PASS => TrayAction::Ipv6(Ipv6Mode::Pass),
+        id::QUIT => TrayAction::Quit,
+        other => TrayAction::ToggleLink(other.strip_prefix(id::LINK).filter(|n| !n.is_empty())?.to_string()),
+    })
 }
 
 /// What the icon shows.
@@ -24,23 +92,252 @@ pub enum TrayState {
     Stopped,
 }
 
+impl TrayState {
+    fn colour(self, light_taskbar: bool) -> linkfuse_icon::Rgb {
+        match self {
+            TrayState::Running => palette::TRAY_RUNNING,
+            TrayState::Busy => palette::TRAY_BUSY,
+            TrayState::Stopped => palette::TRAY_STOPPED,
+        }
+        .on(light_taskbar)
+    }
+}
+
+/// One "use this connection" item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkItem {
+    pub name: String,
+    pub label: String,
+    pub on: bool,
+    pub enabled: bool,
+}
+
+/// The connections the user can switch on or off: every usable adapter Windows has now, plus any
+/// switched off in the settings that isn't connected. The last connection in use can't be
+/// switched off (LinkFuse would have nothing to use), and adapters outside `links.include` can't
+/// be switched on.
+pub fn connection_items(adapters: &[String], settings: &Settings, include: &[String]) -> Vec<LinkItem> {
+    let mut names: Vec<String> = adapters.to_vec();
+    for n in &settings.excluded {
+        if !names.iter().any(|a| a.eq_ignore_ascii_case(n)) {
+            names.push(n.clone());
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let included = |n: &str| include.is_empty() || include.iter().any(|i| i.eq_ignore_ascii_case(n));
+    let in_use = names.iter().filter(|n| included(n) && !settings.is_excluded(n)).count();
+    names
+        .into_iter()
+        .map(|name| {
+            let connected = adapters.iter().any(|a| a.eq_ignore_ascii_case(&name));
+            let on = included(&name) && !settings.is_excluded(&name);
+            let label = match (included(&name), connected) {
+                (false, _) => format!("{name} (not in links.include)"),
+                (true, false) => format!("{name} (not connected)"),
+                (true, true) => name.clone(),
+            };
+            LinkItem { enabled: included(&name) && !(on && in_use <= 1), on, label, name }
+        })
+        .collect()
+}
+
+/// Everything the tray shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayModel {
+    pub state: TrayState,
+    pub tooltip: String,
+    /// The first, greyed-out line of the menu.
+    pub status: String,
+    pub can_start: bool,
+    pub can_stop: bool,
+    /// "Whole-system mode", changeable only while stopped.
+    pub system: bool,
+    pub system_enabled: bool,
+    /// The settings as saved; `None` if the settings file can't be read (its items are off then).
+    pub settings: Option<Settings>,
+    /// Settings can't change while LinkFuse starts or stops.
+    pub settings_enabled: bool,
+    /// The note above the settings that need a restart.
+    pub note: String,
+    /// "Start when I log in": `None` while unknown or unavailable (the item is greyed out).
+    pub autostart: Option<bool>,
+    pub links: Vec<LinkItem>,
+}
+
+/// The app state a [`TrayModel`] is made from.
+pub struct TrayInput<'a> {
+    pub phase: Phase,
+    /// The last start failed.
+    pub failed: bool,
+    /// While running: whole-system mode or not, and how many connections are up.
+    pub running: Option<(bool, usize)>,
+    /// The window's "Whole-system mode" choice.
+    pub system: bool,
+    pub settings: Option<&'a Settings>,
+    pub include: &'a [String],
+    pub adapters: &'a [String],
+    /// "Start when I log in" as last checked (`None`: not checked yet).
+    pub autostart: Option<&'a autostart::Status>,
+    /// A change of "Start when I log in" is under way.
+    pub autostart_busy: bool,
+}
+
+fn connections(n: usize) -> String {
+    if n == 1 { "1 connection".into() } else { format!("{n} connections") }
+}
+
+impl TrayModel {
+    pub fn new(i: &TrayInput<'_>) -> Self {
+        let (state, status, tooltip) = match (i.phase, i.running) {
+            (Phase::Running, Some((system, up))) => (
+                TrayState::Running,
+                format!("Running in {} mode · {} up", if system { "whole-system" } else { "proxy" }, connections(up)),
+                format!("LinkFuse: running, {} up", connections(up)),
+            ),
+            (Phase::Running, None) => (TrayState::Running, "Running".into(), "LinkFuse: running".into()),
+            (Phase::Starting, _) => (TrayState::Busy, "Starting…".into(), "LinkFuse: starting…".into()),
+            (Phase::Stopping, _) => (TrayState::Busy, "Stopping…".into(), "LinkFuse: stopping…".into()),
+            (Phase::Stopped, _) if i.failed => (
+                TrayState::Stopped,
+                "Stopped: LinkFuse couldn't start (open it to see why)".into(),
+                "LinkFuse: stopped (couldn't start; click for details)".into(),
+            ),
+            (Phase::Stopped, _) => (TrayState::Stopped, "Stopped".into(), "LinkFuse: stopped".into()),
+        };
+        let idle = matches!(i.phase, Phase::Running | Phase::Stopped);
+        let autostart = match i.autostart {
+            _ if i.autostart_busy => None,
+            Some(autostart::Status::On) => Some(true),
+            Some(autostart::Status::Off | autostart::Status::OtherTarget) => Some(false),
+            Some(autostart::Status::Unavailable(_)) | None => None,
+        };
+        Self {
+            state,
+            tooltip: tooltip.chars().take(MAX_TOOLTIP_CHARS).collect(),
+            status,
+            can_start: i.phase == Phase::Stopped,
+            can_stop: i.phase == Phase::Running,
+            system: i.system,
+            system_enabled: i.phase == Phase::Stopped,
+            settings: i.settings.cloned(),
+            settings_enabled: idle && i.settings.is_some(),
+            note: if i.phase == Phase::Running {
+                "Changing these restarts LinkFuse:".into()
+            } else {
+                "Used the next time LinkFuse starts:".into()
+            },
+            autostart,
+            links: i.settings.map(|s| connection_items(i.adapters, s, i.include)).unwrap_or_default(),
+        }
+    }
+}
+
+/// The menu items that change.
+struct Items {
+    status: MenuItem,
+    start: MenuItem,
+    stop: MenuItem,
+    system: CheckMenuItem,
+    notifications: CheckMenuItem,
+    autostart: CheckMenuItem,
+    note: MenuItem,
+    game: CheckMenuItem,
+    weights: CheckMenuItem,
+    ipv6: Submenu,
+    ipv6_modes: [(Ipv6Mode, CheckMenuItem); 3],
+    links: Submenu,
+    /// The connection items now in `links` (their names and labels), and the items themselves.
+    link_items: Vec<(LinkItem, CheckMenuItem)>,
+    no_links: Option<MenuItem>,
+}
+
 pub struct Tray {
     icon: TrayIcon,
     actions: Receiver<TrayAction>,
-    shown: Option<(TrayState, String)>,
+    items: Items,
+    /// What is on screen now; `None` after a click (Windows may have toggled a check mark).
+    shown: Option<TrayModel>,
+    /// The icon on screen: state, light taskbar, size in pixels.
+    icon_key: Option<(TrayState, bool, u32)>,
+    tooltip: Option<String>,
+}
+
+/// A menu label shows `&` only when doubled (a single one marks the shortcut letter).
+fn label(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+fn separator() -> PredefinedMenuItem {
+    PredefinedMenuItem::separator()
 }
 
 impl Tray {
-    /// Create the icon. Must run on the window's (main) thread. `ctx` is woken on every click so
-    /// the app sees it even while the window is hidden.
+    /// Create the icon and its menu. Must run on the window's (main) thread. `ctx` is woken on
+    /// every click so the app sees it even while the window is hidden.
     pub fn new(ctx: &egui::Context) -> anyhow::Result<Self> {
-        let show = MenuItem::new("Show LinkFuse", true, None);
-        let quit = MenuItem::new("Quit LinkFuse", true, None);
+        let check = |item_id: &str, text: &str| CheckMenuItem::with_id(item_id, text, false, false, None);
+        let item = |item_id: &str, text: &str, enabled: bool| MenuItem::with_id(item_id, text, enabled, None);
+
+        let ipv6_modes = [
+            (Ipv6Mode::Block, check(id::IPV6_BLOCK, "Block: apps use IPv4 (most reliable)")),
+            (Ipv6Mode::Route, check(id::IPV6_ROUTE, "Route: carry IPv6 over connections that have it")),
+            (Ipv6Mode::Pass, check(id::IPV6_PASS, "Pass: IPv6 bypasses LinkFuse")),
+        ];
+        let ipv6 = Submenu::with_id(id::IPV6_MENU, "IPv6 (whole-system mode)", true);
+        for (_, i) in &ipv6_modes {
+            ipv6.append(i)?;
+        }
+        let items = Items {
+            status: item(id::STATUS, "LinkFuse", false),
+            start: item(id::START, "Start", false),
+            stop: item(id::STOP, "Stop", false),
+            system: check(id::SYSTEM, "Whole-system mode (all apps)"),
+            notifications: check(id::NOTIFICATIONS, "Notifications"),
+            autostart: check(id::AUTOSTART, "Start when I log in"),
+            note: item(id::NOTE, "", false),
+            game: check(id::GAME, "Game mode"),
+            weights: check(id::WEIGHTS, "Automatic weights"),
+            ipv6,
+            ipv6_modes,
+            links: Submenu::with_id(id::LINKS_MENU, "Connections", true),
+            link_items: Vec::new(),
+            no_links: None,
+        };
+        // Always enabled: "All settings…" is in it.
+        let settings_menu = Submenu::with_id(id::SETTINGS_MENU, "Settings", true);
+        let all_settings = item(id::ALL_SETTINGS, "All settings…", true);
+        let settings_entries: [&dyn IsMenuItem; 10] = [
+            &items.notifications,
+            &items.autostart,
+            &separator(),
+            &items.note,
+            &items.game,
+            &items.weights,
+            &items.ipv6,
+            &items.links,
+            &separator(),
+            &all_settings,
+        ];
+        settings_menu.append_items(&settings_entries)?;
+
         let menu = Menu::new();
-        menu.append(&show)?;
-        menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&quit)?;
-        let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+        let show = item(id::SHOW, "Open LinkFuse", true);
+        let quit = item(id::QUIT, "Quit LinkFuse", true);
+        let entries: [&dyn IsMenuItem; 11] = [
+            &items.status,
+            &separator(),
+            &show,
+            &separator(),
+            &items.start,
+            &items.stop,
+            &items.system,
+            &separator(),
+            &settings_menu,
+            &separator(),
+            &quit,
+        ];
+        menu.append_items(&entries)?;
 
         let (tx, actions) = channel::<TrayAction>();
         let send = move |tx: &Sender<TrayAction>, ctx: &egui::Context, a: TrayAction| {
@@ -50,10 +347,8 @@ impl Tray {
         {
             let (tx, ctx) = (tx.clone(), ctx.clone());
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-                if e.id == show_id {
-                    send(&tx, &ctx, TrayAction::Show);
-                } else if e.id == quit_id {
-                    send(&tx, &ctx, TrayAction::Quit);
+                if let Some(a) = action_for(e.id.as_ref()) {
+                    send(&tx, &ctx, a);
                 }
             }));
         }
@@ -68,81 +363,224 @@ impl Tray {
         }
 
         let icon = TrayIconBuilder::new()
-            .with_icon(icon(TrayState::Stopped)?)
+            .with_icon(icon(TrayState::Stopped, false, 16)?)
             .with_tooltip("LinkFuse")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Self { icon, actions, shown: None })
+        Ok(Self { icon, actions, items, shown: None, icon_key: None, tooltip: None })
     }
 
     /// Clicks and menu choices since the last call.
-    pub fn actions(&self) -> Vec<TrayAction> {
-        self.actions.try_iter().collect()
+    pub fn actions(&mut self) -> Vec<TrayAction> {
+        let actions: Vec<TrayAction> = self.actions.try_iter().collect();
+        if !actions.is_empty() {
+            // A click on a check item flips its mark at once; put back what's true on the next show.
+            self.shown = None;
+        }
+        actions
     }
 
-    /// Update the icon and tooltip (only when they changed).
-    pub fn show_state(&mut self, state: TrayState, tooltip: &str) {
-        let tooltip: String = tooltip.chars().take(MAX_TOOLTIP_CHARS).collect();
-        if self.shown.as_ref().is_some_and(|(s, t)| *s == state && *t == tooltip) {
+    /// Put `model` on screen: the icon in its colour for the taskbar's theme at `size` pixels,
+    /// the tooltip and the menu. Only what changed is updated.
+    pub fn show(&mut self, model: &TrayModel, light_taskbar: bool, size: u32) {
+        let key = (model.state, light_taskbar, size);
+        if self.icon_key != Some(key) {
+            match icon(model.state, light_taskbar, size) {
+                Ok(i) => {
+                    let _ = self.icon.set_icon(Some(i));
+                    self.icon_key = Some(key);
+                }
+                Err(e) => tracing::warn!("could not draw the tray icon: {e:#}"),
+            }
+        }
+        if self.tooltip.as_deref() != Some(model.tooltip.as_str()) {
+            let _ = self.icon.set_tooltip(Some(&model.tooltip));
+            self.tooltip = Some(model.tooltip.clone());
+        }
+        if self.shown.as_ref() == Some(model) {
             return;
         }
-        if self.shown.as_ref().is_none_or(|(s, _)| *s != state)
-            && let Ok(i) = icon(state)
-        {
-            let _ = self.icon.set_icon(Some(i));
+        let it = &mut self.items;
+        it.status.set_text(label(&model.status));
+        it.start.set_enabled(model.can_start);
+        it.stop.set_enabled(model.can_stop);
+        it.system.set_checked(model.system);
+        it.system.set_enabled(model.system_enabled);
+        let s = model.settings.as_ref();
+        let on = model.settings_enabled;
+        it.notifications.set_checked(s.is_some_and(|s| s.notifications));
+        it.notifications.set_enabled(on);
+        it.autostart.set_checked(model.autostart == Some(true));
+        it.autostart.set_enabled(model.autostart.is_some());
+        it.note.set_text(&model.note);
+        it.game.set_checked(s.is_some_and(|s| s.game_enabled));
+        it.game.set_enabled(on);
+        it.weights.set_checked(s.is_some_and(|s| s.auto_weights));
+        it.weights.set_enabled(on);
+        it.ipv6.set_enabled(on);
+        for (mode, item) in &it.ipv6_modes {
+            item.set_checked(s.is_some_and(|s| s.ipv6 == *mode));
         }
-        let _ = self.icon.set_tooltip(Some(&tooltip));
-        self.shown = Some((state, tooltip));
+        it.links.set_enabled(on);
+        show_links(it, &model.links);
+        self.shown = Some(model.clone());
     }
 }
 
-fn icon(state: TrayState) -> anyhow::Result<Icon> {
-    Ok(Icon::from_rgba(icon_rgba(state), ICON_SIZE, ICON_SIZE)?)
-}
-
-/// A filled circle in the state's colour with two white links joined by a bar (drawn here, so no
-/// image file is needed). Edges are anti-aliased.
-fn icon_rgba(state: TrayState) -> Vec<u8> {
-    let (r, g, b) = match state {
-        TrayState::Running => (40, 160, 80),
-        TrayState::Busy => (225, 140, 40),
-        TrayState::Stopped => (130, 130, 130),
-    };
-    let n = ICON_SIZE as f32;
-    let c = n / 2.0;
-    let mut out = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = ((px - c).powi(2) + (py - c).powi(2)).sqrt();
-            let alpha = (c - 0.5 - d + 0.5).clamp(0.0, 1.0); // circle radius c - 0.5
-            // White marks: two dots and the bar between them.
-            let dot = |cx: f32| ((px - cx).powi(2) + (py - c).powi(2)).sqrt() <= n * 0.14;
-            let bar = (py - c).abs() <= n * 0.06 && px >= n * 0.3 && px <= n * 0.7;
-            let white = dot(n * 0.3) || dot(n * 0.7) || bar;
-            let (pr, pg, pb) = if white { (255, 255, 255) } else { (r, g, b) };
-            out.extend_from_slice(&[pr, pg, pb, (alpha * 255.0).round() as u8]);
+/// Make the Connections submenu list `links`, rebuilding it only when the list itself changed.
+fn show_links(it: &mut Items, links: &[LinkItem]) {
+    let same_list = it.link_items.len() == links.len()
+        && it.link_items.iter().zip(links).all(|((a, _), b)| a.name == b.name && a.label == b.label);
+    if !same_list {
+        for (_, item) in it.link_items.drain(..) {
+            let _ = it.links.remove(&item);
+        }
+        if let Some(none) = it.no_links.take() {
+            let _ = it.links.remove(&none);
+        }
+        for l in links {
+            let item = CheckMenuItem::with_id(format!("{}{}", id::LINK, l.name), label(&l.label), l.enabled, l.on, None);
+            if it.links.append(&item).is_ok() {
+                it.link_items.push((l.clone(), item));
+            }
+        }
+        if links.is_empty() {
+            let none = MenuItem::with_id(id::NO_LINKS, "(No connections found)", false, None);
+            if it.links.append(&none).is_ok() {
+                it.no_links = Some(none);
+            }
         }
     }
-    out
+    for ((shown, item), l) in it.link_items.iter_mut().zip(links) {
+        item.set_checked(l.on);
+        item.set_enabled(l.enabled);
+        *shown = l.clone();
+    }
+}
+
+fn icon(state: TrayState, light_taskbar: bool, size: u32) -> anyhow::Result<Icon> {
+    Ok(Icon::from_rgba(linkfuse_icon::mark_rgba(size, state.colour(light_taskbar)), size, size)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn settings(excluded: &[&str]) -> Settings {
+        Settings {
+            ipv6: Ipv6Mode::Route,
+            game_enabled: true,
+            auto_weights: true,
+            data_caps: BTreeMap::new(),
+            excluded: excluded.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
+            notifications: true,
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn input<'a>(phase: Phase, s: Option<&'a Settings>, adapters: &'a [String]) -> TrayInput<'a> {
+        TrayInput {
+            phase,
+            failed: false,
+            running: (phase == Phase::Running).then_some((true, 2)),
+            system: true,
+            settings: s,
+            include: &[],
+            adapters,
+            autostart: None,
+            autostart_busy: false,
+        }
+    }
 
     #[test]
-    fn icon_is_a_round_coloured_badge() {
-        for state in [TrayState::Running, TrayState::Busy, TrayState::Stopped] {
-            let px = icon_rgba(state);
-            assert_eq!(px.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
-            assert_eq!(px[3], 0, "corner is transparent");
-            let mid = ((ICON_SIZE / 2 * ICON_SIZE + ICON_SIZE / 2) * 4) as usize;
-            assert_eq!(&px[mid..mid + 4], &[255, 255, 255, 255], "centre bar is white");
-            let edge = ((ICON_SIZE / 2 * ICON_SIZE + 2) * 4) as usize;
-            assert_eq!(px[edge + 3], 255, "inside the circle is opaque");
+    fn every_item_id_maps_to_its_action() {
+        assert_eq!(action_for("start"), Some(TrayAction::Start));
+        assert_eq!(action_for("stop"), Some(TrayAction::Stop));
+        assert_eq!(action_for("ipv6-pass"), Some(TrayAction::Ipv6(Ipv6Mode::Pass)));
+        assert_eq!(action_for("link:Ethernet 3"), Some(TrayAction::ToggleLink("Ethernet 3".into())));
+        assert_eq!(action_for("link:"), None);
+        for shows_only in ["status", "note", "no-links", "settings-menu", "links-menu", "ipv6-menu", "other"] {
+            assert_eq!(action_for(shows_only), None, "{shows_only}");
         }
-        assert_ne!(icon_rgba(TrayState::Running), icon_rgba(TrayState::Stopped));
+    }
+
+    #[test]
+    fn start_and_stop_follow_the_phase() {
+        let s = settings(&[]);
+        let a = names(&["Ethernet 2"]);
+        let running = TrayModel::new(&input(Phase::Running, Some(&s), &a));
+        assert_eq!((running.state, running.can_start, running.can_stop), (TrayState::Running, false, true));
+        assert_eq!(running.status, "Running in whole-system mode · 2 connections up");
+        assert!(!running.system_enabled, "the mode can't change while running");
+        assert!(running.settings_enabled && running.note.contains("restarts"));
+
+        let stopped = TrayModel::new(&input(Phase::Stopped, Some(&s), &a));
+        assert_eq!((stopped.state, stopped.can_start, stopped.can_stop), (TrayState::Stopped, true, false));
+        assert!(stopped.system_enabled && stopped.settings_enabled);
+
+        for busy in [Phase::Starting, Phase::Stopping] {
+            let m = TrayModel::new(&input(busy, Some(&s), &a));
+            assert_eq!((m.state, m.can_start, m.can_stop, m.settings_enabled), (TrayState::Busy, false, false, false));
+        }
+
+        let mut failed = input(Phase::Stopped, Some(&s), &a);
+        failed.failed = true;
+        assert!(TrayModel::new(&failed).tooltip.contains("couldn't start"));
+    }
+
+    #[test]
+    fn unreadable_settings_grey_out_their_items() {
+        let a = names(&["Ethernet 2"]);
+        let m = TrayModel::new(&input(Phase::Stopped, None, &a));
+        assert!(m.settings.is_none() && !m.settings_enabled && m.links.is_empty());
+    }
+
+    #[test]
+    fn autostart_item() {
+        let s = settings(&[]);
+        let a = names(&["Ethernet 2"]);
+        let with = |status: Option<autostart::Status>, busy: bool| {
+            let mut i = input(Phase::Running, Some(&s), &a);
+            i.autostart = status.as_ref();
+            i.autostart_busy = busy;
+            TrayModel::new(&i).autostart
+        };
+        assert_eq!(with(Some(autostart::Status::On), false), Some(true));
+        assert_eq!(with(Some(autostart::Status::Off), false), Some(false));
+        assert_eq!(with(Some(autostart::Status::OtherTarget), false), Some(false), "ticking points it here");
+        assert_eq!(with(Some(autostart::Status::Unavailable("not admin".into())), false), None);
+        assert_eq!(with(Some(autostart::Status::On), true), None, "greyed out while changing");
+        assert_eq!(with(None, false), None, "not checked yet");
+    }
+
+    #[test]
+    fn connections_list_and_the_last_one_in_use() {
+        let adapters = names(&["Ethernet 2", "Ethernet 3"]);
+        let items = connection_items(&adapters, &settings(&[]), &[]);
+        assert_eq!(items.iter().map(|l| (l.label.as_str(), l.on, l.enabled)).collect::<Vec<_>>(), [
+            ("Ethernet 2", true, true),
+            ("Ethernet 3", true, true)
+        ]);
+        // One switched off: the other is the last in use and can't be switched off.
+        let items = connection_items(&adapters, &settings(&["ethernet 3"]), &[]);
+        assert_eq!(items.iter().map(|l| (l.on, l.enabled)).collect::<Vec<_>>(), [(true, false), (false, true)]);
+        // A switched-off adapter that isn't plugged in is still listed, so it can be switched back on.
+        let items = connection_items(&names(&["Ethernet 2"]), &settings(&["Wi-Fi"]), &[]);
+        assert_eq!(items[1].label, "Wi-Fi (not connected)");
+        assert!(!items[1].on && items[1].enabled);
+        // links.include limits what can be used.
+        let items = connection_items(&adapters, &settings(&[]), &names(&["Ethernet 2"]));
+        assert_eq!((items[0].on, items[0].enabled), (true, false), "the only included one");
+        assert_eq!((items[1].label.as_str(), items[1].on, items[1].enabled), ("Ethernet 3 (not in links.include)", false, false));
+    }
+
+    #[test]
+    fn menu_labels_keep_ampersands() {
+        assert_eq!(label("Wi-Fi & LAN"), "Wi-Fi && LAN");
     }
 }

@@ -59,6 +59,8 @@ pub enum Command {
     Stop,
     /// Stop (if running) and start again, e.g. after saving settings.
     Restart { system: bool },
+    /// Windows notifications on or off (applies at once; no restart needed).
+    SetNotifications(bool),
     /// Stop and end the controller; `done` is signalled once everything is cleaned up.
     Quit { done: std::sync::mpsc::Sender<()> },
 }
@@ -68,6 +70,8 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
     let mut engine: Option<Engine> = None;
     let toasts = Toasts::spawn();
     let mut watcher = Watcher::default();
+    // Whether to show notifications: the config's setting at each start, then the window's choice.
+    let mut notify = false;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -82,13 +86,22 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         if engine.is_none() {
                             engine = start(system, &shared, &repaint).await;
                             watcher = Watcher::default();
+                            notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
                         }
                     }
-                    Command::Stop => stop(&mut engine, &shared, "stopped from the window", &repaint),
+                    Command::Stop => stop(&mut engine, &shared, "stopped by the user", &repaint),
                     Command::Restart { system } => {
                         stop(&mut engine, &shared, "restarting with new settings", &repaint);
                         engine = start(system, &shared, &repaint).await;
                         watcher = Watcher::default();
+                        notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
+                    }
+                    Command::SetNotifications(on) => {
+                        if on && !notify {
+                            // Start fresh: no messages about what changed while they were off.
+                            watcher = Watcher::default();
+                        }
+                        notify = on;
                     }
                     Command::Quit { done } => {
                         stop(&mut engine, &shared, "LinkFuse quit", &repaint);
@@ -101,7 +114,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                 if let Some(e) = &engine {
                     let status = e.status();
                     let now = Instant::now();
-                    if e.config().notifications.enabled {
+                    if notify {
                         for (title, text) in watcher.observe(&status.links, now) {
                             toasts.show(title, text);
                         }
@@ -166,7 +179,8 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
     let Some(e) = engine.take() else { return };
     lock(shared).phase = Phase::Stopping;
     repaint();
-    // Removing routes and the adapter runs Windows commands (well under a second).
+    // Removing routes and the adapter runs Windows commands and waits until Windows has removed
+    // the adapter (normally well under a second), so a restart can start at once.
     tokio::task::block_in_place(|| e.stop(reason));
     let mut s = lock(shared);
     s.phase = Phase::Stopped;

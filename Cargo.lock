@@ -1634,6 +1634,7 @@ dependencies = [
  "clap",
  "linkfuse-core",
  "linkfuse-engine",
+ "linkfuse-icon",
  "tokio",
  "tracing-subscriber",
 ]
@@ -1671,12 +1672,25 @@ dependencies = [
  "eframe",
  "linkfuse-core",
  "linkfuse-engine",
+ "linkfuse-icon",
  "linkfuse-tun",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "linkfuse-icon"
+version = "0.1.0"
+
+[[package]]
+name = "linkfuse-icongen"
+version = "0.1.0"
+dependencies = [
+ "linkfuse-icon",
+ "png",
 ]
 
 [[package]]

@@ -1,0 +1,5 @@
+# The icon files are generated (cargo run -p linkfuse-icongen) and a test compares them byte for
+# byte, so keep the SVGs' LF line endings on every checkout, and never touch the images.
+assets/icons/*.svg text eol=lf
+assets/icons/*.png binary
+assets/icons/*.ico binary

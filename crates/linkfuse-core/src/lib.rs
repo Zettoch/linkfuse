@@ -4,6 +4,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod desktop;
 pub mod dial;
 pub mod health;
 pub mod iface;

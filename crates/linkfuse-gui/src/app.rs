@@ -5,14 +5,16 @@ use crate::history::{History, Rate};
 use crate::logbuf::LogLines;
 use crate::autostart;
 use crate::instance;
-use crate::tray::{Tray, TrayAction, TrayState};
+use crate::tray::{Tray, TrayAction, TrayInput, TrayModel, connection_items};
+use anyhow::Context as _;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2, pos2};
 use linkfuse_core::config::{Ipv6Mode, MAX_DATA_CAP_MIB};
-use linkfuse_core::{LinkSnapshot, iface, publicip};
+use linkfuse_core::{LinkSnapshot, desktop, iface, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
 const GREEN: Color32 = Color32::from_rgb(56, 170, 90);
@@ -22,6 +24,10 @@ const DOWN_COLOR: Color32 = Color32::from_rgb(70, 150, 230);
 const UP_COLOR: Color32 = Color32::from_rgb(230, 120, 60);
 /// How often the window looks for a "show yourself" request from a second copy.
 const SHOW_REQUEST_CHECK: Duration = Duration::from_millis(500);
+/// How often the tray re-checks the settings file (when it changed) and the taskbar's theme…
+const TRAY_REFRESH: Duration = Duration::from_secs(2);
+/// …and the list of network adapters (its Connections menu).
+const ADAPTERS_REFRESH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -41,6 +47,10 @@ struct SettingsForm {
     /// `links.include` from the file: when set, only these adapters can be used.
     include: Vec<String>,
 }
+
+/// A finished background job on "Start when I log in": the change's result (if it was a change)
+/// and the status afterwards.
+type AutostartDone = (Option<Result<(), String>>, autostart::Status);
 
 /// How long a start from the tray at login keeps retrying (the network may not be up yet).
 const LOGIN_RETRY_FOR: Duration = Duration::from_secs(180);
@@ -72,7 +82,20 @@ pub struct LinkFuseApp {
     /// "Start when I log in" (read when the Settings screen opens).
     autostart: Option<autostart::Status>,
     autostart_message: Option<(bool, String)>,
+    /// A check or change of "Start when I log in" running in the background (it runs Windows
+    /// tools): the change's result, if it was one, and the status afterwards.
+    autostart_job: Option<Receiver<AutostartDone>>,
     next_show_check: Instant,
+    /// The settings file as last read, for the tray: the settings and `links.include`, or why the
+    /// file can't be read. Read again when the file's time or size changes.
+    saved: Result<(Settings, Vec<String>), String>,
+    saved_stamp: Option<(Option<SystemTime>, u64)>,
+    /// Usable network adapters Windows has now (the tray's Connections menu).
+    adapters: Vec<String>,
+    /// The taskbar's theme, for the tray icon's colours.
+    light_taskbar: bool,
+    next_tray_refresh: Instant,
+    next_adapters_refresh: Instant,
 }
 
 /// How the window was started.
@@ -105,7 +128,7 @@ impl LinkFuseApp {
         // Start right away, like the old desktop shortcut did.
         let _ = commands.send(Command::Start { system: opts.system });
         let now = Instant::now();
-        Self {
+        let mut app = Self {
             commands,
             shared,
             log,
@@ -122,8 +145,20 @@ impl LinkFuseApp {
             next_retry: now + LOGIN_RETRY_EVERY,
             autostart: None,
             autostart_message: None,
+            autostart_job: None,
             next_show_check: now,
+            saved: Err("not read yet".into()),
+            saved_stamp: None,
+            adapters: Vec::new(),
+            light_taskbar: false,
+            next_tray_refresh: now,
+            next_adapters_refresh: now,
+        };
+        if app.tray.is_some() {
+            app.refresh_saved(true);
+            app.start_autostart_job(ctx, None);
         }
+        app
     }
 
     /// Bring the window to the front (centred, after a start off-screen in the tray).
@@ -164,6 +199,236 @@ impl LinkFuseApp {
             }
         }
     }
+
+    /// Open the Settings screen, keeping any changes not saved yet.
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        self.screen = Screen::Settings;
+        if self.form.as_ref().is_none_or(|f| f.edit == f.saved) {
+            self.load_form();
+        }
+        self.reveal(ctx);
+    }
+
+    /// Read the settings file again for the tray if it changed since the last read (or `force`).
+    fn refresh_saved(&mut self, force: bool) {
+        let stamp = paths::config_path().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.modified().ok(), m.len()));
+        if !force && stamp == self.saved_stamp {
+            return;
+        }
+        self.saved_stamp = stamp;
+        self.saved = load_config(None)
+            .map(|(cfg, _, _)| (Settings::from_config(&cfg), cfg.links.include.clone()))
+            .map_err(|e| format!("{e:#}"));
+    }
+
+    fn refresh_adapters(&mut self) {
+        if let Ok(all) = iface::list() {
+            self.adapters = all.into_iter().filter(|i| i.is_usable()).map(|i| i.name).collect();
+        }
+    }
+
+    /// Check (`change: None`) or switch on/off "Start when I log in" in the background: it runs
+    /// Windows tools that take a moment.
+    fn start_autostart_job(&mut self, ctx: &egui::Context, change: Option<bool>) {
+        if self.autostart_job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("autostart".into()).spawn(move || {
+            let result = change.map(|on| (if on { autostart::enable() } else { autostart::disable() }).map_err(|e| format!("{e:#}")));
+            let _ = tx.send((result, autostart::status()));
+            ctx.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.autostart_job = Some(rx),
+            Err(e) => tracing::warn!("could not check \"Start when I log in\": {e}"),
+        }
+    }
+
+    fn poll_autostart_job(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.autostart_job else { return };
+        let (result, status) = match rx.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.autostart_job = None;
+                return;
+            }
+        };
+        self.autostart_job = None;
+        let on = status == autostart::Status::On;
+        self.autostart = Some(status);
+        match result {
+            None => {}
+            Some(Ok(())) => {
+                self.autostart_message = Some(if on {
+                    (true, "On: LinkFuse will start in the tray after you log in.".into())
+                } else {
+                    (true, "Off: LinkFuse won't start by itself.".into())
+                });
+            }
+            Some(Err(e)) => {
+                // Changed from the tray but refused: show why.
+                self.show_settings(ctx);
+                self.autostart_message = Some((false, e));
+            }
+        }
+    }
+
+    /// What the tray shows now.
+    fn tray_model(&self) -> TrayModel {
+        let s = lock(&self.shared);
+        let up = s.status.as_ref().map_or(0, |st| st.links.iter().filter(|l| l.present && l.up).count());
+        let (settings, include) = match &self.saved {
+            Ok((st, include)) => (Some(st), include.as_slice()),
+            Err(_) => (None, &[][..]),
+        };
+        TrayModel::new(&TrayInput {
+            phase: s.phase,
+            failed: s.error.is_some(),
+            running: s.info.as_ref().map(|i| (i.system, up)),
+            system: self.system,
+            settings,
+            include,
+            adapters: &self.adapters,
+            autostart: self.autostart.as_ref(),
+            autostart_busy: self.autostart_job.is_some(),
+        })
+    }
+
+    fn on_tray(&mut self, ctx: &egui::Context, action: TrayAction) {
+        let phase = lock(&self.shared).phase;
+        match action {
+            TrayAction::Show => self.reveal(ctx),
+            TrayAction::ShowSettings => self.show_settings(ctx),
+            TrayAction::Start if phase == Phase::Stopped => {
+                let _ = self.commands.send(Command::Start { system: self.system });
+            }
+            TrayAction::Stop if phase == Phase::Running => {
+                let _ = self.commands.send(Command::Stop);
+            }
+            TrayAction::ToggleSystem if phase == Phase::Stopped => self.system = !self.system,
+            TrayAction::ToggleAutostart => {
+                let on = self.autostart != Some(autostart::Status::On);
+                self.start_autostart_job(ctx, Some(on));
+            }
+            TrayAction::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            // Start, Stop and the mode while LinkFuse is busy (their items are greyed out then).
+            TrayAction::Start | TrayAction::Stop | TrayAction::ToggleSystem => {}
+            setting => self.change_setting(ctx, phase, &setting),
+        }
+    }
+
+    /// A settings item in the tray: change that one setting in the file, starting from what the
+    /// file holds now. A running LinkFuse restarts to use it (notifications apply at once).
+    fn change_setting(&mut self, ctx: &egui::Context, phase: Phase, action: &TrayAction) {
+        if !matches!(phase, Phase::Running | Phase::Stopped) {
+            return; // greyed out while LinkFuse starts or stops
+        }
+        let adapters = &self.adapters;
+        let result = (|| -> anyhow::Result<Option<Change>> {
+            let path = paths::config_path().context("%APPDATA% is not set")?;
+            let (cfg, _, _) = load_config(None)?;
+            let now = Settings::from_config(&cfg);
+            let Some(change) = Change::from_action(action, &now, adapters, &cfg.links.include) else {
+                return Ok(None);
+            };
+            let mut wanted = now;
+            change.apply(&mut wanted);
+            settings::save(&path, &wanted)?;
+            Ok(Some(change))
+        })();
+        match result {
+            Ok(None) => {}
+            Ok(Some(change)) => {
+                tracing::info!("tray: {}", change.describe());
+                // The Settings screen shows the same, and won't write the old value back.
+                if let Some(form) = &mut self.form {
+                    change.apply(&mut form.saved);
+                    change.apply(&mut form.edit);
+                }
+                self.refresh_saved(true);
+                match change {
+                    Change::Notifications(on) => {
+                        let _ = self.commands.send(Command::SetNotifications(on));
+                    }
+                    _ if phase == Phase::Running => {
+                        let _ = self.commands.send(Command::Restart { system: self.system });
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("tray: the setting could not be changed: {e:#}");
+                self.show_settings(ctx);
+                if let Some(form) = &mut self.form {
+                    form.message = Some((false, format!("Not saved: {e:#}")));
+                }
+            }
+        }
+    }
+}
+
+/// One setting changed from the tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    Notifications(bool),
+    Game(bool),
+    AutoWeights(bool),
+    Ipv6(Ipv6Mode),
+    Link { name: String, on: bool },
+}
+
+impl Change {
+    /// What a tray click asks for, given the settings now (a check item flips its setting).
+    /// `None` if nothing would change, or for switching off the last connection in use.
+    fn from_action(action: &TrayAction, now: &Settings, adapters: &[String], include: &[String]) -> Option<Change> {
+        Some(match action {
+            TrayAction::ToggleNotifications => Change::Notifications(!now.notifications),
+            TrayAction::ToggleGame => Change::Game(!now.game_enabled),
+            TrayAction::ToggleAutoWeights => Change::AutoWeights(!now.auto_weights),
+            TrayAction::Ipv6(mode) if *mode != now.ipv6 => Change::Ipv6(*mode),
+            TrayAction::ToggleLink(name) => {
+                let item = connection_items(adapters, now, include).into_iter().find(|l| l.name.eq_ignore_ascii_case(name))?;
+                if !item.enabled {
+                    return None;
+                }
+                Change::Link { name: item.name, on: !item.on }
+            }
+            _ => return None,
+        })
+    }
+
+    fn apply(&self, s: &mut Settings) {
+        match self {
+            Change::Notifications(on) => s.notifications = *on,
+            Change::Game(on) => s.game_enabled = *on,
+            Change::AutoWeights(on) => s.auto_weights = *on,
+            Change::Ipv6(mode) => s.ipv6 = *mode,
+            Change::Link { name, on } => s.set_excluded(name, !on),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let onoff = |on: bool| if on { "on" } else { "off" };
+        match self {
+            Change::Notifications(on) => format!("notifications {}", onoff(*on)),
+            Change::Game(on) => format!("game mode {}", onoff(*on)),
+            Change::AutoWeights(on) => format!("automatic weights {}", onoff(*on)),
+            Change::Ipv6(mode) => format!("IPv6 {mode:?}"),
+            Change::Link { name, on } => format!("connection {name} {}", onoff(*on)),
+        }
+    }
+}
+
+/// The tray icon's size in pixels: 16 at 100% display scale, 24 at 150%, 32 at 200%...
+fn tray_icon_size(ctx: &egui::Context) -> u32 {
+    let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+    ((16.0 * ppp).round() as u32).clamp(16, 64)
 }
 
 impl eframe::App for LinkFuseApp {
@@ -191,31 +456,27 @@ impl eframe::App for LinkFuseApp {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        let actions = self.tray.as_ref().map(Tray::actions).unwrap_or_default();
-        for action in actions {
-            match action {
-                TrayAction::Show => self.reveal(ctx),
-                TrayAction::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+        if self.tray.is_some() {
+            // What the tray shows: the settings file, the taskbar's theme and the adapters can
+            // change at any time (also outside LinkFuse), so look again every few seconds.
+            if now >= self.next_tray_refresh {
+                self.next_tray_refresh = now + TRAY_REFRESH;
+                self.refresh_saved(false);
+                self.light_taskbar = desktop::taskbar_is_light().unwrap_or(false);
             }
-        }
-        if let Some(tray) = &mut self.tray {
-            let (state, tip) = {
-                let s = lock(&self.shared);
-                let up = s.status.as_ref().map_or(0, |st| st.links.iter().filter(|l| l.present && l.up).count());
-                match s.phase {
-                    Phase::Running => (TrayState::Running, format!("LinkFuse: running, {up} link(s) up")),
-                    Phase::Starting => (TrayState::Busy, "LinkFuse: starting…".to_string()),
-                    Phase::Stopping => (TrayState::Busy, "LinkFuse: stopping…".to_string()),
-                    Phase::Stopped if s.error.is_some() => {
-                        (TrayState::Stopped, "LinkFuse: stopped (error, click to see)".to_string())
-                    }
-                    Phase::Stopped => (TrayState::Stopped, "LinkFuse: stopped".to_string()),
-                }
-            };
-            tray.show_state(state, &tip);
+            if now >= self.next_adapters_refresh {
+                self.next_adapters_refresh = now + ADAPTERS_REFRESH;
+                self.refresh_adapters();
+            }
+            self.poll_autostart_job(ctx);
+            let actions = self.tray.as_mut().map(Tray::actions).unwrap_or_default();
+            for action in actions {
+                self.on_tray(ctx, action);
+            }
+            let (model, size, light) = (self.tray_model(), tray_icon_size(ctx), self.light_taskbar);
+            if let Some(tray) = &mut self.tray {
+                tray.show(&model, light, size);
+            }
         }
         // X hides the window to the tray; only the tray's Quit stops LinkFuse. Without a tray
         // icon there'd be no way back, so then X quits as before.
@@ -459,12 +720,20 @@ impl LinkFuseApp {
 
         ui.add_space(12.0);
         let changed = form.edit != form.saved;
+        // Notifications apply at once; any other change needs LinkFuse to restart.
+        let needs_restart = {
+            let mut edit = form.edit.clone();
+            edit.notifications = form.saved.notifications;
+            edit != form.saved
+        };
         let mut action = None;
         ui.horizontal(|ui| {
             if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
                 action = Some(false);
             }
-            if phase == Phase::Running && ui.add_enabled(changed, egui::Button::new("Save and restart LinkFuse")).clicked() {
+            if phase == Phase::Running
+                && ui.add_enabled(needs_restart, egui::Button::new("Save and restart LinkFuse")).clicked()
+            {
                 action = Some(true);
             }
             if ui.add_enabled(changed, egui::Button::new("Undo changes")).clicked() {
@@ -472,14 +741,17 @@ impl LinkFuseApp {
                 form.message = None;
             }
         });
+        let mut saved = false;
         if let Some(restart) = action {
             form.message = Some(match path.as_deref().map(|p| settings::save(p, &form.edit)) {
                 Some(Ok(_)) => {
                     form.saved = form.edit.clone();
+                    saved = true;
+                    let _ = self.commands.send(Command::SetNotifications(form.saved.notifications));
                     if restart {
                         let _ = self.commands.send(Command::Restart { system: self.system });
                         (true, "Saved. LinkFuse is restarting with the new settings.".into())
-                    } else if phase == Phase::Running {
+                    } else if phase == Phase::Running && needs_restart {
                         (true, "Saved. The new settings apply the next time LinkFuse starts.".into())
                     } else {
                         (true, "Saved.".into())
@@ -491,6 +763,9 @@ impl LinkFuseApp {
         }
         if let Some((ok, msg)) = &form.message {
             ui.colored_label(if *ok { GREEN } else { RED }, msg);
+        }
+        if saved {
+            self.refresh_saved(true); // the tray shows the new settings at once
         }
         self.startup_ui(ui);
     }
@@ -508,7 +783,11 @@ impl LinkFuseApp {
             }
             _ => {
                 let mut on = status == autostart::Status::On;
-                let response = ui.checkbox(&mut on, "Start LinkFuse when I log in (in the tray, whole-system mode)");
+                // Not while the tray is changing it.
+                let response = ui.add_enabled(
+                    self.autostart_job.is_none(),
+                    egui::Checkbox::new(&mut on, "Start LinkFuse when I log in (in the tray, whole-system mode)"),
+                );
                 if status == autostart::Status::OtherTarget {
                     ui.small("A LinkFuse startup task exists but starts another program or copy. Tick to point it at this copy.");
                 }

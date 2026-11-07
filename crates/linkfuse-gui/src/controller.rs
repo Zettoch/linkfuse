@@ -169,7 +169,11 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
 /// Add a hint for the errors people are likely to hit.
 fn explain(err: &str, system: bool) -> String {
     let lower = err.to_ascii_lowercase();
-    if system && (lower.contains("access is denied") || lower.contains("administrator") || lower.contains("os error 5)")) {
+    if lower.contains("already running") {
+        "LinkFuse is already running. Look for its icon next to the clock (click ^ if you don't see it) \
+         and choose Show LinkFuse, or Quit LinkFuse before starting it here."
+            .to_string()
+    } else if system && (lower.contains("access is denied") || lower.contains("administrator") || lower.contains("os error 5)")) {
         "Whole-system mode needs administrator rights. Start LinkFuse from its desktop shortcut (it runs as administrator), \
          or untick \"Whole-system mode\" to use proxy mode only."
             .to_string()
@@ -187,5 +191,6 @@ mod tests {
         assert!(explain("starting whole-system mode: Access is denied. (os error 5)", true).contains("administrator rights"));
         assert!(!explain("starting whole-system mode: Access is denied. (os error 5)", false).contains("administrator rights"));
         assert_eq!(explain("no usable internet connection found", true), "no usable internet connection found");
+        assert!(explain("LinkFuse is already running (its virtual adapter exists).", true).contains("next to the clock"));
     }
 }

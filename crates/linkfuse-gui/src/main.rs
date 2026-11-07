@@ -7,9 +7,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod controller;
 mod history;
 mod logbuf;
+mod tray;
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -17,9 +19,11 @@ use linkfuse_engine::paths;
 use std::sync::{Arc, Mutex};
 
 fn main() -> Result<()> {
-    // `--proxy`: start in proxy mode only (no administrator rights needed). Other arguments are
-    // ignored.
-    let system = !std::env::args().skip(1).any(|a| a == "--proxy");
+    // `--proxy`: start in proxy mode only (no administrator rights needed).
+    // `--tray`: start with the window hidden (used by "Start when I log in").
+    // Other arguments are ignored.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = app::StartOptions { system: !args.iter().any(|a| a == "--proxy"), tray_only: args.iter().any(|a| a == "--tray") };
     let lines = logbuf::LogLines::default();
     let file = paths::gui_log_path().and_then(|p| paths::open_log(&p).ok()).map(|f| Arc::new(Mutex::new(f)));
     tracing_subscriber::fmt()
@@ -36,11 +40,18 @@ fn main() -> Result<()> {
     let shared = controller::SharedState::default();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
+    let mut viewport = egui::ViewportBuilder::default();
+    if opts.tray_only {
+        // eframe always shows the window after its first frame. For a quiet start that happens
+        // off-screen; the app hides it right after and centres it when it's first shown.
+        viewport = viewport.with_position([-30_000.0, -30_000.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("LinkFuse")
             .with_inner_size([760.0, 680.0])
-            .with_min_inner_size([560.0, 420.0]),
+            .with_min_inner_size([560.0, 420.0])
+            .with_visible(!opts.tray_only),
         ..Default::default()
     };
     let rt = runtime.handle().clone();
@@ -50,7 +61,7 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             rt.spawn(controller::run(rx, Arc::clone(&shared), move || ctx.request_repaint()));
-            Ok(Box::new(app::LinkFuseApp::new(tx, shared, lines, system)))
+            Ok(Box::new(app::LinkFuseApp::new(&cc.egui_ctx, tx, shared, lines, opts)))
         }),
     );
     if let Err(e) = &result {

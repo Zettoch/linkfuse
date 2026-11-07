@@ -9,7 +9,9 @@ use linkfuse_core::{LinkSnapshot, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
-use std::time::Duration;
+use crate::autostart;
+use crate::tray::{Tray, TrayAction, TrayState};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 const GREEN: Color32 = Color32::from_rgb(56, 170, 90);
@@ -35,6 +37,10 @@ struct SettingsForm {
     message: Option<(bool, String)>,
 }
 
+/// How long a start from the tray at login keeps retrying (the network may not be up yet).
+const LOGIN_RETRY_FOR: Duration = Duration::from_secs(180);
+const LOGIN_RETRY_EVERY: Duration = Duration::from_secs(5);
+
 pub struct LinkFuseApp {
     commands: UnboundedSender<Command>,
     shared: SharedState,
@@ -44,17 +50,84 @@ pub struct LinkFuseApp {
     system: bool,
     form: Option<SettingsForm>,
     form_error: Option<String>,
+    /// The icon next to the clock; `None` if Windows refused it (then X stops LinkFuse).
+    tray: Option<Tray>,
+    /// Set by the tray's Quit: let the window close (and stop LinkFuse) instead of hiding.
+    quitting: bool,
+    /// The window was started hidden but there is no tray icon: show it on the first pass.
+    must_show: bool,
+    /// Tray start: keep hiding the window until then (eframe shows it after its first frame),
+    /// unless the user asks for it first.
+    hide_until: Option<Instant>,
+    /// Tray start: the window was placed off-screen; centre it the first time it's shown.
+    offscreen: bool,
+    /// Started from the tray at login: retry a failed start until then.
+    retry_until: Option<Instant>,
+    next_retry: Instant,
+    /// "Start when I log in" (read when the Settings screen opens).
+    autostart: Option<autostart::Status>,
+    autostart_message: Option<(bool, String)>,
+}
+
+/// How the window was started.
+#[derive(Debug, Clone, Copy)]
+pub struct StartOptions {
+    /// Whole-system mode (default) or proxy mode only (`--proxy`).
+    pub system: bool,
+    /// Started at login (`--tray`): window hidden, retry while the network comes up.
+    pub tray_only: bool,
 }
 
 impl LinkFuseApp {
-    /// `system`: start in whole-system mode (default) or proxy mode only (`--proxy`).
-    pub fn new(commands: UnboundedSender<Command>, shared: SharedState, log: LogLines, system: bool) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        commands: UnboundedSender<Command>,
+        shared: SharedState,
+        log: LogLines,
+        opts: StartOptions,
+    ) -> Self {
+        let tray = match Tray::new(ctx) {
+            Ok(t) => {
+                tracing::info!("tray icon ready");
+                Some(t)
+            }
+            Err(e) => {
+                tracing::warn!("no tray icon: {e:#}");
+                None
+            }
+        };
         // Start right away, like the old desktop shortcut did.
-        let _ = commands.send(Command::Start { system });
-        Self { commands, shared, log, screen: Screen::Status, system, form: None, form_error: None }
+        let _ = commands.send(Command::Start { system: opts.system });
+        let now = Instant::now();
+        Self {
+            commands,
+            shared,
+            log,
+            screen: Screen::Status,
+            system: opts.system,
+            form: None,
+            form_error: None,
+            must_show: opts.tray_only && tray.is_none(),
+            hide_until: (opts.tray_only && tray.is_some()).then(|| now + Duration::from_secs(5)),
+            offscreen: opts.tray_only,
+            tray,
+            quitting: false,
+            retry_until: opts.tray_only.then(|| now + LOGIN_RETRY_FOR),
+            next_retry: now + LOGIN_RETRY_EVERY,
+            autostart: None,
+            autostart_message: None,
+        }
+    }
+
+    fn show_window(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     fn load_form(&mut self) {
+        self.autostart = Some(autostart::status());
+        self.autostart_message = None;
         match load_config(None) {
             Ok((cfg, _, _)) => {
                 let s = Settings::from_config(&cfg);
@@ -72,6 +145,78 @@ impl LinkFuseApp {
 }
 
 impl eframe::App for LinkFuseApp {
+    /// Runs before every frame, and also while the window is hidden (tray clicks and the
+    /// controller's status updates wake it).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.must_show) {
+            if std::mem::take(&mut self.offscreen) {
+                centre(ctx);
+            }
+            Self::show_window(ctx);
+        }
+        if let Some(until) = self.hide_until {
+            if Instant::now() >= until {
+                self.hide_until = None;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        if let Some(tray) = &mut self.tray {
+            for action in tray.actions() {
+                match action {
+                    TrayAction::Show => {
+                        self.hide_until = None;
+                        if std::mem::take(&mut self.offscreen) {
+                            centre(ctx);
+                        }
+                        Self::show_window(ctx);
+                    }
+                    TrayAction::Quit => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+            let (state, tip) = {
+                let s = lock(&self.shared);
+                let up = s.status.as_ref().map_or(0, |st| st.links.iter().filter(|l| l.present && l.up).count());
+                match s.phase {
+                    Phase::Running => (TrayState::Running, format!("LinkFuse: running, {up} link(s) up")),
+                    Phase::Starting => (TrayState::Busy, "LinkFuse: starting…".to_string()),
+                    Phase::Stopping => (TrayState::Busy, "LinkFuse: stopping…".to_string()),
+                    Phase::Stopped if s.error.is_some() => {
+                        (TrayState::Stopped, "LinkFuse: stopped (error, click to see)".to_string())
+                    }
+                    Phase::Stopped => (TrayState::Stopped, "LinkFuse: stopped".to_string()),
+                }
+            };
+            tray.show_state(state, &tip);
+        }
+        // X hides the window to the tray; only the tray's Quit stops LinkFuse. Without a tray
+        // icon there'd be no way back, so then X quits as before.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // Started at login: the network may not be ready yet, so keep trying for a while.
+        if let Some(until) = self.retry_until {
+            let now = Instant::now();
+            let (phase, failed) = {
+                let s = lock(&self.shared);
+                (s.phase, s.error.is_some())
+            };
+            if phase == Phase::Running || now >= until {
+                self.retry_until = None;
+            } else if phase == Phase::Stopped && failed && now >= self.next_retry {
+                self.next_retry = now + LOGIN_RETRY_EVERY;
+                let _ = self.commands.send(Command::Start { system: self.system });
+            } else {
+                ctx.request_repaint_after(LOGIN_RETRY_EVERY);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let phase = lock(&self.shared).phase;
         egui::Panel::top("tabs").show(ui, |ui| {
@@ -113,7 +258,7 @@ impl eframe::App for LinkFuseApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Closing the window stops LinkFuse: wait (bounded) until routes and the adapter are
+        // Quitting stops LinkFuse: wait (bounded) until routes and the adapter are
         // removed and usage is saved.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         if self.commands.send(Command::Quit { done: done_tx }).is_ok() {
@@ -314,6 +459,48 @@ impl LinkFuseApp {
         if let Some((ok, msg)) = &form.message {
             ui.colored_label(if *ok { GREEN } else { RED }, msg);
         }
+        self.startup_ui(ui);
+    }
+
+    /// "Start when I log in": a Windows task, changed at once (not part of Save).
+    fn startup_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(16.0);
+        ui.separator();
+        ui.label(RichText::new("Startup").strong());
+        let status = self.autostart.get_or_insert_with(autostart::status).clone();
+        match &status {
+            autostart::Status::Unavailable(why) => {
+                ui.add_enabled(false, egui::Checkbox::new(&mut false, "Start LinkFuse when I log in"));
+                ui.small(why);
+            }
+            _ => {
+                let mut on = status == autostart::Status::On;
+                let response = ui.checkbox(&mut on, "Start LinkFuse when I log in (in the tray, whole-system mode)");
+                if status == autostart::Status::OtherTarget {
+                    ui.small("A LinkFuse startup task exists but starts another program or copy. Tick to point it at this copy.");
+                }
+                if response.changed() {
+                    let result = if on { autostart::enable() } else { autostart::disable() };
+                    self.autostart_message = Some(match result {
+                        Ok(()) if on => (true, "On: LinkFuse will start in the tray after you log in.".into()),
+                        Ok(()) => (true, "Off: LinkFuse won't start by itself.".into()),
+                        Err(e) => (false, format!("{e:#}")),
+                    });
+                    self.autostart = Some(autostart::status());
+                }
+            }
+        }
+        if let Some((ok, msg)) = &self.autostart_message {
+            ui.colored_label(if *ok { GREEN } else { RED }, msg);
+        }
+    }
+}
+
+/// Move the window to the middle of the screen (after a start off-screen).
+fn centre(ctx: &egui::Context) {
+    match egui::ViewportCommand::center_on_screen(ctx) {
+        Some(cmd) => ctx.send_viewport_cmd(cmd),
+        None => ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(120.0, 120.0))),
     }
 }
 

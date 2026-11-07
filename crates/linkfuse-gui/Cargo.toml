@@ -20,4 +20,5 @@ linkfuse-core = { path = "../linkfuse-core" }
 linkfuse-engine = { path = "../linkfuse-engine" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1.44"
+tray-icon = { version = "0.26.1", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

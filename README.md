@@ -65,10 +65,21 @@ Double-click it and click Yes: the LinkFuse window opens and starts whole-system
 - **Log**: the latest log lines (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced
   on each start).
 
-**Close the window to stop.** LinkFuse then saves today's data usage and removes its routes and
-adapter (well under 1 s). Untick *Whole-system mode* (or start with `linkfuse-gui.exe --proxy`)
-to use proxy mode only, which needs no administrator rights. Only one LinkFuse can run at a
-time; a second one reports that LinkFuse is already running.
+**LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
+running. The tray icon is green while LinkFuse runs, orange while it starts or stops, and grey
+when it's stopped; hover it for the status. Click it to bring the window back. To stop
+LinkFuse, right-click it and choose **Quit LinkFuse**: it then saves today's data usage and
+removes its routes and adapter (well under 1 s). Untick *Whole-system mode* (or start with
+`linkfuse-gui.exe --proxy`) to use proxy mode only, which needs no administrator rights. Only
+one LinkFuse can run at a time; a second one says so and points to the tray icon.
+
+**Start when you log in:** tick it under *Settings → Startup*. LinkFuse then starts in the
+tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
+isn't ready yet it keeps trying for 3 minutes. This creates a Windows scheduled task named
+`LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest privileges, for your account
+only. Because that task runs LinkFuse as administrator, the option is offered only for a copy
+in Program Files (admin-only); for a copy anywhere else, a program running as you could replace
+it and gain administrator rights at your next login. Untick it to remove the task.
 
 Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Use the Settings screen, or a normal
 editor such as Notepad for the rest. Files written by programs started from a *packaged*

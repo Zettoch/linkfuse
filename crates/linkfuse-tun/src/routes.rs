@@ -6,7 +6,10 @@
 //! `store=active`, so they never survive a reboot, and they belong to the LinkFuse adapter, so
 //! Windows removes them when the adapter goes away (including on crash).
 //!
-//! `netsh.exe` is run by absolute path from System32, without a shell, with fixed arguments.
+//! `netsh.exe` is run by absolute path from System32, without a shell, with fixed arguments, and
+//! without a console window (the LinkFuse window has none to share, so each run would otherwise
+//! flash one). The routes are added, and removed, all at once: each netsh run takes about a
+//! tenth of a second.
 
 use std::io;
 use std::path::PathBuf;
@@ -50,12 +53,16 @@ pub fn route_args(add: bool, family: Family, prefix: &str, if_index: u32) -> Vec
 }
 
 fn run_netsh(args: &[String]) -> io::Result<()> {
-    let out = Command::new(netsh_path())
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let mut cmd = Command::new(netsh_path());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// CREATE_NO_WINDOW: no console window for the run.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
     if out.status.success() {
         return Ok(());
     }
@@ -68,32 +75,62 @@ fn run_netsh(args: &[String]) -> io::Result<()> {
     Err(io::Error::other(format!("netsh {} failed: {}", args.join(" "), msg.trim())))
 }
 
+/// Run `run` for every item at the same time (one thread each); results in the items' order.
+fn all_at_once<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let run = &run;
+        let running: Vec<_> = items.iter().map(|item| scope.spawn(move || run(item))).collect();
+        // A run that panicked is passed on: that is a bug, not a netsh failure.
+        running.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    })
+}
+
+/// Runs one netsh command (tests use a fake).
+type Runner = fn(&[String]) -> io::Result<()>;
+
 /// Routes added by LinkFuse; removed again when dropped.
 #[derive(Debug)]
 pub struct RouteGuard {
     if_index: u32,
     added: Vec<(Family, &'static str)>,
+    run: Runner,
 }
 
 impl RouteGuard {
-    /// Add the half-default routes for IPv4 and, if `ipv6`, IPv6 — all or none (rolls back on
-    /// failure).
+    /// Add the half-default routes for IPv4 and, if `ipv6`, IPv6 — all or none: if any fails,
+    /// the ones that were added are removed again.
     pub fn add_split_default(if_index: u32, ipv6: bool) -> io::Result<Self> {
-        let mut guard = RouteGuard { if_index, added: Vec::new() };
         let v6: &[&'static str] = if ipv6 { &SPLIT_DEFAULT_V6 } else { &[] };
-        let wanted = SPLIT_DEFAULT_V4.iter().map(|p| (Family::V4, *p)).chain(v6.iter().map(|p| (Family::V6, *p)));
-        for (family, prefix) in wanted {
-            run_netsh(&route_args(true, family, prefix, if_index))?; // on error, `guard` drops and rolls back
-            guard.added.push((family, prefix));
+        let wanted: Vec<(Family, &'static str)> =
+            SPLIT_DEFAULT_V4.iter().map(|p| (Family::V4, *p)).chain(v6.iter().map(|p| (Family::V6, *p))).collect();
+        Self::add(if_index, &wanted, run_netsh)
+    }
+
+    fn add(if_index: u32, wanted: &[(Family, &'static str)], run: Runner) -> io::Result<Self> {
+        let results = all_at_once(wanted, |(family, prefix)| run(&route_args(true, *family, prefix, if_index)));
+        let mut guard = RouteGuard { if_index, added: Vec::new(), run };
+        let mut first_error = None;
+        for (route, result) in wanted.iter().zip(results) {
+            match result {
+                Ok(()) => guard.added.push(*route),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
         }
-        Ok(guard)
+        match first_error {
+            Some(e) => Err(e), // `guard` drops here and removes what was added
+            None => Ok(guard),
+        }
     }
 }
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
-        for (family, prefix) in self.added.drain(..) {
-            if let Err(e) = run_netsh(&route_args(false, family, prefix, self.if_index)) {
+        let added = std::mem::take(&mut self.added);
+        let (if_index, run) = (self.if_index, self.run);
+        for result in all_at_once(&added, |(family, prefix)| run(&route_args(false, *family, prefix, if_index))) {
+            if let Err(e) = result {
                 // Not fatal: the routes go away with the adapter anyway.
                 tracing::debug!(error = %e, "route removal failed");
             }
@@ -110,6 +147,59 @@ mod tests {
         let p = netsh_path();
         assert!(p.is_absolute());
         assert!(p.ends_with(r"System32\netsh.exe"));
+    }
+
+    #[test]
+    fn all_at_once_keeps_the_order_and_runs_in_parallel() {
+        let start = std::time::Instant::now();
+        let out = all_at_once(&[3u64, 1, 2], |n| {
+            std::thread::sleep(std::time::Duration::from_millis(*n * 60));
+            *n * 10
+        });
+        assert_eq!(out, [30, 10, 20], "results in the items' order");
+        assert!(start.elapsed() < std::time::Duration::from_millis(330), "in parallel: {:?}", start.elapsed());
+    }
+
+    const WANTED: [(Family, &str); 2] = [(Family::V4, "0.0.0.0/1"), (Family::V4, "128.0.0.0/1")];
+
+    static ADDED_THEN_REMOVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn all_succeed(args: &[String]) -> io::Result<()> {
+        ADDED_THEN_REMOVED.lock().expect("lock").push(args.join(" "));
+        Ok(())
+    }
+
+    static ONE_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn second_refused(args: &[String]) -> io::Result<()> {
+        ONE_REFUSED.lock().expect("lock").push(args.join(" "));
+        if args.iter().any(|a| a == "add") && args.iter().any(|a| a == "prefix=128.0.0.0/1") {
+            Err(io::Error::other("refused"))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn routes_are_added_together_and_removed_when_dropped() {
+        let guard = RouteGuard::add(7, &WANTED, all_succeed).expect("added");
+        assert_eq!(guard.added, WANTED);
+        drop(guard);
+        let mut calls = ADDED_THEN_REMOVED.lock().expect("lock").clone();
+        calls.sort();
+        assert_eq!(calls, [
+            "interface ipv4 add route prefix=0.0.0.0/1 interface=7 nexthop=0.0.0.0 metric=1 store=active",
+            "interface ipv4 add route prefix=128.0.0.0/1 interface=7 nexthop=0.0.0.0 metric=1 store=active",
+            "interface ipv4 delete route prefix=0.0.0.0/1 interface=7 nexthop=0.0.0.0 store=active",
+            "interface ipv4 delete route prefix=128.0.0.0/1 interface=7 nexthop=0.0.0.0 store=active",
+        ]);
+    }
+
+    #[test]
+    fn if_one_route_fails_the_others_are_taken_back() {
+        assert!(RouteGuard::add(7, &WANTED, second_refused).is_err());
+        let calls = ONE_REFUSED.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 3, "two adds, then removing the one that worked: {calls:?}");
+        assert!(calls.contains(&"interface ipv4 delete route prefix=0.0.0.0/1 interface=7 nexthop=0.0.0.0 store=active".to_string()));
+        assert!(!calls.iter().any(|c| c.contains("delete") && c.contains("128.0.0.0/1")), "never added, so not removed");
     }
 
     #[test]

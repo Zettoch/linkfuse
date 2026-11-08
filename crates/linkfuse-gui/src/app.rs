@@ -386,7 +386,11 @@ impl LinkFuseApp {
                 self.start_autostart_job(ctx, Some(on));
             }
             TrayAction::Quit => {
+                // Gone at once: the tray icon and the window disappear now, and LinkFuse finishes
+                // stopping (routes, adapter, usage) behind them.
                 self.quitting = true;
+                self.tray = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             // Start, Stop and the mode while LinkFuse is busy (their items are greyed out then).

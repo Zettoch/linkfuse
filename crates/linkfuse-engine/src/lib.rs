@@ -433,9 +433,23 @@ mod tests {
         Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid")
     }
 
+    /// Starting the engine needs a network link LinkFuse would use. Machines without one, like
+    /// the virtual machines GitHub Actions runs on (LinkFuse leaves Hyper-V adapters alone), skip
+    /// the tests that start it, and say so.
+    fn no_usable_link() -> bool {
+        let t = LinkTable::new(Config::default());
+        let none = t.refresh().is_err() || t.links().is_empty();
+        if none {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+        }
+        none
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn start_stop_start_again_in_one_process() {
-        // Needs at least one real network link on the machine running the tests.
+        if no_usable_link() {
+            return;
+        }
         let e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
         assert_eq!(e.listening().len(), 2);
         let socks: std::net::SocketAddr = e.listening()[0].trim_start_matches("SOCKS5 ").parse().expect("addr");
@@ -473,6 +487,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_taken_port_is_a_clear_error() {
+        if no_usable_link() {
+            return; // the start fails earlier, before the port is tried
+        }
         let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = taken.local_addr().expect("addr").port();
         let cfg = Config::from_toml(&format!("[proxy]\nsocks_listen = \"127.0.0.1:{port}\"\nhttp_listen = \"\"")).expect("valid");
@@ -483,8 +500,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_part_that_stops_is_noticed() {
-        // Needs at least one real network link on the machine running the tests.
-        let mut e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
+        // An engine with one real background task and nothing else, so no network link is needed.
+        let table = Arc::new(LinkTable::new(Config::default()));
+        let mut e = Engine {
+            table: Arc::clone(&table),
+            config: Config::default(),
+            source: "test".into(),
+            system: false,
+            listening: Vec::new(),
+            usage_file: None,
+            cap_moves: Arc::default(),
+            tasks: vec![("measuring speeds", rates::spawn(table))],
+            #[cfg(windows)]
+            system_mode: None,
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(e.stopped_task(), None, "everything runs");
         e.add_failing_task();
         let started = Instant::now();

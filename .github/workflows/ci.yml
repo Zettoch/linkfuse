@@ -59,7 +59,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --locked
+        # --no-fail-fast: one failing crate doesn't hide the results of the others.
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Licences, sources and advisories (cargo-deny)
         run: cargo deny check

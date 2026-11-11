@@ -45,13 +45,13 @@ fn classify(mode: Ipv6Mode, pkt: &[u8], v6_usable: impl FnOnce() -> bool) -> Inb
     }
 }
 
-/// Aborts its tasks when dropped (a dropped `JoinHandle` alone would leave them running).
+/// Named tasks, aborted when dropped (a dropped `JoinHandle` alone would leave them running).
 #[derive(Debug, Default)]
-struct Tasks(Vec<JoinHandle<()>>);
+struct Tasks(Vec<(&'static str, JoinHandle<()>)>);
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        for t in &self.0 {
+        for (_, t) in &self.0 {
             t.abort();
         }
     }
@@ -61,8 +61,16 @@ impl Drop for Tasks {
 pub struct SystemMode {
     // Field order is drop order: routes first, then tasks, then the adapter.
     _routes: RouteGuard,
-    _tasks: Tasks,
+    tasks: Tasks,
     _device: Arc<AsyncDevice>,
+}
+
+impl SystemMode {
+    /// A task that should run as long as whole-system mode does, but has ended (it panicked, or
+    /// the virtual adapter stopped answering): its name.
+    pub fn stopped_task(&self) -> Option<&'static str> {
+        self.tasks.0.iter().find(|(_, t)| t.is_finished()).map(|(name, _)| *name)
+    }
 }
 
 impl std::fmt::Debug for SystemMode {
@@ -124,7 +132,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     let reply_tx = out_tx.clone();
     let reader_table = Arc::clone(&table);
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
-    tasks.0.push(tokio::spawn(async move {
+    tasks.0.push(("reading from the virtual adapter", tokio::spawn(async move {
         let mut buf = vec![0u8; buf_len];
         loop {
             match reader.recv(&mut buf).await {
@@ -148,15 +156,15 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
                 }
             }
         }
-    }));
+    })));
     let writer = Arc::clone(&device);
-    tasks.0.push(tokio::spawn(async move {
+    tasks.0.push(("writing to the virtual adapter", tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
             if let Err(e) = writer.send(&pkt).await {
                 tracing::debug!(error = %e, "writing to the LinkFuse adapter failed");
             }
         }
-    }));
+    })));
 
     // Userspace TCP/IP stack.
     let mut ip_cfg = IpStackConfig::default();
@@ -175,7 +183,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         udp_idle: sys.udp_idle_timeout(),
         own_net: (sys.address, sys.prefix_len),
     });
-    tasks.0.push(tokio::spawn(serve(stack, ctx)));
+    tasks.0.push(("the TCP/IP stack", tokio::spawn(serve(stack, ctx))));
 
     // Routes last, once everything above is ready to carry traffic.
     let routes = RouteGuard::add_split_default(if_index, capture_v6).map_err(SystemError::Routes)?;
@@ -191,7 +199,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         ),
     }
 
-    Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device })
+    Ok(SystemMode { _routes: routes, tasks, _device: device })
 }
 
 /// Accept the stack's connections and flows. They belong to this task: when it is aborted

@@ -35,6 +35,11 @@ pub fn gui_log_path() -> Option<PathBuf> {
     local_appdata("linkfuse-gui.log")
 }
 
+/// `%LOCALAPPDATA%\LinkFuse\crash.log`: the latest crashes of either program (see `crash`).
+pub fn crash_log_path() -> Option<PathBuf> {
+    local_appdata("crash.log")
+}
+
 /// `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.lock`: held (locked) by the running window, so a second
 /// copy can tell that one is already open.
 pub fn gui_lock_path() -> Option<PathBuf> {

@@ -78,8 +78,16 @@ window uses LinkFuse's own dark look (the colours of its icon), with short anima
   is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
   them.
 - **Log**: the latest log lines in your local time, coloured by level, with a *Copy* button
-  (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, replaced on each start and kept under
-  5 MiB).
+  (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, new at each start and kept under
+  5 MiB; the previous run's log is kept as `linkfuse-gui.prev.log`).
+
+**If something goes wrong:** a crash is written to the log and to
+`%LOCALAPPDATA%\LinkFuse\crash.log` (the latest crashes only, at most 64 KB), with the place in
+the code where it happened. A watchdog checks every second that each part of LinkFuse still runs
+(connection checks, speed measuring, data-use saving, the proxies and, in whole-system mode, the
+virtual adapter). If one has stopped, LinkFuse restarts itself once and tells you. If a part
+stops again within 10 minutes, LinkFuse stops instead of restarting over and over, and says so
+in the window and in a notification.
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
@@ -131,8 +139,8 @@ also carry their name and version (Explorer's *Details* tab; Task Manager shows 
 
 Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
 click Yes. It removes the *Start when I log in* task, the shortcuts and
-`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use and log
-(`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification registration).
+`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use, logs and crash
+record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification registration).
 
 LinkFuse removes its routes and virtual adapter whenever it stops. Windows keeps the Wintun
 driver it used, which other VPN apps (such as WireGuard) use too. If none of them needs it: in
@@ -152,7 +160,9 @@ linkfuse run             # start LinkFuse in the console (logs only; the window 
 
 `run` also takes `--system` (whole-system mode, as administrator), `--socks` / `--http` (other
 proxy addresses on this computer), `--log` (write logs to `%LOCALAPPDATA%\LinkFuse\linkfuse.log`,
-kept under 5 MiB) and `--pause-on-error` (keep the console open if LinkFuse can't start).
+kept under 5 MiB, the previous run's as `linkfuse.prev.log`) and `--pause-on-error` (keep the
+console open if LinkFuse can't start). The console app has the same crash record and watchdog
+as the window; when it gives up, it stops with an error.
 
 By default the proxies listen on:
 
@@ -305,8 +315,16 @@ all links.
 - Only traffic LinkFuse carries is counted. Its own health checks add a few MB per day.
 - Outside whole-system mode, Windows itself may still send other apps' traffic over the phone,
   because it often prefers it as the default route. LinkFuse can't count or cap that.
-- `linkfuse list` shows whether each cap matches an adapter. Windows may rename the phone's
-  adapter if you plug it into a different USB port.
+- **The cap follows the phone.** Windows may give the phone a new adapter, with a new name
+  ("Ethernet 3" becomes "Ethernet 4"), when you plug it into a different USB port. While
+  LinkFuse runs, if exactly one adapter with a cap is missing and exactly one phone without a
+  cap is connected, the cap and today's data use move to the phone's new name. LinkFuse saves
+  that in `linkfuse.toml` and tells you in a notification. A phone is recognised by its driver
+  (Android's "Remote NDIS" or an iPhone's "Apple Mobile Device"); a USB Ethernet adapter never
+  gets a phone's cap. When it isn't clear (for example two caps are missing), nothing moves and
+  the Overview says so; set the cap in *Settings* then. Remove caps for names you no longer
+  use, so it stays clear.
+- `linkfuse list` shows whether each cap matches an adapter.
 
 ## Security
 

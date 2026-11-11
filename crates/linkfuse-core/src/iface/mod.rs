@@ -74,6 +74,12 @@ impl Interface {
         })
     }
 
+    /// Whether this is a phone's USB tethering (Android's RNDIS, or an iPhone). Windows may give a
+    /// phone a new adapter, with a new name, when it's plugged into another USB port.
+    pub fn is_phone_tethering(&self) -> bool {
+        is_phone_tethering(&self.description)
+    }
+
     /// Whether this adapter can be used as a LinkFuse link.
     pub fn is_usable(&self) -> bool {
         self.up
@@ -89,6 +95,13 @@ fn is_global_v6(v: &Ipv6Addr) -> bool {
         && !v.is_multicast()
         && (s & 0xffc0) != 0xfe80 // link-local
         && (s & 0xfe00) != 0xfc00 // unique local
+}
+
+/// Whether a driver description is a phone's USB tethering. A USB Ethernet adapter (for example
+/// "ASIX USB to Gigabit Ethernet") is not.
+pub fn is_phone_tethering(description: &str) -> bool {
+    let d = description.to_ascii_lowercase();
+    ["rndis", "remote ndis", "apple mobile device"].iter().any(|w| d.contains(w))
 }
 
 /// Classify an adapter from its IANA ifType and driver description.
@@ -170,6 +183,16 @@ mod tests {
         assert_eq!(classify(24, "Software Loopback Interface 1"), LinkKind::Virtual);
         assert_eq!(classify(243, "Mobile Broadband"), LinkKind::Cellular);
         assert_eq!(classify(6, "Bluetooth Device (Personal Area Network)"), LinkKind::Other);
+    }
+
+    #[test]
+    fn phone_tethering_is_told_apart_from_usb_ethernet() {
+        assert!(is_phone_tethering("Remote NDIS Compatible Device #2"));
+        assert!(is_phone_tethering("Remote NDIS based Internet Sharing Device"));
+        assert!(is_phone_tethering("Apple Mobile Device Ethernet"));
+        assert!(!is_phone_tethering("ASIX USB to Gigabit Ethernet Family Adapter"));
+        assert!(!is_phone_tethering("Realtek Gaming 2.5GbE Family Controller"));
+        assert!(!is_phone_tethering("RZ608 Wi-Fi 6E 80MHz"));
     }
 
     #[test]

@@ -20,7 +20,9 @@ pub struct LogFile {
 }
 
 impl LogFile {
-    /// Create (or empty) the log file, creating its folder.
+    /// Start a new log file, creating its folder. The previous run's log is kept next to it as
+    /// `<name>.prev.log` (see [`previous_path`]), so a crash can still be looked into after
+    /// LinkFuse was opened again.
     pub fn create(path: &Path) -> io::Result<Arc<LogFile>> {
         Self::create_with_limit(path, MAX_LOG_BYTES)
     }
@@ -28,6 +30,9 @@ impl LogFile {
     fn create_with_limit(path: &Path, max: u64) -> io::Result<Arc<LogFile>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+        }
+        if path.is_file() {
+            let _ = std::fs::rename(path, previous_path(path));
         }
         Ok(Arc::new(LogFile { max, inner: Mutex::new((File::create(path)?, 0)) }))
     }
@@ -44,6 +49,11 @@ impl LogFile {
             *len += buf.len() as u64;
         }
     }
+}
+
+/// Where the previous run's log is kept: `linkfuse-gui.log` → `linkfuse-gui.prev.log`.
+pub fn previous_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("prev.log")
 }
 
 /// A cheap handle to a [`LogFile`] that implements [`Write`] (one per log event, as
@@ -83,6 +93,20 @@ mod tests {
             LogWriter(Arc::clone(&log)).write_all(&line).expect("write");
         }
         assert!(std::fs::metadata(&path).expect("meta").len() <= 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_previous_runs_log_is_kept() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-logfile-prev-{}", std::process::id()));
+        let path = dir.join("linkfuse-gui.log");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(previous_path(&path), dir.join("linkfuse-gui.prev.log"));
+        LogFile::create(&path).expect("create").write(b"first run\n");
+        LogFile::create(&path).expect("create").write(b"second run\n");
+        LogFile::create(&path).expect("create").write(b"third run\n");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "third run\n");
+        assert_eq!(std::fs::read_to_string(previous_path(&path)).expect("read"), "second run\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,7 +44,9 @@ data_saver = true
 # tethering on mobile data). Counts upload + download per local calendar day, kept across
 # restarts in %APPDATA%\LinkFuse\usage.toml. Once reached, the link gets no new connections
 # unless every other link is down. Names must match `linkfuse list`, which shows whether each
-# cap matched an adapter.
+# cap matched an adapter. If Windows gives a phone a new name (another USB port), its cap and
+# today's usage follow it when that's clear: exactly one capped adapter missing and exactly one
+# phone without a cap connected. LinkFuse then changes the name here itself.
 [links.data_caps]
 # "Ethernet 3" = 1024
 

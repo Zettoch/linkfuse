@@ -57,6 +57,59 @@ impl Settings {
             self.excluded.insert(name.to_string());
         }
     }
+
+    /// Give the daily cap of adapter `from` to adapter `to` (a phone that Windows renamed).
+    /// Returns false, changing nothing, if `from` has no cap or `to` already has one.
+    pub fn move_cap(&mut self, from: &str, to: &str) -> bool {
+        let Some(key) = self.data_caps.keys().find(|k| k.eq_ignore_ascii_case(from)).cloned() else { return false };
+        if self.data_caps.keys().any(|k| k.eq_ignore_ascii_case(to)) {
+            return false;
+        }
+        let Some(mib) = self.data_caps.remove(&key) else { return false };
+        self.data_caps.insert(to.to_string(), mib);
+        true
+    }
+}
+
+/// Move a daily cap to another adapter name in the config file at `path` (see
+/// [`Settings::move_cap`]). The comments above and beside the cap move with it. Returns whether
+/// the file changed.
+pub fn move_cap(path: &Path, from: &str, to: &str) -> Result<bool> {
+    let original = read(path)?.with_context(|| format!("{} does not exist", path.display()))?;
+    let cfg = Config::from_toml(&original).with_context(|| format!("reading {}", path.display()))?;
+    let mut s = Settings::from_config(&cfg);
+    if !s.move_cap(from, to) {
+        return Ok(false);
+    }
+    let text = match rename_cap_key(&original, from, to) {
+        // Only if the result is exactly the wanted settings; otherwise the plain way below.
+        Some(text) if Config::from_toml(&text).is_ok_and(|c| Settings::from_config(&c) == s) => text,
+        _ => apply(&original, &s)?,
+    };
+    write(path, &text)?;
+    Ok(true)
+}
+
+/// Rename the key `from` in `[links.data_caps]` to `to`, keeping its comments and value. `None`
+/// if the file doesn't have it in that form (for example an inline table).
+fn rename_cap_key(original: &str, from: &str, to: &str) -> Option<String> {
+    let mut doc: DocumentMut = original.parse().ok()?;
+    let caps = doc.get_mut("links")?.get_mut("data_caps")?.as_table_mut()?;
+    let old = caps.iter().map(|(k, _)| k.to_string()).find(|k| k.eq_ignore_ascii_case(from))?;
+    let decor = caps.key(&old)?.leaf_decor().clone();
+    let item = caps.remove(&old)?;
+    caps.insert_formatted(&toml_edit::Key::new(to).with_leaf_decor(decor), item);
+    Some(doc.to_string())
+}
+
+/// The config file's text, or `None` if there is no file.
+fn read(path: &Path) -> Result<Option<String>> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_FILE_BYTES => bail!("{} is larger than 1 MiB", path.display()),
+        Ok(_) => std::fs::read_to_string(path).map(Some).with_context(|| format!("reading {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// Set `table.key = v` under the document root, giving `table` its own header if needed.
@@ -176,15 +229,15 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
 /// Apply `s` to the config file at `path` (created if missing). Keeps the previous file as
 /// `<name>.bak`. Returns the new config.
 pub fn save(path: &Path, s: &Settings) -> Result<Config> {
-    let original = match std::fs::metadata(path) {
-        Ok(m) if m.len() > MAX_FILE_BYTES => bail!("{} is larger than 1 MiB", path.display()),
-        Ok(_) => std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.\n".to_string()
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let original = read(path)?
+        .unwrap_or_else(|| "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.\n".to_string());
     let text = apply(&original, s)?;
+    write(path, &text)?;
+    Config::from_toml(&text).context("re-reading the saved config")
+}
+
+/// Write the config file atomically (temp file + rename), keeping the previous one as `.bak`.
+fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -192,9 +245,9 @@ pub fn save(path: &Path, s: &Settings) -> Result<Config> {
         std::fs::copy(path, path.with_extension("toml.bak")).context("keeping a backup of the config")?;
     }
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, &text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Config::from_toml(&text).context("re-reading the saved config")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -305,6 +358,36 @@ mod tests {
         s.data_caps.insert("x".into(), 0);
         assert!(save(&path, &s).is_err());
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cap_moves_to_the_phones_new_name() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-move-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(move_cap(&path, "Ethernet 3", "Ethernet 4").is_err(), "no file: nothing to move");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, USER_FILE).expect("write");
+
+        assert!(move_cap(&path, "ethernet 3", "Ethernet 4").expect("move"));
+        let text = std::fs::read_to_string(&path).expect("read");
+        let cfg = Config::from_toml(&text).expect("valid");
+        assert_eq!(cfg.links.data_cap_bytes("Ethernet 3"), None);
+        assert_eq!(cfg.links.data_cap_bytes("Ethernet 4"), Some(1024 * 1024 * 1024));
+        assert!(text.contains("# My LinkFuse settings") && text.contains("# keep"), "other comments kept:\n{text}");
+        assert!(
+            text.contains("[links.data_caps]\n# phone\n\"Ethernet 4\" = 1024 # mobile\n"),
+            "the cap's own comments moved with it:\n{text}"
+        );
+
+        // Already moved (or the user changed it meanwhile): nothing to do.
+        assert!(!move_cap(&path, "Ethernet 3", "Ethernet 4").expect("move"));
+        // The new name has a cap of its own: it stays.
+        let mut s = Settings::from_config(&cfg);
+        s.data_caps.insert("Ethernet 3".into(), 10);
+        assert!(!s.move_cap("Ethernet 3", "ETHERNET 4"));
+        assert_eq!(s.data_caps.get("Ethernet 4"), Some(&1024));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

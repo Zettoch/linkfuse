@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 (not released yet)
+
+### Added
+
+- **The daily cap follows the phone.** Windows may give a phone a new adapter name when it's
+  plugged into another USB port ("Ethernet 3" became "Ethernet 4"), and its cap then no longer
+  applied. Now, when exactly one capped adapter is missing and exactly one phone without a cap
+  is connected, the cap and today's data use move to the new name, are saved in
+  `linkfuse.toml`, and a notification says so. A phone is told apart from a USB Ethernet adapter
+  by its driver. When it isn't clear, nothing moves and the Overview says so.
+- **Crash record**: a crash (panic) is written to the log and to
+  `%LOCALAPPDATA%\LinkFuse\crash.log`, with the place in the code. It used to leave no trace.
+- **Watchdog**: every second, LinkFuse checks that each of its parts still runs (connection
+  checks, speeds, data-use saving, the proxies, the virtual adapter). If one has stopped, it
+  restarts itself once; a second failure within 10 minutes stops it with a message instead of
+  a restart loop. A part that stopped used to fail silently, for example links no longer being
+  checked while traffic still flowed.
+- **The previous log is kept** as `linkfuse-gui.prev.log` (and `linkfuse.prev.log`), so a
+  problem can still be looked into after LinkFuse was opened again.
+
 ## 0.2.0 (2026-11-11)
 
 ### Added

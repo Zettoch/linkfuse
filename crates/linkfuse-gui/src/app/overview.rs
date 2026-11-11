@@ -19,6 +19,8 @@ struct View {
     info: Option<RunInfo>,
     links: Vec<LinkSnapshot>,
     game_link: Option<usize>,
+    /// A cap may belong to a phone that has a new name, but which one isn't clear.
+    cap_unclear: Option<String>,
     /// Each link's recent speeds (same order as `links`), oldest first.
     rates: Vec<Vec<Rate>>,
     last_sample: Option<Instant>,
@@ -34,6 +36,7 @@ impl View {
             error: s.error.clone(),
             info: s.info.clone(),
             game_link: s.status.as_ref().and_then(|st| st.game_link),
+            cap_unclear: s.status.as_ref().and_then(|st| st.cap_unclear.clone()),
             links,
             rates,
             last_sample: s.history.last_sample(),
@@ -244,6 +247,10 @@ fn connections(ui: &mut Ui, v: &View, since: Instant) {
         widgets::banner(ui, Tone::Warning, &text, 1.0);
         ui.add_space(8.0);
     }
+    if let Some(text) = &v.cap_unclear {
+        widgets::banner(ui, Tone::Warning, text, 1.0);
+        ui.add_space(8.0);
+    }
     for w in publicip::shared_line_warnings(&v.links) {
         let text = w.split_whitespace().collect::<Vec<_>>().join(" ");
         widgets::banner(ui, Tone::Info, text.trim_start_matches("Note: "), 1.0);
@@ -362,7 +369,7 @@ mod tests {
 
     #[test]
     fn headlines() {
-        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, rates: vec![], last_sample: None };
+        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None };
         assert_eq!(headline(&v).0, "LinkFuse is off");
         v.error = Some("no usable internet connection found".into());
         assert_eq!(headline(&v).0, "LinkFuse couldn't start");

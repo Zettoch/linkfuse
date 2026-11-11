@@ -5,9 +5,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use linkfuse_core::{Config, LinkTable, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
-use linkfuse_engine::{Engine, EngineOptions, Problem, load_config, mode_text, paths, problem};
+use linkfuse_engine::{Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "linkfuse", version, about = "Combine several internet connections (load-balancing proxy)")]
@@ -19,8 +20,8 @@ struct Cli {
     /// (used by the desktop shortcut, so errors can be read)
     #[arg(long, global = true)]
     pause_on_error: bool,
-    /// Write logs to %LOCALAPPDATA%\LinkFuse\linkfuse.log (replaced each start, kept under
-    /// 5 MiB) instead of the console
+    /// Write logs to %LOCALAPPDATA%\LinkFuse\linkfuse.log (new at each start, the previous one
+    /// kept as linkfuse.prev.log; kept under 5 MiB) instead of the console
     #[arg(long, global = true)]
     log: bool,
     #[command(subcommand)]
@@ -137,6 +138,8 @@ async fn main() -> Result<()> {
     if let Err(e) = redirection_guard {
         tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
     }
+    // Crashes also go to crash.log, so they can be looked into after the window is closed.
+    linkfuse_engine::crash::install(paths::crash_log_path(), "linkfuse");
 
     let pause_on_error = cli.pause_on_error;
     let result = async {
@@ -195,14 +198,20 @@ fn list(cfg: &Config, all: bool, source: &str) -> Result<()> {
         println!("Tip: connect a second network (Ethernet, phone USB tethering, a USB Wi-Fi adapter) to combine links.");
     }
     // A cap only works if its name matches the adapter (Windows may rename an adapter when a
-    // phone is plugged into a different USB port), so say clearly whether each one matched.
+    // phone is plugged into a different USB port), so say clearly whether each one matched. While
+    // LinkFuse runs, a missing phone's cap follows it to its new name when that's clear.
     let mut caps: Vec<_> = cfg.links.data_caps.iter().collect();
     caps.sort();
     for (name, mib_per_day) in caps {
         let found = ifaces.iter().any(|i| i.name.eq_ignore_ascii_case(name));
         println!(
             "Data cap: {name:?} = {mib_per_day} MiB/day{}",
-            if found { "" } else { "  (NO adapter with this name right now: check the name above)" }
+            if found {
+                ""
+            } else {
+                "  (NO adapter with this name right now. If it was your phone and only one phone without a cap \
+                 is connected, LinkFuse moves the cap to it when it runs.)"
+            }
         );
     }
     Ok(())
@@ -271,7 +280,8 @@ async fn run(
     }
     // Registered first, so closing the window even during startup is handled cleanly.
     let mut stop = StopSignals::new().context("listening for stop requests")?;
-    let engine = match Engine::start(cfg, source.to_string(), EngineOptions { system }).await {
+    let opts = EngineOptions { system };
+    let mut engine = match Engine::start(cfg.clone(), source.to_string(), opts).await {
         Ok(e) => e,
         Err(e) => {
             return Err(match hint(&problem(&e)) {
@@ -280,15 +290,39 @@ async fn run(
             });
         }
     };
-    let cfg = engine.config();
     println!(
         "LinkFuse is running   ({})\nConfig: {source}\n{}{}\nPress Ctrl+C or close this window to stop. \
          The LinkFuse window (linkfuse-gui.exe) shows live speeds.\n",
         engine.listening().join(", "),
-        mode_text(cfg, system),
+        mode_text(&cfg, system),
         if system && cfg.game.enabled { "\nGame mode: ON - game traffic uses the lowest-latency link" } else { "" },
     );
-    let reason = stop.recv().await;
+    // Watchdog: if a part of LinkFuse stops, restart it once; a second failure soon after stops it.
+    let mut watchdog = Watchdog::default();
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    let reason = loop {
+        tokio::select! {
+            reason = stop.recv() => break reason,
+            _ = check.tick() => {
+                let Some(part) = engine.stopped_task() else { continue };
+                tracing::error!(part, "a part of LinkFuse stopped working");
+                match watchdog.failed(Instant::now()) {
+                    Verdict::Restart => {
+                        engine.stop("a part of it stopped working");
+                        engine = Engine::start(cfg.clone(), source.to_string(), opts).await.context("restarting LinkFuse")?;
+                        eprintln!("LinkFuse restarted itself: a part of it ({part}) stopped working. The log has the details.");
+                    }
+                    Verdict::GiveUp => {
+                        engine.stop("a part of it stopped working again");
+                        bail!(
+                            "a part of LinkFuse ({part}) stopped working again soon after it restarted itself. The log \
+                             and crash.log (in %LOCALAPPDATA%\\LinkFuse) have the details."
+                        );
+                    }
+                }
+            }
+        }
+    };
     // Orderly shutdown (also when the window is closed: Windows allows ~5 s for this): saves
     // usage, removes routes and adapter. Only logged from here on: the console may be gone.
     engine.stop(reason);

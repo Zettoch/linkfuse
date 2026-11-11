@@ -67,6 +67,19 @@ Every release:
 - [ ] `scripts\uninstall.cmd`: removes the startup task, both shortcuts and the program folder;
       answering N keeps `%APPDATA%\LinkFuse`. Install again afterwards.
 
+0.3.0:
+
+- [ ] Cap follows the phone: with a cap set for the phone, quit LinkFuse, move the phone to
+      another USB port (until Windows gives it a new name), start LinkFuse. The log says the cap
+      moved, a notification says so, `linkfuse.toml` has the new name, the phone's card shows
+      the cap with today's data use carried over, and the USB Ethernet adapter has no cap.
+- [ ] Unclear case: two caps for names that aren't connected and the phone without one: nothing
+      moves, the Overview shows the warning.
+- [ ] Previous log: after a restart of the window, `linkfuse-gui.prev.log` holds the last run.
+- [ ] No `crash.log` after normal use.
+- [ ] Watchdog (needs a test build, not part of a release): covered by the automatic tests
+      `a_part_that_stops_is_noticed` and `the_watchdog_restarts_once_then_gives_up`.
+
 ## 5. Smart App Control
 
 Submit both programs at <https://www.microsoft.com/en-us/wdsi/filesubmission> (Software

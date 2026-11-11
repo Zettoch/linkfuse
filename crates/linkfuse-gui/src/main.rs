@@ -63,6 +63,8 @@ fn main() -> Result<()> {
         .with_ansi(false)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| linkfuse_engine::DEFAULT_LOG_FILTER.into()))
         .init();
+    // Crashes go to the log and to crash.log (there is no console to show them).
+    linkfuse_engine::crash::install(paths::crash_log_path(), "linkfuse-gui");
     if let Err(e) = redirection_guard {
         tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
     }

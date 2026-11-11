@@ -5,8 +5,8 @@
 
 use crate::history::History;
 use crate::notify::{Toasts, Watcher};
-use linkfuse_core::Config;
-use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, load_config, problem};
+use linkfuse_core::{CapMove, Config};
+use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, Verdict, Watchdog, load_config, problem};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -36,11 +36,21 @@ pub struct Shared {
     pub info: Option<RunInfo>,
     pub status: Option<EngineStatus>,
     pub history: History,
+    /// Caps that followed a phone to a new name (already saved), for the Settings screen to
+    /// take over so it doesn't write the old name back.
+    pub cap_moves: Vec<CapMove>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { phase: Phase::Stopped, error: None, info: None, status: None, history: History::default() }
+        Self {
+            phase: Phase::Stopped,
+            error: None,
+            info: None,
+            status: None,
+            history: History::default(),
+            cap_moves: Vec::new(),
+        }
     }
 }
 
@@ -71,6 +81,8 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
     let mut watcher = Watcher::default();
     // Whether to show notifications: the config's setting at each start, then the window's choice.
     let mut notify = false;
+    // Restarts LinkFuse once if a part of it stops; reset whenever the user starts it.
+    let mut watchdog = Watchdog::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -85,6 +97,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         if engine.is_none() {
                             engine = start(system, &shared, &repaint).await;
                             watcher = Watcher::default();
+                            watchdog = Watchdog::default();
                             notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
                         }
                     }
@@ -93,6 +106,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         stop(&mut engine, &shared, "restarting with new settings", &repaint);
                         engine = start(system, &shared, &repaint).await;
                         watcher = Watcher::default();
+                        watchdog = Watchdog::default();
                         notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
                     }
                     Command::SetNotifications { on, announce } => {
@@ -118,15 +132,60 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                 }
             }
             _ = tick.tick() => {
+                // Watchdog: a part that should run as long as LinkFuse does has ended.
+                if let Some(part) = engine.as_ref().and_then(Engine::stopped_task) {
+                    let system = engine.as_ref().is_some_and(Engine::system);
+                    tracing::error!(part, "a part of LinkFuse stopped working");
+                    match watchdog.failed(Instant::now()) {
+                        Verdict::Restart => {
+                            stop(&mut engine, &shared, "a part of it stopped working", &repaint);
+                            engine = start(system, &shared, &repaint).await;
+                            watcher = Watcher::default();
+                            notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
+                            if notify {
+                                toasts.show(
+                                    "LinkFuse restarted itself".into(),
+                                    format!("A part of it ({part}) stopped working. The log has the details."),
+                                );
+                            }
+                        }
+                        Verdict::GiveUp => {
+                            stop(&mut engine, &shared, "a part of it stopped working again", &repaint);
+                            let text = format!(
+                                "LinkFuse stopped: a part of it ({part}) stopped working again soon after LinkFuse \
+                                 restarted itself. The log and crash.log (in %LOCALAPPDATA%\\LinkFuse) have the \
+                                 details. Press Start to try again."
+                            );
+                            if notify {
+                                toasts.show("LinkFuse stopped".into(), text.clone());
+                            }
+                            lock(&shared).error = Some(text);
+                            repaint();
+                        }
+                    }
+                    continue;
+                }
                 if let Some(e) = &engine {
                     let status = e.status();
                     let now = Instant::now();
+                    let moves = e.take_cap_moves();
                     if notify {
                         for (title, text) in watcher.observe(&status.links, now) {
                             toasts.show(title, text);
                         }
+                        for m in &moves {
+                            toasts.show(
+                                format!("{}: daily cap moved", m.to),
+                                format!(
+                                    "Your phone is now called {}. Its {} MiB daily cap (set for {}) and today's \
+                                     data use moved with it.",
+                                    m.to, m.mib_per_day, m.from
+                                ),
+                            );
+                        }
                     }
                     let mut s = lock(&shared);
+                    s.cap_moves.extend(moves);
                     s.history.push(&status.links, now);
                     s.status = Some(status);
                     drop(s);

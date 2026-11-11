@@ -43,6 +43,9 @@ pub struct Link {
     pub id: usize,
     pub name: String,
     pub kind: LinkKind,
+    /// A phone's USB tethering (see `Interface::is_phone_tethering`). Its daily cap follows it
+    /// when Windows gives it a new name (see `LinkTable::follow_phone`).
+    pub phone: bool,
     addrs: RwLock<LinkAddrs>,
     /// Weight the scheduler uses: the manual weight if set, otherwise the automatic one.
     weight: AtomicU32,
@@ -99,6 +102,7 @@ impl Link {
             id,
             name,
             kind,
+            phone: false,
             addrs: RwLock::new(addrs),
             weight: AtomicU32::new(manual_weight.unwrap_or(1)),
             manual_weight,
@@ -239,6 +243,10 @@ impl Link {
     /// Add usage recorded earlier today (from the usage file).
     pub fn restore_usage(&self, bytes: u64) {
         self.used_base.store(bytes, Relaxed);
+    }
+    /// Count usage from another adapter name toward today's total (a phone under its old name).
+    fn add_usage(&self, bytes: u64) {
+        self.used_base.fetch_add(bytes, Relaxed);
     }
     /// Start counting a new day from zero.
     pub fn start_new_day(&self) {
@@ -438,6 +446,24 @@ pub struct LinkTable {
     /// Wakes the health monitor early (a link looks dead, or an adapter may have vanished).
     wake: tokio::sync::Notify,
     refresh_wanted: AtomicBool,
+    /// Daily caps by lowercase adapter name: (name as written, MiB per day). Starts as the
+    /// config's `[links.data_caps]`; a cap that follows a phone to its new name moves here.
+    caps: RwLock<HashMap<String, (String, u64)>>,
+    /// Caps that followed a phone, not yet taken by `take_cap_moves`.
+    cap_moves: RwLock<Vec<CapMove>>,
+    /// Set while a cap's adapter is missing and a phone without a cap is connected, but which
+    /// phone it is isn't clear (see `follow_phone`).
+    cap_unclear: RwLock<Option<String>>,
+}
+
+/// A daily cap that followed a phone to the new name Windows gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapMove {
+    /// The adapter name the cap was set for.
+    pub from: String,
+    /// The phone's new adapter name.
+    pub to: String,
+    pub mib_per_day: u64,
 }
 
 const NO_LINK: usize = usize::MAX;
@@ -448,6 +474,10 @@ impl LinkTable {
             allow_private_via_dns: config.proxy.allow_private_dns_targets,
             allow_loopback: false,
         };
+        let mut caps = HashMap::new();
+        for (name, mib) in &config.links.data_caps {
+            caps.entry(name.to_lowercase()).or_insert_with(|| (name.clone(), *mib));
+        }
         Self {
             links: RwLock::new(Vec::new()),
             rr: AtomicUsize::new(0),
@@ -457,7 +487,91 @@ impl LinkTable {
             restored_usage: RwLock::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             refresh_wanted: AtomicBool::new(false),
+            caps: RwLock::new(caps),
+            cap_moves: RwLock::new(Vec::new()),
+            cap_unclear: RwLock::new(None),
         }
+    }
+
+    /// The daily cap for an adapter name, in bytes (case-insensitive).
+    fn cap_bytes(&self, name: &str) -> Option<u64> {
+        rd(&self.caps).get(&name.to_lowercase()).map(|(_, mib)| mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Caps that followed a phone to a new adapter name since the last call (to save them in
+    /// the config file and tell the user).
+    pub fn take_cap_moves(&self) -> Vec<CapMove> {
+        std::mem::take(&mut *wr(&self.cap_moves))
+    }
+
+    /// A message for the user when a cap's adapter is missing and a phone without a cap is
+    /// connected, but LinkFuse can't tell which phone has which cap.
+    pub fn cap_unclear(&self) -> Option<String> {
+        rd(&self.cap_unclear).clone()
+    }
+
+    /// Windows may give a phone a new adapter, with a new name ("Ethernet 3" becomes "Ethernet
+    /// 4"), when it's plugged into another USB port; its cap would then no longer apply. When
+    /// exactly one capped adapter is missing and exactly one phone without a cap is connected,
+    /// the cap and today's usage follow the phone. Anything less clear is left alone and reported
+    /// (`cap_unclear`). `seen`: every adapter Windows lists now, usable or not.
+    fn follow_phone(&self, links: &[Arc<Link>], seen: &[String]) {
+        let mut caps = wr(&self.caps);
+        let known_other = |key: &str| links.iter().any(|l| l.name.to_lowercase() == key && !l.phone);
+        let missing: Vec<String> = caps
+            .keys()
+            .filter(|k| !seen.iter().any(|s| s.to_lowercase() == **k) && !known_other(k))
+            .cloned()
+            .collect();
+        let phones: Vec<&Arc<Link>> = links
+            .iter()
+            .filter(|l| l.phone && l.is_present() && !caps.contains_key(&l.name.to_lowercase()))
+            .collect();
+        let (old_key, new) = match (missing.as_slice(), phones.as_slice()) {
+            ([old], [new]) => (old.clone(), Arc::clone(new)),
+            ([], _) | (_, []) => {
+                *wr(&self.cap_unclear) = None;
+                return;
+            }
+            _ => {
+                let mut names: Vec<&str> = missing.iter().filter_map(|k| caps.get(k)).map(|(n, _)| n.as_str()).collect();
+                names.sort_unstable();
+                let note = format!(
+                    "A daily data cap is set for {}, which isn't connected, and a phone without a cap is. \
+                     If it's the same phone under a new name, set its cap in Settings.",
+                    names.join(", ")
+                );
+                let mut unclear = wr(&self.cap_unclear);
+                if unclear.as_deref() != Some(note.as_str()) {
+                    tracing::warn!("{note}");
+                    *unclear = Some(note);
+                }
+                return;
+            }
+        };
+        *wr(&self.cap_unclear) = None;
+        let Some((old_name, mib)) = caps.remove(&old_key) else { return };
+        caps.insert(new.name.to_lowercase(), (new.name.clone(), mib));
+        drop(caps);
+        new.set_data_cap(Some(mib.saturating_mul(1024 * 1024)));
+        // Today's usage under the old name counts toward the cap; the old name starts from zero,
+        // so nothing is counted twice.
+        let restored = wr(&self.restored_usage).remove(&old_key).unwrap_or(0);
+        let carried = match links.iter().find(|l| l.name.to_lowercase() == old_key) {
+            Some(old) => {
+                let used = old.used_today();
+                old.set_data_cap(None);
+                old.start_new_day();
+                used
+            }
+            None => restored,
+        };
+        new.add_usage(carried);
+        tracing::info!(
+            from = %old_name, to = %new.name, mib_per_day = mib, carried_bytes = carried,
+            "the phone has a new adapter name: its daily data cap and today's usage moved with it"
+        );
+        wr(&self.cap_moves).push(CapMove { from: old_name, to: new.name.clone(), mib_per_day: mib });
     }
 
     /// A connection or flow on `link` failed in a way that suggests the link itself is broken:
@@ -597,6 +711,7 @@ impl LinkTable {
 
     /// Update the table from a list of adapters (separate from `refresh` for testing).
     pub fn apply(&self, found: Vec<Interface>) {
+        let seen: Vec<String> = found.iter().map(|i| i.name.clone()).collect();
         let usable: Vec<Interface> = found
             .into_iter()
             .filter(|i| i.is_usable() && self.config.links.allows(&i.name))
@@ -640,8 +755,10 @@ impl LinkTable {
                 let id = links.len();
                 tracing::info!(link = %i.name, kind = %i.kind, "new connection found");
                 let manual = self.config.links.manual_weight(&i.name);
-                let link = Link::new(id, i.name, i.kind, addrs, manual);
-                link.set_data_cap(self.config.links.data_cap_bytes(&link.name));
+                let phone = i.is_phone_tethering();
+                let mut link = Link::new(id, i.name, i.kind, addrs, manual);
+                link.phone = phone;
+                link.set_data_cap(self.cap_bytes(&link.name));
                 if let Some(used) = rd(&self.restored_usage).get(&link.name.to_lowercase()) {
                     link.restore_usage(*used);
                 }
@@ -649,6 +766,7 @@ impl LinkTable {
                 links.push(Arc::new(link));
             }
         }
+        self.follow_phone(&links, &seen);
     }
 
     /// Add a link that is not backed by a discovered adapter (manual setups and tests).
@@ -1112,6 +1230,94 @@ mod tests {
         assert!(phone.is_capped());
         let s = phone.snapshot();
         assert!(s.capped && s.used_today == 2 * 1024 * 1024);
+    }
+
+    fn phone(name: &str, ip: &str) -> Interface {
+        Interface { description: "Remote NDIS Compatible Device #2".into(), kind: LinkKind::Usb, ..adapter(name, ip) }
+    }
+
+    fn usb_ethernet(name: &str, ip: &str) -> Interface {
+        Interface { description: "ASIX USB to Gigabit Ethernet Family Adapter".into(), kind: LinkKind::Usb, ..adapter(name, ip) }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn a_phone_with_a_new_name_keeps_its_cap_and_todays_usage() {
+        let cfg = Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid");
+        let t = LinkTable::new(cfg);
+        t.restore_usage(HashMap::from([("ethernet 3".to_string(), 300 * MIB), ("ethernet 4".to_string(), 5 * MIB)]));
+        // Plugged into another USB port: Windows calls the phone "Ethernet 4" now.
+        t.apply(vec![usb_ethernet("Ethernet 2", "192.168.1.2"), phone("Ethernet 4", "10.231.95.101")]);
+        let links = t.links();
+        let (home, ph) = (&links[0], &links[1]);
+        assert_eq!(home.data_cap(), None, "a USB Ethernet adapter is not a phone");
+        assert_eq!(ph.data_cap(), Some(1024 * MIB));
+        assert_eq!(ph.used_today(), 305 * MIB, "today's usage under the old name counts");
+        assert_eq!(
+            t.take_cap_moves(),
+            vec![CapMove { from: "Ethernet 3".into(), to: "Ethernet 4".into(), mib_per_day: 1024 }]
+        );
+        assert!(t.take_cap_moves().is_empty(), "reported once");
+        assert_eq!(t.cap_unclear(), None);
+        // Rescans don't move it again.
+        t.apply(vec![usb_ethernet("Ethernet 2", "192.168.1.2"), phone("Ethernet 4", "10.231.95.101")]);
+        assert!(t.take_cap_moves().is_empty());
+        assert_eq!(ph.used_today(), 305 * MIB);
+    }
+
+    #[test]
+    fn the_cap_moves_back_without_counting_twice() {
+        let cfg = Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid");
+        let t = LinkTable::new(cfg);
+        t.apply(vec![phone("Ethernet 3", "10.0.0.2")]);
+        let first = Arc::clone(&t.links()[0]);
+        first.add_up(100 * MIB);
+        // Unplugged, then plugged into another port.
+        t.apply(vec![phone("Ethernet 4", "10.0.0.2")]);
+        let second = Arc::clone(&t.links()[1]);
+        assert_eq!((first.data_cap(), first.used_today()), (None, 0), "the old name starts from zero");
+        assert_eq!((second.data_cap(), second.used_today()), (Some(1024 * MIB), 100 * MIB));
+        second.add_down(50 * MIB);
+        // Back in the first port.
+        t.apply(vec![phone("Ethernet 3", "10.0.0.2")]);
+        assert_eq!((first.data_cap(), first.used_today()), (Some(1024 * MIB), 150 * MIB));
+        assert_eq!((second.data_cap(), second.used_today()), (None, 0));
+        assert_eq!(t.take_cap_moves().len(), 2);
+    }
+
+    #[test]
+    fn caps_stay_where_they_are_unless_it_is_clear() {
+        let caps = "[links.data_caps]\n\"Ethernet 3\" = 1024\n\"Ethernet 5\" = 500";
+        // Two missing caps, one phone: which one? Left alone, and said so.
+        let t = LinkTable::new(Config::from_toml(caps).expect("valid"));
+        t.apply(vec![phone("Ethernet 4", "10.0.0.2")]);
+        assert_eq!(t.links()[0].data_cap(), None);
+        assert!(t.take_cap_moves().is_empty());
+        let note = t.cap_unclear().expect("explained");
+        assert!(note.contains("Ethernet 3, Ethernet 5") && note.contains("Settings"), "{note}");
+
+        // The capped adapter is still there (only switched off or without internet): not missing.
+        let t = LinkTable::new(Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid"));
+        let mut off = phone("Ethernet 3", "10.0.0.3");
+        off.up = false;
+        t.apply(vec![off, phone("Ethernet 4", "10.0.0.2")]);
+        assert!(t.take_cap_moves().is_empty());
+        assert_eq!(t.cap_unclear(), None);
+
+        // Only phones get a missing cap; a new USB Ethernet adapter or Wi-Fi doesn't.
+        let t = LinkTable::new(Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid"));
+        t.apply(vec![usb_ethernet("Ethernet 6", "10.0.0.2"), adapter("Wi-Fi", "10.0.1.2")]);
+        assert!(t.links().iter().all(|l| l.data_cap().is_none()));
+        assert!(t.take_cap_moves().is_empty());
+
+        // A phone that has its own cap keeps it; the missing one isn't added on top.
+        let both = "[links.data_caps]\n\"Ethernet 3\" = 1024\n\"Ethernet 4\" = 200";
+        let t = LinkTable::new(Config::from_toml(both).expect("valid"));
+        t.apply(vec![phone("Ethernet 4", "10.0.0.2")]);
+        assert_eq!(t.links()[0].data_cap(), Some(200 * MIB));
+        assert!(t.take_cap_moves().is_empty());
+        assert_eq!(t.cap_unclear(), None);
     }
 
     #[test]

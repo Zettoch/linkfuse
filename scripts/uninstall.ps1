@@ -93,7 +93,7 @@ try {
             Remove-OwnFiles (Join-Path $roaming 'LinkFuse') @('linkfuse.toml', 'linkfuse.toml.bak', 'linkfuse.toml.tmp', 'usage.toml', 'usage.toml.tmp')
         }
         if ($local) {
-            Remove-OwnFiles (Join-Path $local 'LinkFuse') @('linkfuse-gui.log', 'linkfuse.log', 'linkfuse-gui.lock', 'show-window')
+            Remove-OwnFiles (Join-Path $local 'LinkFuse') @('linkfuse-gui.log', 'linkfuse-gui.prev.log', 'linkfuse.log', 'linkfuse.prev.log', 'crash.log', 'linkfuse-gui.lock', 'show-window')
         }
         $keys = @(
             'HKCU:\Software\Classes\AppUserModelId\LinkFuse.App',

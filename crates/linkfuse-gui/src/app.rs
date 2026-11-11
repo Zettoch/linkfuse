@@ -272,6 +272,22 @@ impl LinkFuseApp {
         self.refresh_saved(true); // the tray shows the new settings at once
     }
 
+    /// A cap followed the phone to its new name and LinkFuse saved that: the Settings screen shows
+    /// the same, so saving it later doesn't put the old name back.
+    fn take_cap_moves(&mut self) {
+        let moves = std::mem::take(&mut lock(&self.shared).cap_moves);
+        if moves.is_empty() {
+            return;
+        }
+        if let Some(form) = &mut self.form {
+            for m in &moves {
+                form.saved.move_cap(&m.from, &m.to);
+                form.edit.move_cap(&m.from, &m.to);
+            }
+        }
+        self.refresh_saved(true);
+    }
+
     /// Read the settings file again for the tray if it changed since the last read (or `force`).
     fn refresh_saved(&mut self, force: bool) {
         let stamp = paths::config_path().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.modified().ok(), m.len()));
@@ -605,6 +621,7 @@ impl eframe::App for LinkFuseApp {
             }
         }
         self.poll_autostart_job(ctx);
+        self.take_cap_moves();
         if self.tray.is_some() {
             // What the tray shows: the settings file, the taskbar's theme and the adapters can
             // change at any time (also outside LinkFuse), so look again every few seconds.

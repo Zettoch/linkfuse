@@ -49,15 +49,21 @@ and `icon` is also a build-dependency of `cli` and `gui`.
 | `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `policy` (destination rules / DNS-rebinding protection), `publicip`, daily `usage` caps, `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard). |
 | `linkfuse-proxy` | SOCKS5 + HTTP proxy servers (`socks5.rs`, `http.rs`, `relay.rs`), loopback-only; `tests/e2e.rs`. |
 | `linkfuse-tun` | Whole-system mode: Wintun load + hash check (`dll.rs`), routes via netsh (`routes.rs`, `RouteGuard`), packet pipe, ipstack flows (`flows.rs`), IPv6 block (`v6block.rs`), `system.rs` start/stop. |
-| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `paths`, `format`, `logfile` (5 MiB cap), `DEFAULT_LOG_FILTER`. |
+| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
 | `linkfuse-cli` | `linkfuse list` / `test` / `run [--system] [--log] [--pause-on-error]`. |
 | `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,settings_page,log_page}.rs`, `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
 | `linkfuse-icon` | Icon geometry drawn as SVG and as pixels (SDF), ICO writer, `.res` writer incl. VERSIONINFO (`res::program`). |
 | `linkfuse-icongen` | Writes `assets/icons/*`. |
 
 Runtime files: config `%APPDATA%\LinkFuse\linkfuse.toml` (a `linkfuse.toml` in the current folder
-is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, logs and lock file in
-`%LOCALAPPDATA%\LinkFuse\`. `linkfuse.example.toml` documents every key; keep it in sync when
+is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, logs (and `*.prev.log`),
+`crash.log` and lock file in `%LOCALAPPDATA%\LinkFuse\` (`scripts\uninstall.ps1` deletes user
+files by name: add new ones to its list).
+
+Daily caps are keyed by adapter name, which Windows changes when a phone moves to another USB
+port. `LinkTable::follow_phone` moves a missing adapter's cap and today's usage to the one
+connected phone without a cap (phone = `Interface::is_phone_tethering`, by driver description),
+only when that is unambiguous; the engine then renames the key in `linkfuse.toml`. `linkfuse.example.toml` documents every key; keep it in sync when
 adding config keys (and the `settings.rs` editor, Settings page and tray menu if user-facing).
 
 ## Rules and conventions

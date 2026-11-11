@@ -1,32 +1,23 @@
 # Roadmap: 0.3 and 0.4
 
-0.2.0 is written and waits for its tests (see `release-checklist.md`). Developing and testing
-needs Smart App Control off: with it on, newly built programs (and often the compiler's own
-helpers) are blocked until Microsoft clears them.
+0.2.0 is released. Developing and testing needs Smart App Control off: with it on, newly built
+programs (and often the compiler's own helpers) are blocked until Microsoft clears them.
 
 ## 0.3: reliability
 
 Goal: LinkFuse runs for days without attention, and when something goes wrong it leaves enough
 behind to find out why.
 
-### Crash record
+### Done (waiting for the live tests)
 
-Today there is no panic hook. A panic on the window's thread closes LinkFuse without a trace, and
-a panic in a background task (health checks, weights, usage saving, public IPs) ends only that
-task, silently: links would stop being checked while traffic still flows.
-
-- A panic hook in both programs writes the message and its source location to the log and to
-  `%LOCALAPPDATA%\LinkFuse\crash.log` (the last few crashes only). Release builds are stripped,
-  so the location (file and line) is the useful part, not a backtrace.
-- An engine watchdog checks once a second that every background task is still running. If one
-  has ended while LinkFuse runs, it logs an ERROR with the reason and restarts LinkFuse once; a
-  second failure within 10 minutes stops it and says so in the window and in a notification.
-- Test: a test-only task that panics, checked to end in a log line, a crash record and one
-  restart.
-
-- The same watchdog covers the virtual adapter: if reading from it fails (the adapter was
-  disabled or removed), whole-system mode stops with a clear message instead of staying
-  "running" with nothing to carry.
+- **Crash record**: a panic hook in both programs writes the message and its place in the code
+  to the log and to `crash.log` (64 KB, newest crashes kept).
+- **Watchdog**: every background task, the proxies and the virtual adapter's tasks are named;
+  one that ends is noticed within a second. LinkFuse restarts once; a second failure within 10
+  minutes stops it with a message (window, notification, or the console app's error).
+- **Previous log kept** as `*.prev.log`.
+- **The daily cap follows the phone** to its new adapter name (found in the 0.2.0 tests: the
+  phone came back as "Ethernet 4" and its cap, set for "Ethernet 3", silently stopped applying).
 
 ### Long runs
 
@@ -58,10 +49,8 @@ the link down within about 4 s, new connections on the phone.
 ### Log
 
 - Confirm the 0.2 log has no ipstack noise in daily use.
-- Keep the previous run's log (`linkfuse-gui.prev.log`) instead of replacing it at each start, so
-  a crash can still be investigated after LinkFuse was opened again.
 
-Estimate: 3 to 5 sessions.
+Estimate: 2 to 4 more sessions.
 
 ## 0.4: polish
 

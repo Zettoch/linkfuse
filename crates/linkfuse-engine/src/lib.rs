@@ -6,6 +6,7 @@
 //! adapter, and stops every task and listener, so it can be started again in the same process.
 #![forbid(unsafe_code)]
 
+pub mod crash;
 pub mod format;
 pub mod logfile;
 pub mod paths;
@@ -13,11 +14,11 @@ pub mod settings;
 
 use anyhow::{Context, Result, bail};
 use linkfuse_core::config::Ipv6Mode;
-use linkfuse_core::{Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
+use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -28,7 +29,7 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_LOG_FILTER: &str = "info,ipstack=off";
 
 /// Options that aren't part of the config file.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineOptions {
     /// Whole-system mode (virtual adapter; needs administrator rights).
     pub system: bool,
@@ -42,8 +43,11 @@ pub struct Engine {
     system: bool,
     listening: Vec<String>,
     usage_file: Option<PathBuf>,
-    /// Background tasks and proxy listeners; aborted on stop.
-    tasks: Vec<JoinHandle<()>>,
+    /// Caps that followed a phone to a new name and were saved, for the window to announce.
+    cap_moves: Arc<Mutex<Vec<CapMove>>>,
+    /// Background tasks and proxy listeners, by name; aborted on stop. Each runs as long as
+    /// LinkFuse does, so one that has ended has failed (see [`Engine::stopped_task`]).
+    tasks: Vec<(&'static str, JoinHandle<()>)>,
     #[cfg(windows)]
     system_mode: Option<linkfuse_tun::SystemMode>,
 }
@@ -59,6 +63,9 @@ impl std::fmt::Debug for Engine {
 pub struct EngineStatus {
     pub links: Vec<LinkSnapshot>,
     pub game_link: Option<usize>,
+    /// A daily cap's adapter is missing and a phone without a cap is connected, but which phone
+    /// has which cap isn't clear: what to tell the user.
+    pub cap_unclear: Option<String>,
 }
 
 /// Another LinkFuse already has the virtual adapter.
@@ -127,6 +134,7 @@ impl Engine {
         }
 
         // From here on, anything started is owned by `engine`, so an error below stops it again.
+        let config_file = Some(PathBuf::from(&source)).filter(|p| p.is_file());
         let mut engine = Engine {
             table: Arc::clone(&table),
             config: config.clone(),
@@ -134,26 +142,32 @@ impl Engine {
             system: opts.system,
             listening: Vec::new(),
             usage_file: usage_file.clone(),
+            cap_moves: Arc::default(),
             tasks: Vec::new(),
             #[cfg(windows)]
             system_mode: None,
         };
         if let Some(p) = usage_file {
-            engine.tasks.push(usage::spawn(Arc::clone(&table), p));
+            engine.tasks.push(("saving data use", usage::spawn(Arc::clone(&table), p)));
         }
-        engine.tasks.push(health::spawn(Arc::clone(&table)));
-        engine.tasks.push(rates::spawn(Arc::clone(&table)));
+        let cap_saver = spawn_cap_saver(Arc::clone(&table), config_file, Arc::clone(&engine.cap_moves));
+        engine.tasks.push(("saving moved data caps", cap_saver));
+        engine.tasks.push(("checking the connections", health::spawn(Arc::clone(&table))));
+        engine.tasks.push(("measuring speeds", rates::spawn(Arc::clone(&table))));
         if let Some(t) = publicip::spawn(Arc::clone(&table)) {
-            engine.tasks.push(t);
+            engine.tasks.push(("checking public IPs", t));
         }
 
         let ctx = Arc::new(ProxyCtx::from_table(Arc::clone(&table)));
-        let proxies = [(config.proxy.socks_addr()?, Protocol::Socks5, "SOCKS5"), (config.proxy.http_addr()?, Protocol::Http, "HTTP")];
-        for (addr, proto, label) in proxies {
+        let proxies = [
+            (config.proxy.socks_addr()?, Protocol::Socks5, "SOCKS5", "the SOCKS5 proxy"),
+            (config.proxy.http_addr()?, Protocol::Http, "HTTP", "the HTTP proxy"),
+        ];
+        for (addr, proto, label, task_name) in proxies {
             let Some(addr) = addr else { continue };
             match bind_and_spawn(addr, proto, Arc::clone(&ctx)).await {
                 Ok((local, task)) => {
-                    engine.tasks.push(task);
+                    engine.tasks.push((task_name, task));
                     engine.listening.push(format!("{label} {local}"));
                 }
                 Err(e) => {
@@ -192,7 +206,13 @@ impl Engine {
     }
 
     pub fn status(&self) -> EngineStatus {
-        EngineStatus { links: self.table.snapshot(), game_link: self.table.game_link() }
+        EngineStatus { links: self.table.snapshot(), game_link: self.table.game_link(), cap_unclear: self.table.cap_unclear() }
+    }
+
+    /// Daily caps that followed a phone to a new adapter name since the last call; already in
+    /// effect and saved in the config file (for the window to tell the user).
+    pub fn take_cap_moves(&self) -> Vec<CapMove> {
+        std::mem::take(&mut *self.cap_moves.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn table(&self) -> &Arc<LinkTable> {
@@ -255,8 +275,59 @@ impl Engine {
         }
         #[cfg(windows)]
         drop(self.system_mode.take()); // removes the routes, then the virtual adapter
-        for t in self.tasks.drain(..) {
+        for (_, t) in self.tasks.drain(..) {
             t.abort();
+        }
+    }
+
+    /// A part of LinkFuse that should run as long as it does, but has ended (it panicked, or
+    /// the virtual adapter stopped answering): its name. Checked by the watchdog in the window
+    /// and the console app (see [`Watchdog`]).
+    pub fn stopped_task(&self) -> Option<&'static str> {
+        if let Some((name, _)) = self.tasks.iter().find(|(_, t)| t.is_finished()) {
+            return Some(name);
+        }
+        #[cfg(windows)]
+        if let Some(name) = self.system_mode.as_ref().and_then(linkfuse_tun::SystemMode::stopped_task) {
+            return Some(name);
+        }
+        None
+    }
+
+    /// Add a task that panics at once, as a stand-in for a failing part (tests only).
+    #[cfg(test)]
+    fn add_failing_task(&mut self) {
+        self.tasks.push(("a test task", tokio::spawn(async { panic!("a test task failed on purpose") })));
+    }
+}
+
+/// How long after an automatic restart a second failure stops LinkFuse instead of restarting it
+/// again (no restart loop).
+pub const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// What to do when a part of LinkFuse has stopped (see [`Engine::stopped_task`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Restart LinkFuse once.
+    Restart,
+    /// It failed again soon after a restart: stop and tell the user.
+    GiveUp,
+}
+
+/// Restarts LinkFuse once when a part of it stops, and gives up on a second failure within
+/// [`RESTART_WINDOW`].
+#[derive(Debug, Default)]
+pub struct Watchdog {
+    last_restart: Option<Instant>,
+}
+
+impl Watchdog {
+    pub fn failed(&mut self, now: Instant) -> Verdict {
+        if self.last_restart.is_some_and(|t| now.saturating_duration_since(t) < RESTART_WINDOW) {
+            Verdict::GiveUp
+        } else {
+            self.last_restart = Some(now);
+            Verdict::Restart
         }
     }
 }
@@ -267,6 +338,31 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop_inner(false);
     }
+}
+
+/// Once a second, save caps that followed a phone to its new adapter name in the config file
+/// (so they stay after a restart and the Settings screen shows them), then hand them to the
+/// window. Without a config file there are no caps, so nothing to save.
+fn spawn_cap_saver(table: Arc<LinkTable>, file: Option<PathBuf>, moved: Arc<Mutex<Vec<CapMove>>>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let moves = table.take_cap_moves();
+            if moves.is_empty() {
+                continue;
+            }
+            for m in &moves {
+                let Some(path) = &file else { continue };
+                match settings::move_cap(path, &m.from, &m.to) {
+                    Ok(true) => tracing::info!(from = %m.from, to = %m.to, "the cap's new name is saved in the settings"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(from = %m.from, to = %m.to, "could not save the cap's new name: {e:#}"),
+                }
+            }
+            moved.lock().unwrap_or_else(PoisonError::into_inner).extend(moves);
+        }
+    })
 }
 
 /// How long [`Engine::stop`] waits for Windows to remove the virtual adapter.
@@ -383,6 +479,32 @@ mod tests {
         let err = Engine::start(cfg, "test".into(), EngineOptions::default()).await.expect_err("port in use");
         assert_eq!(problem(&err), Problem::PortInUse(format!("127.0.0.1:{port}").parse().expect("addr")));
         assert!(err.to_string().contains("already in use"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_that_stops_is_noticed() {
+        // Needs at least one real network link on the machine running the tests.
+        let mut e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
+        assert_eq!(e.stopped_task(), None, "everything runs");
+        e.add_failing_task();
+        let started = Instant::now();
+        while e.stopped_task().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "not noticed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(e.stopped_task(), Some("a test task"));
+        e.stop("test");
+    }
+
+    #[test]
+    fn the_watchdog_restarts_once_then_gives_up() {
+        let mut w = Watchdog::default();
+        let t0 = Instant::now();
+        assert_eq!(w.failed(t0), Verdict::Restart);
+        assert_eq!(w.failed(t0 + Duration::from_secs(60)), Verdict::GiveUp, "again within 10 minutes");
+        let later = t0 + RESTART_WINDOW + Duration::from_secs(1);
+        assert_eq!(w.failed(later), Verdict::Restart, "a failure long after the last restart");
+        assert_eq!(w.failed(later + Duration::from_secs(1)), Verdict::GiveUp);
     }
 
     #[test]

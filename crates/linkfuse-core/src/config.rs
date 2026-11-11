@@ -210,6 +210,10 @@ pub struct LinksConfig {
     /// carried this much today (local time, upload + download), it gets no new connections
     /// unless every other link is down.
     pub data_caps: HashMap<String, u64>,
+    /// Data saver: links that have a daily cap get new connections only while the links without
+    /// one are down or busy (at their best speed for a few seconds), instead of a share of
+    /// everything. Game traffic and IPv6 stay off them as well. Light use stays off mobile data.
+    pub data_saver: bool,
     pub refresh_secs: u64,
 }
 
@@ -221,6 +225,7 @@ impl Default for LinksConfig {
             weights: HashMap::new(),
             auto_weights: true,
             data_caps: HashMap::new(),
+            data_saver: true,
             refresh_secs: 2,
         }
     }

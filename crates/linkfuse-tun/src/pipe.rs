@@ -3,7 +3,7 @@
 //! `ipstack` reads and writes whole IP packets through `AsyncRead`/`AsyncWrite`. The adapter
 //! side runs in two tasks connected by bounded channels; this type is the stack's end.
 //! - Reads deliver exactly one packet; packets larger than the reader's buffer are dropped
-//!   (never truncated, which would corrupt them).
+//!   (never truncated, which would corrupt them). Once the adapter side is gone, reads fail.
 //! - Writes never block: if the adapter is behind, the packet is dropped, as a congested router
 //!   would. TCP retransmits; UDP apps already expect loss.
 
@@ -35,8 +35,9 @@ impl AsyncRead for PacketPipe {
                     buf.put_slice(&pkt);
                     return Poll::Ready(Ok(()));
                 }
-                // Adapter side gone: end of stream.
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                // Adapter side gone: an error, not an empty read. The stack would take an empty
+                // read for a packet and ask again at once, spinning; an error makes it wait.
+                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -85,7 +86,7 @@ mod tests {
         assert_eq!(p.read(&mut buf).await.expect("read"), 20, "oversized and empty packets skipped");
         assert_eq!(&buf[..20], &[3; 20]);
         drop(tx);
-        assert_eq!(p.read(&mut buf).await.expect("read"), 0, "EOF when adapter side closes");
+        assert!(p.read(&mut buf).await.is_err(), "an error once the adapter side is gone");
     }
 
     #[tokio::test]

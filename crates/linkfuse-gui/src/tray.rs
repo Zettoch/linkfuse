@@ -33,6 +33,7 @@ pub enum TrayAction {
     ToggleAutostart,
     ToggleGame,
     ToggleAutoWeights,
+    ToggleDataSaver,
     Ipv6(Ipv6Mode),
     /// Switch a connection (by adapter name) on or off.
     ToggleLink(String),
@@ -52,6 +53,7 @@ mod id {
     pub const NOTE: &str = "note";
     pub const GAME: &str = "game";
     pub const WEIGHTS: &str = "weights";
+    pub const DATA_SAVER: &str = "data-saver";
     pub const IPV6_MENU: &str = "ipv6-menu";
     pub const IPV6_BLOCK: &str = "ipv6-block";
     pub const IPV6_ROUTE: &str = "ipv6-route";
@@ -76,6 +78,7 @@ pub fn action_for(item_id: &str) -> Option<TrayAction> {
         id::AUTOSTART => TrayAction::ToggleAutostart,
         id::GAME => TrayAction::ToggleGame,
         id::WEIGHTS => TrayAction::ToggleAutoWeights,
+        id::DATA_SAVER => TrayAction::ToggleDataSaver,
         id::IPV6_BLOCK => TrayAction::Ipv6(Ipv6Mode::Block),
         id::IPV6_ROUTE => TrayAction::Ipv6(Ipv6Mode::Route),
         id::IPV6_PASS => TrayAction::Ipv6(Ipv6Mode::Pass),
@@ -244,6 +247,7 @@ struct Items {
     note: MenuItem,
     game: CheckMenuItem,
     weights: CheckMenuItem,
+    data_saver: CheckMenuItem,
     ipv6: Submenu,
     ipv6_modes: [(Ipv6Mode, CheckMenuItem); 3],
     links: Submenu,
@@ -298,6 +302,7 @@ impl Tray {
             note: item(id::NOTE, "", false),
             game: check(id::GAME, "Game mode"),
             weights: check(id::WEIGHTS, "Automatic weights"),
+            data_saver: check(id::DATA_SAVER, "Save mobile data"),
             ipv6,
             ipv6_modes,
             links: Submenu::with_id(id::LINKS_MENU, "Connections", true),
@@ -307,13 +312,14 @@ impl Tray {
         // Always enabled: "All settings…" is in it.
         let settings_menu = Submenu::with_id(id::SETTINGS_MENU, "Settings", true);
         let all_settings = item(id::ALL_SETTINGS, "All settings…", true);
-        let settings_entries: [&dyn IsMenuItem; 10] = [
+        let settings_entries: [&dyn IsMenuItem; 11] = [
             &items.notifications,
             &items.autostart,
             &separator(),
             &items.note,
             &items.game,
             &items.weights,
+            &items.data_saver,
             &items.ipv6,
             &items.links,
             &separator(),
@@ -418,6 +424,8 @@ impl Tray {
         it.game.set_enabled(on);
         it.weights.set_checked(s.is_some_and(|s| s.auto_weights));
         it.weights.set_enabled(on);
+        it.data_saver.set_checked(s.is_some_and(|s| s.data_saver));
+        it.data_saver.set_enabled(on);
         it.ipv6.set_enabled(on);
         for (mode, item) in &it.ipv6_modes {
             item.set_checked(s.is_some_and(|s| s.ipv6 == *mode));
@@ -473,6 +481,7 @@ mod tests {
             ipv6: Ipv6Mode::Route,
             game_enabled: true,
             auto_weights: true,
+            data_saver: true,
             data_caps: BTreeMap::new(),
             excluded: excluded.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
             notifications: true,

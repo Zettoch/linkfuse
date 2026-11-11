@@ -10,7 +10,7 @@ use linkfuse_core::config::Ipv6Mode;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Packets buffered between the adapter and the stack, per direction.
@@ -194,8 +194,13 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     Ok(SystemMode { _routes: routes, _tasks: tasks, _device: device })
 }
 
+/// Accept the stack's connections and flows. They belong to this task: when it is aborted
+/// (LinkFuse stops or restarts), every one of them is closed too, instead of living on until it
+/// times out.
 async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
+    let mut running = JoinSet::new();
     loop {
+        while running.try_join_next().is_some() {} // forget flows that have finished
         let stream = match stack.accept().await {
             Ok(s) => s,
             Err(e) => {
@@ -214,7 +219,7 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                tokio::spawn(async move {
+                running.spawn(async move {
                     let _permit = permit;
                     flows::tcp_flow(tcp, dst, &ctx).await;
                 });
@@ -229,7 +234,7 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                tokio::spawn(async move {
+                running.spawn(async move {
                     let _permit = permit;
                     if let Err(e) = flows::udp_flow(udp, dst, &ctx).await {
                         tracing::debug!(%dst, error = %e, "system-mode UDP flow ended with error");

@@ -29,9 +29,16 @@ exclude = []
 refresh_secs = 2
 
 # Automatic weights: faster links get more connections, based on the throughput each link has
-# actually delivered (no speed tests, no extra data). Links listed in [links.weights] below
+# actually delivered (no speed tests, no extra data). A slower link still gets about a quarter
+# of new connections, so it can show its real speed. Links listed in [links.weights] below
 # keep their fixed weight instead.
 auto_weights = true
+
+# Data saver: links that have a daily cap (below) get new connections only while the links
+# without one are down or busy (each of the last three seconds at 70% or more of their best
+# recent speed). Game traffic and, with ipv6 = "route", IPv6 stay off them too. Light use stays
+# off mobile data. Set false to share every connection between all links.
+data_saver = true
 
 # Daily data caps in MiB, by adapter name, for links that cost money per GB (e.g. phone USB
 # tethering on mobile data). Counts upload + download per local calendar day, kept across

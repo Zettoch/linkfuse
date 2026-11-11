@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::iface::{self, Interface, LinkKind};
 use crate::latency::{self, LatCandidate, Latency};
 use crate::policy::DestPolicy;
+use crate::rates::Saturation;
 use crate::scheduler::{self, Candidate};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -76,6 +77,10 @@ pub struct Link {
     peak_bps: AtomicU64,
     /// Decaying amount of data carried (bytes); tells "untried" apart from "slow".
     volume: AtomicU64,
+    /// Whether the link is busy (running near its best speed), and the samples that say so;
+    /// updated once a second by the rate sampler (see `rates::Saturation`).
+    saturation: RwLock<Saturation>,
+    busy: AtomicBool,
     /// Daily data cap in bytes; `NO_CAP` when unlimited.
     cap: AtomicU64,
     /// Bytes used earlier today that aren't in this session's counters (restored from disk).
@@ -117,6 +122,8 @@ impl Link {
             last_bytes: AtomicU64::new(0),
             peak_bps: AtomicU64::new(0),
             volume: AtomicU64::new(0),
+            saturation: RwLock::new(Saturation::default()),
+            busy: AtomicBool::new(false),
             cap: AtomicU64::new(NO_CAP),
             used_base: AtomicU64::new(0),
             day_start_total: AtomicU64::new(0),
@@ -208,6 +215,8 @@ impl Link {
     pub(crate) fn reset_rates(&self) {
         self.set_peak_bps(0);
         self.set_volume(0);
+        *wr(&self.saturation) = Saturation::default();
+        self.busy.store(false, Relaxed);
     }
 
     /// Set or clear the daily data cap (bytes).
@@ -274,6 +283,18 @@ impl Link {
     pub fn begin(self: &Arc<Self>) -> ActiveGuard {
         self.active.fetch_add(1, Relaxed);
         ActiveGuard(Arc::clone(self))
+    }
+
+    /// Busy: the link has run near its best speed for the last three seconds, so it has little
+    /// room left (see `rates::Saturation`). With data saver on, links that have a daily cap get
+    /// new connections only while the links without one are busy.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Relaxed)
+    }
+    /// Record the latest throughput sample (bytes/s), taken `dt_secs` after the one before.
+    pub(crate) fn note_rate_sample(&self, current_bps: f64, dt_secs: f64) {
+        let busy = wr(&self.saturation).sample(current_bps, dt_secs);
+        self.busy.store(busy, Relaxed);
     }
 
     pub fn add_up(&self, n: u64) {
@@ -490,9 +511,12 @@ impl LinkTable {
 
     /// Choose the lowest, most stable latency link for a latency-sensitive flow (game mode).
     /// Sticks to the previous choice unless another link is clearly better (see `latency`).
+    ///
+    /// With data saver on, game traffic (calls included) stays on the links without a daily cap
+    /// while one is up, also while they're busy: the game link must not flip with every download.
     pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        let chosen = SELECTION_PASSES.into_iter().find_map(|pass| {
+        let chosen = self.passes(&links, Saver::Uncapped).find_map(|pass| {
             let cands: Vec<LatCandidate> = links
                 .iter()
                 .map(|l| LatCandidate {
@@ -541,8 +565,27 @@ impl LinkTable {
 
     /// Whether some link can take new IPv6 traffic: up, has an IPv6 address, and under its
     /// daily cap. (Unlike `pick`, a capped link doesn't count: IPv4 is the fallback here.)
+    ///
+    /// With data saver on, a link that has a daily cap doesn't count either. Otherwise every
+    /// site that has IPv6 would go over the phone, the only link with IPv6 in many homes; apps
+    /// use IPv4 instead, which data saver can keep on the other links.
     pub fn has_usable_v6(&self) -> bool {
-        rd(&self.links).iter().any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped())
+        let saver = self.config.links.data_saver;
+        rd(&self.links)
+            .iter()
+            .any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped() && !(saver && l.data_cap().is_some()))
+    }
+
+    /// Whether data saver has something to save: it is on, and a working link has a daily cap
+    /// that isn't used up. (Without such a link, links are chosen exactly as without data saver.)
+    fn saving_data(&self, links: &[Arc<Link>]) -> bool {
+        self.config.links.data_saver && links.iter().any(|l| l.is_up() && l.data_cap().is_some() && !l.is_capped())
+    }
+
+    /// The passes for one choice: data saver's pass first, if it has something to save, then
+    /// the usual ones.
+    fn passes(&self, links: &[Arc<Link>], saver: Saver) -> impl Iterator<Item = SelectionPass> {
+        self.saving_data(links).then_some(SelectionPass::saving(saver)).into_iter().chain(SELECTION_PASSES)
     }
 
     /// Rescan the OS adapters and update the table.
@@ -626,8 +669,7 @@ impl LinkTable {
     pub fn pick_kind(&self, kind: FlowKind, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
         let rr = self.rr.fetch_add(1, Relaxed);
-        SELECTION_PASSES
-            .into_iter()
+        self.passes(&links, Saver::UncappedWithRoom)
             .find_map(|pass| {
                 let cands: Vec<Candidate> = links
                     .iter()
@@ -648,28 +690,55 @@ impl LinkTable {
 }
 
 /// Link selection is tried in passes, each a little less strict, until one finds a link:
+/// 0. data saver's pass, only while it has something to save (see `LinkTable::saving_data`):
+///    working links without a daily cap, so the capped ones (mobile data) are kept for when
+///    they're needed. For bulk traffic those links must also have room (not be busy); game
+///    traffic stays on them regardless;
 /// 1. working links under their daily cap;
 /// 2. working links over their cap (better than no internet);
 /// 3. links not health-checked yet, only when nothing else works (e.g. the first milliseconds
 ///    after start, before any probe has finished).
 #[derive(Debug, Clone, Copy)]
 struct SelectionPass {
+    saver: Saver,
     allow_capped: bool,
     allow_pending: bool,
 }
 
+/// What data saver's pass asks of a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saver {
+    /// Not data saver's pass.
+    Off,
+    /// No daily cap (game traffic).
+    Uncapped,
+    /// No daily cap, and not busy (bulk traffic).
+    UncappedWithRoom,
+}
+
+/// Passes 1 to 3.
 const SELECTION_PASSES: [SelectionPass; 3] = [
-    SelectionPass { allow_capped: false, allow_pending: false },
-    SelectionPass { allow_capped: true, allow_pending: false },
-    SelectionPass { allow_capped: true, allow_pending: true },
+    SelectionPass { saver: Saver::Off, allow_capped: false, allow_pending: false },
+    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: false },
+    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: true },
 ];
 
 impl SelectionPass {
+    /// Pass 0.
+    const fn saving(saver: Saver) -> Self {
+        SelectionPass { saver, allow_capped: false, allow_pending: false }
+    }
+
     fn allows(self, l: &Link, want_v4: bool, want_v6: bool, exclude: &[usize]) -> bool {
         let a = l.addrs();
         let family_ok = (want_v4 && a.v4.is_some()) || (want_v6 && a.v6.is_some());
         let state_ok = l.is_up() || (self.allow_pending && l.is_pending());
-        state_ok && family_ok && !exclude.contains(&l.id) && (self.allow_capped || !l.is_capped())
+        let saver_ok = match self.saver {
+            Saver::Off => true,
+            Saver::Uncapped => l.data_cap().is_none(),
+            Saver::UncappedWithRoom => l.data_cap().is_none() && !l.is_busy(),
+        };
+        state_ok && family_ok && saver_ok && !exclude.contains(&l.id) && (self.allow_capped || !l.is_capped())
     }
 }
 
@@ -864,7 +933,7 @@ mod tests {
 
     #[test]
     fn daily_cap_stops_new_traffic_but_stays_as_last_resort() {
-        let t = LinkTable::new(Config::default());
+        let t = LinkTable::new(Config::from_toml("[links]\ndata_saver = false").expect("valid"));
         let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
         let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
         let phone = t.add_static("phone", LinkKind::Usb, v4, 100); // phone strongly preferred
@@ -894,8 +963,120 @@ mod tests {
     }
 
     #[test]
-    fn has_usable_v6_needs_an_up_uncapped_link_with_ipv6() {
+    fn data_saver_keeps_capped_links_for_when_the_others_are_busy() {
+        let t = LinkTable::new(Config::default()); // data saver is on by default
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 10); // faster, but mobile data
+        phone.set_data_cap(Some(1 << 30));
+
+        // Home has room: the phone gets nothing, however many connections open at once (a
+        // page loading opens dozens), TCP or UDP.
+        let held: Vec<_> = (0..30)
+            .map(|_| {
+                let l = t.pick(true, false, &[]).expect("link");
+                assert_eq!(l.id, home.id, "home has room");
+                l.begin()
+            })
+            .collect();
+        assert_eq!(t.pick_kind(FlowKind::Udp, true, false, &[]).map(|l| l.id), Some(home.id));
+        drop(held);
+
+        // Home at full speed for three seconds (a big download): the phone helps.
+        for _ in 0..3 {
+            home.note_rate_sample(1_000_000.0, 1.0);
+        }
+        assert!(home.is_busy());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+        // The download ends: home again.
+        home.note_rate_sample(100_000.0, 1.0);
+        assert!(!home.is_busy());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id));
+
+        // Home down: the phone, of course.
+        home.record_probe(None, 1);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+    }
+
+    #[test]
+    fn data_saver_keeps_game_traffic_off_capped_links_too() {
         let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 1);
+        phone.set_data_cap(Some(1 << 30));
+        for _ in 0..4 {
+            home.record_probe(Some(Duration::from_millis(80)), 2);
+            phone.record_probe(Some(Duration::from_millis(20)), 2);
+        }
+        // The phone has the better latency, but game traffic (calls included) stays on home...
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(home.id));
+        // ...also while home is busy: the game link must not flip with every download.
+        for _ in 0..3 {
+            home.note_rate_sample(1_000_000.0, 1.0);
+        }
+        assert!(home.is_busy());
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(home.id));
+        // Home down: the phone.
+        home.record_probe(None, 1);
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(phone.id));
+
+        // Data saver off: the lowest latency wins, cap or not.
+        let t = LinkTable::new(Config::from_toml("[links]\ndata_saver = false").expect("valid"));
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 1);
+        phone.set_data_cap(Some(1 << 30));
+        for _ in 0..4 {
+            home.record_probe(Some(Duration::from_millis(80)), 2);
+            phone.record_probe(Some(Duration::from_millis(20)), 2);
+        }
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(phone.id));
+    }
+
+    #[test]
+    fn without_data_saver_or_caps_links_share_as_before() {
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        // Data saver off: the capped (faster) phone gets its share although home has room.
+        let t = LinkTable::new(Config::from_toml("[links]\ndata_saver = false").expect("valid"));
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 10);
+        phone.set_data_cap(Some(1 << 30));
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+        assert!(!home.is_busy());
+
+        // No link with a cap: a busy link isn't avoided, it just takes its weighted share.
+        let t = LinkTable::new(Config::default());
+        let fast = t.add_static("fast", LinkKind::Ethernet, v4, 10);
+        let _slow = t.add_static("slow", LinkKind::Wifi, v4, 1);
+        for _ in 0..3 {
+            fast.note_rate_sample(1_000_000.0, 1.0);
+        }
+        assert!(fast.is_busy());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(fast.id));
+
+        // The same when the only link with a cap has used it up: nothing left to save.
+        let spent = t.add_static("spent", LinkKind::Usb, v4, 1);
+        spent.set_data_cap(Some(10));
+        spent.add_down(10);
+        assert!(spent.is_capped());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(fast.id));
+    }
+
+    #[test]
+    fn data_saver_keeps_ipv6_off_links_with_a_cap() {
+        let t = LinkTable::new(Config::default());
+        let both = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: Some(Ipv6Addr::LOCALHOST) };
+        let phone = t.add_static("phone", LinkKind::Usb, both, 1);
+        assert!(t.has_usable_v6(), "no cap: IPv6 as usual");
+        phone.set_data_cap(Some(1 << 30));
+        assert!(!t.has_usable_v6(), "apps use IPv4, which can stay on the other links");
+        let _fibre = t.add_static("fibre", LinkKind::Ethernet, both, 1);
+        assert!(t.has_usable_v6(), "a link without a cap carries IPv6");
+    }
+
+    #[test]
+    fn has_usable_v6_needs_an_up_uncapped_link_with_ipv6() {
+        let t = LinkTable::new(Config::from_toml("[links]\ndata_saver = false").expect("valid"));
         let home = t.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, 1);
         assert!(!t.has_usable_v6(), "no link has IPv6");
         let phone = t.add_static(

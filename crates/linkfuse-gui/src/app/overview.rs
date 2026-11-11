@@ -44,6 +44,11 @@ impl View {
         self.info.as_ref().is_some_and(|i| i.system && i.config.game.enabled)
     }
 
+    /// Whether data saver keeps traffic off the connections that have a daily cap.
+    fn data_saver(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.config.links.data_saver)
+    }
+
     /// The newest combined speed.
     fn total(&self) -> Rate {
         self.rates.iter().filter_map(|r| r.last()).fold(Rate::default(), |a, r| Rate { down: a.down + r.down, up: a.up + r.up })
@@ -290,6 +295,10 @@ fn link_card(ui: &mut Ui, v: &View, i: usize, since: Instant, shift: f32) {
                     let frac = (s.used_today as f64 / cap as f64) as f32;
                     detail_row(ui, &[("Today", format!("{} of {} MiB ({:.0}%)", mib(s.used_today), mib(cap), frac.min(1.0) * 100.0))]);
                     widgets::progress(ui, Id::unique(("cap", s.id)), frac, if s.capped { AMBER } else { color });
+                    if v.data_saver() && !s.capped {
+                        // Says why a working connection may carry nothing.
+                        detail_row(ui, &[("Data saver", "used only while your other connections are busy or down".into())]);
+                    }
                 }
                 _ => detail_row(ui, &[("Today", human_bytes(s.used_today))]),
             }

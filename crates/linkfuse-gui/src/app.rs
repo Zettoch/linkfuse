@@ -523,6 +523,7 @@ enum Change {
     Notifications(bool),
     Game(bool),
     AutoWeights(bool),
+    DataSaver(bool),
     Ipv6(Ipv6Mode),
     Link { name: String, on: bool },
 }
@@ -535,6 +536,7 @@ impl Change {
             TrayAction::ToggleNotifications => Change::Notifications(!now.notifications),
             TrayAction::ToggleGame => Change::Game(!now.game_enabled),
             TrayAction::ToggleAutoWeights => Change::AutoWeights(!now.auto_weights),
+            TrayAction::ToggleDataSaver => Change::DataSaver(!now.data_saver),
             TrayAction::Ipv6(mode) if *mode != now.ipv6 => Change::Ipv6(*mode),
             TrayAction::ToggleLink(name) => {
                 let item = connection_items(adapters, now, include).into_iter().find(|l| l.name.eq_ignore_ascii_case(name))?;
@@ -552,6 +554,7 @@ impl Change {
             Change::Notifications(on) => s.notifications = *on,
             Change::Game(on) => s.game_enabled = *on,
             Change::AutoWeights(on) => s.auto_weights = *on,
+            Change::DataSaver(on) => s.data_saver = *on,
             Change::Ipv6(mode) => s.ipv6 = *mode,
             Change::Link { name, on } => s.set_excluded(name, !on),
         }
@@ -563,6 +566,7 @@ impl Change {
             Change::Notifications(on) => format!("notifications {}", onoff(*on)),
             Change::Game(on) => format!("game mode {}", onoff(*on)),
             Change::AutoWeights(on) => format!("automatic weights {}", onoff(*on)),
+            Change::DataSaver(on) => format!("data saver {}", onoff(*on)),
             Change::Ipv6(mode) => format!("IPv6 {mode:?}"),
             Change::Link { name, on } => format!("connection {name} {}", onoff(*on)),
         }
@@ -700,6 +704,7 @@ mod tests {
             ipv6: Ipv6Mode::Route,
             game_enabled: true,
             auto_weights: true,
+            data_saver: true,
             data_caps: BTreeMap::new(),
             excluded: BTreeSet::new(),
             notifications: true,
@@ -723,6 +728,7 @@ mod tests {
     fn tray_toggles_flip_what_the_file_holds() {
         let now = s();
         assert_eq!(Change::from_action(&TrayAction::ToggleGame, &now, &[], &[]), Some(Change::Game(false)));
+        assert_eq!(Change::from_action(&TrayAction::ToggleDataSaver, &now, &[], &[]), Some(Change::DataSaver(false)));
         assert_eq!(Change::from_action(&TrayAction::Ipv6(Ipv6Mode::Route), &now, &[], &[]), None, "already Route");
         assert_eq!(Change::from_action(&TrayAction::Ipv6(Ipv6Mode::Block), &now, &[], &[]), Some(Change::Ipv6(Ipv6Mode::Block)));
         let adapters = ["Ethernet 2".to_string(), "Ethernet 3".to_string()];

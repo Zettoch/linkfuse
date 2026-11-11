@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod desktop;
 pub mod dial;
+pub mod hardening;
 pub mod health;
 pub mod iface;
 pub mod latency;

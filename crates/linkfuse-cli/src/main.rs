@@ -108,8 +108,11 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // First, before touching any file: don't follow junctions that a non-administrator planted
+    // (see `hardening`). Logged once the log is set up.
+    let redirection_guard = linkfuse_core::hardening::enable_redirection_guard();
     let cli = Cli::parse();
-    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| linkfuse_engine::DEFAULT_LOG_FILTER.into());
     // With --log, all logs go to the log file and the console stays clean.
     let log_file = if cli.log {
         paths::log_path().and_then(|p| {
@@ -130,6 +133,9 @@ async fn main() -> Result<()> {
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
             .with_env_filter(filter())
             .init(),
+    }
+    if let Err(e) = redirection_guard {
+        tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
     }
 
     let pause_on_error = cli.pause_on_error;

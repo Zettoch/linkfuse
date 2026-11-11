@@ -68,15 +68,13 @@ pub fn mono(size: f32) -> FontId {
 }
 
 /// Segoe UI (Windows' own interface font), Segoe UI Symbol for arrows and marks, and Cascadia
-/// Mono for the log, read from the Windows fonts folder (admin-only, so nothing planted there).
+/// Mono for the log, read from the Windows fonts folder (admin-only, so nothing planted there;
+/// found next to the system folder Windows reports, not through an environment variable).
 /// egui's built-in fonts stay behind them, and take over if a file is missing.
 fn fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    let dir = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("Fonts");
+    let system = linkfuse_core::hardening::system_dir();
+    let dir = system.parent().map_or_else(|| PathBuf::from(r"C:\Windows\Fonts"), |windows| windows.join("Fonts"));
     let mut loaded = |name: &str, file: &str| -> bool {
         match std::fs::read(dir.join(file)) {
             Ok(bytes) => {

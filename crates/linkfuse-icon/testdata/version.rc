@@ -1,0 +1,30 @@
+// Source of version.res, the resource compiler's output that the tests in src/res.rs compare
+// against. Made with the Windows SDK's rc.exe: rc /nologo /fo version.res version.rc
+#pragma code_page(65001)
+1 VERSIONINFO
+FILEVERSION 1,2,3,0
+PRODUCTVERSION 1,2,3,0
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "LinkFuse test"
+            VALUE "FileVersion", "1.2.3-beta.4"
+            VALUE "InternalName", "test"
+            VALUE "LegalCopyright", "Copyright © 2026 the LinkFuse authors"
+            VALUE "OriginalFilename", "test.exe"
+            VALUE "ProductName", "LinkFuse"
+            VALUE "ProductVersion", "1.2.3-beta.4"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

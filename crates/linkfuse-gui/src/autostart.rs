@@ -134,10 +134,10 @@ mod sys {
     /// No console window flashes up for the schtasks call.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// Always the system's own schtasks.exe, never one found on PATH.
+    /// Always the system's own schtasks.exe: never one found on PATH, or in a folder an
+    /// environment variable names.
     fn schtasks(args: &[&std::ffi::OsStr]) -> Result<Output> {
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        Command::new(root.join("System32").join("schtasks.exe"))
+        Command::new(linkfuse_core::hardening::system_dir().join("schtasks.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -155,8 +155,7 @@ mod sys {
     fn is_elevated() -> bool {
         const HIGH: &str = "S-1-16-12288";
         const SYSTEM: &str = "S-1-16-16384";
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        Command::new(root.join("System32").join("whoami.exe"))
+        Command::new(linkfuse_core::hardening::system_dir().join("whoami.exe"))
             .arg("/groups")
             .creation_flags(CREATE_NO_WINDOW)
             .output()

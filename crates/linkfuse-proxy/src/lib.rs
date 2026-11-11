@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// Shared state for all proxy connections.
 #[derive(Debug)]
@@ -42,9 +43,12 @@ pub enum Protocol {
     Http,
 }
 
-/// Accept connections forever on `listener`.
+/// Accept connections forever on `listener`. The connections belong to this task: when it is
+/// aborted (LinkFuse stops or restarts), every connection it accepted is closed too.
 pub async fn serve(listener: TcpListener, proto: Protocol, ctx: Arc<ProxyCtx>) {
+    let mut conns = JoinSet::new();
     loop {
+        while conns.try_join_next().is_some() {} // forget connections that have finished
         let (sock, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
@@ -65,7 +69,7 @@ pub async fn serve(listener: TcpListener, proto: Protocol, ctx: Arc<ProxyCtx>) {
             continue;
         };
         let ctx = Arc::clone(&ctx);
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let _permit = permit;
             let res = match proto {
                 Protocol::Socks5 => socks5::handle(sock, &ctx).await.map_err(|e| e.to_string()),
@@ -92,8 +96,8 @@ pub(crate) async fn with_timeout<T, E: From<io::Error>>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake timed out"))?
 }
 
-/// Bind and serve in the background; aborting the returned task closes the listener and frees
-/// the port (already accepted connections finish on their own).
+/// Bind and serve in the background; aborting the returned task closes the listener, frees the
+/// port and closes the connections it accepted.
 pub async fn bind_and_spawn(
     addr: SocketAddr,
     proto: Protocol,
@@ -102,4 +106,24 @@ pub async fn bind_and_spawn(
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     Ok((local, tokio::spawn(serve(listener, proto, ctx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkfuse_core::Config;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn stopping_the_proxy_closes_its_connections() {
+        let ctx = Arc::new(ProxyCtx::from_table(Arc::new(LinkTable::new(Config::default()))));
+        let (addr, server) = bind_and_spawn("127.0.0.1:0".parse().expect("addr"), Protocol::Socks5, ctx).await.expect("bind");
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // Accepted, and now waiting for its SOCKS greeting (for up to the 10 s handshake timeout).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server.abort();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "closed at once, not left waiting: {read:?}");
+    }
 }

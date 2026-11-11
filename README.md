@@ -43,19 +43,26 @@ This builds two programs in `target/release/`:
 - `linkfuse-gui.exe`: the LinkFuse window (for everyday use);
 - `linkfuse.exe`: the command-line app (scripts, `list`, `test`, troubleshooting).
 
-## Install for everyday use (desktop shortcut)
+## Install for everyday use
 
-1. Copy `linkfuse-gui.exe`, `linkfuse.exe`, `wintun.dll` and Wintun's `LICENSE.txt` into
-   `C:\Program Files\LinkFuse` (needs administrator), and `assets\icons\linkfuse-256.png` as
-   `linkfuse.png` (optional: the icon Windows shows on LinkFuse's notifications).
+LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard project: download
+`wintun-0.14.1.zip` from <https://www.wintun.net> and copy `wintun\bin\amd64\wintun.dll` into
+`third_party\wintun\` (with the zip's `LICENSE.txt`), or next to `scripts\install.ps1`. After
+`cargo build --release`, double-click **`scripts\install.cmd`** and click Yes. It:
 
-   Use Program Files on purpose: LinkFuse runs as administrator, so it must live where only
-   administrators can change it. In a normal user folder, any program running as you could
-   replace it and get admin rights the next time you start LinkFuse.
-2. Create a desktop shortcut to `C:\Program Files\LinkFuse\linkfuse-gui.exe`, and under
-   *Advanced* tick **Run as administrator**.
+- checks that `wintun.dll` is the WireGuard-signed 0.14.1 build;
+- copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
+  `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
+- puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
+  administrator.
 
-Double-click it and click Yes: the LinkFuse window opens and starts whole-system mode. The
+To update, quit LinkFuse and run it again; your settings stay. Program Files on purpose:
+LinkFuse runs as administrator, so it must live where only administrators can change it. In a
+normal user folder, any program running as you could replace it and get admin rights the next
+time you start LinkFuse. (By hand: copy those files into `C:\Program Files\LinkFuse` and make a
+shortcut to `linkfuse-gui.exe` with *Advanced → Run as administrator* ticked.)
+
+Open the shortcut and click Yes: the LinkFuse window opens and starts whole-system mode. The
 window uses LinkFuse's own dark look (the colours of its icon), with short animations.
 - **Overview**: the power button (start or stop LinkFuse) with the mode (*Whole system* or
   *Proxy only*, changeable while LinkFuse is off), the combined download and upload, and a
@@ -65,7 +72,7 @@ window uses LinkFuse's own dark look (the colours of its icon), with short anima
   connection used for game traffic.
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
-  daily data caps, notifications and start when I log in. Changes collect in a bar at the
+  daily data caps and *Save mobile data*, notifications and start when I log in. Changes collect in a bar at the
   bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
   your comments and every other setting, after checking the result is valid (the previous file
   is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
@@ -88,10 +95,11 @@ window back. Right-click it for the menu:
 - **Start** and **Stop**, and **Whole-system mode** (changeable while stopped). Untick it, or
   start with `linkfuse-gui.exe --proxy`, to use proxy mode only, which needs no administrator
   rights.
-- **Settings**: notifications, start when I log in, game mode, automatic weights, IPv6 (Block /
-  Route / Pass) and which connections to use, one click each. They are saved like the Settings
-  screen saves them. While LinkFuse runs, changing game mode, weights, IPv6 or the connections
-  restarts it (a second or two; open connections reconnect), and the menu says so.
+- **Settings**: notifications, start when I log in, game mode, automatic weights, save mobile
+  data, IPv6 (Block / Route / Pass) and which connections to use, one click each. They are saved
+  like the Settings screen saves them. While LinkFuse runs, changing any of them except
+  notifications restarts it (a second or two; open connections are closed and apps reconnect),
+  and the menu says so.
   *All settings…* opens the Settings screen.
 - **Quit LinkFuse**: stops LinkFuse, saving today's data usage and removing its routes and
   adapter (well under 1 s).
@@ -116,7 +124,20 @@ LinkFuse won't see them.
 **The icon:** two strands, two internet links, come together into one band twice as thick,
 the combined connection. It is drawn in code (`crates/linkfuse-icon`), and the files in
 `assets/icons` (SVG, PNG from 16 to 512 px, the ICO built into both .exe files, and the tray
-variants) are generated from it; see `assets/icons/README.md` for the colours.
+variants) are generated from it; see `assets/icons/README.md` for the colours. Both .exe files
+also carry their name and version (Explorer's *Details* tab; Task Manager shows "LinkFuse").
+
+## Uninstall
+
+Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
+click Yes. It removes the *Start when I log in* task, the shortcuts and
+`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use and log
+(`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification registration).
+
+LinkFuse removes its routes and virtual adapter whenever it stops. Windows keeps the Wintun
+driver it used, which other VPN apps (such as WireGuard) use too. If none of them needs it: in
+an administrator terminal, `pnputil /enum-drivers` lists it with *Original Name* `wintun.inf`,
+and `pnputil /delete-driver oemNN.inf` (its *Published Name*) removes it.
 
 ## Usage (console app)
 
@@ -221,10 +242,13 @@ LAN-sharing feature) keep loading as long as those are off or empty.
   bonding server); apps reconnect, and the new connection uses a working link.
 - **Automatic weights**: every second LinkFuse measures how much each link actually delivers
   and keeps a slowly fading peak (half-life 5 minutes). The fastest link gets weight 10, slower
-  links proportionally less (minimum 1). There are no speed tests and no extra data use, so it
-  learns while you use it. A link that hasn't carried real traffic yet (at least 4 MB) counts as
-  untried, not slow, and gets a full share until it has shown its speed. Fixed weights in the
-  config override this per link.
+  links proportionally less, but never below 3: a link only shows the speed of the connections
+  it is given, and some lines are slow per connection but fast in total (one home line here: 6
+  Mbit/s on one connection, 24 Mbit/s on four), so it keeps about a quarter of new connections
+  to show what it can do. There are no speed tests and no extra data use, so it learns while you
+  use it. A link that hasn't carried real traffic yet (at least 4 MB) counts as untried, not
+  slow, and gets a full share until it has shown its speed. Fixed weights in the config override
+  this per link.
 - **Shared-line warning**: LinkFuse asks `api.ipify.org` for each link's public IP as soon as
   the link is up (within about a second of starting, and again when its network changes), then
   every 10 minutes. Links with the **same public IP share one internet line**, for example
@@ -243,15 +267,35 @@ subscription, or mobile data via phone tethering. Run `linkfuse test`: if the li
 different public IPs, combining adds speed. If they show the same IP, they share one line, and
 the total can't go above that line's speed.
 
-### Mobile data: daily caps
+### Mobile data: daily caps and data saver
 
-A phone on mobile data is often the *faster* link, so automatic weights will send a lot of
-traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
+A phone on mobile data is often the *faster* link, so automatic weights would send most traffic
+to it. Give it a daily cap under *Settings → Daily data caps*, or in
+`%APPDATA%\LinkFuse\linkfuse.toml`:
 
 ```toml
 [links.data_caps]
 "Ethernet 3" = 1024   # MiB per day; the name comes from `linkfuse list`
 ```
+
+With a cap set, **Save mobile data** (on by default; `[links] data_saver`) keeps the phone for
+when it's needed:
+
+- New connections go to your links without a cap. The phone gets them only while those links
+  are down or **busy**: each of the last three seconds at 70% or more of the best speed the
+  link has shown lately. A page loading doesn't make a link busy; a download does, from its
+  third second. Connections that are already open stay where they are.
+- Game traffic (game mode; calls included) stays on the links without a cap while one is up,
+  even if the phone has the better latency.
+- With `ipv6 = "route"`, links that have a cap don't carry IPv6. Otherwise every site that has
+  IPv6 would go over the phone, often the only link with IPv6; apps use IPv4 instead.
+- One exception: a connection that your other links haven't set up within 1.5 s is also tried
+  over the phone.
+
+LinkFuse learns each link's best speed as you use it (no speed tests). Until a link has shown
+it once, steady traffic at a lower rate can look like a busy link, so the phone may help a
+little earlier than needed. Switch *Save mobile data* off to share every connection between
+all links.
 
 - Upload and download both count, per local calendar day. The count is kept across restarts in
   `%APPDATA%\LinkFuse\usage.toml`.
@@ -277,12 +321,20 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
 - **Plain HTTP forwards exactly one request per connection.** The `Host` header always comes
   from the URL, hop-by-hop headers are removed, and only `Content-Length` bytes of body are sent.
   A pipelined second request can never reach the first site.
-- `unsafe` is denied across the workspace, with three small, documented exceptions:
+- **Redirection Guard.** Both programs switch on Windows' Redirection Guard first thing, so
+  LinkFuse, which runs as administrator, doesn't follow filesystem junctions that a
+  non-administrator created. Without it, a program running as you could put a junction in
+  `%APPDATA%\LinkFuse` and make LinkFuse write somewhere it shouldn't. (Needs Windows 10 21H2,
+  Windows 11 or later; the log says if it isn't available.)
+- `unsafe` is denied across the workspace, with four small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
     bounded, unaligned reads;
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
   - one read-only registry call in `crates/linkfuse-core/src/desktop.rs` (whether the taskbar
-    is light or dark, for the tray icon's colour), into a 4-byte value of fixed size.
+    is light or dark, for the tray icon's colour), into a 4-byte value of fixed size;
+  - two calls in `crates/linkfuse-core/src/hardening.rs`: `SetProcessMitigationPolicy`
+    (Redirection Guard), which Windows reads a fixed-size struct from, and
+    `GetSystemDirectoryW`, which writes into a fixed-size buffer.
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):
@@ -293,6 +345,7 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
     (for example a phone on mobile data), and it counts toward their daily data caps. While no
     such link is up and under its cap, new IPv6 TCP connections get a reset and new IPv6 UDP
     flows are dropped, so apps fall back to IPv4; connections already open are never cut.
+    With *Save mobile data* on, links that have a cap don't count as such a link.
   - `"pass"`: IPv6 keeps Windows' normal route and bypasses LinkFuse (no balancing, caps or
     destination rules for it).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
@@ -306,7 +359,9 @@ traffic to it. Set a daily cap in `%APPDATA%\LinkFuse\linkfuse.toml`:
   notifications it registers the name "LinkFuse" and its icon under
   `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
   `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,
-  schtasks, whoami, reg) are started by full path from System32 with fixed arguments.
+  schtasks, whoami, reg) are started by full path, with fixed arguments, from the system folder
+  that Windows itself reports. The `SystemRoot` environment variable isn't trusted for that: a
+  program running as you can change it for programs you later start as administrator.
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each
   release, run:

@@ -6,8 +6,9 @@
 //! `store=active`, so they never survive a reboot, and they belong to the LinkFuse adapter, so
 //! Windows removes them when the adapter goes away (including on crash).
 //!
-//! `netsh.exe` is run by absolute path from System32, without a shell, with fixed arguments, and
-//! without a console window (the LinkFuse window has none to share, so each run would otherwise
+//! `netsh.exe` is run by absolute path from the system folder Windows itself reports (not the
+//! `SystemRoot` environment variable), without a shell, with fixed arguments, and without a
+//! console window (the LinkFuse window has none to share, so each run would otherwise
 //! flash one). The routes are added, and removed, all at once: each netsh run takes about a
 //! tenth of a second.
 
@@ -25,11 +26,7 @@ pub enum Family {
 }
 
 fn netsh_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join("netsh.exe")
+    linkfuse_core::hardening::system_dir().join("netsh.exe")
 }
 
 /// Arguments for adding or deleting one on-link route on interface `if_index`.
@@ -146,7 +143,7 @@ mod tests {
     fn netsh_is_an_absolute_system32_path() {
         let p = netsh_path();
         assert!(p.is_absolute());
-        assert!(p.ends_with(r"System32\netsh.exe"));
+        assert!(p.to_string_lossy().to_lowercase().ends_with(r"system32\netsh.exe"), "{}", p.display());
     }
 
     #[test]

@@ -3,14 +3,15 @@ resolver = "3"
 members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-tun", "crates/linkfuse-engine", "crates/linkfuse-cli", "crates/linkfuse-gui", "crates/linkfuse-icon", "crates/linkfuse-icongen"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
 # Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list),
-# clock.rs (local date) and desktop.rs (taskbar theme).
+# clock.rs (local date), desktop.rs (taskbar theme) and hardening.rs (Redirection Guard, the
+# system folder).
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 

@@ -21,7 +21,7 @@ fn ipv6_help(mode: Ipv6Mode) -> &'static str {
         Ipv6Mode::Block => "Refuse IPv6 so apps use IPv4, which LinkFuse balances and counts. The most reliable choice.",
         Ipv6Mode::Route => {
             "Carry IPv6 through LinkFuse over the connections that have it (counted toward their caps). If none is \
-             up, apps use IPv4."
+             up, apps use IPv4. With Save mobile data on, connections with a cap don't carry IPv6."
         }
         Ipv6Mode::Pass => "Leave IPv6 alone: it takes Windows' normal route and bypasses LinkFuse (not balanced, not counted).",
     }
@@ -186,6 +186,17 @@ fn caps_card(ui: &mut Ui, form: &mut SettingsForm, seen: &[String]) {
             .color(TEXT_FAINT),
         );
         ui.add_space(4.0);
+        widgets::toggle_row(
+            ui,
+            "Save mobile data",
+            "Connections with a cap get new traffic only while the others are down or busy (at full speed for a \
+             few seconds). Game traffic and IPv6 stay off them too.",
+            &mut form.edit.data_saver,
+            true,
+        );
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         let mut names: Vec<String> = form.edit.data_caps.keys().cloned().collect();
         for n in seen {
             if !names.iter().any(|k| k.eq_ignore_ascii_case(n)) {

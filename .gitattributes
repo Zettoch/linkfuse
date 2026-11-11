@@ -3,3 +3,8 @@
 assets/icons/*.svg text eol=lf
 assets/icons/*.png binary
 assets/icons/*.ico binary
+# The resource compiler's output that the .res tests compare against.
+*.res binary
+# Windows scripts: CRLF line endings on every checkout (cmd.exe expects them).
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

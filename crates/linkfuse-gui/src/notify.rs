@@ -188,10 +188,10 @@ mod sys {
         png.is_file().then_some(png)
     }
 
-    /// The system's own reg.exe (never one found on PATH), with fixed arguments.
+    /// The system's own reg.exe (never one found on PATH, or in a folder an environment variable
+    /// names), with fixed arguments.
     fn reg(args: &[&str]) -> bool {
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        std::process::Command::new(root.join("System32").join("reg.exe"))
+        std::process::Command::new(linkfuse_core::hardening::system_dir().join("reg.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()

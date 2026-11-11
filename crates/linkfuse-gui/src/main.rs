@@ -35,6 +35,9 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
 }
 
 fn main() -> Result<()> {
+    // First, before touching any file: don't follow junctions that a non-administrator planted
+    // (see `hardening`). Logged once the log is open.
+    let redirection_guard = linkfuse_core::hardening::enable_redirection_guard();
     // Before anything else (even the log file): if a LinkFuse window is already running, ask it
     // to come to the front and stop here.
     let _instance_lock = match instance::acquire(paths::gui_lock_path().as_deref()) {
@@ -58,8 +61,11 @@ fn main() -> Result<()> {
         .with_writer(logbuf::Tee { file, lines: lines.clone() })
         .with_timer(LocalTime)
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| linkfuse_engine::DEFAULT_LOG_FILTER.into()))
         .init();
+    if let Err(e) = redirection_guard {
+        tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

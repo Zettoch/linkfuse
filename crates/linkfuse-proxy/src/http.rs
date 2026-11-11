@@ -63,6 +63,14 @@ pub async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<(Vec<u8>, Vec<
     }
 }
 
+/// A port written as plain digits (`str::parse` alone would also accept a leading `+`).
+fn parse_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Parse `host:port` / `[v6]:port` / `host` (with default port).
 fn parse_authority(s: &str, default_port: Option<u16>) -> Option<Target> {
     if s.contains('@') {
@@ -71,14 +79,14 @@ fn parse_authority(s: &str, default_port: Option<u16>) -> Option<Target> {
     let (host, port) = if let Some(rest) = s.strip_prefix('[') {
         let (h, after) = rest.split_once(']')?;
         let port = match after.strip_prefix(':') {
-            Some(p) => p.parse().ok()?,
+            Some(p) => parse_port(p)?,
             None if after.is_empty() => default_port?,
             None => return None,
         };
         (format!("[{h}]"), port)
     } else {
         match s.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse().ok()?),
+            Some((h, p)) => (h.to_string(), parse_port(p)?),
             None => (s.to_string(), default_port?),
         }
     };
@@ -375,6 +383,10 @@ mod tests {
             "GET http://example.com/ HTTP/1.1\r\n: x\r\n\r\n",
             "GET  http://example.com/ HTTP/1.1\r\n\r\n",
             "CONNECT example.com:0 HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:+443 HTTP/1.1\r\n\r\n",
+            "CONNECT [::1]:+443 HTTP/1.1\r\n\r\n",
+            "GET http://example.com:+80/ HTTP/1.1\r\n\r\n",
+            "GET http://example.com:/ HTTP/1.1\r\n\r\n",
             "GET http://example.com/ HTTP/1.1\r\nX: a\nInjected: b\r\n\r\n",
             "GET http://example.com/ HTTP/1.1\r\nX: a\rInjected: b\r\n\r\n",
         ] {

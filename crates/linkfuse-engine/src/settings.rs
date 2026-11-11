@@ -1,10 +1,10 @@
 //! Changing the settings the GUI controls, in `linkfuse.toml`, without disturbing anything else.
 //!
 //! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights`,
-//! `links.exclude`, `notifications.enabled` and the entries of `[links.data_caps]`. Comments,
-//! ordering and every other setting are kept (`toml_edit`). The result must pass
-//! [`Config::from_toml`] before it is written; the file is written atomically (temp file +
-//! rename) and the previous version is kept as `.bak`.
+//! `links.data_saver`, `links.exclude`, `notifications.enabled` and the entries of
+//! `[links.data_caps]`. Comments, ordering and every other setting are kept (`toml_edit`). The
+//! result must pass [`Config::from_toml`] before it is written; the file is written atomically
+//! (temp file + rename) and the previous version is kept as `.bak`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
@@ -22,6 +22,8 @@ pub struct Settings {
     pub ipv6: Ipv6Mode,
     pub game_enabled: bool,
     pub auto_weights: bool,
+    /// Links with a daily cap are used only when the others are busy (`links.data_saver`).
+    pub data_saver: bool,
     /// Daily caps in MiB by adapter name.
     pub data_caps: BTreeMap<String, u64>,
     /// Adapters LinkFuse must not use (`links.exclude`).
@@ -36,6 +38,7 @@ impl Settings {
             ipv6: cfg.system.ipv6,
             game_enabled: cfg.game.enabled,
             auto_weights: cfg.links.auto_weights,
+            data_saver: cfg.links.data_saver,
             data_caps: cfg.links.data_caps.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             excluded: cfg.links.exclude.iter().cloned().collect(),
             notifications: cfg.notifications.enabled,
@@ -138,6 +141,9 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
     if changed(&|c| c.auto_weights == s.auto_weights) {
         set_root_value(root, "links", "auto_weights", s.auto_weights.into())?;
     }
+    if changed(&|c| c.data_saver == s.data_saver) {
+        set_root_value(root, "links", "data_saver", s.data_saver.into())?;
+    }
     if changed(&|c| c.excluded == s.excluded) {
         let list: Array = s.excluded.iter().map(String::as_str).collect();
         set_root_value(root, "links", "exclude", Value::Array(list))?;
@@ -202,6 +208,7 @@ mod tests {
             ipv6: Ipv6Mode::Route,
             game_enabled: false,
             auto_weights: false,
+            data_saver: false,
             data_caps: BTreeMap::from([("ethernet 3".to_string(), 2048), ("Wi-Fi".to_string(), 500)]),
             excluded: BTreeSet::new(),
             notifications: true,
@@ -239,6 +246,7 @@ mod tests {
         let cfg = Config::from_toml(&out).expect("valid");
         assert_eq!(cfg.system.ipv6, Ipv6Mode::Route);
         assert!(!cfg.game.enabled);
+        assert!(!cfg.links.data_saver);
         // Existing key spelling reused (no duplicate "ethernet 3"), new cap added.
         assert_eq!(cfg.links.data_caps.len(), 2);
         assert_eq!(cfg.links.data_cap_bytes("Ethernet 3"), Some(2048 * 1024 * 1024));

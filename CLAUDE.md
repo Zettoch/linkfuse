@@ -31,7 +31,11 @@ cargo run -p linkfuse-icongen                  # regenerate assets/icons after c
 ```
 
 Release checklist (from README): clippy `-D warnings`, `cargo test`, `cargo audit`,
-`cargo deny check`. Install with `scripts\install.cmd` (self-elevates, checks the wintun.dll
+`cargo deny check`. GitHub Actions (`.github/workflows/ci.yml`, Windows, Rust pinned to 1.99.1 in
+its `RUST_VERSION`; raise it there when the local toolchain moves on) runs the same four checks on every pull request and push to `master`; actions are
+pinned to commit SHAs and the job has read-only permissions. The repo is private, so Actions
+minutes are limited (budgets are $0, so going over stops CI instead of costing money): keep the
+triggers narrow. Install with `scripts\install.cmd` (self-elevates, checks the wintun.dll
 SHA-256, copies to `C:\Program Files\LinkFuse`, makes run-as-admin shortcuts); remove with
 `scripts\uninstall.cmd`.
 

@@ -73,6 +73,9 @@ Every release:
       another USB port (until Windows gives it a new name), start LinkFuse. The log says the cap
       moved, a notification says so, `linkfuse.toml` has the new name, the phone's card shows
       the cap with today's data use carried over, and the USB Ethernet adapter has no cap.
+- [ ] And back: plug the phone into its first port again (its old name comes back). The cap
+      and today's data use move back, the notification shows, and the day's total is not
+      counted twice (compare the phone's card before and after).
 - [ ] Unclear case: two caps for names that aren't connected and the phone without one: nothing
       moves, the Overview shows the warning.
 - [ ] Previous log: after a restart of the window, `linkfuse-gui.prev.log` holds the last run.

@@ -1,0 +1,68 @@
+# Checks every pull request and every push to master on a clean Windows machine: clippy, the
+# tests, cargo-deny and cargo-audit (the same checks as docs/release-checklist.md, step 1).
+#
+# Kept small on purpose, because a private repository has a monthly allowance of Actions
+# minutes (Windows minutes count double): it runs only for pull requests and master, a newer
+# push cancels a run still going for the same branch, and the build is cached between runs.
+#
+# Security: the workflow can only read the repository (no secrets, no write access), and every
+# action is pinned to a full commit SHA, so a changed tag can't change what runs here.
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The Rust version LinkFuse is built and tested with; a newer one can add clippy lints.
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  checks:
+    name: clippy, tests, deny, audit
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy
+          rustup default $env:RUST_VERSION
+          rustc --version
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-deny@0.20.2,cargo-audit@0.22.2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Licences, sources and advisories (cargo-deny)
+        run: cargo deny check
+
+      - name: Known vulnerabilities (cargo-audit)
+        run: cargo audit

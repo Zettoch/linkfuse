@@ -391,6 +391,10 @@ cargo audit
 cargo deny check
 ```
 
+  GitHub Actions runs the same four checks on a clean Windows machine for every pull request
+  and every push to `master` (`.github/workflows/ci.yml`). The workflow can only read the
+  repository, and each action it uses is pinned to an exact commit.
+
 ## Roadmap
 
 Done:

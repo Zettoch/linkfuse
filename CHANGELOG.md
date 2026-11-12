@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+### Added
+
+- **Metered connections**: `linkfuse list` notes "metered" for a connection that Windows marks
+  as metered, and "phone" for phone USB tethering. These links may need a daily data cap.
+  *Settings → Daily data caps* says the same under such a connection while it has no cap
+  ("Windows marks this connection as metered." or "Looks like phone USB tethering."). It never
+  sets a cap by itself.
+- **Data use history**: at midnight, LinkFuse saves each connection's data use for the day in
+  `%APPDATA%\LinkFuse\usage-history.toml` (this month and the 12 before it, at most 256 KB). A
+  day missed because LinkFuse was off at midnight is saved at the next start, and the history
+  follows a cap that moved to a phone's new name. The new **History** screen shows the last 30
+  days as bars, stacked per connection (point at one for the split), and each month's totals.
+  Each connection card on the Overview shows **This month**. A damaged file is moved to
+  `usage-history.toml.bad` and a new one is started; it is never overwritten.
+- **First-run setup**: without a settings file, the window shows three short steps instead of
+  starting: the connections found with their public IPs (connections on the same internet line
+  are pointed out, to switch one off), daily caps and *Save mobile data* (metered and phone
+  connections are only suggested), and start when I log in. *Finish* saves the choices like the
+  Settings screen, then starts LinkFuse; if the save fails, nothing starts. While the setup is
+  open, the tray says "Setup not finished" and only opens the window. The console app is
+  unchanged.
+
+### Changed
+
+- *Settings → Daily data caps* lists the connections Windows has now while LinkFuse is off (it
+  used to list them only while LinkFuse ran), and looks for metered connections again when the
+  running LinkFuse's connections change.
+
+### Fixed
+
+- Stopping LinkFuse just after midnight could save yesterday's data use as today's, so today's
+  caps started part used. The old day is now finished properly first.
+- A new settings file now starts with its header comment. It used to end up below the settings.
+
+### Security
+
+- The settings, usage and history files in `%APPDATA%\LinkFuse` (and the settings backup
+  `linkfuse.toml.bak`) are written without following file links, as are the logs, crash record
+  and window lock in `%LOCALAPPDATA%\LinkFuse`; none of them is read through a link. A program
+  running as you could put a link at the temporary or backup name and so make LinkFuse, which
+  runs as administrator, overwrite another file. Redirection Guard stops junctions, but not file
+  links.
+
 ## 0.3.0 (2026-11-12)
 
 ### Added

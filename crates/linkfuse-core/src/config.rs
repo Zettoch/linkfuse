@@ -302,12 +302,13 @@ impl HealthConfig {
 }
 
 impl Config {
-    /// Load and validate a config file.
+    /// Load and validate a config file. A link is not read (see [`crate::safe_write::read_bounded`]).
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        if std::fs::metadata(path)?.len() > MAX_CONFIG_BYTES {
-            return Err(ConfigError::TooLarge);
-        }
-        let text = std::fs::read_to_string(path)?;
+        let bytes = crate::safe_write::read_bounded(path, MAX_CONFIG_BYTES).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge { ConfigError::TooLarge } else { ConfigError::Io(e) }
+        })?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is not UTF-8 text"))?;
         Self::from_toml(&text)
     }
 
@@ -406,6 +407,22 @@ mod tests {
         let text = include_str!("../../../linkfuse.example.toml");
         let cfg = Config::from_toml(text).expect("example config must parse");
         assert_eq!(cfg.proxy.max_connections, 1024);
+    }
+
+    #[test]
+    fn load_reads_a_file_with_a_size_limit() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p = dir.join("linkfuse.toml");
+        assert!(matches!(Config::load(&p), Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+        std::fs::write(&p, "[proxy]\nmax_connections = 7\n").expect("write");
+        assert_eq!(Config::load(&p).expect("load").proxy.max_connections, 7);
+        std::fs::write(&p, vec![b'#'; MAX_CONFIG_BYTES as usize + 1]).expect("write");
+        assert!(matches!(Config::load(&p), Err(ConfigError::TooLarge)));
+        std::fs::write(&p, [b'#', 0xff, b'\n']).expect("write");
+        assert!(matches!(Config::load(&p), Err(ConfigError::Io(_))), "not UTF-8");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

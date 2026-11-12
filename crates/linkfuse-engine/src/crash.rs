@@ -5,13 +5,16 @@
 //! useful backtrace: the place in the code is what helps. The file keeps only the latest crashes
 //! (it is cut to the newest half once it passes [`MAX_CRASH_LOG_BYTES`]).
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use linkfuse_core::safe_write;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// The crash file never grows past this.
 pub const MAX_CRASH_LOG_BYTES: u64 = 64 * 1024;
+
+/// One crash record written at a time in this process.
+static LOCK: Mutex<()> = Mutex::new(());
 
 /// Record every panic in the log and in `crash_log` (if given), then let Rust's own handling go
 /// on as before. `program`: which program this is, for the record.
@@ -46,24 +49,24 @@ fn describe(info: &PanicHookInfo<'_>) -> String {
     format!("thread {:?} at {place}: {message}", thread.name().unwrap_or("unnamed"))
 }
 
-/// Append `entry` to the crash file, first cutting the file to its newest half if it would grow
-/// past the limit. Errors are ignored: recording a crash must never cause another one.
+/// Add `entry` to the crash file, first cutting the file to its newest half if it would grow
+/// past the limit. The file is read with a size limit and written whole with
+/// [`safe_write::write_atomic`], so a link at its name is never followed. A file that can't be
+/// read (missing, too large, a link) starts again. Errors are ignored: recording a crash must
+/// never cause another one.
 fn record(path: &Path, entry: &str) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    if len + entry.len() as u64 > MAX_CRASH_LOG_BYTES
-        && let Ok(old) = std::fs::read(path)
-    {
+    // Two threads that crash at once take turns, so neither record is lost. A panic in here
+    // would abort the program rather than run this hook again, so this can't deadlock.
+    let _turn = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut text = safe_write::read_bounded(path, MAX_CRASH_LOG_BYTES).unwrap_or_default();
+    if (text.len() + entry.len()) as u64 > MAX_CRASH_LOG_BYTES {
         // Keep the newest half, starting at a line.
-        let cut = old.len() / 2;
-        let start = old[cut..].iter().position(|&b| b == b'\n').map_or(old.len(), |p| cut + p + 1);
-        let _ = std::fs::write(path, &old[start..]);
+        let cut = text.len() / 2;
+        let start = text.get(cut..).and_then(|rest| rest.iter().position(|&b| b == b'\n')).map_or(text.len(), |p| cut + p + 1);
+        text.drain(..start);
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(entry.as_bytes());
-    }
+    text.extend_from_slice(entry.as_bytes());
+    let _ = safe_write::write_atomic(path, &text);
 }
 
 #[cfg(test)]
@@ -89,6 +92,40 @@ mod tests {
         assert!(!text.contains("first crash"), "the oldest went first");
         assert!(text.ends_with("newest crash\n"));
         assert!(text.lines().all(|l| l == "newest crash" || l.len() == 99), "only whole lines are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crash_file_that_is_too_large_or_a_link_starts_again() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-crash-links-{}", std::process::id()));
+        let path = dir.join("crash.log");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Not written by LinkFuse (it never grows past the limit): not read, started again.
+        std::fs::write(&path, vec![b'x'; MAX_CRASH_LOG_BYTES as usize * 4]).expect("write");
+        record(&path, "a crash\n");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "a crash\n");
+
+        // A hard link at the name: the name is replaced, the other file is unchanged.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim\n").expect("write");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::hard_link(&victim, &path).expect("hard link");
+        record(&path, "another crash\n");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "victim\n");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "victim\nanother crash\n");
+
+        #[cfg(windows)]
+        {
+            std::fs::remove_file(&path).expect("remove");
+            if let Err(e) = std::os::windows::fs::symlink_file(&victim, &path) {
+                crate::logfile::tests::skip_or_fail(&format!("the file link part: can't make one here ({e}); needs Developer Mode or admin"));
+            } else {
+                record(&path, "third crash\n");
+                assert_eq!(std::fs::read_to_string(&victim).expect("read"), "victim\n", "the link's target is unchanged");
+                assert_eq!(std::fs::read_to_string(&path).expect("read"), "third crash\n", "a link is not read");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

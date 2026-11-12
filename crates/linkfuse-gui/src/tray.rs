@@ -184,6 +184,8 @@ pub struct TrayInput<'a> {
     pub autostart: Option<&'a autostart::Status>,
     /// A change of "Start when I log in" is under way.
     pub autostart_busy: bool,
+    /// The first-run setup is open: nothing can start or change until it is finished.
+    pub in_setup: bool,
 }
 
 fn connections(n: usize) -> String {
@@ -193,6 +195,7 @@ fn connections(n: usize) -> String {
 impl TrayModel {
     pub fn new(i: &TrayInput<'_>) -> Self {
         let (state, status, tooltip) = match (i.phase, i.running) {
+            _ if i.in_setup => (TrayState::Stopped, "Setup not finished".into(), "LinkFuse: setup not finished".into()),
             (Phase::Running, Some((system, up))) => (
                 TrayState::Running,
                 format!("Running in {} mode · {} up", if system { "whole-system" } else { "proxy" }, connections(up)),
@@ -503,7 +506,21 @@ mod tests {
             adapters,
             autostart: None,
             autostart_busy: false,
+            in_setup: false,
         }
+    }
+
+    #[test]
+    fn during_the_setup_the_status_says_so() {
+        let s = settings(&[]);
+        let a = names(&["Ethernet 2"]);
+        let mut i = input(Phase::Stopped, Some(&s), &a);
+        i.in_setup = true;
+        let m = TrayModel::new(&i);
+        assert_eq!(m.state, TrayState::Stopped);
+        assert_eq!(m.status, "Setup not finished");
+        assert_eq!(m.tooltip, "LinkFuse: setup not finished");
+        assert!(m.can_start, "Start shows the window (see app.rs)");
     }
 
     #[test]

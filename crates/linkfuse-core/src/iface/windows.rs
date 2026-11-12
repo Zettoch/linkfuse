@@ -5,9 +5,9 @@
 //! correctly sized and aligned buffer, and that buffer stays alive for the whole parse.
 #![allow(unsafe_code)]
 
-use super::{Error, Interface, classify, sanitize_label};
+use super::{Error, Interface, classify, parse_adapter_guid, sanitize_label};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use windows::core::PWSTR;
+use windows::core::{PSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
@@ -66,6 +66,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
         }
         let name = sanitize_label(&unsafe { pwstr_lossy(a.FriendlyName) });
         let description = sanitize_label(&unsafe { pwstr_lossy(a.Description) });
+        let adapter_id = parse_adapter_guid(&unsafe { pstr_lossy(a.AdapterName) });
 
         let mut addrs = Vec::new();
         let mut u = a.FirstUnicastAddress;
@@ -101,6 +102,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
             up: a.OperStatus == IfOperStatusUp,
             addrs,
             gateways,
+            adapter_id,
         });
         p = a.Next;
     }
@@ -141,6 +143,28 @@ unsafe fn pwstr_lossy(p: PWSTR) -> String {
     }
     let units: Vec<u16> = (0..len).map(|i| unsafe { raw.add(i).read_unaligned() }).collect();
     String::from_utf16_lossy(&units)
+}
+
+/// Longest adapter id we will read (bytes); a GUID in braces is 38.
+const MAX_ID_BYTES: usize = 64;
+
+/// Read a NUL-terminated byte string, bounded, replacing invalid UTF-8 with U+FFFD.
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated byte string from the adapter list.
+unsafe fn pstr_lossy(p: PSTR) -> String {
+    let raw = p.0.cast_const();
+    if raw.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    // SAFETY: the string is NUL-terminated (contract); we stop at NUL or the cap.
+    while len < MAX_ID_BYTES && unsafe { raw.add(len).read() } != 0 {
+        len += 1;
+    }
+    // SAFETY: the first `len` bytes were just read above, so they are valid to read.
+    let bytes = unsafe { std::slice::from_raw_parts(raw, len) };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// # Safety

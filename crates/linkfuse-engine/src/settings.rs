@@ -4,17 +4,21 @@
 //! `links.data_saver`, `links.exclude`, `notifications.enabled` and the entries of
 //! `[links.data_caps]`. Comments, ordering and every other setting are kept (`toml_edit`). The
 //! result must pass [`Config::from_toml`] before it is written; the file is written atomically
-//! (temp file + rename) and the previous version is kept as `.bak`.
+//! (temp file + rename, without following links) and the previous version is kept as `.bak`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
 use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::safe_write;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
 /// Refuse to edit config files larger than this (the loader has the same limit).
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The first line of a config file that [`save`] creates.
+const NEW_FILE_HEADER: &str = "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.";
 
 /// The settings the GUI edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +90,7 @@ pub fn move_cap(path: &Path, from: &str, to: &str) -> Result<bool> {
         Some(text) if Config::from_toml(&text).is_ok_and(|c| Settings::from_config(&c) == s) => text,
         _ => apply(&original, &s)?,
     };
-    write(path, &text)?;
+    write(path, Some(&original), &text)?;
     Ok(true)
 }
 
@@ -102,14 +106,24 @@ fn rename_cap_key(original: &str, from: &str, to: &str) -> Option<String> {
     Some(doc.to_string())
 }
 
-/// The config file's text, or `None` if there is no file.
+/// The settings in the config file at `path`, or `None` if there is no file. A file that can't
+/// be read or isn't a valid config is an error.
+pub fn load(path: &Path) -> Result<Option<Settings>> {
+    let Some(text) = read(path)? else { return Ok(None) };
+    let cfg = Config::from_toml(&text).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(Settings::from_config(&cfg)))
+}
+
+/// The config file's text, or `None` if there is no file. Reads at most 1 MiB, and not through a
+/// link (see [`safe_write::read_bounded`]).
 fn read(path: &Path) -> Result<Option<String>> {
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > MAX_FILE_BYTES => bail!("{} is larger than 1 MiB", path.display()),
-        Ok(_) => std::fs::read_to_string(path).map(Some).with_context(|| format!("reading {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
+    let bytes = match safe_write::read_bounded(path, MAX_FILE_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => bail!("{} is larger than 1 MiB", path.display()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8 text", path.display()))
 }
 
 /// Set `table.key = v` under the document root, giving `table` its own header if needed.
@@ -181,6 +195,17 @@ fn make_explicit(parent: &mut dyn TableLike, key: &str) {
 /// the wanted value aren't written, so an untouched file stays byte-for-byte the same.
 pub fn apply(original: &str, s: &Settings) -> Result<String> {
     let mut doc: DocumentMut = original.parse().context("the config file is not valid TOML")?;
+    if doc.as_table().is_empty() && !original.trim().is_empty() {
+        // Only comments (a new file has its header): toml_edit keeps them as the text after the
+        // last table, so they would end up below the tables. Keep them at the top instead.
+        let tables = apply("", s)?;
+        if tables.trim().is_empty() {
+            return Ok(original.to_string());
+        }
+        let text = format!("{}\n\n{}", original.trim_end(), tables.trim_start());
+        Config::from_toml(&text).context("the new settings are not valid")?;
+        return Ok(text);
+    }
     let current = Config::from_toml(original).ok().map(|c| Settings::from_config(&c));
     let changed = |f: &dyn Fn(&Settings) -> bool| current.as_ref().is_none_or(|c| !f(c));
     let root = doc.as_table_mut() as &mut dyn TableLike;
@@ -226,33 +251,31 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
     Ok(text)
 }
 
-/// Apply `s` to the config file at `path` (created if missing). Keeps the previous file as
-/// `<name>.bak`. Returns the new config.
+/// Apply `s` to the config file at `path` (created if missing, starting with a header comment).
+/// Keeps the previous file as `<name>.bak`. Returns the new config.
 pub fn save(path: &Path, s: &Settings) -> Result<Config> {
-    let original = read(path)?
-        .unwrap_or_else(|| "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.\n".to_string());
+    let existing = read(path)?;
+    let original = existing.clone().unwrap_or_else(|| format!("{NEW_FILE_HEADER}\n"));
     let text = apply(&original, s)?;
-    write(path, &text)?;
+    write(path, existing.as_deref(), &text)?;
     Config::from_toml(&text).context("re-reading the saved config")
 }
 
-/// Write the config file atomically (temp file + rename), keeping the previous one as `.bak`.
-fn write(path: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+/// Write the config file atomically (temp file + rename), keeping `previous` (the file as it was
+/// read; `None` if there was none) as `.bak`. Both are written by [`safe_write::write_atomic`],
+/// which never follows a link: the folder is one that programs running as you can change.
+fn write(path: &Path, previous: Option<&str>, text: &str) -> Result<()> {
+    if let Some(previous) = previous {
+        safe_write::write_atomic(&path.with_extension("toml.bak"), previous.as_bytes())
+            .context("keeping a backup of the config")?;
     }
-    if path.is_file() {
-        std::fs::copy(path, path.with_extension("toml.bak")).context("keeping a backup of the config")?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    safe_write::write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logfile::tests::skip_or_fail;
 
     const USER_FILE: &str = "# My LinkFuse settings\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n\n[proxy]\nsocks_listen = \"127.0.0.1:1080\" # keep\n";
 
@@ -359,6 +382,116 @@ mod tests {
         assert!(save(&path, &s).is_err());
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temp_file_and_backup() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-stale-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, USER_FILE).expect("write");
+        std::fs::write(path.with_extension("toml.tmp"), "left over").expect("write");
+        std::fs::write(path.with_extension("toml.bak"), "an older backup, longer than the file is now ...").expect("write");
+        save(&path, &wanted()).expect("save");
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).expect("bak"), USER_FILE);
+        assert!(!path.with_extension("toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hard_link_at_the_backup_name_is_not_written_through() {
+        // Copying onto the backup name used to write through such a link into another file.
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-hardlink-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, USER_FILE).expect("write");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim").expect("write");
+        std::fs::hard_link(&victim, path.with_extension("toml.bak")).expect("hard link");
+        save(&path, &wanted()).expect("save");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "victim");
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).expect("bak"), USER_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn planted_links_at_the_backup_and_temp_names_are_not_followed() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-links-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, USER_FILE).expect("write");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim").expect("write");
+        if let Err(e) = std::os::windows::fs::symlink_file(&victim, path.with_extension("toml.bak")) {
+            skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::os::windows::fs::symlink_file(&victim, path.with_extension("toml.tmp")).expect("second link");
+        save(&path, &wanted()).expect("save");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "victim", "the links' target is unchanged");
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).expect("bak"), USER_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_at_the_settings_file_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-readlink-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let victim = dir.join("victim.toml");
+        std::fs::write(&victim, USER_FILE).expect("write");
+        if let Err(e) = std::os::windows::fs::symlink_file(&victim, &path) {
+            skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(load(&path).is_err(), "a link is an error, not read");
+        assert!(save(&path, &wanted()).is_err(), "and not saved over");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), USER_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_starts_with_its_header_comment() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-header-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&path, &wanted()).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[")), "header first, then the tables:\n{text}");
+        assert_eq!(text.matches(NEW_FILE_HEADER).count(), 1, "{text}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&text).expect("valid")), wanted());
+        // Saving again (a new table too) keeps the header at the top.
+        let mut s = wanted();
+        s.ipv6 = Ipv6Mode::Block;
+        s.notifications = false;
+        save(&path, &s).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[")), "{text}");
+        assert_eq!(text.matches(NEW_FILE_HEADER).count(), 1, "{text}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&text).expect("valid")), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_with_only_comments_keeps_them_at_the_top() {
+        // Finish in the first-run setup with no changes writes only the header.
+        let header_only = format!("{NEW_FILE_HEADER}\n");
+        let defaults = Settings::from_config(&Config::default());
+        assert_eq!(apply(&header_only, &defaults).expect("apply"), header_only, "nothing to write");
+        let out = apply(&header_only, &wanted()).expect("apply");
+        assert!(out.starts_with(&format!("{NEW_FILE_HEADER}\n\n[")), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), wanted());
+        let mine = "# mine\n\n# second comment\n";
+        let out = apply(mine, &wanted()).expect("apply");
+        assert!(out.starts_with("# mine\n\n# second comment\n\n["), "{out}");
     }
 
     #[test]

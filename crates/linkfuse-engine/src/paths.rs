@@ -23,6 +23,11 @@ pub fn usage_path() -> Option<PathBuf> {
     appdata("usage.toml")
 }
 
+/// `%APPDATA%\LinkFuse\usage-history.toml`: data use of earlier days (History tab, this month).
+pub fn usage_history_path() -> Option<PathBuf> {
+    appdata("usage-history.toml")
+}
+
 /// `%LOCALAPPDATA%\LinkFuse\linkfuse.log`: the console app's log (`--log`), replaced on each
 /// start.
 pub fn log_path() -> Option<PathBuf> {

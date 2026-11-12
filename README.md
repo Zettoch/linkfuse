@@ -62,14 +62,17 @@ normal user folder, any program running as you could replace it and get admin ri
 time you start LinkFuse. (By hand: copy those files into `C:\Program Files\LinkFuse` and make a
 shortcut to `linkfuse-gui.exe` with *Advanced → Run as administrator* ticked.)
 
-Open the shortcut and click Yes: the LinkFuse window opens and starts whole-system mode. The
-window uses LinkFuse's own dark look (the colours of its icon), with short animations.
+Open the shortcut and click Yes: the LinkFuse window opens and starts whole-system mode (the
+first time, it shows a short [setup](#first-run-setup) first). The window uses LinkFuse's own
+dark look (the colours of its icon), with short animations.
 - **Overview**: the power button (start or stop LinkFuse) with the mode (*Whole system* or
   *Proxy only*, changeable while LinkFuse is off), the combined download and upload, and a
   2-minute graph where each connection's download is stacked in its own colour, so you can see
   them add up. Below it, a card per connection: its state, speed with a small graph, latency,
-  weight, public IP and today's data use (against its cap, if it has one); *Game* marks the
-  connection used for game traffic.
+  weight, public IP, and data use today (against its cap, if it has one) and this month;
+  *Game* marks the connection used for game traffic.
+- **History**: data use per connection for each of the last 30 days, and per month (see
+  [Data use history](#data-use-history)).
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
   daily data caps and *Save mobile data*, notifications and start when I log in. Changes collect in a bar at the
@@ -135,6 +138,28 @@ the combined connection. It is drawn in code (`crates/linkfuse-icon`), and the f
 variants) are generated from it; see `assets/icons/README.md` for the colours. Both .exe files
 also carry their name and version (Explorer's *Details* tab; Task Manager shows "LinkFuse").
 
+### First-run setup
+
+The first time (while there is no `%APPDATA%\LinkFuse\linkfuse.toml`), the window shows three
+short steps instead of the screens. LinkFuse doesn't start until you press *Finish*.
+
+1. **Choose your connections**: each connection found, with its type and public IP. Two
+   connections with the same public IP are one internet line, so using both adds no speed; the
+   setup says so, and you can switch one off. *Check again* looks once more, for example after
+   you plug in a phone.
+2. **Daily data caps**: *Save mobile data*, and a cap for each connection you kept on.
+   Connections that Windows marks as metered, or that look like phone USB tethering, are pointed
+   out. LinkFuse only suggests: nothing gets a cap unless you switch it on (see
+   [Mobile data](#mobile-data-daily-caps-and-data-saver)).
+3. **Start when you log in**: yes or no. It is offered only for a copy in Program Files that runs
+   as administrator (see *Start when you log in* above); otherwise the setup says why and skips
+   it.
+
+*Finish* saves your choices the way the Settings screen does (with no changes, it saves the
+defaults), starts LinkFuse and opens the Overview. If the file can't be saved, the setup says
+why and nothing starts. While the setup is open, the tray menu only opens the window. You can
+change everything later under *Settings*.
+
 ## Uninstall
 
 Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
@@ -157,6 +182,9 @@ linkfuse list            # usable adapters (add --all to see every adapter and w
 linkfuse test            # connect through each link and show its public IP
 linkfuse run             # start LinkFuse in the console (logs only; the window shows live speeds)
 ```
+
+`list` adds "metered" after the status of a usable link when Windows marks a connection as
+metered, or "phone" for phone USB tethering. Such links may need a daily data cap.
 
 `run` also takes `--system` (whole-system mode, as administrator), `--socks` / `--http` (other
 proxy addresses on this computer), `--log` (write logs to `%LOCALAPPDATA%\LinkFuse\linkfuse.log`,
@@ -264,7 +292,8 @@ LAN-sharing feature) keep loading as long as those are off or empty.
   every 10 minutes. Links with the **same public IP share one internet line**, for example
   Wi-Fi from a router plugged into the same modem as your Ethernet. Combining those can't add
   speed, so the window, `test` and `run` warn about it. Turn the check off with
-  `health.public_ip_check = false`.
+  `health.public_ip_check = false`. The [first-run setup](#first-run-setup) asks once for each
+  connection (at most 15 s), before there is a settings file.
 - **IPv6 addresses**: when an adapter has several, LinkFuse uses the stable one rather than a
   temporary privacy address, which Windows replaces about daily. A link whose IPv6 address
   changes is re-checked but keeps what it has learned; a new IPv4 address means it may be a
@@ -287,6 +316,9 @@ to it. Give it a daily cap under *Settings → Daily data caps*, or in
 [links.data_caps]
 "Ethernet 3" = 1024   # MiB per day; the name comes from `linkfuse list`
 ```
+
+The *Daily data caps* card points out connections without a cap that Windows marks as metered
+or that look like phone USB tethering. It never sets a cap by itself: switch the cap on to use one.
 
 With a cap set, **Save mobile data** (on by default; `[links] data_saver`) keeps the phone for
 when it's needed:
@@ -326,6 +358,26 @@ all links.
   use, so it stays clear.
 - `linkfuse list` shows whether each cap matches an adapter.
 
+### Data use history
+
+LinkFuse keeps how much each connection carried per day, so you can look back.
+
+- The **History** screen shows a bar per day for the last 30 days, today on the right. Each
+  connection is stacked in its colour from the Overview; point at a bar for that day's split.
+  Below it are each month's totals per connection (up to 13 months) and their sum. It works
+  while LinkFuse is off too; today's bar fills only while LinkFuse is on.
+- Each connection card on the Overview shows **This month**: the saved days of this month plus
+  today.
+- At midnight, LinkFuse adds the finished day to `%APPDATA%\LinkFuse\usage-history.toml` (one
+  line per connection and day, in bytes). If LinkFuse was off at midnight, it adds that day at
+  its next start. The file keeps this month and the 12 before it. It stays small (about 40 KB
+  for a year of three connections) and never grows past 256 KB or 64 connections.
+- When a cap follows the phone to a new adapter name, its history moves with it.
+- A damaged file (one that doesn't parse or breaks a limit) is never overwritten. The History
+  screen says so, and the next time LinkFuse saves a day it renames the file to
+  `usage-history.toml.bad` and starts a new one.
+- As with caps, only traffic LinkFuse carries is counted.
+
 ## Security
 
 - **This computer only.** The proxies listen on loopback (the config refuses any other address)
@@ -343,10 +395,14 @@ all links.
   LinkFuse, which runs as administrator, doesn't follow filesystem junctions that a
   non-administrator created. Without it, a program running as you could put a junction in
   `%APPDATA%\LinkFuse` and make LinkFuse write somewhere it shouldn't. (Needs Windows 10 21H2,
-  Windows 11 or later; the log says if it isn't available.)
+  Windows 11 or later; the log says if it isn't available.) Redirection Guard doesn't stop file
+  links, so the settings, usage and history files (and the settings backup and crash record) are
+  written to a new temporary file that is opened without following links, then renamed into
+  place; the logs also start as new files that way, and no file is read through a link. LinkFuse
+  doesn't write there at all if its folder in `%APPDATA%` or `%LOCALAPPDATA%` is itself a link.
 - `unsafe` is denied across the workspace, with four small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
-    bounded, unaligned reads;
+    bounded, unaligned reads. It also reads each adapter's id (a GUID, at most 64 bytes);
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
   - one read-only registry call in `crates/linkfuse-core/src/desktop.rs` (whether the taskbar
     is light or dark, for the tray icon's colour), into a 4-byte value of fixed size;
@@ -371,9 +427,11 @@ all links.
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,
   overall-dial and idle timeouts plus a connection cap.
 - **The window runs as administrator** (for whole-system mode), so it is kept simple: egui draws
-  everything itself, with no web engine, scripting, plugins or network access of its own. It
-  reads and writes only `%APPDATA%\LinkFuse\` (settings, usage) and `%LOCALAPPDATA%\LinkFuse\`
-  (its log, a lock file that keeps it to one window), never a file in the current folder. For
+  everything itself, with no web engine, scripting or plugins. Its only network use of its own
+  is in the [first-run setup](#first-run-setup): one public-IP lookup per connection, the same
+  one LinkFuse makes for its [shared-line warning](#how-it-works). It reads and writes only
+  `%APPDATA%\LinkFuse\` (settings, usage and its history) and `%LOCALAPPDATA%\LinkFuse\` (its log,
+  a lock file that keeps it to one window), never a file in the current folder. For
   notifications it registers the name "LinkFuse" and its icon under
   `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
   `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,

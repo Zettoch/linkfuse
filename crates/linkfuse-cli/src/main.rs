@@ -3,9 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{Config, LinkTable, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
-use linkfuse_engine::{Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem};
+use linkfuse_engine::{ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -167,9 +168,14 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "-".into(), |x| x.to_string())
 }
 
-fn list(cfg: &Config, all: bool, source: &str) -> Result<()> {
+fn list(cfg: &Config, all: bool, source: &ConfigSource) -> Result<()> {
     println!("Config: {source}\n");
     let ifaces = iface::list().context("listing network adapters")?;
+    // Metered (from Windows) or phone tethering: a hint that the link may need a data cap.
+    let (costs, costs_error) = match metered::costs() {
+        Ok(c) => (c, None),
+        Err(e) => (Default::default(), Some(e)),
+    };
     println!("{:<28} {:<9} {:<16} {:<26} {:<16} STATUS", "NAME", "TYPE", "IPv4", "IPv6", "GATEWAY");
     for i in &ifaces {
         let status = if !i.is_usable() {
@@ -183,14 +189,22 @@ fn list(cfg: &Config, all: bool, source: &str) -> Result<()> {
             continue;
         }
         let gw = i.gateways.iter().find(|g| g.is_ipv4()).or(i.gateways.first());
+        let note = match metered::reason(i, &costs).filter(|_| i.is_usable()) {
+            Some(CapReason::Metered) => ", metered",
+            Some(CapReason::Phone) => ", phone",
+            None => "",
+        };
         println!(
-            "{:<28} {:<9} {:<16} {:<26} {:<16} {status}",
+            "{:<28} {:<9} {:<16} {:<26} {:<16} {status}{note}",
             truncate(&i.name, 28),
             i.kind.to_string(),
             opt(i.usable_v4()),
             opt(i.usable_v6()),
             opt(gw),
         );
+    }
+    if let Some(e) = costs_error {
+        println!("Could not read Windows' metered flag: {e}");
     }
     let usable = ifaces.iter().filter(|i| i.is_usable() && cfg.links.allows(&i.name)).count();
     println!("\n{usable} usable link(s).{}", if all { "" } else { " Use --all to show every adapter." });
@@ -267,7 +281,7 @@ fn hint(problem: &Problem) -> Option<String> {
 
 async fn run(
     mut cfg: Config,
-    source: &str,
+    source: &ConfigSource,
     socks: Option<SocketAddr>,
     http: Option<SocketAddr>,
     system: bool,
@@ -280,8 +294,8 @@ async fn run(
     }
     // Registered first, so closing the window even during startup is handled cleanly.
     let mut stop = StopSignals::new().context("listening for stop requests")?;
-    let opts = EngineOptions { system };
-    let mut engine = match Engine::start(cfg.clone(), source.to_string(), opts).await {
+    let opts = EngineOptions::with_user_files(system, source);
+    let mut engine = match Engine::start(cfg.clone(), source.to_string(), opts.clone()).await {
         Ok(e) => e,
         Err(e) => {
             return Err(match hint(&problem(&e)) {
@@ -309,7 +323,7 @@ async fn run(
                 match watchdog.failed(Instant::now()) {
                     Verdict::Restart => {
                         engine.stop("a part of it stopped working");
-                        engine = Engine::start(cfg.clone(), source.to_string(), opts).await.context("restarting LinkFuse")?;
+                        engine = Engine::start(cfg.clone(), source.to_string(), opts.clone()).await.context("restarting LinkFuse")?;
                         eprintln!("LinkFuse restarted itself: a part of it ({part}) stopped working. The log has the details.");
                     }
                     Verdict::GiveUp => {

@@ -79,7 +79,7 @@ behind to find out why.
   that asks only when clicked and opens the release page. It never downloads or installs
   anything by itself.
 
-## 0.5: the phone as a backup
+## 0.5: the phone as a backup (released 2026-11-13)
 
 Goal: with a fast home line, keep the phone (mobile data) idle while the home line works, use it
 at once when the home line is down or unreliable, and come back when it's fine again. Spec:
@@ -111,6 +111,9 @@ phone "Ethernet 3" with a 1024 MiB cap:
   flow was cut for up to 3 s); a UDP flow was cut for about 1.7 s; "Using mobile data: Ethernet 2
   is down." at once. Plugged back: home in use again within 30 ms, UDP flows back within 1 s, and
   "Back on Ethernet 2 after 49 s. Ethernet 3 used 207.9 KiB."
+- **Phone data while the home line works** (51 minutes of normal use, the PC busy with about
+  1.8 GB over the home line, LinkFuse restarted several times): about 32 KB on the phone, from
+  the health checks; nothing at all in the last 11 minutes. The goal was at most 1 MB an hour.
 - A final review found five ways the home line could be taken for broken (one failed site, a dead
   host retried, a full line, a line that keeps dropping out) or announced wrongly; all fixed with
   tests before the live tests above.

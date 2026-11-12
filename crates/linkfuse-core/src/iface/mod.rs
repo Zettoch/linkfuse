@@ -49,6 +49,9 @@ pub struct Interface {
     pub up: bool,
     pub addrs: Vec<IpAddr>,
     pub gateways: Vec<IpAddr>,
+    /// Windows' id for the adapter: a GUID in uppercase, without braces. Used to match the
+    /// adapter with what Windows says about the connection (for example, metered).
+    pub adapter_id: Option<String>,
 }
 
 impl Interface {
@@ -134,6 +137,28 @@ pub fn classify(if_type: u32, description: &str) -> LinkKind {
     }
 }
 
+/// Read an adapter GUID such as "{4D36E972-E325-11CE-BFC1-08002BE10318}". Braces are optional
+/// and hex digits may be any case. Returns the uppercase form without braces, or `None` if the
+/// text is not exactly a GUID.
+pub fn parse_adapter_guid(s: &str) -> Option<String> {
+    let inner = match (s.strip_prefix('{'), s.strip_suffix('}')) {
+        (Some(_), Some(_)) => s.get(1..s.len() - 1)?,
+        (None, None) => s,
+        _ => return None,
+    };
+    let groups: Vec<&str> = inner.split('-').collect();
+    let lens = [8, 4, 4, 4, 12];
+    if groups.len() != lens.len() {
+        return None;
+    }
+    for (g, len) in groups.iter().zip(lens) {
+        if g.len() != len || !g.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    Some(inner.to_ascii_uppercase())
+}
+
 /// Make an OS-provided label safe to print: replaces control characters (terminal escape
 /// sequences) and invisible bidi/zero-width characters (display spoofing) with '?', and caps
 /// the length.
@@ -169,6 +194,7 @@ mod tests {
             up: true,
             addrs: addrs.iter().map(|a| a.parse().expect("ip")).collect(),
             gateways: gws.iter().map(|a| a.parse().expect("ip")).collect(),
+            adapter_id: None,
         }
     }
 
@@ -193,6 +219,57 @@ mod tests {
         assert!(!is_phone_tethering("ASIX USB to Gigabit Ethernet Family Adapter"));
         assert!(!is_phone_tethering("Realtek Gaming 2.5GbE Family Controller"));
         assert!(!is_phone_tethering("RZ608 Wi-Fi 6E 80MHz"));
+    }
+
+    #[test]
+    fn adapter_guid_is_read_in_uppercase_without_braces() {
+        let want = Some("4D36E972-E325-11CE-BFC1-08002BE10318".to_string());
+        assert_eq!(parse_adapter_guid("{4D36E972-E325-11CE-BFC1-08002BE10318}"), want);
+        assert_eq!(parse_adapter_guid("{4d36e972-e325-11ce-bfc1-08002be10318}"), want);
+        assert_eq!(parse_adapter_guid("4d36e972-E325-11ce-BFC1-08002be10318"), want);
+    }
+
+    #[test]
+    fn adapter_guid_rejects_anything_else() {
+        for bad in [
+            "",
+            "{}",
+            "Ethernet",
+            "{4D36E972-E325-11CE-BFC1-08002BE1031G}",  // not hex
+            "{4D36E972-E325-11CE-BFC1-08002BE10318",   // one brace
+            "4D36E972-E325-11CE-BFC1-08002BE10318}",   // one brace
+            "{4D36E972-E325-11CE-BFC1-08002BE103180}", // too long
+            "{4D36E972-E325-11CE-BFC1-08002BE1031}",   // too short
+            "{4D36E972E-325-11CE-BFC1-08002BE10318}",  // wrong group lengths
+            "{4D36E972-E325-11CE-BFC108-002BE10318}",  // wrong group lengths
+            "{4D36E972-E325-11CE-BFC1-08002BE10318}x", // trailing text
+            "{+D36E972-E325-11CE-BFC1-08002BE10318}",  // sign
+            "{\u{FF14}D36E972-E325-11CE-BFC1-08002BE10318}",  // non-ASCII digit
+        ] {
+            assert_eq!(parse_adapter_guid(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn adapter_guid_does_not_trim_or_accept_odd_shapes() {
+        for bad in [
+            " {4D36E972-E325-11CE-BFC1-08002BE10318}",
+            "{4D36E972-E325-11CE-BFC1-08002BE10318} ",
+            "4D36E972-E325-11CE-BFC1-08002BE10318\n",
+            "4D36E972-E325-11CE-BFC1-08002BE10318\0",
+            "{ 4D36E972-E325-11CE-BFC1-08002BE10318}",
+            "{{4D36E972-E325-11CE-BFC1-08002BE10318}}",
+            "{",
+            "}",
+            "{\u{e9}}",
+            "{4D36E972-E325-11CE-BFC1-08002BE1031\u{e9}}",
+            "4D36E972-E325-11CE-BFC1-08002BE10318-",
+            "-4D36E972-E325-11CE-BFC1-08002BE10318",
+            "4D36E972--E325-11CE-BFC1-08002BE10318",
+            "4D36E9728E325811CE8BFC1808002BE10318",
+        ] {
+            assert_eq!(parse_adapter_guid(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

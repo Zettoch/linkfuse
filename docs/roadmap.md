@@ -1,7 +1,8 @@
 # Roadmap: 0.3 and 0.4
 
-0.3.0 is released. Developing and testing needs Smart App Control off: with it on, newly built
-programs (and often the compiler's own helpers) are blocked until Microsoft clears them.
+0.3.0 is released. 0.4 is done but not released yet. Developing and testing needs Smart App
+Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
+until Microsoft clears them.
 
 ## 0.3: reliability (released 2026-11-12)
 
@@ -41,39 +42,27 @@ behind to find out why.
 
 ## 0.4: polish
 
-### First-run setup
+### Done
 
-When there is no `linkfuse.toml`, the window shows three short steps instead of the Overview:
+- **First-run setup**: without a `linkfuse.toml`, the window shows three steps instead of the
+  Overview, and LinkFuse doesn't start until *Finish*: the connections found (type, public IP,
+  shared lines flagged, to switch one off), daily caps with *Save mobile data* (metered and
+  phone connections suggested), and start when I log in. *Finish* saves like the Settings
+  screen and starts LinkFuse; a failed save starts nothing.
+- **Spotting metered connections**: Windows' *Metered connection* flag (WinRT
+  `ConnectionProfile.GetConnectionCost()`) and phone USB tethering (by driver) are pointed out
+  in the caps card, the setup and `linkfuse list`. It only suggests: a cap is never set without
+  the user switching it on.
+- **Data use history**: one line per day per connection in `usage-history.toml`, kept for 13
+  months. The Overview shows "this month" per connection; the History screen shows the last 30
+  days as bars plus monthly totals.
 
-1. The connections found (name, type, public IP once known), with any that share a line
-   flagged, using the existing shared-line check, to switch off.
-2. Which ones cost money per GB, with a daily cap and *Save mobile data* (see below for the
-   suggestion).
-3. Start when I log in, yes or no.
+### Deferred
 
-It then saves the settings the way the Settings screen does and starts LinkFuse.
-
-### Spotting metered connections
-
-Windows knows when a connection is metered (Settings → Network → *Metered connection*; WinRT
-`ConnectionProfile.GetConnectionCost()`). Phone USB tethering usually appears as a "Remote NDIS"
-Ethernet adapter and is not marked metered, so LinkFuse also suggests a cap for such adapters.
-It only suggests: a cap is never set without the user saying yes.
-
-### Data use history
-
-`usage.toml` keeps today only. A history file gets one line per day per connection (date, name,
-bytes), kept for 13 months, a few KB in all. The Overview adds "this month" per connection, and a
-small History screen shows the last 30 days as bars plus monthly totals. The day boundary is the
-existing rollover at local midnight.
-
-### Update check
-
-Only useful once there is a public download (a GitHub release). While the repository is
-private, it is left out. With public releases: a *Check for updates* button that asks only when
-clicked and opens the release page. It never downloads or installs anything by itself.
-
-Estimate: 3 to 5 sessions.
+- **Update check**: only useful once there is a public download (a GitHub release). While the
+  repository is private, it is left out. With public releases: a *Check for updates* button
+  that asks only when clicked and opens the release page. It never downloads or installs
+  anything by itself.
 
 ## After 0.4
 

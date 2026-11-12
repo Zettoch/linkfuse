@@ -1,23 +1,28 @@
-//! The LinkFuse window (Overview, Settings and Log) and its tray icon.
+//! The LinkFuse window (Overview, History, Settings and Log) and its tray icon.
 //!
 //! This module holds the window's state and everything around the screens: the header, the bar
 //! that offers to save changed settings, the tray, "Start when I log in", and coming to the front
-//! when LinkFuse is opened again. The screens themselves are in the child modules.
+//! when LinkFuse is opened again. The screens themselves are in the child modules. Without a
+//! settings file the window shows the first-run setup instead, and LinkFuse doesn't start.
 
+mod data_use_page;
 mod log_page;
 mod overview;
 mod settings_page;
+mod setup_page;
 
 use crate::autostart;
 use crate::controller::{Command, Phase, SharedState, lock};
 use crate::instance;
 use crate::logbuf::LogLines;
+use crate::setup::{self, Check, CheckUpdate, FinishStep, Setup};
 use crate::theme::{self, *};
 use crate::tray::{Tray, TrayAction, TrayInput, TrayModel, connection_items};
 use crate::widgets::{self, ButtonStyle};
 use anyhow::Context as _;
 use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, pos2, vec2};
 use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{desktop, iface};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
@@ -37,6 +42,7 @@ const SCREEN_FADE: f32 = 0.22;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Overview,
+    History,
     Settings,
     Log,
 }
@@ -53,6 +59,21 @@ struct SettingsForm {
     adapters: Vec<String>,
     /// `links.include` from the file: when set, only these adapters can be used.
     include: Vec<String>,
+    /// Connections that look like they should have a daily cap, and why (from the metered job).
+    /// Only shown as text: a cap is set only by the user's switch.
+    suggest: Vec<(String, CapReason)>,
+}
+
+impl SettingsForm {
+    /// Take the metered job's result. It only changes what the caps card says, never a cap.
+    fn set_suggestions(&mut self, suggest: Vec<(String, CapReason)>) {
+        self.suggest = suggest;
+    }
+
+    /// Why `name` (matched ignoring case) might need a cap, if it might.
+    fn suggestion(&self, name: &str) -> Option<CapReason> {
+        self.suggest.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, r)| *r)
+    }
 }
 
 /// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications
@@ -67,9 +88,80 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
 /// and the status afterwards.
 type AutostartDone = (Option<Result<(), String>>, autostart::Status);
 
+/// The usable connections that should have a daily cap, and why. Runs on the metered job's
+/// thread. If Windows can't say which connections are metered, only the phone rule is used.
+fn cap_suggestions() -> Vec<(String, CapReason)> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(ifaces) = iface::list() else { return Vec::new() };
+    let costs = metered::costs().unwrap_or_else(|e| {
+        if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("could not ask Windows which connections are metered: {e}");
+        } else {
+            tracing::warn!("could not ask Windows which connections are metered: {e}");
+        }
+        Default::default()
+    });
+    metered::suggestions(&ifaces, &costs)
+}
+
+/// Connection names to compare lists by: lowercase, sorted, each once.
+fn link_set(names: &[String]) -> Vec<String> {
+    let mut set: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    set.sort();
+    set.dedup();
+    set
+}
+
 /// How long a start from the tray at login keeps retrying (the network may not be up yet).
 const LOGIN_RETRY_FOR: Duration = Duration::from_secs(180);
 const LOGIN_RETRY_EVERY: Duration = Duration::from_secs(5);
+
+/// What the window does when it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupAction {
+    /// Start LinkFuse now. `hidden`: keep the window in the tray (`--tray`).
+    Start { hidden: bool },
+    /// No settings file yet: show the first-run setup and don't start. The window is shown even
+    /// with `--tray`, or the user would never see the setup.
+    ShowSetup,
+}
+
+/// The settings file, as found when the window opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigFile {
+    Found,
+    Missing,
+    /// There is no place for it (`%APPDATA%` is not set).
+    NoPath,
+}
+
+fn startup_action(config: ConfigFile, tray_only: bool) -> StartupAction {
+    match config {
+        ConfigFile::Missing => StartupAction::ShowSetup,
+        // Without a place for the file, Finish could never save: start with the defaults, as
+        // before the setup existed.
+        ConfigFile::Found | ConfigFile::NoPath => StartupAction::Start { hidden: tray_only },
+    }
+}
+
+/// Whether the settings file at `path` (`None`: no place for it) exists. Checked once, when the
+/// window opens.
+fn config_file(path: Option<&std::path::Path>) -> ConfigFile {
+    match path {
+        None => ConfigFile::NoPath,
+        Some(p) if p.is_file() => ConfigFile::Found,
+        Some(_) => ConfigFile::Missing,
+    }
+}
+
+/// While the first-run setup is open, nothing in the tray may start LinkFuse or write the
+/// settings file: every item except Quit only shows the window.
+fn tray_action_in_setup(action: TrayAction) -> TrayAction {
+    match action {
+        TrayAction::Quit => TrayAction::Quit,
+        _ => TrayAction::Show,
+    }
+}
 
 pub struct LinkFuseApp {
     commands: UnboundedSender<Command>,
@@ -101,6 +193,14 @@ pub struct LinkFuseApp {
     autostart_message: Option<(bool, String)>,
     /// A check or change of "Start when I log in" under way.
     autostart_job: Option<Receiver<AutostartDone>>,
+    /// A look at which connections Windows marks as metered (and phones), for the caps card.
+    metered_job: Option<Receiver<Vec<(String, CapReason)>>>,
+    /// The running LinkFuse's connections when the last metered job started (see `link_set`).
+    metered_seen: Vec<String>,
+    /// The first-run setup's look at the connections and their public IPs, while under way.
+    setup_job: Option<Receiver<CheckUpdate>>,
+    /// The History screen (its file is read only while it's shown).
+    data_use: data_use_page::DataUse,
     next_show_check: Instant,
     /// The settings file as last read, for the tray: the settings and `links.include`, or why the
     /// file can't be read. Read again when the file's time or size changes.
@@ -115,6 +215,9 @@ pub struct LinkFuseApp {
     /// The LinkFuse icon (header) and mark (the stopped screen).
     brand: egui::TextureHandle,
     mark: egui::TextureHandle,
+    /// The first-run setup, while it is shown (there was no settings file). LinkFuse doesn't
+    /// start until it is finished.
+    setup: Option<Setup>,
 }
 
 /// How the window was started.
@@ -150,8 +253,21 @@ impl LinkFuseApp {
                 None
             }
         };
-        // Start right away, like the old desktop shortcut did.
-        let _ = commands.send(Command::Start { system: opts.system });
+        let config = config_file(paths::config_path().as_deref());
+        if config == ConfigFile::NoPath {
+            tracing::warn!("%APPDATA% is not set: no settings file and no first-run setup; starting with the defaults");
+        }
+        let (setup, hidden) = match startup_action(config, opts.tray_only) {
+            StartupAction::Start { hidden } => {
+                // Start right away, like the old desktop shortcut did.
+                let _ = commands.send(Command::Start { system: opts.system });
+                (None, hidden)
+            }
+            StartupAction::ShowSetup => {
+                tracing::info!("no settings file yet: showing the first-run setup; LinkFuse starts when it is finished");
+                (Some(Setup::default()), false)
+            }
+        };
         let now = Instant::now();
         let mut app = Self {
             commands,
@@ -162,16 +278,22 @@ impl LinkFuseApp {
             system: opts.system,
             form: None,
             form_error: None,
-            must_show: opts.tray_only && tray.is_none(),
-            hide_until: (opts.tray_only && tray.is_some()).then(|| now + Duration::from_secs(5)),
+            // Started hidden (`--tray`) but it must be seen: no tray icon, or the setup.
+            must_show: opts.tray_only && (tray.is_none() || !hidden),
+            hide_until: (hidden && tray.is_some()).then(|| now + Duration::from_secs(5)),
             offscreen: opts.tray_only,
             tray,
             quitting: false,
-            retry_until: opts.tray_only.then(|| now + LOGIN_RETRY_FOR),
+            // Never during the setup: nothing starts until it is finished.
+            retry_until: hidden.then(|| now + LOGIN_RETRY_FOR),
             next_retry: now + LOGIN_RETRY_EVERY,
             autostart: None,
             autostart_message: None,
             autostart_job: None,
+            metered_job: None,
+            metered_seen: Vec::new(),
+            setup_job: None,
+            data_use: Default::default(),
             next_show_check: now,
             saved: Err("not read yet".into()),
             saved_stamp: None,
@@ -181,10 +303,104 @@ impl LinkFuseApp {
             next_adapters_refresh: now,
             brand: texture(ctx, "linkfuse-icon", 64, &linkfuse_icon::app_rgba(64)),
             mark: texture(ctx, "linkfuse-mark", 128, &linkfuse_icon::mark_rgba(128, linkfuse_icon::Rgb(255, 255, 255))),
+            setup,
         };
         app.refresh_saved(true);
         app.start_autostart_job(ctx, None);
+        if app.setup.is_some() {
+            app.start_setup_check(ctx);
+        }
         app
+    }
+
+    /// The first-run setup: find the connections and look up their public IPs in the background
+    /// (the lookups take up to 15 s). Also finds which ones might need a cap.
+    fn start_setup_check(&mut self, ctx: &egui::Context) {
+        if self.setup_job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("setup-check".into()).spawn(move || {
+            let send = |update| {
+                let _ = tx.send(update);
+                ctx.request_repaint();
+            };
+            setup::check_connections(send, cap_suggestions);
+        });
+        match spawned {
+            Ok(_) => {
+                self.setup_job = Some(rx);
+                if let Some(s) = &mut self.setup {
+                    s.check = Check::Listing;
+                }
+            }
+            Err(e) => tracing::warn!("setup: could not look for connections: {e}"),
+        }
+    }
+
+    fn poll_setup_job(&mut self) {
+        let Some(rx) = &self.setup_job else { return };
+        let mut updates = Vec::new();
+        let over = loop {
+            match rx.try_recv() {
+                Ok(u) => {
+                    let done = matches!(u, CheckUpdate::Done(_));
+                    updates.push(u);
+                    if done {
+                        break true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        if over {
+            self.setup_job = None;
+        }
+        let Some(s) = &mut self.setup else { return };
+        for u in updates {
+            s.apply_check(u);
+        }
+        if over {
+            s.check = Check::Done;
+        }
+    }
+
+    /// Finish the first-run setup: save its choices, then change "Start when I log in" if asked
+    /// (a failure there shows on the Settings screen as usual), then start LinkFuse and show the
+    /// Overview. If the save fails, the setup stays open with the error and nothing starts.
+    fn finish_setup(&mut self, ctx: &egui::Context) {
+        let Some(setup) = &mut self.setup else { return };
+        let save = |s: &Setup| -> anyhow::Result<()> {
+            let path = paths::config_path().context("%APPDATA% is not set")?;
+            setup::save_choices(&path, s)
+        };
+        let Some(steps) = setup.finish(self.autostart.as_ref(), save) else { return };
+        tracing::info!("first-run setup finished: settings saved");
+        self.setup = None;
+        self.setup_job = None;
+        for step in steps {
+            match step {
+                FinishStep::Autostart(on) => {
+                    // The only job before Finish is the first check, and the change is asked for
+                    // only once its status is known, which ends that job. So none runs here.
+                    debug_assert!(self.autostart_job.is_none(), "a \"Start when I log in\" job is under way");
+                    if self.autostart_job.is_some() {
+                        tracing::warn!("first-run setup: \"Start when I log in\" was not changed: a check of it was under way");
+                    }
+                    self.start_autostart_job(ctx, Some(on));
+                }
+                FinishStep::Start => {
+                    let _ = self.commands.send(Command::Start { system: self.system });
+                }
+            }
+        }
+        // The Settings screen and the tray read the new file.
+        self.form = None;
+        self.refresh_saved(true);
+        self.screen = Screen::Overview;
+        self.screen_since = Instant::now();
     }
 
     /// Bring the window to the front (centred, after a start off-screen in the tray).
@@ -200,8 +416,11 @@ impl LinkFuseApp {
 
     fn switch_to(&mut self, ctx: &egui::Context, screen: Screen) {
         if screen == Screen::Settings && self.form.as_ref().is_none_or(|f| f.edit == f.saved) {
-            self.load_form();
+            self.load_form(ctx);
             self.start_autostart_job(ctx, None);
+        }
+        if screen == Screen::History && screen != self.screen {
+            self.data_use.reread();
         }
         if screen != self.screen {
             self.screen = screen;
@@ -209,7 +428,7 @@ impl LinkFuseApp {
         }
     }
 
-    fn load_form(&mut self) {
+    fn load_form(&mut self, ctx: &egui::Context) {
         self.autostart_message = None;
         match load_config(None) {
             Ok((cfg, _, _)) => {
@@ -225,8 +444,10 @@ impl LinkFuseApp {
                     message_at: Instant::now(),
                     adapters,
                     include: cfg.links.include.clone(),
+                    suggest: Vec::new(),
                 });
                 self.form_error = None;
+                self.start_metered_job(ctx);
             }
             Err(e) => {
                 self.form = None;
@@ -325,6 +546,45 @@ impl LinkFuseApp {
         }
     }
 
+    /// Find the connections that should have a cap (metered or a phone) in the background: asking
+    /// Windows about connection costs takes a moment.
+    fn start_metered_job(&mut self, ctx: &egui::Context) {
+        if self.metered_job.is_some() {
+            return;
+        }
+        self.metered_seen = lock(&self.shared)
+            .status
+            .as_ref()
+            .map(|s| link_set(&s.links.iter().filter(|l| l.present).map(|l| l.name.clone()).collect::<Vec<_>>()))
+            .unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("metered".into()).spawn(move || {
+            let _ = tx.send(cap_suggestions());
+            ctx.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.metered_job = Some(rx),
+            Err(e) => tracing::warn!("could not look for metered connections: {e}"),
+        }
+    }
+
+    fn poll_metered_job(&mut self) {
+        let Some(rx) = &self.metered_job else { return };
+        let suggest = match rx.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.metered_job = None;
+                return;
+            }
+        };
+        self.metered_job = None;
+        if let Some(form) = &mut self.form {
+            form.set_suggestions(suggest);
+        }
+    }
+
     fn poll_autostart_job(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.autostart_job else { return };
         let (result, status) = match rx.try_recv() {
@@ -373,6 +633,7 @@ impl LinkFuseApp {
             adapters: &self.adapters,
             autostart: self.autostart.as_ref(),
             autostart_busy: self.autostart_job.is_some(),
+            in_setup: self.setup.is_some(),
         })
     }
 
@@ -390,6 +651,7 @@ impl LinkFuseApp {
     }
 
     fn on_tray(&mut self, ctx: &egui::Context, action: TrayAction) {
+        let action = if self.setup.is_some() { tray_action_in_setup(action) } else { action };
         let phase = lock(&self.shared).phase;
         match action {
             TrayAction::Show => self.reveal(ctx),
@@ -476,10 +738,18 @@ impl LinkFuseApp {
                 ui.painter().image(brand, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 ui.label(RichText::new("LinkFuse").font(theme::semibold(17.0)).color(TEXT));
                 ui.add_space(14.0);
-                let mut screen = self.screen;
-                let tabs = [(Screen::Overview, "Overview"), (Screen::Settings, "Settings"), (Screen::Log, "Log")];
-                if widgets::segmented(ui, egui::Id::unique("screens"), &tabs, &mut screen, true) {
-                    self.switch_to(&ctx, screen);
+                // No tabs during the first-run setup.
+                if self.setup.is_none() {
+                    let mut screen = self.screen;
+                    let tabs = [
+                        (Screen::Overview, "Overview"),
+                        (Screen::History, "History"),
+                        (Screen::Settings, "Settings"),
+                        (Screen::Log, "Log"),
+                    ];
+                    if widgets::segmented(ui, egui::Id::unique("screens"), &tabs, &mut screen, true) {
+                        self.switch_to(&ctx, screen);
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (text, color, busy) = match phase {
@@ -621,6 +891,8 @@ impl eframe::App for LinkFuseApp {
             }
         }
         self.poll_autostart_job(ctx);
+        self.poll_metered_job();
+        self.poll_setup_job();
         self.take_cap_moves();
         if self.tray.is_some() {
             // What the tray shows: the settings file, the taskbar's theme and the adapters can
@@ -670,6 +942,14 @@ impl eframe::App for LinkFuseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let phase = lock(&self.shared).phase;
         self.header(ui, phase);
+        if self.setup.is_some() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| self.setup_ui(ui));
+                });
+            });
+            return;
+        }
         if self.screen == Screen::Settings {
             self.save_bar(ui, phase);
         }
@@ -681,10 +961,10 @@ impl eframe::App for LinkFuseApp {
                 screen => {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         egui::Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
-                            if screen == Screen::Overview {
-                                self.overview_ui(ui, phase);
-                            } else {
-                                self.settings_ui(ui, phase);
+                            match screen {
+                                Screen::Overview => self.overview_ui(ui, phase),
+                                Screen::History => self.data_use_ui(ui),
+                                _ => self.settings_ui(ui, phase),
                             }
                         });
                     });
@@ -728,6 +1008,60 @@ mod tests {
         }
     }
 
+    fn form(edit: Settings) -> SettingsForm {
+        SettingsForm {
+            saved: edit.clone(),
+            edit,
+            message: None,
+            message_at: Instant::now(),
+            adapters: Vec::new(),
+            include: Vec::new(),
+            suggest: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn suggestions_never_change_the_caps() {
+        let mut edit = s();
+        edit.data_caps.insert("Ethernet 3".into(), 512);
+        let mut f = form(edit);
+        let before = f.edit.clone();
+        f.set_suggestions(vec![
+            ("Ethernet 3".into(), CapReason::Phone),
+            ("Ethernet 4".into(), CapReason::Phone),
+            ("Wi-Fi".into(), CapReason::Metered),
+        ]);
+        assert_eq!(f.edit, before);
+        assert_eq!(f.edit, f.saved);
+        assert_eq!(f.edit.data_caps.len(), 1);
+    }
+
+    #[test]
+    fn suggestions_match_names_ignoring_case() {
+        let mut f = form(s());
+        f.set_suggestions(vec![("Wi-Fi".into(), CapReason::Metered), ("Ethernet 4".into(), CapReason::Phone)]);
+        assert_eq!(f.suggestion("wi-fi"), Some(CapReason::Metered));
+        assert_eq!(f.suggestion("ETHERNET 4"), Some(CapReason::Phone));
+        assert_eq!(f.suggestion("Ethernet"), None);
+    }
+
+    #[test]
+    fn a_new_suggestion_list_replaces_the_old_one() {
+        let mut f = form(s());
+        assert_eq!(f.suggestion("Wi-Fi"), None);
+        f.set_suggestions(vec![("Wi-Fi".into(), CapReason::Metered)]);
+        assert_eq!(f.suggestion("Wi-Fi"), Some(CapReason::Metered));
+        f.set_suggestions(Vec::new());
+        assert_eq!(f.suggestion("Wi-Fi"), None);
+    }
+
+    #[test]
+    fn the_first_suggestion_for_a_name_wins() {
+        let mut f = form(s());
+        f.set_suggestions(vec![("Wi-Fi".into(), CapReason::Metered), ("wi-fi".into(), CapReason::Phone)]);
+        assert_eq!(f.suggestion("WI-FI"), Some(CapReason::Metered));
+    }
+
     #[test]
     fn only_notifications_change_without_a_restart() {
         let saved = s();
@@ -739,6 +1073,111 @@ mod tests {
         let mut caps = s();
         caps.data_caps.insert("Ethernet 3".into(), 512);
         assert!(needs_restart(&caps, &saved));
+    }
+
+    #[test]
+    fn without_a_settings_file_the_setup_shows_and_nothing_starts() {
+        assert_eq!(startup_action(ConfigFile::Found, false), StartupAction::Start { hidden: false });
+        assert_eq!(startup_action(ConfigFile::Found, true), StartupAction::Start { hidden: true }, "--tray at login");
+        assert_eq!(startup_action(ConfigFile::Missing, false), StartupAction::ShowSetup);
+        assert_eq!(startup_action(ConfigFile::Missing, true), StartupAction::ShowSetup, "shown even with --tray");
+    }
+
+    #[test]
+    fn without_a_place_for_the_settings_file_it_starts_with_the_defaults() {
+        // No %APPDATA%: Finish could never save, so there is no setup (as before 0.4).
+        assert_eq!(startup_action(ConfigFile::NoPath, false), StartupAction::Start { hidden: false });
+        assert_eq!(startup_action(ConfigFile::NoPath, true), StartupAction::Start { hidden: true });
+        let here = std::env::temp_dir().join(format!("linkfuse-config-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        let file = here.join("linkfuse.toml");
+        assert_eq!(config_file(None), ConfigFile::NoPath);
+        assert_eq!(config_file(Some(&file)), ConfigFile::Missing);
+        std::fs::create_dir_all(&here).expect("dir");
+        assert_eq!(config_file(Some(&here)), ConfigFile::Missing, "a folder is not a settings file");
+        std::fs::write(&file, "").expect("write");
+        assert_eq!(config_file(Some(&file)), ConfigFile::Found);
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
+    #[test]
+    fn during_the_setup_the_tray_only_shows_the_window() {
+        let only_show = [
+            TrayAction::Show,
+            TrayAction::ShowSettings,
+            TrayAction::Start,
+            TrayAction::Stop,
+            TrayAction::ToggleSystem,
+            TrayAction::ToggleNotifications,
+            TrayAction::ToggleAutostart,
+            TrayAction::ToggleGame,
+            TrayAction::ToggleAutoWeights,
+            TrayAction::ToggleDataSaver,
+            TrayAction::Ipv6(Ipv6Mode::Pass),
+            TrayAction::ToggleLink("Wi-Fi".into()),
+        ];
+        for action in only_show {
+            assert_eq!(tray_action_in_setup(action.clone()), TrayAction::Show, "{action:?}");
+        }
+        assert_eq!(tray_action_in_setup(TrayAction::Quit), TrayAction::Quit);
+    }
+
+    #[test]
+    fn the_setup_tray_rule_is_decided_for_every_tray_action() {
+        // No wildcard: a new TrayAction does not compile until someone decides what it does while
+        // the setup is open (only Quit may do more than show the window).
+        fn expected(action: &TrayAction) -> TrayAction {
+            match action {
+                TrayAction::Quit => TrayAction::Quit,
+                TrayAction::Show
+                | TrayAction::ShowSettings
+                | TrayAction::Start
+                | TrayAction::Stop
+                | TrayAction::ToggleSystem
+                | TrayAction::ToggleNotifications
+                | TrayAction::ToggleAutostart
+                | TrayAction::ToggleGame
+                | TrayAction::ToggleAutoWeights
+                | TrayAction::ToggleDataSaver
+                | TrayAction::Ipv6(Ipv6Mode::Block | Ipv6Mode::Route | Ipv6Mode::Pass)
+                | TrayAction::ToggleLink(_) => TrayAction::Show,
+            }
+        }
+        let all = [
+            TrayAction::Show,
+            TrayAction::ShowSettings,
+            TrayAction::Start,
+            TrayAction::Stop,
+            TrayAction::ToggleSystem,
+            TrayAction::ToggleNotifications,
+            TrayAction::ToggleAutostart,
+            TrayAction::ToggleGame,
+            TrayAction::ToggleAutoWeights,
+            TrayAction::ToggleDataSaver,
+            TrayAction::Ipv6(Ipv6Mode::Block),
+            TrayAction::Ipv6(Ipv6Mode::Route),
+            TrayAction::Ipv6(Ipv6Mode::Pass),
+            TrayAction::ToggleLink(String::new()),
+            TrayAction::ToggleLink("Ethernet 3".into()),
+            TrayAction::Quit,
+        ];
+        for action in all {
+            assert_eq!(tray_action_in_setup(action.clone()), expected(&action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_is_never_hidden_while_the_setup_is_open() {
+        for config in [ConfigFile::Found, ConfigFile::Missing, ConfigFile::NoPath] {
+            for tray in [false, true] {
+                match startup_action(config, tray) {
+                    StartupAction::ShowSetup => assert_eq!(config, ConfigFile::Missing, "setup only without a settings file"),
+                    StartupAction::Start { hidden } => {
+                        assert!(config != ConfigFile::Missing && hidden == tray, "config {config:?}, --tray {tray}")
+                    }
+                }
+            }
+        }
     }
 
     #[test]

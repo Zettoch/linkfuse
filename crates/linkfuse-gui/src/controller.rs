@@ -177,8 +177,8 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                             toasts.show(
                                 format!("{}: daily cap moved", m.to),
                                 format!(
-                                    "Your phone is now called {}. Its {} MiB daily cap (set for {}) and today's \
-                                     data use moved with it.",
+                                    "Your phone is now called {}. Its {} MiB daily cap (set for {}), today's \
+                                     data use and its history moved with it.",
                                     m.to, m.mib_per_day, m.from
                                 ),
                             );
@@ -209,9 +209,12 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
         if let Some(n) = note {
             tracing::warn!("{n}");
         }
-        Engine::start(cfg, source, EngineOptions { system }).await
+        let opts = EngineOptions::with_user_files(system, &source);
+        Engine::start(cfg, source.to_string(), opts).await
     }
     .await;
+    // Read before taking the lock, as in the update loop: the window waits on this lock.
+    let status = result.as_ref().ok().map(Engine::status);
     let mut s = lock(shared);
     let engine = match result {
         Ok(e) => {
@@ -222,9 +225,10 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
                 config: e.config().clone(),
             });
             s.history = History::default();
-            let status = e.status();
-            s.history.push(&status.links, Instant::now());
-            s.status = Some(status);
+            if let Some(status) = status {
+                s.history.push(&status.links, Instant::now());
+                s.status = Some(status);
+            }
             Some(e)
         }
         Err(e) => {

@@ -15,6 +15,7 @@ mod history;
 mod instance;
 mod logbuf;
 mod notify;
+mod setup;
 mod theme;
 mod tray;
 mod widgets;

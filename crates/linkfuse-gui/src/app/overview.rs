@@ -8,8 +8,9 @@ use crate::history::Rate;
 use crate::theme::{self, *};
 use crate::widgets::{self, Power, Tone};
 use eframe::egui::{Align, Color32, Id, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
-use linkfuse_core::{LinkSnapshot, publicip};
+use linkfuse_core::{LinkSnapshot, names, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// What the Overview shows, copied out of the shared state so it isn't locked while drawing.
@@ -24,6 +25,8 @@ struct View {
     /// Each link's recent speeds (same order as `links`), oldest first.
     rates: Vec<Vec<Rate>>,
     last_sample: Option<Instant>,
+    /// Use of this month's finished days per connection (names as in the history file).
+    month_saved: BTreeMap<String, u64>,
 }
 
 impl View {
@@ -40,6 +43,7 @@ impl View {
             links,
             rates,
             last_sample: s.history.last_sample(),
+            month_saved: s.status.as_ref().map(|st| st.month_saved.clone()).unwrap_or_default(),
         }
     }
 
@@ -297,20 +301,28 @@ fn link_card(ui: &mut Ui, v: &View, i: usize, since: Instant, shift: f32) {
             ]);
             detail_row(ui, &[("Public IP", s.public_ip.map_or_else(|| "checking…".into(), |ip| ip.to_string()))]);
             ui.add_space(4.0);
+            let month = ("This month", human_bytes(month_used(&v.month_saved, &s.name, s.used_today)));
             match s.data_cap {
                 Some(cap) if cap > 0 => {
                     let frac = (s.used_today as f64 / cap as f64) as f32;
-                    detail_row(ui, &[("Today", format!("{} of {} MiB ({:.0}%)", mib(s.used_today), mib(cap), frac.min(1.0) * 100.0))]);
+                    let today = format!("{} of {} MiB ({:.0}%)", mib(s.used_today), mib(cap), frac.min(1.0) * 100.0);
+                    detail_row(ui, &[("Today", today), month]);
                     widgets::progress(ui, Id::unique(("cap", s.id)), frac, if s.capped { AMBER } else { color });
                     if v.data_saver() && !s.capped {
                         // Says why a working connection may carry nothing.
                         detail_row(ui, &[("Data saver", "used only while your other connections are busy or down".into())]);
                     }
                 }
-                _ => detail_row(ui, &[("Today", human_bytes(s.used_today))]),
+                _ => detail_row(ui, &[("Today", human_bytes(s.used_today)), month]),
             }
         });
     });
+}
+
+/// A connection's use this month: its saved days (`saved`, names matched without regard to case,
+/// as the history file may spell them differently) plus today's count.
+fn month_used(saved: &BTreeMap<String, u64>, name: &str, used_today: u64) -> u64 {
+    saved.iter().filter(|(n, _)| names::same(n, name)).fold(used_today, |sum, (_, b)| sum.saturating_add(*b))
 }
 
 /// Small "Label value" pairs on one line.
@@ -369,11 +381,23 @@ mod tests {
 
     #[test]
     fn headlines() {
-        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None };
+        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None, month_saved: BTreeMap::new() };
         assert_eq!(headline(&v).0, "LinkFuse is off");
         v.error = Some("no usable internet connection found".into());
         assert_eq!(headline(&v).0, "LinkFuse couldn't start");
         v.phase = Phase::Starting;
         assert_eq!(headline(&v).0, "Starting…");
+    }
+
+    #[test]
+    fn this_month_adds_saved_days_to_today() {
+        let saved: BTreeMap<String, u64> =
+            [("Ethernet 3".to_string(), 1_000), ("ETHERNET 3".to_string(), 20), ("Wi-Fi".to_string(), 7)].into();
+        assert_eq!(month_used(&saved, "ethernet 3", 5), 1_025, "every spelling counts, case ignored");
+        assert_eq!(month_used(&saved, "Wi-Fi", 0), 7);
+        assert_eq!(month_used(&saved, "Ethernet 4", 300), 300, "nothing saved yet: just today");
+        assert_eq!(month_used(&BTreeMap::new(), "Wi-Fi", 0), 0);
+        let huge: BTreeMap<String, u64> = [("a".to_string(), u64::MAX)].into();
+        assert_eq!(month_used(&huge, "A", 1), u64::MAX, "no overflow");
     }
 }

@@ -117,6 +117,38 @@ fn shared_line_warning(ip: IpAddr, names: &[String]) -> String {
     )
 }
 
+/// Look up the public IP of every present link once, all at the same time, and set the ones
+/// found on the links. Lookups not done after `timeout` are given up. Used by the first-run
+/// setup, before LinkFuse runs: there are no health checks then, so links aren't "up" yet.
+pub async fn check_all(table: &LinkTable, timeout: Duration) {
+    check_all_with(table, timeout, |link| async move { lookup(&link).await.map(|(ip, _)| ip) }).await;
+}
+
+/// `check_all` with the lookup supplied (tests use a fake one).
+async fn check_all_with<F, Fut>(table: &LinkTable, timeout: Duration, lookup: F)
+where
+    F: Fn(Arc<Link>) -> Fut,
+    Fut: Future<Output = io::Result<IpAddr>> + Send + 'static,
+{
+    let deadline = Instant::now() + timeout;
+    let mut lookups: JoinSet<(Arc<Link>, io::Result<IpAddr>)> = JoinSet::new();
+    for link in table.links().into_iter().filter(|l| l.is_present()) {
+        let res = lookup(Arc::clone(&link));
+        lookups.spawn(async move { (link, res.await) });
+    }
+    // Dropping the set at the end stops the lookups still under way.
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, lookups.join_next()).await {
+        match done {
+            Ok((link, Ok(ip))) => {
+                tracing::info!(link = %link.name, %ip, "public IP");
+                link.set_public_ip(Some(ip));
+            }
+            Ok((link, Err(e))) => tracing::debug!(link = %link.name, error = %e, "public IP check failed"),
+            Err(e) => tracing::debug!("public IP check failed: {e}"),
+        }
+    }
+}
+
 type LookupResult = (Arc<Link>, io::Result<(IpAddr, Duration)>);
 
 /// Spawn the checker, or `None` if disabled in the config.
@@ -268,6 +300,113 @@ mod tests {
         assert_eq!(shared[0].1, vec!["Ethernet 2".to_string(), "Wi-Fi".to_string()]);
         let w = shared_line_warnings(&snaps);
         assert!(w[0].contains("Ethernet 2 and Wi-Fi") && w[0].contains("203.0.113.7"));
+    }
+
+    fn adapter(name: &str, ip: &str) -> crate::iface::Interface {
+        crate::iface::Interface {
+            name: name.into(),
+            description: String::new(),
+            kind: LinkKind::Ethernet,
+            up: true,
+            addrs: vec![ip.parse().expect("ip")],
+            gateways: vec!["10.0.0.1".parse().expect("ip")],
+            adapter_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn one_round_checks_present_links_and_gives_up_after_the_timeout() {
+        let table = LinkTable::new(crate::Config::default());
+        let all = ["Ethernet 2", "Wi-Fi", "Phone", "Slow", "Gone"].map(|n| adapter(n, "10.0.0.2"));
+        table.apply(all.to_vec());
+        table.apply(all[..4].to_vec()); // "Gone" was unplugged
+        assert!(table.links().iter().all(|l| !l.is_up()), "not health-checked: pending");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let start = std::time::Instant::now();
+        check_all_with(&table, Duration::from_millis(300), move |link| {
+            seen.lock().expect("lock").push(link.name.clone());
+            async move {
+                match link.name.as_str() {
+                    "Phone" => Err(io::Error::new(io::ErrorKind::TimedOut, "no reply")),
+                    "Slow" => std::future::pending().await,
+                    _ => Ok("203.0.113.7".parse().expect("ip")),
+                }
+            }
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(5), "the slow lookup is given up");
+        let mut asked = asked.lock().expect("lock").clone();
+        asked.sort();
+        assert_eq!(asked, ["Ethernet 2", "Phone", "Slow", "Wi-Fi"], "absent links are skipped");
+        let ips: Vec<(String, Option<IpAddr>)> = table.snapshot().into_iter().map(|s| (s.name, s.public_ip)).collect();
+        let ip: IpAddr = "203.0.113.7".parse().expect("ip");
+        assert_eq!(
+            ips,
+            [
+                ("Ethernet 2".to_string(), Some(ip)),
+                ("Wi-Fi".to_string(), Some(ip)),
+                ("Phone".to_string(), None),
+                ("Slow".to_string(), None),
+                ("Gone".to_string(), None),
+            ]
+        );
+        assert_eq!(shared_lines(&table.snapshot()), [(ip, vec!["Ethernet 2".to_string(), "Wi-Fi".to_string()])]);
+    }
+
+    #[tokio::test]
+    async fn a_round_with_no_links_returns_at_once() {
+        let table = LinkTable::new(crate::Config::default());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let start = std::time::Instant::now();
+        check_all_with(&table, Duration::from_secs(60), move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok("203.0.113.7".parse().expect("ip")) }
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(5), "nothing to wait for: not the whole timeout");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Only absent links: the same.
+        let gone = adapter("Gone", "10.0.0.2");
+        table.apply(vec![gone]);
+        table.apply(Vec::new());
+        let start = std::time::Instant::now();
+        check_all_with(&table, Duration::from_secs(60), |_| async { Ok("203.0.113.7".parse().expect("ip")) }).await;
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(table.snapshot().iter().all(|s| s.public_ip.is_none()), "an absent link gets no IP");
+    }
+
+    #[tokio::test]
+    async fn a_round_where_every_lookup_hangs_ends_at_the_timeout_with_no_ips() {
+        let table = LinkTable::new(crate::Config::default());
+        table.apply(["Ethernet 2", "Wi-Fi", "Phone"].map(|n| adapter(n, "10.0.0.2")).to_vec());
+        let timeout = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        check_all_with(&table, timeout, |_| std::future::pending()).await;
+        let took = start.elapsed();
+        assert!(took >= timeout - Duration::from_millis(50), "waits for the lookups until the timeout: {took:?}");
+        assert!(took < Duration::from_secs(5), "and not longer: {took:?}");
+        assert!(table.snapshot().iter().all(|s| s.public_ip.is_none()), "unknown, not made up");
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_answers_after_the_timeout_is_not_used() {
+        let table = LinkTable::new(crate::Config::default());
+        table.apply(["Fast", "Late"].map(|n| adapter(n, "10.0.0.2")).to_vec());
+        check_all_with(&table, Duration::from_millis(200), |link| async move {
+            if link.name == "Late" {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            Ok("203.0.113.7".parse().expect("ip"))
+        })
+        .await;
+        let got: Vec<(String, bool)> = table.snapshot().into_iter().map(|s| (s.name, s.public_ip.is_some())).collect();
+        assert_eq!(got, [("Fast".to_string(), true), ("Late".to_string(), false)]);
+        // The late lookup was stopped with the set: it doesn't set the IP afterwards.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(table.snapshot()[1].public_ip.is_none());
     }
 
     #[test]

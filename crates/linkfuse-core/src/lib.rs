@@ -11,11 +11,15 @@ pub mod health;
 pub mod iface;
 pub mod latency;
 pub mod link;
+pub mod metered;
 pub mod policy;
 pub mod publicip;
+pub mod names;
 pub mod rates;
+pub mod safe_write;
 pub mod scheduler;
 pub mod usage;
+pub mod usage_history;
 
 pub use config::Config;
 pub use dial::{Dialed, Target};

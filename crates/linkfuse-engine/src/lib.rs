@@ -16,8 +16,9 @@ use anyhow::{Context, Result, bail};
 use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -28,11 +29,48 @@ use tokio::task::JoinHandle;
 /// them, for example `RUST_LOG=info,ipstack=debug`.
 pub const DEFAULT_LOG_FILTER: &str = "info,ipstack=off";
 
-/// Options that aren't part of the config file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Options that aren't part of the config file. The default uses no files at all (for tests);
+/// the apps use [`EngineOptions::with_user_files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineOptions {
     /// Whole-system mode (virtual adapter; needs administrator rights).
     pub system: bool,
+    /// `usage.toml`: today's data use, restored at start and saved every 5 s. `None`: not kept.
+    pub usage_path: Option<PathBuf>,
+    /// `usage-history.toml`: data use of earlier days. `None`: not kept.
+    pub history_path: Option<PathBuf>,
+    /// The config file that caps which followed a phone are saved in. `None`: not saved.
+    pub config_path: Option<PathBuf>,
+}
+
+impl EngineOptions {
+    /// The user's own files (see [`paths`]). Caps that follow a phone are saved in the file the
+    /// config was loaded from (none with the built-in defaults).
+    pub fn with_user_files(system: bool, source: &ConfigSource) -> EngineOptions {
+        EngineOptions {
+            system,
+            usage_path: paths::usage_path(),
+            history_path: paths::usage_history_path(),
+            config_path: source.path.clone(),
+        }
+    }
+}
+
+/// Where the config came from: a file, or the built-in defaults. Shown as the path, or as
+/// "built-in defaults".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigSource {
+    /// The file; `None` for the built-in defaults.
+    pub path: Option<PathBuf>,
+}
+
+impl std::fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.path {
+            Some(p) => write!(f, "{}", p.display()),
+            None => f.write_str("built-in defaults"),
+        }
+    }
 }
 
 /// A running LinkFuse.
@@ -42,7 +80,8 @@ pub struct Engine {
     source: String,
     system: bool,
     listening: Vec<String>,
-    usage_file: Option<PathBuf>,
+    /// Knows which day the data use counters belong to; finishes the day on stop.
+    tracker: Arc<usage::Tracker>,
     /// Caps that followed a phone to a new name and were saved, for the window to announce.
     cap_moves: Arc<Mutex<Vec<CapMove>>>,
     /// Background tasks and proxy listeners, by name; aborted on stop. Each runs as long as
@@ -66,6 +105,10 @@ pub struct EngineStatus {
     /// A daily cap's adapter is missing and a phone without a cap is connected, but which phone
     /// has which cap isn't clear: what to tell the user.
     pub cap_unclear: Option<String>,
+    /// Data use of this month's finished days, per connection name, from the history file
+    /// (today's use is in `links`). Names are spelled as in the history file, which may differ in
+    /// case from an adapter's name now: match them without regard to case.
+    pub month_saved: BTreeMap<String, u64>,
 }
 
 /// Another LinkFuse already has the virtual adapter.
@@ -118,39 +161,37 @@ pub fn problem(err: &anyhow::Error) -> Problem {
 impl Engine {
     /// Start LinkFuse. Must be called inside a tokio runtime.
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
+        let EngineOptions { system, usage_path, history_path, config_path } = opts;
         config.validate()?;
         #[cfg(windows)]
-        if opts.system && another_instance_running() {
+        if system && another_instance_running() {
             return Err(AlreadyRunning.into());
         }
         let table = Arc::new(LinkTable::new(config.clone()));
-        let usage_file = paths::usage_path();
-        if let Some(p) = &usage_file {
-            usage::restore(&table, p); // before discovery, so links pick up today's usage at once
-        }
+        // Before discovery, so links pick up today's usage at once. An older day in usage.toml
+        // goes to the history file.
+        let tracker = Arc::new(usage::Tracker::start(&table, clock::today(), usage_path, history_path));
         table.refresh().context("listing network adapters")?;
         if table.links().is_empty() {
             bail!("no usable internet connection found. Run `linkfuse list --all` to see why.");
         }
 
         // From here on, anything started is owned by `engine`, so an error below stops it again.
-        let config_file = Some(PathBuf::from(&source)).filter(|p| p.is_file());
         let mut engine = Engine {
             table: Arc::clone(&table),
             config: config.clone(),
             source,
-            system: opts.system,
+            system,
             listening: Vec::new(),
-            usage_file: usage_file.clone(),
+            tracker: Arc::clone(&tracker),
             cap_moves: Arc::default(),
             tasks: Vec::new(),
             #[cfg(windows)]
             system_mode: None,
         };
-        if let Some(p) = usage_file {
-            engine.tasks.push(("saving data use", usage::spawn(Arc::clone(&table), p)));
-        }
-        let cap_saver = spawn_cap_saver(Arc::clone(&table), config_file, Arc::clone(&engine.cap_moves));
+        // Runs even without files: it also starts a new day at midnight.
+        engine.tasks.push(("saving data use", usage::spawn(Arc::clone(&table), Arc::clone(&tracker))));
+        let cap_saver = spawn_cap_saver(Arc::clone(&table), config_path, tracker, Arc::clone(&engine.cap_moves));
         engine.tasks.push(("saving moved data caps", cap_saver));
         engine.tasks.push(("checking the connections", health::spawn(Arc::clone(&table))));
         engine.tasks.push(("measuring speeds", rates::spawn(Arc::clone(&table))));
@@ -180,7 +221,7 @@ impl Engine {
             }
         }
 
-        if opts.system {
+        if system {
             #[cfg(windows)]
             match linkfuse_tun::start(Arc::clone(&table)).await {
                 Ok(s) => engine.system_mode = Some(s),
@@ -199,14 +240,16 @@ impl Engine {
             listening = ?engine.listening,
             links = table.links().len(),
             config = %engine.source,
-            system = opts.system,
+            system,
             "LinkFuse running"
         );
         Ok(engine)
     }
 
     pub fn status(&self) -> EngineStatus {
-        EngineStatus { links: self.table.snapshot(), game_link: self.table.game_link(), cap_unclear: self.table.cap_unclear() }
+        // In one step, so a day finishing now can't show a reset counter with the old month.
+        let (links, month_saved) = self.tracker.month_saved_with(|| self.table.snapshot());
+        EngineStatus { links, game_link: self.table.game_link(), cap_unclear: self.table.cap_unclear(), month_saved }
     }
 
     /// Daily caps that followed a phone to a new adapter name since the last call; already in
@@ -233,13 +276,12 @@ impl Engine {
         &self.listening
     }
 
-    /// Save today's usage now.
+    /// Save today's usage now. If the day has changed since the last save (a stop just after
+    /// midnight), the old day goes to the history first and the counters start again from zero.
     pub fn save_usage(&self) {
-        if let Some(p) = &self.usage_file {
-            match usage::save(p, &usage::snapshot(&self.table, clock::today())) {
-                Ok(()) => tracing::info!("data usage saved"),
-                Err(e) => tracing::warn!(error = %e, "could not save data usage"),
-            }
+        match self.tracker.tick(&self.table, clock::today()) {
+            Ok(()) => tracing::info!("data usage saved"),
+            Err(e) => tracing::warn!(error = %e, "could not save data usage"),
         }
     }
 
@@ -340,10 +382,14 @@ impl Drop for Engine {
     }
 }
 
-/// Once a second, save caps that followed a phone to its new adapter name in the config file
-/// (so they stay after a restart and the Settings screen shows them), then hand them to the
-/// window. Without a config file there are no caps, so nothing to save.
-fn spawn_cap_saver(table: Arc<LinkTable>, file: Option<PathBuf>, moved: Arc<Mutex<Vec<CapMove>>>) -> JoinHandle<()> {
+/// Once a second, save caps that followed a phone to its new adapter name (see
+/// [`apply_cap_move`]), then hand them to the window.
+fn spawn_cap_saver(
+    table: Arc<LinkTable>,
+    config_path: Option<PathBuf>,
+    tracker: Arc<usage::Tracker>,
+    moved: Arc<Mutex<Vec<CapMove>>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -353,16 +399,28 @@ fn spawn_cap_saver(table: Arc<LinkTable>, file: Option<PathBuf>, moved: Arc<Mute
                 continue;
             }
             for m in &moves {
-                let Some(path) = &file else { continue };
-                match settings::move_cap(path, &m.from, &m.to) {
-                    Ok(true) => tracing::info!(from = %m.from, to = %m.to, "the cap's new name is saved in the settings"),
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(from = %m.from, to = %m.to, "could not save the cap's new name: {e:#}"),
-                }
+                apply_cap_move(config_path.as_deref(), &tracker, m);
             }
             moved.lock().unwrap_or_else(PoisonError::into_inner).extend(moves);
         }
     })
+}
+
+/// Save a cap that followed a phone under the phone's new name: in the config file at
+/// `config_path` (so it stays after a restart and the Settings screen shows it; without a file
+/// there are no caps to save), and in the data use history (so earlier days count for the new
+/// name). A failure is logged; one doesn't stop the other.
+fn apply_cap_move(config_path: Option<&Path>, tracker: &usage::Tracker, m: &CapMove) {
+    if let Some(path) = config_path {
+        match settings::move_cap(path, &m.from, &m.to) {
+            Ok(true) => tracing::info!(from = %m.from, to = %m.to, "the cap's new name is saved in the settings"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(from = %m.from, to = %m.to, "could not save the cap's new name: {e:#}"),
+        }
+    }
+    if let Err(e) = tracker.rename(&m.from, &m.to) {
+        tracing::warn!(from = %m.from, to = %m.to, error = %e, "could not move the data use history to the new name");
+    }
 }
 
 /// How long [`Engine::stop`] waits for Windows to remove the virtual adapter.
@@ -406,7 +464,7 @@ pub fn mode_text(cfg: &Config, system: bool) -> &'static str {
 
 /// Load the config: an explicit path, else `%APPDATA%\LinkFuse\linkfuse.toml` if it exists, else
 /// defaults. Returns the config, where it came from, and an optional note to show the user.
-pub fn load_config(explicit: Option<PathBuf>) -> Result<(Config, String, Option<String>)> {
+pub fn load_config(explicit: Option<PathBuf>) -> Result<(Config, ConfigSource, Option<String>)> {
     let path = explicit.or_else(|| paths::config_path().filter(|p| p.is_file()));
     let note = (PathBuf::from("linkfuse.toml").is_file() && path.as_deref() != Some(std::path::Path::new("linkfuse.toml")))
         .then(|| {
@@ -418,9 +476,9 @@ pub fn load_config(explicit: Option<PathBuf>) -> Result<(Config, String, Option<
     match path {
         Some(p) => {
             let cfg = Config::load(&p).with_context(|| format!("loading {}", p.display()))?;
-            Ok((cfg, p.display().to_string(), note))
+            Ok((cfg, ConfigSource { path: Some(p) }, note))
         }
-        None => Ok((Config::default(), "built-in defaults".into(), note)),
+        None => Ok((Config::default(), ConfigSource::default(), note)),
     }
 }
 
@@ -445,22 +503,56 @@ mod tests {
         none
     }
 
+    /// A fresh, empty folder for one test's files.
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-engine-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn the_default_options_use_no_files() {
+        let o = EngineOptions::default();
+        assert!(!o.system && o.usage_path.is_none() && o.history_path.is_none() && o.config_path.is_none());
+        let dir = tmp_dir("options");
+        let file = dir.join("linkfuse.toml");
+        std::fs::write(&file, "").expect("write");
+        let source = ConfigSource { path: Some(file.clone()) };
+        assert_eq!(source.to_string(), file.display().to_string());
+        assert_eq!(EngineOptions::with_user_files(true, &source).config_path, Some(file));
+        // A file named "built-in defaults" in the current folder is never taken for the config.
+        let defaults = ConfigSource::default();
+        assert_eq!(defaults.to_string(), "built-in defaults");
+        assert!(EngineOptions::with_user_files(false, &defaults).config_path.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn start_stop_start_again_in_one_process() {
         if no_usable_link() {
             return;
         }
-        let e = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("start");
+        // Files in a temp folder, never the user's own.
+        let dir = tmp_dir("start-stop");
+        let opts = EngineOptions {
+            usage_path: Some(dir.join("usage.toml")),
+            history_path: Some(dir.join("usage-history.toml")),
+            ..EngineOptions::default()
+        };
+        let e = Engine::start(test_config(), "test".into(), opts.clone()).await.expect("start");
         assert_eq!(e.listening().len(), 2);
         let socks: std::net::SocketAddr = e.listening()[0].trim_start_matches("SOCKS5 ").parse().expect("addr");
         assert!(tokio::net::TcpStream::connect(socks).await.is_ok(), "proxy is listening");
         assert!(!e.status().links.is_empty());
         e.stop("test");
+        assert!(dir.join("usage.toml").is_file(), "today's use is saved where the options say");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(tokio::net::TcpStream::connect(socks).await.is_err(), "listener closed after stop");
         // A second start in the same process works (nothing left behind).
-        let e2 = Engine::start(test_config(), "test".into(), EngineOptions::default()).await.expect("restart");
+        let e2 = Engine::start(test_config(), "test".into(), opts).await.expect("restart");
         e2.stop("test");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs the internet: `cargo test -p linkfuse-engine -- --ignored public_ips`.
@@ -508,7 +600,7 @@ mod tests {
             source: "test".into(),
             system: false,
             listening: Vec::new(),
-            usage_file: None,
+            tracker: Arc::new(usage::Tracker::new(clock::today(), None, None)),
             cap_moves: Arc::default(),
             tasks: vec![("measuring speeds", rates::spawn(table))],
             #[cfg(windows)]
@@ -524,6 +616,111 @@ mod tests {
         }
         assert_eq!(e.stopped_task(), Some("a test task"));
         e.stop("test");
+    }
+
+    #[test]
+    fn a_stop_after_midnight_saves_the_old_day_to_the_history() {
+        use linkfuse_core::LinkKind;
+        use linkfuse_core::link::LinkAddrs;
+        use linkfuse_core::usage_history;
+
+        let dir = std::env::temp_dir().join(format!("linkfuse-engine-stop-day-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (usage_file, history_file) = (dir.join("usage.toml"), dir.join("usage-history.toml"));
+        // The counters belong to yesterday: midnight has passed, but the 5 s task hasn't run yet.
+        let yesterday = clock::today().add_days(-1);
+        let table = Arc::new(LinkTable::new(Config::default()));
+        let link = table.add_static("phone", LinkKind::Usb, LinkAddrs::default(), 1);
+        link.add_down(8_000);
+        let tracker = usage::Tracker::new(yesterday, Some(usage_file.clone()), Some(history_file.clone()));
+        let e = Engine {
+            table,
+            config: Config::default(),
+            source: "test".into(),
+            system: false,
+            listening: Vec::new(),
+            tracker: Arc::new(tracker),
+            cap_moves: Arc::default(),
+            tasks: Vec::new(),
+            #[cfg(windows)]
+            system_mode: None,
+        };
+        e.stop("test");
+
+        let history = usage_history::load(&history_file).expect("history");
+        assert_eq!(history.days.get(&yesterday).and_then(|d| d.get("phone")), Some(&8_000));
+        let saved = usage::load(&usage_file).expect("usage.toml");
+        assert_ne!(saved.date, yesterday.to_string(), "saved under the new day");
+        assert!(saved.used.is_empty(), "nothing of yesterday under the new date: {saved:?}");
+        assert_eq!(link.used_today(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const D: clock::Date = clock::Date { year: 2026, month: 11, day: 5 };
+
+    fn names(items: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        items.iter().map(|(n, b)| (n.to_string(), *b)).collect()
+    }
+
+    #[test]
+    fn a_cap_move_renames_the_config_key_and_the_history() {
+        use linkfuse_core::usage_history;
+
+        let dir = tmp_dir("cap-move");
+        let (config, history) = (dir.join("linkfuse.toml"), dir.join("usage-history.toml"));
+        let text = "# My settings\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n";
+        std::fs::write(&config, text).expect("write");
+        let day = D.add_days(-1);
+        usage_history::append_day(&history, day, &names(&[("Ethernet 3", 100), ("Ethernet 4", 5)])).expect("append");
+        usage_history::append_day(&history, D.add_days(-2), &names(&[("ETHERNET 3", 7)])).expect("append");
+        let table = LinkTable::new(Config::default());
+        let tracker = usage::Tracker::start(&table, D, None, Some(history.clone()));
+
+        let m = CapMove { from: "Ethernet 3".into(), to: "Ethernet 4".into(), mib_per_day: 1024 };
+        apply_cap_move(Some(&config), &tracker, &m);
+
+        let text = std::fs::read_to_string(&config).expect("read");
+        assert!(text.starts_with("# My settings"), "{text}");
+        assert!(text.contains("[links.data_caps]\n# phone\n\"Ethernet 4\" = 1024 # mobile\n"), "comments kept:\n{text}");
+        assert!(!text.contains("Ethernet 3"), "{text}");
+        let h = usage_history::load(&history).expect("history");
+        assert_eq!(h.days[&day], names(&[("Ethernet 4", 105)]), "moved and summed");
+        assert_eq!(h.days[&D.add_days(-2)], names(&[("Ethernet 4", 7)]));
+        assert_eq!(tracker.month_saved_with(|| ()).1, names(&[("Ethernet 4", 112)]), "the month follows");
+
+        // Without a config file only the history changes.
+        let back = CapMove { from: "Ethernet 4".into(), to: "Ethernet 5".into(), mib_per_day: 1024 };
+        apply_cap_move(None, &tracker, &back);
+        assert_eq!(std::fs::read_to_string(&config).expect("read"), text, "config untouched");
+        assert_eq!(tracker.month_saved_with(|| ()).1, names(&[("Ethernet 5", 112)]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_carries_the_months_saved_use() {
+        use linkfuse_core::usage_history;
+
+        let dir = tmp_dir("status-month");
+        let history = dir.join("usage-history.toml");
+        usage_history::append_day(&history, D.add_days(-1), &names(&[("phone", 300)])).expect("append");
+        usage_history::append_day(&history, D.add_days(-30), &names(&[("phone", 9)])).expect("append");
+        let table = Arc::new(LinkTable::new(Config::default()));
+        let tracker = usage::Tracker::start(&table, D, None, Some(history));
+        let e = Engine {
+            table,
+            config: Config::default(),
+            source: "test".into(),
+            system: false,
+            listening: Vec::new(),
+            tracker: Arc::new(tracker),
+            cap_moves: Arc::default(),
+            tasks: Vec::new(),
+            #[cfg(windows)]
+            system_mode: None,
+        };
+        assert_eq!(e.status().month_saved, names(&[("phone", 300)]), "only this month");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

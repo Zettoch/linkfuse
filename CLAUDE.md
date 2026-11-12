@@ -50,25 +50,27 @@ and `icon` is also a build-dependency of `cli` and `gui`.
 
 | Crate | Role |
 |---|---|
-| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `policy` (destination rules / DNS-rebinding protection), `publicip`, daily `usage` caps, `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard). |
+| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `policy` (destination rules / DNS-rebinding protection), `publicip` (the periodic checker; `check_all` is one round, for the setup), daily `usage` caps (+ the midnight `Tracker`), `usage_history` (per-day history file, 13 months, strict limits), `metered` (cap suggestions: Windows metered connections, phones), `safe_write` (atomic writes and bounded reads that never follow a link), `names` (case-insensitive name keys), `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard). |
 | `linkfuse-proxy` | SOCKS5 + HTTP proxy servers (`socks5.rs`, `http.rs`, `relay.rs`), loopback-only; `tests/e2e.rs`. |
 | `linkfuse-tun` | Whole-system mode: Wintun load + hash check (`dll.rs`), routes via netsh (`routes.rs`, `RouteGuard`), packet pipe, ipstack flows (`flows.rs`), IPv6 block (`v6block.rs`), `system.rs` start/stop. |
-| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
+| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`) and renames their usage history (`Tracker::rename`), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
 | `linkfuse-cli` | `linkfuse list` / `test` / `run [--system] [--log] [--pause-on-error]`. |
-| `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,settings_page,log_page}.rs`, `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
+| `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,data_use_page,settings_page,log_page,setup_page}.rs` (`data_use_page` is the History screen; `history.rs` is the speed graphs' samples), `setup.rs` (first-run setup model: choices → `Settings`, connection + public-IP check on its own thread, `finish` with an injected save; shown by `app/setup_page.rs` while there is no `linkfuse.toml`, and the engine isn't started until Finish), `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
 | `linkfuse-icon` | Icon geometry drawn as SVG and as pixels (SDF), ICO writer, `.res` writer incl. VERSIONINFO (`res::program`). |
 | `linkfuse-icongen` | Writes `assets/icons/*`. |
 
 Runtime files: config `%APPDATA%\LinkFuse\linkfuse.toml` (a `linkfuse.toml` in the current folder
-is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, logs (and `*.prev.log`),
-`crash.log` and lock file in `%LOCALAPPDATA%\LinkFuse\` (`scripts\uninstall.ps1` deletes user
-files by name: add new ones to its list).
+is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, usage history
+`%APPDATA%\LinkFuse\usage-history.toml` (`.tmp` while written, `.bad` when found damaged), logs
+(and `*.prev.log`), `crash.log` and lock file in `%LOCALAPPDATA%\LinkFuse\`
+(`scripts\uninstall.ps1` deletes user files by name: add new ones to its list).
 
 Daily caps are keyed by adapter name, which Windows changes when a phone moves to another USB
 port. `LinkTable::follow_phone` moves a missing adapter's cap and today's usage to the one
 connected phone without a cap (phone = `Interface::is_phone_tethering`, by driver description),
-only when that is unambiguous; the engine then renames the key in `linkfuse.toml`. `linkfuse.example.toml` documents every key; keep it in sync when
-adding config keys (and the `settings.rs` editor, Settings page and tray menu if user-facing).
+only when that is unambiguous; the engine then renames the key in `linkfuse.toml` and in the
+usage history. `linkfuse.example.toml` documents every key; keep it in sync when adding config
+keys (and the `settings.rs` editor, Settings page and tray menu if user-facing).
 
 ## Rules and conventions
 
@@ -86,7 +88,13 @@ adding config keys (and the `settings.rs` editor, Settings page and tray menu if
   `CREATE_NO_WINDOW` (otherwise the windowless GUI flashes console windows).
 - Dependencies only from crates.io (`deny.toml`); new licences must be in its allow-list.
 - Tests must never touch the real system: e.g. `RouteGuard` takes a runner fn so tests don't call
-  netsh.
+  netsh, and engine tests pass temp paths (or none) in `EngineOptions`, never the real `%APPDATA%`.
+- Files in `%APPDATA%`/`%LOCALAPPDATA%` are writable by non-elevated programs: write them only with
+  `safe_write::write_atomic` (never follows a planted link) and read them with
+  `safe_write::read_bounded` (size bound, refuses a link). Files kept open are the exceptions: the
+  log (renamed to `.prev.log`, then `safe_write::create_new`) and the GUI lock
+  (`safe_write::open_no_follow`). Renaming or deleting a fixed name is fine after
+  `safe_write::check_folder` (the history `.bad` rename, the log rotation, the show request).
 - Comments, docs and UI text are plain, short-sentence English; match README's style.
 - After changing user-visible behaviour, update README.md.
 
@@ -118,6 +126,8 @@ agents that edit files never work on the same files at once.
   message to a file and use `git commit -F <file>`.
 - Smart App Control on this PC may block freshly built unsigned binaries (build scripts, test
   exes, cargo-deny) with "os error 4551". Don't retry in a loop; tell the user.
+- File-link tests skip locally without Developer Mode, but in CI (`GITHUB_ACTIONS` set) they must
+  run and fail if they can't make a link (`skip_or_fail` in the test code).
 - To try the GUI without touching the real install: run `linkfuse-gui.exe --proxy` (no admin)
   with `APPDATA`/`LOCALAPPDATA` pointed at temp folders and a test config on other ports.
 - `ipstack` logs harmless races as WARN/ERROR; the default log filter turns it off

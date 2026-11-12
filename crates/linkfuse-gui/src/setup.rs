@@ -6,7 +6,7 @@
 //! `app/setup_page.rs`. Nothing is written until Finish.
 
 use crate::autostart;
-use linkfuse_core::config::MAX_DATA_CAP_MIB;
+use linkfuse_core::config::{DataSaver, MAX_DATA_CAP_MIB};
 use linkfuse_core::iface::LinkKind;
 use linkfuse_core::link::{LinkSnapshot, LinkTable};
 use linkfuse_core::metered::CapReason;
@@ -219,8 +219,8 @@ pub struct Setup {
     /// Daily caps in MiB, by connection name. Like `off`, kept for connections that went away or
     /// were switched off; only listed connections that are on are written.
     caps: BTreeMap<String, u64>,
-    /// Save mobile data (`links.data_saver`).
-    pub data_saver: bool,
+    /// When links with a cap are used (`links.data_saver`).
+    pub data_saver: DataSaver,
     /// Start when I log in: `None` until the user chooses.
     pub autostart: Option<bool>,
     /// Why the last Finish failed.
@@ -358,7 +358,7 @@ impl Setup {
 
     /// `base` with the setup's choices for the listed connections on top: connections switched
     /// off go to `excluded`, caps of those switched on to `data_caps` (step 2 shows only those; the
-    /// others are kept in case they are switched on again), and Save mobile data. Start when I log
+    /// others are kept in case they are switched on again), and Mobile data. Start when I log
     /// in is not a setting in the file.
     pub fn to_settings(&self, base: &Settings) -> Settings {
         let mut s = base.clone();
@@ -446,6 +446,7 @@ mod tests {
             used_today: 0,
             data_cap: None,
             capped: false,
+            degraded: false,
         }
     }
 
@@ -567,17 +568,24 @@ mod tests {
         let mut s = setup(&["Ethernet 2", "Ethernet 3", "Wi-Fi"]);
         assert!(s.set_off("wi-fi", true));
         assert!(s.set_cap("ethernet 3", Some(2048)));
-        s.data_saver = false;
+        s.data_saver = DataSaver::Off;
         s.autostart = Some(true);
         let out = s.to_settings(&default_settings());
         assert_eq!(out.excluded.iter().map(String::as_str).collect::<Vec<_>>(), ["Wi-Fi"]);
         assert_eq!(out.data_caps, BTreeMap::from([("Ethernet 3".to_string(), 2048)]), "the listed spelling is used");
-        assert!(!out.data_saver);
+        assert_eq!(out.data_saver, DataSaver::Off);
         let mut rest = out.clone();
         rest.excluded.clear();
         rest.data_caps.clear();
         rest.data_saver = default_settings().data_saver;
         assert_eq!(rest, default_settings(), "nothing else changes");
+    }
+
+    #[test]
+    fn new_setups_choose_backup_only() {
+        let s = setup(&["Ethernet 2", "Ethernet 3"]);
+        assert_eq!(s.data_saver, DataSaver::Backup);
+        assert_eq!(s.to_settings(&default_settings()).data_saver, DataSaver::Backup);
     }
 
     #[test]
@@ -614,7 +622,7 @@ mod tests {
         s.set_off("Wi-Fi", true);
         s.next();
         s.set_cap("Ethernet 2", Some(500));
-        s.data_saver = false;
+        s.data_saver = DataSaver::Off;
         s.next();
         assert!(s.is_last() && s.step == Step::Startup && s.step.number() == Step::COUNT);
         s.autostart = Some(false);

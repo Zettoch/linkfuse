@@ -182,6 +182,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         idle: cfg.proxy.idle_timeout(),
         udp_idle: sys.udp_idle_timeout(),
         own_net: (sys.address, sys.prefix_len),
+        move_back_hold: crate::flows::MOVE_BACK_HOLD,
     });
     tasks.0.push(("the TCP/IP stack", tokio::spawn(serve(stack, ctx))));
 

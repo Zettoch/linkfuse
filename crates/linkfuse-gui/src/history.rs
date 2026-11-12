@@ -91,6 +91,7 @@ mod tests {
             used_today: 0,
             data_cap: None,
             capped: false,
+            degraded: false,
         }
     }
 

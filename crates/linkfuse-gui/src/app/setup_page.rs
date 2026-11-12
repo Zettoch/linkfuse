@@ -140,7 +140,7 @@ fn connections_step(ui: &mut Ui, setup: &mut Setup, checking: bool) -> bool {
     widgets::button(ui, label, ButtonStyle::Ghost, !checking).clicked()
 }
 
-/// Step 2: Save mobile data and a cap for each connection in use, with the suggestions.
+/// Step 2: Mobile data and a cap for each connection in use, with the suggestions.
 fn caps_step(ui: &mut Ui, setup: &mut Setup) {
     note(
         ui,

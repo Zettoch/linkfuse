@@ -5,8 +5,9 @@
 //! the start-up checks (links are "checking" until their first probe) are never reported.
 //! [`Toasts`] shows the messages on a background thread.
 
-use linkfuse_core::LinkSnapshot;
-use linkfuse_engine::format::mib;
+use linkfuse_core::{LinkSnapshot, names};
+use linkfuse_core::backup::{BackupEvent, BackupReason};
+use linkfuse_engine::format::{human_bytes, human_duration, mib};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -46,9 +47,17 @@ struct Track {
 #[derive(Debug, Default)]
 pub struct Watcher {
     links: HashMap<usize, Track>,
+    /// The link a backup episode is standing in for right now: the episode's messages
+    /// ([`episode_message`]) speak for it, so its own down / working again ones are left out.
+    backup_home: Option<String>,
 }
 
 impl Watcher {
+    /// See the `backup_home` field.
+    pub fn set_backup_home(&mut self, home: Option<String>) {
+        self.backup_home = home;
+    }
+
     /// Feed one snapshot; returns the messages to show (title, text).
     pub fn observe(&mut self, snaps: &[LinkSnapshot], now: Instant) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -68,7 +77,8 @@ impl Watcher {
                     }
                 }
                 Some(shown) if shown != state && settled => {
-                    if let Some(msg) = message(&s.name, shown, state, s.data_cap) {
+                    let episode_says_it = self.backup_home.as_deref().is_some_and(|h| names::same(h, &s.name));
+                    if let Some(msg) = message(&s.name, shown, state, s.data_cap).filter(|_| !episode_says_it) {
                         out.push(msg);
                     }
                     t.shown = Some(state);
@@ -94,6 +104,27 @@ fn message(name: &str, from: State, to: State, cap: Option<u64>) -> Option<(Stri
         _ => return None,
     };
     Some(("LinkFuse".to_string(), text))
+}
+
+/// The notification for a backup episode starting or ending (title, text).
+pub fn episode_message(ev: &BackupEvent) -> (String, String) {
+    let text = match ev {
+        BackupEvent::Started(e) => {
+            let why = match e.reason {
+                BackupReason::Down => "down",
+                BackupReason::Unreliable => "unreliable",
+            };
+            format!("Using mobile data: {} is {why}.", e.home)
+        }
+        BackupEvent::Ended { episode, duration, backup_bytes } => format!(
+            "Back on {} after {}. {} used {}.",
+            episode.home,
+            human_duration(*duration),
+            episode.backup,
+            human_bytes(*backup_bytes)
+        ),
+    };
+    ("LinkFuse".to_string(), text)
 }
 
 /// Shows notifications on a background thread, so the window never waits for Windows.
@@ -260,6 +291,7 @@ mod tests {
             used_today: 0,
             data_cap: Some(1024 * 1024 * 1024),
             capped,
+            degraded: false,
         }
     }
 
@@ -323,5 +355,46 @@ mod tests {
         assert_eq!(file_uri(std::path::Path::new(r"D:\Apps & Tools\x.png")), "file:///D:/Apps%20%26%20Tools/x.png");
         let xml = toast_xml("LinkFuse", "Ethernet 3 is working again.", Some(&uri));
         assert!(xml.contains(r#"<image placement="appLogoOverride" hint-crop="none" src="file:///C:/Program%20Files/LinkFuse/linkfuse.png"/>"#));
+    }
+
+    #[test]
+    fn episode_toasts_say_why_and_how_much() {
+        use linkfuse_core::backup::{BackupEpisode, BackupEvent, BackupReason};
+        let episode = |reason| BackupEpisode {
+            since: std::time::SystemTime::now(),
+            started: Instant::now(),
+            reason,
+            home: "Ethernet 2".into(),
+            backup: "Ethernet 3".into(),
+            backup_bytes_at_start: 0,
+        };
+        let down = episode_message(&BackupEvent::Started(episode(BackupReason::Down))).1;
+        assert_eq!(down, "Using mobile data: Ethernet 2 is down.");
+        let bad = episode_message(&BackupEvent::Started(episode(BackupReason::Unreliable))).1;
+        assert_eq!(bad, "Using mobile data: Ethernet 2 is unreliable.");
+        let end = BackupEvent::Ended {
+            episode: episode(BackupReason::Down),
+            duration: Duration::from_secs(133),
+            backup_bytes: 14 * 1024 * 1024,
+        };
+        assert_eq!(episode_message(&end).1, "Back on Ethernet 2 after 2 min 13 s. Ethernet 3 used 14.0 MiB.");
+    }
+
+    #[test]
+    fn only_the_backed_up_link_leaves_its_toasts_to_the_episode() {
+        let home = LinkSnapshot { id: 1, name: "Ethernet 2".into(), data_cap: None, ..snap(true, true, false) };
+        let gone = LinkSnapshot { present: false, up: false, ..home.clone() };
+        let phone = snap(true, true, false);
+        // An episode for Ethernet 2: its toast is the episode's. No episode (say Wi-Fi took over),
+        // or an episode about another link: Ethernet 2's own toast as before.
+        for (episode_home, toasts) in [(Some("ethernet 2"), 0), (None, 1), (Some("Wi-Fi"), 1)] {
+            let mut w = Watcher::default();
+            w.set_backup_home(episode_home.map(str::to_string));
+            let t0 = Instant::now();
+            w.observe(&[home.clone(), phone.clone()], t0);
+            w.observe(&[gone.clone(), phone.clone()], at(t0, 1_000));
+            let msgs = w.observe(&[gone.clone(), phone.clone()], at(t0, 4_500));
+            assert_eq!(msgs.len(), toasts, "episode for {episode_home:?}: {msgs:?}");
+        }
     }
 }

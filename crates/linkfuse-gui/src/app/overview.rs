@@ -8,7 +8,9 @@ use crate::history::Rate;
 use crate::theme::{self, *};
 use crate::widgets::{self, Power, Tone};
 use eframe::egui::{Align, Color32, Id, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
-use linkfuse_core::{LinkSnapshot, names, publicip};
+use linkfuse_core::backup::{BackupEpisode, BackupReason};
+use linkfuse_core::config::DataSaver;
+use linkfuse_core::{LinkSnapshot, clock, names, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ struct View {
     last_sample: Option<Instant>,
     /// Use of this month's finished days per connection (names as in the history file).
     month_saved: BTreeMap<String, u64>,
+    /// "backup" mode: the backup is in use now.
+    backup: Option<BackupEpisode>,
 }
 
 impl View {
@@ -44,6 +48,7 @@ impl View {
             rates,
             last_sample: s.history.last_sample(),
             month_saved: s.status.as_ref().map(|st| st.month_saved.clone()).unwrap_or_default(),
+            backup: s.status.as_ref().and_then(|st| st.backup.clone()),
         }
     }
 
@@ -51,9 +56,9 @@ impl View {
         self.info.as_ref().is_some_and(|i| i.system && i.config.game.enabled)
     }
 
-    /// Whether data saver keeps traffic off the connections that have a daily cap.
-    fn data_saver(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.config.links.data_saver)
+    /// When the connections that have a daily cap are used.
+    fn data_saver(&self) -> DataSaver {
+        self.info.as_ref().map_or(DataSaver::Off, |i| i.config.links.data_saver)
     }
 
     /// The newest combined speed.
@@ -241,6 +246,16 @@ fn connections(ui: &mut Ui, v: &View, since: Instant) {
         });
         ui.add_space(GAP - 8.0);
     }
+    if let Some(e) = &v.backup {
+        let now = clock::now_local();
+        widgets::banner(ui, Tone::Warning, &backup_banner(e, (now.hour, now.minute), e.started.elapsed()), 1.0);
+        ui.add_space(8.0);
+    } else if v.data_saver() == DataSaver::Backup
+        && let Some(text) = leftover_text(&v.links)
+    {
+        widgets::banner(ui, Tone::Info, &text, 1.0);
+        ui.add_space(8.0);
+    }
     for s in v.links.iter().filter(|s| s.present && s.capped) {
         let text = format!(
             "{} reached its daily cap ({} MiB). It's used only if your other connections go down; the count \
@@ -308,15 +323,41 @@ fn link_card(ui: &mut Ui, v: &View, i: usize, since: Instant, shift: f32) {
                     let today = format!("{} of {} MiB ({:.0}%)", mib(s.used_today), mib(cap), frac.min(1.0) * 100.0);
                     detail_row(ui, &[("Today", today), month]);
                     widgets::progress(ui, Id::unique(("cap", s.id)), frac, if s.capped { AMBER } else { color });
-                    if v.data_saver() && !s.capped {
-                        // Says why a working connection may carry nothing.
-                        detail_row(ui, &[("Data saver", "used only while your other connections are busy or down".into())]);
+                    // Says why a working connection may carry nothing.
+                    let why = match v.data_saver() {
+                        DataSaver::Backup => Some("used only while your other connections are down or unreliable"),
+                        DataSaver::WhenFull => Some("used only while your other connections are down, unreliable or busy"),
+                        DataSaver::Off => None,
+                    };
+                    if let Some(why) = why.filter(|_| !s.capped) {
+                        detail_row(ui, &[("Mobile data", why.into())]);
                     }
                 }
                 _ => detail_row(ui, &[("Today", human_bytes(s.used_today)), month]),
             }
         });
     });
+}
+
+/// "Using the backup since 21:04: Ethernet 2 is down." `now`: local (hour, minute);
+/// `elapsed`: how long ago the episode started.
+fn backup_banner(e: &BackupEpisode, now: (u8, u8), elapsed: Duration) -> String {
+    let now_min = i64::from(now.0) * 60 + i64::from(now.1);
+    let ago = i64::try_from(elapsed.as_secs() / 60).unwrap_or(0);
+    let start = (now_min - ago).rem_euclid(24 * 60);
+    let why = match e.reason {
+        BackupReason::Down => "down",
+        BackupReason::Unreliable => "unreliable",
+    };
+    format!("Using the backup since {:02}:{:02}: {} is {why}.", start / 60, start % 60, e.home)
+}
+
+/// After a backup episode: connections opened over a link with a cap stay there until they
+/// close. Says so while a link without a cap works again.
+fn leftover_text(links: &[LinkSnapshot]) -> Option<String> {
+    let home = links.iter().find(|l| l.present && l.up && !l.degraded && l.data_cap.is_none())?;
+    let phone = links.iter().find(|l| l.present && l.data_cap.is_some() && l.active > 0)?;
+    Some(format!("{} connections still on {}. New ones use {}.", phone.active, phone.name, home.name))
 }
 
 /// A connection's use this month: its saved days (`saved`, names matched without regard to case,
@@ -366,6 +407,7 @@ mod tests {
             used_today: 0,
             data_cap: None,
             capped,
+            degraded: false,
         }
     }
 
@@ -381,7 +423,7 @@ mod tests {
 
     #[test]
     fn headlines() {
-        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None, month_saved: BTreeMap::new() };
+        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None, month_saved: BTreeMap::new(), backup: None };
         assert_eq!(headline(&v).0, "LinkFuse is off");
         v.error = Some("no usable internet connection found".into());
         assert_eq!(headline(&v).0, "LinkFuse couldn't start");
@@ -399,5 +441,39 @@ mod tests {
         assert_eq!(month_used(&BTreeMap::new(), "Wi-Fi", 0), 0);
         let huge: BTreeMap<String, u64> = [("a".to_string(), u64::MAX)].into();
         assert_eq!(month_used(&huge, "A", 1), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn backup_banner_says_since_when_and_why() {
+        use linkfuse_core::backup::{BackupEpisode, BackupReason};
+        let e = |reason| BackupEpisode {
+            since: std::time::SystemTime::now(),
+            started: Instant::now(),
+            reason,
+            home: "Ethernet 2".into(),
+            backup: "Ethernet 3".into(),
+            backup_bytes_at_start: 0,
+        };
+        // It is 21:10 and the episode started 6 minutes ago.
+        let six_min = Duration::from_secs(6 * 60);
+        assert_eq!(backup_banner(&e(BackupReason::Down), (21, 10), six_min), "Using the backup since 21:04: Ethernet 2 is down.");
+        assert_eq!(
+            backup_banner(&e(BackupReason::Unreliable), (0, 3), six_min),
+            "Using the backup since 23:57: Ethernet 2 is unreliable.",
+            "across midnight"
+        );
+    }
+
+    #[test]
+    fn connections_left_on_the_phone_are_mentioned_after_the_backup() {
+        let home = LinkSnapshot { name: "Ethernet 2".into(), data_cap: None, ..snap(true, true, false, Some(10)) };
+        let phone =
+            LinkSnapshot { id: 1, name: "Ethernet 3".into(), data_cap: Some(1 << 30), active: 4, ..snap(true, true, false, Some(40)) };
+        let links = [home.clone(), phone.clone()];
+        assert_eq!(leftover_text(&links).as_deref(), Some("4 connections still on Ethernet 3. New ones use Ethernet 2."));
+        let none_left = [home.clone(), LinkSnapshot { active: 0, ..phone.clone() }];
+        assert_eq!(leftover_text(&none_left), None);
+        let home_down = [LinkSnapshot { up: false, ..home }, phone];
+        assert_eq!(leftover_text(&home_down), None, "the phone is the only way now");
     }
 }

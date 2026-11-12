@@ -1,6 +1,35 @@
 # Changelog
 
-## Not released yet
+## 0.5.0 (not released yet)
+
+### Added
+
+- **The phone as a backup**: *Save mobile data* is now **Mobile data**, with three choices
+  (`[links] data_saver`): *Backup only* (`"backup"`, the new default) uses links with a daily cap
+  only while no link without one is healthy; *When full* (`"when_full"`) is the 0.2–0.4
+  behaviour; *Always* (`"off"`) shares every connection. `true`/`false` in older files still
+  mean *When full*/*Always*. The Settings page, the first-run setup and the tray (*Settings ▸
+  Mobile data*) have the three choices.
+- **Unreliable links**: a link that is up but fails many health checks, or answers far slower
+  than its normal latency (not counted while it's busy), is avoided while another link works,
+  and used again after 20 s without problems. Failed connections make the checks come sooner.
+  The log says when and why.
+- **Backup episodes**: in *Backup only*, the Overview shows since when and why the backup is in
+  use, and notifications say when it starts and when the home line is back (how long, and how
+  much data the backup took). UDP flows move back to the home line (at most once every 30 s).
+
+### Changed
+
+- A settings file without `data_saver` now means *Backup only* (it meant *When full* before).
+- In *Backup only*, a slow but healthy home line is no longer raced onto the phone after 1.5 s.
+- Adapters are rescanned every second (was 2 s; `[links] refresh_secs`), so an unplugged line is
+  noticed sooner and a game or call moves to another link in under 2 s.
+- While the backup stands in for the home line, that line's own "stopped working" / "working
+  again" notifications are replaced by the backup's pair.
+
+### Fixed (from earlier versions)
+
+- Tray: the choices under *Settings ▸ IPv6* could not be clicked (they were always grey).
 
 ### Fixed
 

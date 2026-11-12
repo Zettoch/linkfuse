@@ -13,6 +13,7 @@ pub mod paths;
 pub mod settings;
 
 use anyhow::{Context, Result, bail};
+use linkfuse_core::backup::{BackupEpisode, BackupEvent};
 use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
@@ -109,6 +110,8 @@ pub struct EngineStatus {
     /// (today's use is in `links`). Names are spelled as in the history file, which may differ in
     /// case from an adapter's name now: match them without regard to case.
     pub month_saved: BTreeMap<String, u64>,
+    /// "backup" mode: the backup (a link with a cap) is in use now, since when and why.
+    pub backup: Option<BackupEpisode>,
 }
 
 /// Another LinkFuse already has the virtual adapter.
@@ -249,13 +252,24 @@ impl Engine {
     pub fn status(&self) -> EngineStatus {
         // In one step, so a day finishing now can't show a reset counter with the old month.
         let (links, month_saved) = self.tracker.month_saved_with(|| self.table.snapshot());
-        EngineStatus { links, game_link: self.table.game_link(), cap_unclear: self.table.cap_unclear(), month_saved }
+        EngineStatus {
+            links,
+            game_link: self.table.game_link(),
+            cap_unclear: self.table.cap_unclear(),
+            month_saved,
+            backup: self.table.backup_episode(),
+        }
     }
 
     /// Daily caps that followed a phone to a new adapter name since the last call; already in
     /// effect and saved in the config file (for the window to tell the user).
     pub fn take_cap_moves(&self) -> Vec<CapMove> {
         std::mem::take(&mut *self.cap_moves.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Backup episodes started or ended since the last call (for the window to announce).
+    pub fn take_backup_events(&self) -> Vec<BackupEvent> {
+        self.table.take_backup_events()
     }
 
     pub fn table(&self) -> &Arc<LinkTable> {

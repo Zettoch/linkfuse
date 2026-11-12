@@ -19,6 +19,16 @@ pub fn human_bytes(b: u64) -> String {
     if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
+/// "45 s", "2 min 13 s", "1 h 5 min".
+pub fn human_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, sec) => format!("{sec} s"),
+        (0, min, sec) => format!("{min} min {sec} s"),
+        (h, min, _) => format!("{h} h {min} min"),
+    }
+}
+
 /// At most 12 characters: "999.9 Mbit/s", then Gbit/s.
 pub fn human_rate(bytes_per_sec: f64) -> String {
     let bits = bytes_per_sec * 8.0;
@@ -84,7 +94,16 @@ mod tests {
             used_today: 0,
             data_cap: None,
             capped: false,
+            degraded: false,
         }
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        use std::time::Duration;
+        assert_eq!(human_duration(Duration::from_secs(45)), "45 s");
+        assert_eq!(human_duration(Duration::from_secs(133)), "2 min 13 s");
+        assert_eq!(human_duration(Duration::from_secs(3_900)), "1 h 5 min");
     }
 
     #[test]

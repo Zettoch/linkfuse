@@ -4,7 +4,7 @@
 //! overlap. State the window shows is kept in [`Shared`] behind a mutex and updated twice a second.
 
 use crate::history::History;
-use crate::notify::{Toasts, Watcher};
+use crate::notify::{Toasts, Watcher, episode_message};
 use linkfuse_core::{CapMove, Config};
 use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, Verdict, Watchdog, load_config, problem};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -169,8 +169,14 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     let status = e.status();
                     let now = Instant::now();
                     let moves = e.take_cap_moves();
+                    let episodes = e.take_backup_events();
                     if notify {
+                        watcher.set_backup_home(status.backup.as_ref().map(|b| b.home.clone()));
                         for (title, text) in watcher.observe(&status.links, now) {
+                            toasts.show(title, text);
+                        }
+                        for ev in &episodes {
+                            let (title, text) = episode_message(ev);
                             toasts.show(title, text);
                         }
                         for m in &moves {

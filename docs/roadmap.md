@@ -1,4 +1,4 @@
-# Roadmap: 0.3 and 0.4
+# Roadmap: 0.3 to 0.5
 
 0.3.0 and 0.4.0 are released. Developing and testing needs Smart App
 Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
@@ -79,7 +79,43 @@ behind to find out why.
   that asks only when clicked and opens the release page. It never downloads or installs
   anything by itself.
 
-## After 0.4
+## 0.5: the phone as a backup
+
+Goal: with a fast home line, keep the phone (mobile data) idle while the home line works, use it
+at once when the home line is down or unreliable, and come back when it's fine again. Spec:
+`docs/superpowers/specs/2026-11-13-backup-mode-design.md`.
+
+### Done
+
+- *Mobile data*: Backup only (default) / When full / Always (`[links] data_saver`).
+- Unreliable (degraded) links: probe failures, connection failures, latency far above normal.
+- No 1.5 s racing onto the phone while the home line is healthy (Backup only).
+- UDP flows move back to the home line; backup episodes with banner, notifications and log.
+
+### Test results
+
+Installed release build, whole-system mode, home "Ethernet 2" (now about 300 Mbit/s) and the
+phone "Ethernet 3" with a 1024 MiB cap:
+
+- **Settings**: switching to *Backup only* saved `data_saver = "backup"` with the file's comments
+  kept. The tray's *Mobile data* and *IPv6* choices switch and restart cleanly (the IPv6 choices
+  had always been grey: fixed).
+- **Busy home line**: 8 × 39 MB downloads, twice (636 MB at about 320 Mbit/s): the phone carried
+  nothing, and the home line wasn't taken for unreliable.
+- **Dead destination**: 6 connections to a port that never answers (`1.1.1.1:81`): no
+  "unreliable", no backup episode. Over the phone, the mobile operator completes the TCP
+  handshake for any port, so failed connections can't be trusted to judge a link: they only make
+  the health checks come sooner.
+- **Unplugging the home line** (about 40 s, a request every 0.5 s): 0 of 135 HTTP requests failed;
+  the unplug was noticed in about 1.2 s (adapters are now rescanned every second; with 2 s a UDP
+  flow was cut for up to 3 s); a UDP flow was cut for about 1.7 s; "Using mobile data: Ethernet 2
+  is down." at once. Plugged back: home in use again within 30 ms, UDP flows back within 1 s, and
+  "Back on Ethernet 2 after 49 s. Ethernet 3 used 207.9 KiB."
+- A final review found five ways the home line could be taken for broken (one failed site, a dead
+  host retried, a full line, a line that keeps dropping out) or announced wrongly; all fixed with
+  tests before the live tests above.
+
+## After 0.5
 
 - **1.0**: feature freeze, a full security review, documentation, release.
 - **2.0**: bonding mode (one download over several links; needs a server) and distribution to

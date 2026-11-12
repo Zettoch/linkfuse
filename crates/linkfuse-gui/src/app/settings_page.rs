@@ -7,7 +7,7 @@ use crate::controller::{Phase, lock};
 use crate::theme::*;
 use crate::widgets::{self, ButtonStyle, Tone};
 use eframe::egui::{Align, Id, Layout, RichText, Ui};
-use linkfuse_core::config::{Ipv6Mode, MAX_DATA_CAP_MIB};
+use linkfuse_core::config::{DataSaver, Ipv6Mode, MAX_DATA_CAP_MIB};
 use linkfuse_core::metered::CapReason;
 use linkfuse_engine::paths;
 use std::time::Duration;
@@ -88,16 +88,21 @@ pub(super) fn cap_row(ui: &mut Ui, name: &str, detail: &str, cap: &mut Option<u6
     changed
 }
 
-/// The "Save mobile data" switch (Settings and the first-run setup).
-pub(super) fn data_saver_row(ui: &mut Ui, on: &mut bool) -> bool {
-    widgets::toggle_row(
-        ui,
-        "Save mobile data",
-        "Connections with a cap get new traffic only while the others are down or busy (at full speed for a \
-         few seconds). Game traffic and IPv6 stay off them too.",
-        on,
-        true,
-    )
+/// The "Mobile data" choice (Settings and the first-run setup).
+pub(super) fn data_saver_row(ui: &mut Ui, mode: &mut DataSaver) -> bool {
+    let modes = [(DataSaver::Backup, "Backup only"), (DataSaver::WhenFull, "When full"), (DataSaver::Off, "Always")];
+    ui.label(RichText::new("Mobile data").color(TEXT));
+    let changed = widgets::segmented(ui, Id::unique("data_saver"), &modes, mode, true);
+    ui.label(RichText::new(data_saver_help(*mode)).small().color(TEXT_DIM));
+    changed
+}
+
+pub(crate) fn data_saver_help(mode: DataSaver) -> &'static str {
+    match mode {
+        DataSaver::Backup => "Connections with a cap are used only when the others are down or unreliable.",
+        DataSaver::WhenFull => "Connections with a cap are used when the others are down, unreliable or full.",
+        DataSaver::Off => "Connections with a cap are used like any other until they reach their cap.",
+    }
 }
 
 fn ipv6_help(mode: Ipv6Mode) -> &'static str {
@@ -105,7 +110,7 @@ fn ipv6_help(mode: Ipv6Mode) -> &'static str {
         Ipv6Mode::Block => "Refuse IPv6 so apps use IPv4, which LinkFuse balances and counts. The most reliable choice.",
         Ipv6Mode::Route => {
             "Carry IPv6 through LinkFuse over the connections that have it (counted toward their caps). If none is \
-             up, apps use IPv4. With Save mobile data on, connections with a cap don't carry IPv6."
+             up, apps use IPv4. Unless Mobile data is Always, connections with a cap don't carry IPv6."
         }
         Ipv6Mode::Pass => "Leave IPv6 alone: it takes Windows' normal route and bypasses LinkFuse (not balanced, not counted).",
     }

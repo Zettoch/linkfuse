@@ -7,7 +7,7 @@
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
-use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_core::link::{FlowKind, UdpGuard};
 use linkfuse_core::{Link, LinkTable, Target};
 use linkfuse_proxy::relay;
@@ -32,7 +32,13 @@ pub struct FlowCtx {
     pub udp_idle: Duration,
     /// The virtual adapter's own subnet; never dialed out.
     pub own_net: (Ipv4Addr, u8),
+    /// "backup" mode: after a UDP flow moved back to a link without a cap, how long before it may
+    /// move back again. [`MOVE_BACK_HOLD`] outside tests.
+    pub move_back_hold: Duration,
 }
+
+/// See [`FlowCtx::move_back_hold`].
+pub const MOVE_BACK_HOLD: Duration = Duration::from_secs(30);
 
 impl FlowCtx {
     pub fn is_own(&self, ip: IpAddr) -> bool {
@@ -99,6 +105,19 @@ enum MoveReason {
     LinkDown,
     /// Sending or receiving failed in a way that points at the link (e.g. its address vanished).
     SocketError(io::Error),
+    /// "backup" mode: the flow is on a link with a cap, and a healthy link without one is back.
+    BackHome,
+}
+
+/// Whether a flow on `link` should go back to a healthy link without a cap ("backup" mode only).
+/// `since_back`: how long ago this flow last moved back (`None`: never), so a line that keeps
+/// coming and going doesn't drag the flow back and forth.
+fn wants_back_home(ctx: &FlowCtx, link: &Link, dst: SocketAddr, since_back: Option<Duration>) -> bool {
+    let table = &ctx.table;
+    table.config().links.data_saver == DataSaver::Backup
+        && link.data_cap().is_some()
+        && since_back.is_none_or(|d| d >= ctx.move_back_hold)
+        && table.links().iter().any(|l| l.is_healthy() && l.data_cap().is_none() && l.local_addr_for(dst.ip()).is_some())
 }
 
 /// Relay one captured UDP flow. `app` reads/writes whole datagrams.
@@ -106,7 +125,8 @@ enum MoveReason {
 /// The flow stays on its link for its whole life (moving it changes the source address the
 /// server sees, which can drop a game session), **except** when that link goes down or its
 /// socket breaks: then it moves to the next-best link at once, because a dead link would end
-/// the session anyway.
+/// the session anyway. In "backup" mode a flow on a link with a cap also moves back once a
+/// link without one is healthy again; after moving back, not again for `move_back_hold`.
 pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
     if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
         tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
@@ -125,6 +145,7 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
     let mut from_app = vec![0u8; MAX_DATAGRAM];
     let mut from_net = vec![0u8; MAX_DATAGRAM];
     let mut last_activity = Instant::now();
+    let mut moved_back: Option<Instant> = None;
     let mut check = tokio::time::interval(UDP_CHECK_INTERVAL);
     check.tick().await; // the first tick fires immediately
 
@@ -170,7 +191,11 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
                 if last_activity.elapsed() >= ctx.udp_idle {
                     return Ok(());
                 }
-                (!out.link.is_up()).then_some(MoveReason::LinkDown)
+                if !out.link.is_up() {
+                    Some(MoveReason::LinkDown)
+                } else {
+                    wants_back_home(ctx, &out.link, dst, moved_back.map(|t| t.elapsed())).then_some(MoveReason::BackHome)
+                }
             }
         };
         let Some(reason) = reason else { continue };
@@ -181,15 +206,23 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
                 ctx.table.request_refresh(); // the adapter's address is gone (unplugged?)
             }
         }
+        let back = matches!(reason, MoveReason::BackHome);
         let moved = match pick_for_udp(ctx, dst, &[out.link.id]) {
+            // Going back only makes sense to a link without a cap.
+            Some(next) if back && next.data_cap().is_some() => false,
             Some(next) => match open_outbound(Arc::clone(&next), dst).await {
                 Ok(new_out) => {
                     let why = match &reason {
                         MoveReason::LinkDown => "link down".to_string(),
                         MoveReason::SocketError(e) => format!("socket error: {e}"),
+                        MoveReason::BackHome => "home line healthy again".to_string(),
                     };
-                    tracing::info!(%dst, from = %out.link.name, to = %next.name, %why, "moved UDP flow");
+                    let msg = if back { "moved UDP flow back" } else { "moved UDP flow" };
+                    tracing::info!(%dst, from = %out.link.name, to = %next.name, %why, "{msg}");
                     out = new_out; // drops (closes) the old socket
+                    if back {
+                        moved_back = Some(Instant::now());
+                    }
                     true
                 }
                 Err(e) => {
@@ -234,6 +267,7 @@ mod tests {
             idle: Duration::from_secs(5),
             udp_idle: Duration::from_millis(500),
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
+            move_back_hold: MOVE_BACK_HOLD,
         }
     }
 
@@ -321,6 +355,7 @@ mod tests {
             idle: Duration::from_secs(5),
             udp_idle,
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
+            move_back_hold: MOVE_BACK_HOLD,
         };
         (c, a, b)
     }
@@ -422,5 +457,112 @@ mod tests {
         assert!(c.is_own("198.18.0.2".parse().expect("ip")));
         assert!(!c.is_own("8.8.8.8".parse().expect("ip")));
         assert!(!c.is_own("::1".parse().expect("ip")));
+    }
+
+    /// Home `a` and a phone `b` with a cap, in data saver `mode`, with a short move-back hold.
+    fn home_phone_ctx(mode: &str, hold: Duration) -> (Arc<FlowCtx>, Arc<Link>, Arc<Link>) {
+        let cfg = Config::from_toml(&format!("[links]\ndata_saver = \"{mode}\"")).expect("valid");
+        let table = Arc::new(LinkTable::new(cfg).with_dest_policy(DestPolicy { allow_loopback: true, ..DestPolicy::default() }));
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = table.add_static("home", LinkKind::Ethernet, v4, 1);
+        let b = table.add_static("phone", LinkKind::Usb, v4, 1);
+        b.set_data_cap(Some(1 << 30));
+        let c = FlowCtx { table, move_back_hold: hold, ..ctx(DestPolicy::default()) };
+        let c = FlowCtx { udp_idle: Duration::from_secs(60), ..c };
+        (Arc::new(c), a, b)
+    }
+
+    async fn echo_once(app: &mut tokio::io::DuplexStream, msg: &[u8]) {
+        let mut buf = [0u8; 64];
+        app.write_all(msg).await.expect("write");
+        let n = app.read(&mut buf).await.expect("read");
+        assert_eq!(&buf[..n], msg);
+    }
+
+    #[tokio::test]
+    async fn udp_flow_moves_back_when_home_is_healthy_again() {
+        let echo = udp_echo().await;
+        let (c, home, phone) = home_phone_ctx("backup", Duration::from_secs(2));
+        home.record_probe(None, 1); // home down: the flow starts on the phone
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { udp_flow(stack_side, echo, &c).await }
+        });
+        echo_once(&mut app, b"one").await;
+        assert_eq!(phone.udp_active(), 1, "started on the phone");
+
+        home.record_probe(Some(Duration::from_millis(10)), 1); // home is back
+        tokio::time::sleep(Duration::from_secs(2) + UDP_CHECK_INTERVAL + Duration::from_millis(500)).await;
+        echo_once(&mut app, b"two").await;
+        assert_eq!((home.udp_active(), phone.udp_active()), (1, 0), "moved back home");
+        assert_eq!(home.snapshot().bytes_down, 3, "reply came back over home");
+        flow.abort();
+    }
+
+    #[tokio::test]
+    async fn a_short_outage_does_not_wait_for_the_hold() {
+        let echo = udp_echo().await;
+        // The real 30 s hold: a flow that never moved back must not wait for it.
+        let (c, home, phone) = home_phone_ctx("backup", Duration::from_secs(30));
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { udp_flow(stack_side, echo, &c).await }
+        });
+        echo_once(&mut app, b"one").await;
+        home.record_probe(None, 1); // a short outage: the flow goes to the phone
+        tokio::time::sleep(UDP_CHECK_INTERVAL + Duration::from_millis(300)).await;
+        assert_eq!(phone.udp_active(), 1, "on the phone during the outage");
+        home.record_probe(Some(Duration::from_millis(10)), 1); // back after a few seconds
+        tokio::time::sleep(UDP_CHECK_INTERVAL + Duration::from_millis(500)).await;
+        assert_eq!((home.udp_active(), phone.udp_active()), (1, 0), "back home at once");
+        flow.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_flow_does_not_move_back_twice_within_the_hold() {
+        let echo = udp_echo().await;
+        let hold = Duration::from_secs(3);
+        let (c, home, phone) = home_phone_ctx("backup", hold);
+        home.record_probe(None, 1); // starts on the phone
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { udp_flow(stack_side, echo, &c).await }
+        });
+        echo_once(&mut app, b"one").await;
+        home.record_probe(Some(Duration::from_millis(10)), 1);
+        tokio::time::sleep(UDP_CHECK_INTERVAL + Duration::from_millis(500)).await;
+        assert_eq!(home.udp_active(), 1, "moved back home");
+
+        // Home drops again: the flow goes to the phone at once, but having just moved back it
+        // waits out the hold before moving back a second time.
+        home.record_probe(None, 1);
+        tokio::time::sleep(UDP_CHECK_INTERVAL + Duration::from_millis(300)).await;
+        assert_eq!(phone.udp_active(), 1, "moved to the phone");
+        home.record_probe(Some(Duration::from_millis(10)), 1);
+        tokio::time::sleep(UDP_CHECK_INTERVAL).await;
+        assert_eq!(phone.udp_active(), 1, "still within the hold");
+        tokio::time::sleep(hold).await;
+        assert_eq!((home.udp_active(), phone.udp_active()), (1, 0), "back home after the hold");
+        flow.abort();
+    }
+
+    #[tokio::test]
+    async fn when_full_mode_never_moves_back() {
+        let echo = udp_echo().await;
+        let (c, home, phone) = home_phone_ctx("when_full", Duration::from_secs(1));
+        home.record_probe(None, 1);
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { udp_flow(stack_side, echo, &c).await }
+        });
+        echo_once(&mut app, b"one").await;
+        home.record_probe(Some(Duration::from_millis(10)), 1);
+        tokio::time::sleep(Duration::from_secs(1) + UDP_CHECK_INTERVAL * 2).await;
+        assert_eq!((home.udp_active(), phone.udp_active()), (0, 1), "stays on the phone");
+        flow.abort();
     }
 }

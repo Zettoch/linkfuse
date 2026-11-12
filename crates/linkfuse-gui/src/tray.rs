@@ -11,7 +11,7 @@
 use crate::autostart;
 use crate::controller::Phase;
 use eframe::egui;
-use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_engine::settings::Settings;
 use linkfuse_icon::palette;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -33,7 +33,7 @@ pub enum TrayAction {
     ToggleAutostart,
     ToggleGame,
     ToggleAutoWeights,
-    ToggleDataSaver,
+    DataSaver(DataSaver),
     Ipv6(Ipv6Mode),
     /// Switch a connection (by adapter name) on or off.
     ToggleLink(String),
@@ -53,7 +53,10 @@ mod id {
     pub const NOTE: &str = "note";
     pub const GAME: &str = "game";
     pub const WEIGHTS: &str = "weights";
-    pub const DATA_SAVER: &str = "data-saver";
+    pub const DATA_SAVER_MENU: &str = "data-saver-menu";
+    pub const DATA_SAVER_BACKUP: &str = "data-saver-backup";
+    pub const DATA_SAVER_WHEN_FULL: &str = "data-saver-when-full";
+    pub const DATA_SAVER_OFF: &str = "data-saver-off";
     pub const IPV6_MENU: &str = "ipv6-menu";
     pub const IPV6_BLOCK: &str = "ipv6-block";
     pub const IPV6_ROUTE: &str = "ipv6-route";
@@ -78,7 +81,9 @@ pub fn action_for(item_id: &str) -> Option<TrayAction> {
         id::AUTOSTART => TrayAction::ToggleAutostart,
         id::GAME => TrayAction::ToggleGame,
         id::WEIGHTS => TrayAction::ToggleAutoWeights,
-        id::DATA_SAVER => TrayAction::ToggleDataSaver,
+        id::DATA_SAVER_BACKUP => TrayAction::DataSaver(DataSaver::Backup),
+        id::DATA_SAVER_WHEN_FULL => TrayAction::DataSaver(DataSaver::WhenFull),
+        id::DATA_SAVER_OFF => TrayAction::DataSaver(DataSaver::Off),
         id::IPV6_BLOCK => TrayAction::Ipv6(Ipv6Mode::Block),
         id::IPV6_ROUTE => TrayAction::Ipv6(Ipv6Mode::Route),
         id::IPV6_PASS => TrayAction::Ipv6(Ipv6Mode::Pass),
@@ -250,7 +255,8 @@ struct Items {
     note: MenuItem,
     game: CheckMenuItem,
     weights: CheckMenuItem,
-    data_saver: CheckMenuItem,
+    data_saver: Submenu,
+    data_saver_modes: [(DataSaver, CheckMenuItem); 3],
     ipv6: Submenu,
     ipv6_modes: [(Ipv6Mode, CheckMenuItem); 3],
     links: Submenu,
@@ -295,6 +301,15 @@ impl Tray {
         for (_, i) in &ipv6_modes {
             ipv6.append(i)?;
         }
+        let data_saver_modes = [
+            (DataSaver::Backup, check(id::DATA_SAVER_BACKUP, "Backup only: when the others are down or unreliable")),
+            (DataSaver::WhenFull, check(id::DATA_SAVER_WHEN_FULL, "When full: also when the others are busy")),
+            (DataSaver::Off, check(id::DATA_SAVER_OFF, "Always: like any other connection")),
+        ];
+        let data_saver = Submenu::with_id(id::DATA_SAVER_MENU, "Mobile data", true);
+        for (_, i) in &data_saver_modes {
+            data_saver.append(i)?;
+        }
         let items = Items {
             status: item(id::STATUS, "LinkFuse", false),
             start: item(id::START, "Start", false),
@@ -305,7 +320,8 @@ impl Tray {
             note: item(id::NOTE, "", false),
             game: check(id::GAME, "Game mode"),
             weights: check(id::WEIGHTS, "Automatic weights"),
-            data_saver: check(id::DATA_SAVER, "Save mobile data"),
+            data_saver,
+            data_saver_modes,
             ipv6,
             ipv6_modes,
             links: Submenu::with_id(id::LINKS_MENU, "Connections", true),
@@ -427,15 +443,23 @@ impl Tray {
         it.game.set_enabled(on);
         it.weights.set_checked(s.is_some_and(|s| s.auto_weights));
         it.weights.set_enabled(on);
-        it.data_saver.set_checked(s.is_some_and(|s| s.data_saver));
         it.data_saver.set_enabled(on);
+        show_choices(&it.data_saver_modes, s.map(|s| s.data_saver), on);
         it.ipv6.set_enabled(on);
-        for (mode, item) in &it.ipv6_modes {
-            item.set_checked(s.is_some_and(|s| s.ipv6 == *mode));
-        }
+        show_choices(&it.ipv6_modes, s.map(|s| s.ipv6), on);
         it.links.set_enabled(on);
         show_links(it, &model.links);
         self.shown = Some(model.clone());
+    }
+}
+
+/// Show one choice of a submenu (IPv6 mode, mobile data): check `current`'s item, and make the
+/// items clickable only while settings can change. (The items start disabled, like every check
+/// item here; enabling only the submenu leaves them grey.)
+fn show_choices<T: PartialEq + Copy>(items: &[(T, CheckMenuItem)], current: Option<T>, enabled: bool) {
+    for (value, item) in items {
+        item.set_checked(current == Some(*value));
+        item.set_enabled(enabled);
     }
 }
 
@@ -484,7 +508,7 @@ mod tests {
             ipv6: Ipv6Mode::Route,
             game_enabled: true,
             auto_weights: true,
-            data_saver: true,
+            data_saver: DataSaver::Backup,
             data_caps: BTreeMap::new(),
             excluded: excluded.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
             notifications: true,
@@ -528,9 +552,12 @@ mod tests {
         assert_eq!(action_for("start"), Some(TrayAction::Start));
         assert_eq!(action_for("stop"), Some(TrayAction::Stop));
         assert_eq!(action_for("ipv6-pass"), Some(TrayAction::Ipv6(Ipv6Mode::Pass)));
+        assert_eq!(action_for("data-saver-backup"), Some(TrayAction::DataSaver(DataSaver::Backup)));
+        assert_eq!(action_for("data-saver-when-full"), Some(TrayAction::DataSaver(DataSaver::WhenFull)));
+        assert_eq!(action_for("data-saver-off"), Some(TrayAction::DataSaver(DataSaver::Off)));
         assert_eq!(action_for("link:Ethernet 3"), Some(TrayAction::ToggleLink("Ethernet 3".into())));
         assert_eq!(action_for("link:"), None);
-        for shows_only in ["status", "note", "no-links", "settings-menu", "links-menu", "ipv6-menu", "other"] {
+        for shows_only in ["status", "note", "no-links", "settings-menu", "links-menu", "ipv6-menu", "data-saver-menu", "other"] {
             assert_eq!(action_for(shows_only), None, "{shows_only}");
         }
     }
@@ -608,5 +635,21 @@ mod tests {
     #[test]
     fn menu_labels_keep_ampersands() {
         assert_eq!(label("Wi-Fi & LAN"), "Wi-Fi && LAN");
+    }
+
+    #[test]
+    fn choice_items_in_a_submenu_follow_the_enabled_state() {
+        // Items are created disabled (like `Tray::new` does); showing the choices must enable
+        // them, or the IPv6 and Mobile data submenus stay grey.
+        let items = [
+            (DataSaver::Backup, CheckMenuItem::with_id("t-backup", "Backup", false, false, None)),
+            (DataSaver::WhenFull, CheckMenuItem::with_id("t-full", "When full", false, false, None)),
+            (DataSaver::Off, CheckMenuItem::with_id("t-off", "Always", false, false, None)),
+        ];
+        show_choices(&items, Some(DataSaver::WhenFull), true);
+        assert!(items.iter().all(|(_, i)| i.is_enabled()), "clickable while settings can change");
+        assert_eq!(items.iter().filter(|(_, i)| i.is_checked()).map(|(m, _)| *m).collect::<Vec<_>>(), [DataSaver::WhenFull]);
+        show_choices(&items, None, false);
+        assert!(items.iter().all(|(_, i)| !i.is_enabled() && !i.is_checked()));
     }
 }

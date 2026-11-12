@@ -210,10 +210,8 @@ pub struct LinksConfig {
     /// carried this much today (local time, upload + download), it gets no new connections
     /// unless every other link is down.
     pub data_caps: HashMap<String, u64>,
-    /// Data saver: links that have a daily cap get new connections only while the links without
-    /// one are down or busy (at their best speed for a few seconds), instead of a share of
-    /// everything. Game traffic and IPv6 stay off them as well. Light use stays off mobile data.
-    pub data_saver: bool,
+    /// When links that have a daily cap (mobile data) are used. See [`DataSaver`].
+    pub data_saver: DataSaver,
     pub refresh_secs: u64,
 }
 
@@ -225,9 +223,65 @@ impl Default for LinksConfig {
             weights: HashMap::new(),
             auto_weights: true,
             data_caps: HashMap::new(),
-            data_saver: true,
-            refresh_secs: 2,
+            data_saver: DataSaver::Backup,
+            refresh_secs: 1,
         }
+    }
+}
+
+/// When links that have a daily cap (mobile data) get new connections.
+///
+/// In the file: `data_saver = "backup"`, `"when_full"` or `"off"`. The 0.2–0.4 values still
+/// work: `true` means `"when_full"` and `false` means `"off"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataSaver {
+    /// Only while no link without a cap is healthy (all are down or unreliable). Game traffic
+    /// and IPv6 stay off them too.
+    #[default]
+    Backup,
+    /// Also while the links without a cap are busy (at their best speed for a few seconds).
+    WhenFull,
+    /// Like any other link, until they reach their cap.
+    Off,
+}
+
+impl DataSaver {
+    /// The value as written in `linkfuse.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::WhenFull => "when_full",
+            Self::Off => "off",
+        }
+    }
+
+    /// Whether links with a cap are kept back at all (every mode but `Off`).
+    pub fn saves(self) -> bool {
+        self != Self::Off
+    }
+}
+
+impl<'de> Deserialize<'de> for DataSaver {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = DataSaver;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r#""backup", "when_full" or "off""#)
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<DataSaver, E> {
+                Ok(if v { DataSaver::WhenFull } else { DataSaver::Off })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<DataSaver, E> {
+                match v {
+                    "backup" => Ok(DataSaver::Backup),
+                    "when_full" => Ok(DataSaver::WhenFull),
+                    "off" => Ok(DataSaver::Off),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -400,6 +454,30 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Config::default().validate().expect("default config must validate");
+    }
+
+    #[test]
+    fn adapters_are_rescanned_every_second_by_default() {
+        // An unplugged home line is noticed within a second, so a UDP flow (a game, a call) moves
+        // to the backup in under 2 s.
+        assert_eq!(Config::default().links.refresh_interval(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn data_saver_reads_old_bools_and_the_three_modes() {
+        let m = |s: &str| Config::from_toml(&format!("[links]\n{s}")).expect("valid").links.data_saver;
+        assert_eq!(Config::from_toml("").expect("valid").links.data_saver, DataSaver::Backup);
+        assert_eq!(m("data_saver = true"), DataSaver::WhenFull);
+        assert_eq!(m("data_saver = false"), DataSaver::Off);
+        assert_eq!(m("data_saver = \"backup\""), DataSaver::Backup);
+        assert_eq!(m("data_saver = \"when_full\""), DataSaver::WhenFull);
+        assert_eq!(m("data_saver = \"off\""), DataSaver::Off);
+    }
+
+    #[test]
+    fn a_bad_data_saver_value_names_the_allowed_ones() {
+        let err = Config::from_toml("[links]\ndata_saver = \"sometimes\"").expect_err("invalid").to_string();
+        assert!(err.contains("backup") && err.contains("when_full") && err.contains("off"), "{err}");
     }
 
     #[test]

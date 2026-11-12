@@ -1,9 +1,9 @@
 //! Background health monitor: rescans adapters and probes each link.
 //!
 //! Goal: notice a dead link within seconds, without spending much (mobile) data.
-//! - Adapters are rescanned every `links.refresh_secs` (default 2 s), and at once when a socket
+//! - Adapters are rescanned every `links.refresh_secs` (default 1 s), and at once when a socket
 //!   reports that its local address vanished (`LinkTable::request_refresh`). An unplugged phone
-//!   is noticed in about 0-2 s.
+//!   is noticed in about 0-1 s.
 //! - Each link gets a normal probe every `health.interval_secs` (default 5 s): one TCP connect
 //!   to one target (a handshake, no data), rotating through the targets.
 //! - If a probe fails, a *confirmation* probe runs 1 s later against all targets at once; a
@@ -26,6 +26,22 @@ use tokio::time::MissedTickBehavior;
 const TICK: Duration = Duration::from_millis(500);
 /// Delay before the confirmation probe after a failed normal probe.
 const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// Delay before the next probe while a link is watched closely (after a failed or slow probe,
+/// see `degraded`).
+const FAST_PROBE: Duration = Duration::from_secs(1);
+
+/// When to probe a link next, and how, after a probe finished (`ok`) on a link that is now `up`.
+/// `fast`: the link is being watched closely after a bad probe.
+fn next_due(now: Instant, interval: Duration, ok: bool, kind: ProbeKind, up: bool, fast: bool) -> (Instant, ProbeKind) {
+    match (ok, kind, up) {
+        (true, _, _) if fast => (now + FAST_PROBE, ProbeKind::Normal),
+        (true, _, _) => (now + interval, ProbeKind::Normal),
+        // Failed and still counted as up: confirm soon against all targets.
+        (false, ProbeKind::Normal, true) => (now + CONFIRM_DELAY, ProbeKind::Confirm),
+        // Down (or failed confirmation): keep checking for recovery.
+        (false, _, _) => (now + interval, ProbeKind::Normal),
+    }
+}
 
 /// Probe a link: time a TCP connect (no data is sent). With `race`, all targets of a family the
 /// link has are tried at once and the first answer wins; otherwise only `targets[start]` (or
@@ -101,13 +117,7 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
                         }
                         None => {}
                     }
-                    let next = match (rtt.is_some(), kind, link.is_up()) {
-                        (true, _, _) => (Instant::now() + interval, ProbeKind::Normal),
-                        // Failed and still counted as up: confirm soon against all targets.
-                        (false, ProbeKind::Normal, true) => (Instant::now() + CONFIRM_DELAY, ProbeKind::Confirm),
-                        // Down (or failed confirmation): keep checking for recovery.
-                        (false, _, _) => (Instant::now() + interval, ProbeKind::Normal),
-                    };
+                    let next = next_due(Instant::now(), interval, rtt.is_some(), kind, link.is_up(), link.wants_fast_probe());
                     due.insert(link.id, next);
                 }
             }
@@ -121,6 +131,7 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
             }
 
             for link in table.links().into_iter().filter(|l| l.is_present()) {
+                link.tick_degraded(now);
                 if running.contains(&link.id) {
                     continue;
                 }
@@ -184,5 +195,18 @@ mod tests {
         let start = Instant::now();
         assert!(probe(&lo_link(), &[v6_only], Duration::from_secs(5), true, 0).await.is_none());
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn next_probe_is_soon_after_a_bad_one() {
+        let now = Instant::now();
+        let every = Duration::from_secs(5);
+        // Good probe at the normal pace, or soon while the link is being watched closely.
+        assert_eq!(next_due(now, every, true, ProbeKind::Normal, true, false), (now + every, ProbeKind::Normal));
+        assert_eq!(next_due(now, every, true, ProbeKind::Normal, true, true), (now + FAST_PROBE, ProbeKind::Normal));
+        // A failed probe on an up link is confirmed after 1 s, as before.
+        assert_eq!(next_due(now, every, false, ProbeKind::Normal, true, true), (now + CONFIRM_DELAY, ProbeKind::Confirm));
+        // A down link is checked at the normal pace.
+        assert_eq!(next_due(now, every, false, ProbeKind::Confirm, false, true), (now + every, ProbeKind::Normal));
     }
 }

@@ -1,6 +1,8 @@
 //! Live link state shared between the proxy, health checker and UI.
 
-use crate::config::Config;
+use crate::backup::{BackupEpisode, BackupEvent, BackupReason, BackupTracker};
+use crate::config::{Config, DataSaver};
+use crate::degraded::Degraded;
 use crate::iface::{self, Interface, LinkKind};
 use crate::latency::{self, LatCandidate, Latency};
 use crate::policy::DestPolicy;
@@ -11,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RTT_UNKNOWN: u32 = u32::MAX;
 const NO_CAP: u64 = u64::MAX;
@@ -92,6 +94,8 @@ pub struct Link {
     day_start_total: AtomicU64,
     /// Public IP seen by an outside server through this link (see `publicip`).
     public_ip: RwLock<Option<IpAddr>>,
+    /// Up but unreliable (see `degraded`): avoided while another link works.
+    degraded: RwLock<Degraded>,
 }
 
 impl Link {
@@ -132,6 +136,7 @@ impl Link {
             used_base: AtomicU64::new(0),
             day_start_total: AtomicU64::new(0),
             public_ip: RwLock::new(None),
+            degraded: RwLock::new(Degraded::default()),
         }
     }
 
@@ -327,19 +332,65 @@ impl Link {
                     *lat = Some(Latency::update(*lat, d.as_secs_f32() * 1000.0));
                 }
                 self.failures.store(0, Relaxed);
+                let change = wr(&self.degraded).probe(Instant::now(), Some(d), self.is_busy());
+                self.log_degraded(change);
                 (!self.up.swap(true, Relaxed)).then_some(true)
             }
             None => {
                 let f = self.failures.fetch_add(1, Relaxed).saturating_add(1);
+                // Every failed probe counts, also the ones that take the link down: a line that
+                // keeps dropping out comes back degraded and must stay clean for a while before
+                // it's trusted again (only a new network, see `apply`, starts that over).
+                let change = wr(&self.degraded).probe(Instant::now(), None, self.is_busy());
                 if f >= failures_before_down {
                     self.rtt_ms.store(RTT_UNKNOWN, Relaxed);
                     // Start latency over when it comes back; old samples describe another state.
                     *wr(&self.latency) = None;
-                    self.up.swap(false, Relaxed).then_some(false)
+                    self.up.swap(false, Relaxed).then_some(false) // "DOWN" says it all; no extra log
                 } else {
+                    self.log_degraded(change);
                     None
                 }
             }
+        }
+    }
+
+    /// Up but unreliable: failing probes or connections, or much slower than normal.
+    pub fn is_degraded(&self) -> bool {
+        rd(&self.degraded).is_degraded()
+    }
+    /// Up, checked, and not degraded.
+    pub fn is_healthy(&self) -> bool {
+        self.is_up() && !self.is_pending() && !self.is_degraded()
+    }
+    /// Whether the health monitor should probe again soon (after a bad probe).
+    pub fn wants_fast_probe(&self) -> bool {
+        rd(&self.degraded).wants_fast_probe()
+    }
+    /// A new connection over this link finished (`ok`), or failed in a way that points at the
+    /// link (not refused by the destination). Returns `Some(true)` if this made it degraded.
+    pub fn record_connect_outcome(&self, now: Instant, ok: bool) -> Option<bool> {
+        let change = wr(&self.degraded).connect(now, ok);
+        self.log_degraded(change);
+        change
+    }
+    /// Time passed: returns `Some(false)` when a degraded link has been clean long enough.
+    pub fn tick_degraded(&self, now: Instant) -> Option<bool> {
+        let change = wr(&self.degraded).tick(now);
+        self.log_degraded(change);
+        change
+    }
+    pub(crate) fn reset_degraded(&self) {
+        wr(&self.degraded).reset();
+    }
+    fn log_degraded(&self, change: Option<bool>) {
+        match change {
+            Some(true) => {
+                let rule = rd(&self.degraded).reason();
+                tracing::warn!(link = %self.name, ?rule, "link is unreliable: avoided while another link works");
+            }
+            Some(false) => tracing::info!(link = %self.name, "link is reliable again"),
+            None => {}
         }
     }
 
@@ -372,6 +423,7 @@ impl Link {
             used_today: self.used_today(),
             data_cap: self.data_cap(),
             capped: self.is_capped(),
+            degraded: self.is_degraded(),
         }
     }
 }
@@ -429,6 +481,8 @@ pub struct LinkSnapshot {
     pub data_cap: Option<u64>,
     /// Daily cap reached: no new connections unless every other link is down.
     pub capped: bool,
+    /// Up but unreliable (see `Link::is_degraded`).
+    pub degraded: bool,
 }
 
 /// All known links. Links are never removed (ids stay stable); unplugged ones are marked absent.
@@ -454,7 +508,15 @@ pub struct LinkTable {
     /// Set while a cap's adapter is missing and a phone without a cap is connected, but which
     /// phone it is isn't clear (see `follow_phone`).
     cap_unclear: RwLock<Option<String>>,
+    /// "backup" mode: when the backup (a link with a cap) is in use, and why.
+    backup: RwLock<BackupTracker>,
+    /// Backup episodes started or ended, not yet taken by `take_backup_events`.
+    backup_events: RwLock<Vec<BackupEvent>>,
 }
+
+/// Most backup events kept for `take_backup_events` (nobody may be taking them, e.g. the
+/// console app).
+const MAX_BACKUP_EVENTS: usize = 16;
 
 /// A daily cap that followed a phone to the new name Windows gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,6 +552,8 @@ impl LinkTable {
             caps: RwLock::new(caps),
             cap_moves: RwLock::new(Vec::new()),
             cap_unclear: RwLock::new(None),
+            backup: RwLock::new(BackupTracker::default()),
+            backup_events: RwLock::new(Vec::new()),
         }
     }
 
@@ -630,7 +694,7 @@ impl LinkTable {
     /// while one is up, also while they're busy: the game link must not flip with every download.
     pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        let chosen = self.passes(&links, Saver::Uncapped).find_map(|pass| {
+        let (chosen, by_saver) = self.passes(&links, true).find_map(|pass| {
             let cands: Vec<LatCandidate> = links
                 .iter()
                 .map(|l| LatCandidate {
@@ -639,9 +703,10 @@ impl LinkTable {
                     eligible: pass.allows(l, want_v4, want_v6, exclude),
                 })
                 .collect();
-            latency::choose(&cands, self.game_link())
+            latency::choose(&cands, self.game_link()).map(|id| (id, pass.saver != Saver::Off))
         })?;
         let link = links.get(chosen).cloned()?;
+        self.note_pick(&links, &link, by_saver);
         let prev = self.game_link.swap(chosen, Relaxed);
         if prev != chosen {
             let lat = link.latency();
@@ -684,7 +749,7 @@ impl LinkTable {
     /// site that has IPv6 would go over the phone, the only link with IPv6 in many homes; apps
     /// use IPv4 instead, which data saver can keep on the other links.
     pub fn has_usable_v6(&self) -> bool {
-        let saver = self.config.links.data_saver;
+        let saver = self.config.links.data_saver.saves();
         rd(&self.links)
             .iter()
             .any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped() && !(saver && l.data_cap().is_some()))
@@ -693,13 +758,93 @@ impl LinkTable {
     /// Whether data saver has something to save: it is on, and a working link has a daily cap
     /// that isn't used up. (Without such a link, links are chosen exactly as without data saver.)
     fn saving_data(&self, links: &[Arc<Link>]) -> bool {
-        self.config.links.data_saver && links.iter().any(|l| l.is_up() && l.data_cap().is_some() && !l.is_capped())
+        self.config.links.data_saver.saves() && links.iter().any(|l| l.is_up() && l.data_cap().is_some() && !l.is_capped())
     }
 
     /// The passes for one choice: data saver's pass first, if it has something to save, then
-    /// the usual ones.
-    fn passes(&self, links: &[Arc<Link>], saver: Saver) -> impl Iterator<Item = SelectionPass> {
-        self.saving_data(links).then_some(SelectionPass::saving(saver)).into_iter().chain(SELECTION_PASSES)
+    /// the usual ones. `game`: latency-sensitive traffic (see `pick_low_latency`).
+    fn passes(&self, links: &[Arc<Link>], game: bool) -> impl Iterator<Item = SelectionPass> {
+        let saver = match self.config.links.data_saver {
+            DataSaver::Backup => Some(Saver::HealthyUncapped),
+            DataSaver::WhenFull if game => Some(Saver::Uncapped),
+            DataSaver::WhenFull => Some(Saver::UncappedWithRoom),
+            DataSaver::Off => None,
+        };
+        saver.filter(|_| self.saving_data(links)).map(SelectionPass::saving).into_iter().chain(SELECTION_PASSES)
+    }
+
+    /// Called with every link chosen for a new connection or flow; `by_saver`: data saver's pass
+    /// chose it. In "backup" mode, a link with a cap chosen by a later pass means the backup is
+    /// in use: start an episode if none is running.
+    fn note_pick(&self, links: &[Arc<Link>], link: &Link, by_saver: bool) {
+        if by_saver || self.config.links.data_saver != DataSaver::Backup || link.data_cap().is_none() {
+            return;
+        }
+        // The links without a cap: while one is healthy, this was one connection falling back
+        // (e.g. a dead destination over the home line), not the backup taking over.
+        let uncapped = || links.iter().filter(|l| l.data_cap().is_none());
+        if uncapped().any(|l| l.is_healthy()) {
+            return;
+        }
+        // The link without a cap that failed: a present one if there is one.
+        let Some(home) = uncapped().find(|l| l.is_present()).or_else(|| uncapped().next()) else {
+            return; // only links with a cap (two phones): nothing to fall back from
+        };
+        let reason = if home.is_up() && home.is_degraded() { BackupReason::Unreliable } else { BackupReason::Down };
+        let bytes = link.bytes_up.load(Relaxed) + link.bytes_down.load(Relaxed);
+        let started =
+            wr(&self.backup).on_fallback_pick(Instant::now(), std::time::SystemTime::now(), &home.name, reason, &link.name, bytes);
+        if let Some(ev) = started {
+            let why = match reason {
+                BackupReason::Down => "down",
+                BackupReason::Unreliable => "unreliable",
+            };
+            tracing::info!(home = %home.name, backup = %link.name, why, "using the backup");
+            self.push_backup_event(ev);
+        }
+    }
+
+    fn push_backup_event(&self, ev: BackupEvent) {
+        let mut q = wr(&self.backup_events);
+        if q.len() >= MAX_BACKUP_EVENTS {
+            q.remove(0);
+        }
+        q.push(ev);
+    }
+
+    /// About once a second (the rate sampler): ends a backup episode once a link without a cap
+    /// is healthy and the backup has had no new connections for a while.
+    pub fn tick_backup(&self, now: Instant) {
+        let Some(current) = rd(&self.backup).current() else { return };
+        let links = self.links();
+        let home_healthy = links.iter().any(|l| l.data_cap().is_none() && l.is_healthy());
+        let bytes = links
+            .iter()
+            .find(|l| l.name == current.backup)
+            .map_or(0, |l| l.bytes_up.load(Relaxed) + l.bytes_down.load(Relaxed));
+        let ended = wr(&self.backup).tick(now, home_healthy, bytes);
+        if let Some(ev) = ended {
+            if let BackupEvent::Ended { episode, duration, backup_bytes } = &ev {
+                tracing::info!(
+                    home = %episode.home,
+                    backup = %episode.backup,
+                    secs = duration.as_secs(),
+                    backup_bytes,
+                    "back on the home line"
+                );
+            }
+            self.push_backup_event(ev);
+        }
+    }
+
+    /// The backup episode running now, if any.
+    pub fn backup_episode(&self) -> Option<BackupEpisode> {
+        rd(&self.backup).current()
+    }
+
+    /// Backup episodes started or ended since the last call (for the window to announce).
+    pub fn take_backup_events(&self) -> Vec<BackupEvent> {
+        std::mem::take(&mut *wr(&self.backup_events))
     }
 
     /// Rescan the OS adapters and update the table.
@@ -735,6 +880,7 @@ impl LinkTable {
                     l.set_public_ip(None);
                     l.reset_rates();
                     *wr(&l.latency) = None;
+                    l.reset_degraded();
                 }
                 if new_network || old.v6 != addrs.v6 {
                     // Hold back new traffic until a health probe confirms the link works. An IPv6
@@ -787,32 +933,68 @@ impl LinkTable {
     pub fn pick_kind(&self, kind: FlowKind, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
         let rr = self.rr.fetch_add(1, Relaxed);
-        self.passes(&links, Saver::UncappedWithRoom)
-            .find_map(|pass| {
-                let cands: Vec<Candidate> = links
-                    .iter()
-                    .map(|l| Candidate {
-                        id: l.id,
-                        weight: l.weight(),
-                        active: match kind {
-                            FlowKind::Tcp => l.active(),
-                            FlowKind::Udp => l.udp_active(),
-                        },
-                        eligible: pass.allows(l, want_v4, want_v6, exclude),
-                    })
-                    .collect();
-                scheduler::choose(&cands, rr)
-            })
-            .and_then(|id| links.get(id).cloned())
+        let (link, by_saver) = self.choose(&links, kind, want_v4, want_v6, exclude, rr)?;
+        self.note_pick(&links, &link, by_saver);
+        Some(link)
+    }
+
+    /// The link `pick` would choose now, without counting it as chosen (no round-robin step, no
+    /// episode bookkeeping).
+    pub(crate) fn peek(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
+        let links = rd(&self.links);
+        let rr = self.rr.load(Relaxed);
+        self.choose(&links, FlowKind::Tcp, want_v4, want_v6, exclude, rr).map(|(l, _)| l)
+    }
+
+    /// Whether a slow connection attempt over `first` may be raced on a link with a cap. Not in
+    /// "backup" mode while data saver has something to save and `first` is a healthy link
+    /// without a cap: then the attempt gets its full time, and a link with a cap is tried only
+    /// if it fails.
+    pub(crate) fn race_allowed(&self, first: &Link, next_would_be_capped: bool) -> bool {
+        let links = rd(&self.links);
+        let holds_back = self.config.links.data_saver == DataSaver::Backup
+            && self.saving_data(&links)
+            && first.is_healthy()
+            && first.data_cap().is_none();
+        !(holds_back && next_would_be_capped)
+    }
+
+    /// The weighted least-connections choice over the passes, and whether data saver's pass
+    /// made it. No side effects.
+    fn choose(
+        &self,
+        links: &[Arc<Link>],
+        kind: FlowKind,
+        want_v4: bool,
+        want_v6: bool,
+        exclude: &[usize],
+        rr: usize,
+    ) -> Option<(Arc<Link>, bool)> {
+        self.passes(links, false).find_map(|pass| {
+            let cands: Vec<Candidate> = links
+                .iter()
+                .map(|l| Candidate {
+                    id: l.id,
+                    weight: l.weight(),
+                    active: match kind {
+                        FlowKind::Tcp => l.active(),
+                        FlowKind::Udp => l.udp_active(),
+                    },
+                    eligible: pass.allows(l, want_v4, want_v6, exclude),
+                })
+                .collect();
+            scheduler::choose(&cands, rr).and_then(|id| links.get(id).cloned()).map(|l| (l, pass.saver != Saver::Off))
+        })
     }
 }
 
 /// Link selection is tried in passes, each a little less strict, until one finds a link:
 /// 0. data saver's pass, only while it has something to save (see `LinkTable::saving_data`):
-///    working links without a daily cap, so the capped ones (mobile data) are kept for when
-///    they're needed. For bulk traffic those links must also have room (not be busy); game
-///    traffic stays on them regardless;
-/// 1. working links under their daily cap;
+///    working, not degraded links without a daily cap, so the capped ones (mobile data) are kept
+///    for when they're needed. In "when_full" mode bulk traffic also needs those links to have
+///    room (not be busy); game traffic stays on them regardless. In "backup" mode busy doesn't
+///    matter: only down or degraded links let the capped ones in;
+/// 1. working links under their daily cap that aren't degraded;
 /// 2. working links over their cap (better than no internet);
 /// 3. links not health-checked yet, only when nothing else works (e.g. the first milliseconds
 ///    after start, before any probe has finished).
@@ -821,6 +1003,8 @@ struct SelectionPass {
     saver: Saver,
     allow_capped: bool,
     allow_pending: bool,
+    /// Leave out degraded links (passes 0 and 1).
+    skip_degraded: bool,
 }
 
 /// What data saver's pass asks of a link.
@@ -832,19 +1016,21 @@ enum Saver {
     Uncapped,
     /// No daily cap, and not busy (bulk traffic).
     UncappedWithRoom,
+    /// No daily cap ("backup" mode; with `skip_degraded`, only healthy links).
+    HealthyUncapped,
 }
 
 /// Passes 1 to 3.
 const SELECTION_PASSES: [SelectionPass; 3] = [
-    SelectionPass { saver: Saver::Off, allow_capped: false, allow_pending: false },
-    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: false },
-    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: true },
+    SelectionPass { saver: Saver::Off, allow_capped: false, allow_pending: false, skip_degraded: true },
+    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: false, skip_degraded: false },
+    SelectionPass { saver: Saver::Off, allow_capped: true, allow_pending: true, skip_degraded: false },
 ];
 
 impl SelectionPass {
     /// Pass 0.
     const fn saving(saver: Saver) -> Self {
-        SelectionPass { saver, allow_capped: false, allow_pending: false }
+        SelectionPass { saver, allow_capped: false, allow_pending: false, skip_degraded: true }
     }
 
     fn allows(self, l: &Link, want_v4: bool, want_v6: bool, exclude: &[usize]) -> bool {
@@ -855,8 +1041,10 @@ impl SelectionPass {
             Saver::Off => true,
             Saver::Uncapped => l.data_cap().is_none(),
             Saver::UncappedWithRoom => l.data_cap().is_none() && !l.is_busy(),
+            Saver::HealthyUncapped => l.data_cap().is_none(),
         };
-        state_ok && family_ok && saver_ok && !exclude.contains(&l.id) && (self.allow_capped || !l.is_capped())
+        let degraded_ok = !self.skip_degraded || !l.is_degraded();
+        state_ok && family_ok && saver_ok && degraded_ok && !exclude.contains(&l.id) && (self.allow_capped || !l.is_capped())
     }
 }
 
@@ -1083,7 +1271,8 @@ mod tests {
 
     #[test]
     fn data_saver_keeps_capped_links_for_when_the_others_are_busy() {
-        let t = LinkTable::new(Config::default()); // data saver is on by default
+        let t = LinkTable::new(Config::from_toml("[links]
+data_saver = \"when_full\"").expect("valid"));
         let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
         let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
         let phone = t.add_static("phone", LinkKind::Usb, v4, 10); // faster, but mobile data
@@ -1366,5 +1555,209 @@ mod tests {
         drop(g);
         drop(g2);
         assert_eq!(l.active(), 0);
+    }
+
+    #[test]
+    fn a_link_with_failing_probes_but_still_up_is_degraded() {
+        let l = Link::new(0, "home".into(), LinkKind::Ethernet, LinkAddrs { v4: Some("10.0.0.2".parse().expect("ip")), v6: None }, None);
+        for rtt in [Some(10), None, Some(10), None, Some(10), None] {
+            l.record_probe(rtt.map(Duration::from_millis), 10);
+        }
+        assert!(l.is_up() && l.is_degraded() && !l.is_healthy());
+        assert!(l.snapshot().degraded);
+    }
+
+    fn mode(m: &str) -> LinkTable {
+        LinkTable::new(Config::from_toml(&format!("[links]
+data_saver = \"{m}\"")).expect("valid"))
+    }
+
+    /// Fail every other probe without going down: degraded but up.
+    fn degrade(l: &Link) {
+        for rtt in [Some(10), None, Some(10), None, Some(10), None] {
+            l.record_probe(rtt.map(Duration::from_millis), 10);
+        }
+        assert!(l.is_up() && l.is_degraded());
+    }
+
+    fn home_and_phone(t: &LinkTable) -> (Arc<Link>, Arc<Link>) {
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 10);
+        phone.set_data_cap(Some(1 << 30));
+        (home, phone)
+    }
+
+    #[test]
+    fn a_new_network_forgets_degraded() {
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![adapter("home", "10.0.0.2")]);
+        let l = t.links().into_iter().next().expect("link");
+        for rtt in [Some(10), None, Some(10), None, Some(10), None] {
+            l.record_probe(rtt.map(Duration::from_millis), 10);
+        }
+        assert!(l.is_degraded());
+        // Plugged into another network: its old troubles say nothing about the new one.
+        t.apply(vec![adapter("home", "192.168.5.20")]);
+        assert!(!l.is_degraded());
+    }
+
+    #[test]
+    fn backup_mode_keeps_a_busy_home_line_off_the_phone() {
+        for (m, phone_used) in [("backup", false), ("when_full", true)] {
+            let t = mode(m);
+            let (home, phone) = home_and_phone(&t);
+            for _ in 0..3 {
+                home.note_rate_sample(1_000_000.0, 1.0);
+            }
+            assert!(home.is_busy());
+            let on_phone = (0..20).filter(|_| t.pick(true, false, &[]).map(|l| l.id) == Some(phone.id)).count();
+            assert_eq!(on_phone > 0, phone_used, "mode {m}: {on_phone} of 20 on the phone");
+        }
+    }
+
+    #[test]
+    fn backup_mode_uses_the_phone_when_home_is_down_or_degraded() {
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id));
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(home.id));
+        degrade(&home);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id), "degraded");
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(phone.id), "game traffic too");
+        home.record_probe(None, 1);
+        assert!(!home.is_up());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id), "down");
+    }
+
+    #[test]
+    fn a_degraded_link_is_skipped_in_every_mode() {
+        let t = mode("off");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = t.add_static("a", LinkKind::Ethernet, v4, 10);
+        let b = t.add_static("b", LinkKind::Ethernet, v4, 1);
+        degrade(&a);
+        for _ in 0..10 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(b.id));
+        }
+    }
+
+    #[test]
+    fn a_degraded_only_link_still_carries_traffic() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let only = t.add_static("only", LinkKind::Ethernet, v4, 1);
+        degrade(&only);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(only.id));
+        assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(only.id));
+    }
+
+    #[test]
+    fn backup_mode_with_only_capped_links_uses_them() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = t.add_static("phone a", LinkKind::Usb, v4, 1);
+        let b = t.add_static("phone b", LinkKind::Usb, v4, 1);
+        a.set_data_cap(Some(1 << 30));
+        b.set_data_cap(Some(1 << 30));
+        assert!(t.pick(true, false, &[]).is_some());
+        assert!(t.pick_low_latency(true, false, &[]).is_some());
+    }
+
+    #[test]
+    fn ipv6_gate_follows_the_mode() {
+        for (m, v6) in [("backup", false), ("when_full", false), ("off", true)] {
+            let t = mode(m);
+            let both = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: Some(Ipv6Addr::LOCALHOST) };
+            let phone = t.add_static("phone", LinkKind::Usb, both, 1);
+            phone.set_data_cap(Some(1 << 30));
+            let _home = t.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, 1);
+            assert_eq!(t.has_usable_v6(), v6, "mode {m}");
+        }
+    }
+
+    #[test]
+    fn picks_on_the_phone_while_home_is_down_make_one_episode() {
+        use crate::backup::{BackupEvent, BackupReason};
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id));
+        assert!(t.take_backup_events().is_empty(), "home in use: no episode");
+
+        home.record_probe(None, 1);
+        for _ in 0..3 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+        }
+        let ev = t.take_backup_events();
+        assert!(matches!(ev.as_slice(), [BackupEvent::Started(e)] if e.reason == BackupReason::Down && e.home == "home" && e.backup == "phone"), "{ev:?}");
+        assert!(t.backup_episode().is_some());
+
+        home.record_probe(Some(Duration::from_millis(10)), 1);
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(home.id));
+        t.tick_backup(Instant::now() + Duration::from_secs(5));
+        assert!(t.take_backup_events().is_empty(), "not quiet long enough");
+        t.tick_backup(Instant::now() + Duration::from_secs(11));
+        assert!(matches!(t.take_backup_events().as_slice(), [BackupEvent::Ended { .. }]));
+        assert!(t.backup_episode().is_none());
+    }
+
+    #[test]
+    fn an_unreliable_home_line_is_the_reason() {
+        use crate::backup::{BackupEvent, BackupReason};
+        let t = mode("backup");
+        let (home, _phone) = home_and_phone(&t);
+        degrade(&home);
+        t.pick(true, false, &[]);
+        assert!(matches!(t.take_backup_events().as_slice(), [BackupEvent::Started(e)] if e.reason == BackupReason::Unreliable));
+    }
+
+    #[test]
+    fn episode_survives_the_phone_reaching_its_cap() {
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        home.record_probe(None, 1);
+        t.pick(true, false, &[]);
+        assert!(t.backup_episode().is_some());
+        phone.set_data_cap(Some(1)); // used up
+        phone.add_down(10);
+        assert!(phone.is_capped());
+        assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id), "over the cap beats no internet");
+        t.tick_backup(Instant::now() + Duration::from_secs(60));
+        assert!(t.backup_episode().is_some(), "home still down");
+    }
+
+    #[test]
+    fn no_episodes_outside_backup_mode() {
+        for m in ["when_full", "off"] {
+            let t = mode(m);
+            let (home, phone) = home_and_phone(&t);
+            home.record_probe(None, 1);
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(phone.id));
+            assert!(t.take_backup_events().is_empty(), "mode {m}");
+            assert!(t.backup_episode().is_none(), "mode {m}");
+        }
+    }
+
+    #[test]
+    fn a_failed_connection_over_a_healthy_home_line_is_no_episode() {
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        // One destination failed over home, so the dial tries the next link: the phone. Home
+        // itself is fine.
+        assert_eq!(t.pick(true, false, &[home.id]).map(|l| l.id), Some(phone.id));
+        assert!(t.take_backup_events().is_empty());
+        assert!(t.backup_episode().is_none());
+    }
+
+    #[test]
+    fn a_flapping_line_comes_back_degraded() {
+        let l = Link::new(0, "home".into(), LinkKind::Ethernet, LinkAddrs { v4: Some("10.0.0.2".parse().expect("ip")), v6: None }, None);
+        let ok = Some(Duration::from_millis(10));
+        // Down and up twice within a few seconds.
+        for rtt in [ok, None, None, ok, None, None, ok] {
+            l.record_probe(rtt, 2);
+        }
+        assert!(l.is_up(), "it answers again");
+        assert!(l.is_degraded(), "but it isn't trusted until it has been clean for a while");
     }
 }

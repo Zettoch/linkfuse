@@ -179,11 +179,19 @@ impl LinkTable {
         }
         let mut can_launch = true;
         let mut last_err = None;
+        // Links whose attempt failed. They count against the link (see `degraded`) only if
+        // another link then reaches the destination: if none does, the destination is the problem.
+        let mut failed: Vec<Arc<Link>> = Vec::new();
         loop {
             tokio::select! {
                 res = set.join_next() => match res {
                     Some(Ok((link, guard, Ok(stream)))) => {
                         link.record_connect();
+                        let now = std::time::Instant::now();
+                        link.record_connect_outcome(now, true);
+                        for f in failed.iter().filter(|f| f.id != link.id) {
+                            f.record_connect_outcome(now, false);
+                        }
                         tracing::debug!(%target, link = %link.name, "connected");
                         return Ok(Dialed { stream, link, guard }); // dropping `set` cancels the rest
                     }
@@ -193,6 +201,7 @@ impl LinkTable {
                         if e.kind() == io::ErrorKind::ConnectionRefused {
                             return Err(e);
                         }
+                        failed.push(Arc::clone(&link));
                         if is_link_error(&e) {
                             self.report_problem(&link);
                             if is_address_gone(&e) {
@@ -211,7 +220,12 @@ impl LinkTable {
                     None => break,
                 },
                 () = tokio::time::sleep(RACE_DELAY), if can_launch => {
-                    if !launch(&mut tried, &mut set) {
+                    // In "backup" mode a slow but healthy home line isn't raced onto mobile data
+                    // (checked again every RACE_DELAY, in case the line goes bad meanwhile).
+                    let next_capped = self.peek(want_v4, want_v6, &tried).is_some_and(|l| l.data_cap().is_some());
+                    let first = tried.first().and_then(|id| self.links().into_iter().find(|l| l.id == *id));
+                    let allowed = first.is_none_or(|f| self.race_allowed(&f, next_capped));
+                    if allowed && !launch(&mut tried, &mut set) {
                         can_launch = false;
                     }
                 }
@@ -383,5 +397,124 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500), "no waiting for the race delay");
         assert!(slow.take_suspect(), "the broken link was reported");
         assert!(t.take_refresh_wanted(), "and an adapter rescan requested");
+    }
+
+    #[tokio::test]
+    async fn failed_connects_ask_for_closer_checks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, fast) = race_table();
+        // "slow" (tried first) times out and "fast" connects: twice; then "slow" works twice.
+        for i in 0..4 {
+            let broken = i < 2;
+            let connector = move |local: IpAddr, remote: SocketAddr, _timeout: Duration| async move {
+                if broken && local == DEAD_SOURCE {
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                } else {
+                    TcpStream::connect(remote).await
+                }
+            };
+            let d = t.dial_with(&target, Duration::from_secs(2), connector).await.expect("dial");
+            assert_eq!(d.link.id, if broken { fast.id } else { slow.id });
+        }
+        assert!(slow.wants_fast_probe(), "its health checks come sooner");
+        assert!(!slow.is_degraded(), "but only the checks can make it unreliable");
+        assert!(!fast.wants_fast_probe());
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_says_nothing_about_the_link() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, _fast) = race_table();
+        for _ in 0..4 {
+            let connector = |_local: IpAddr, _remote: SocketAddr, _timeout: Duration| async move {
+                Err::<TcpStream, _>(io::Error::from(io::ErrorKind::ConnectionRefused))
+            };
+            let _ = t.dial_with(&target, Duration::from_secs(2), connector).await;
+        }
+        assert!(!slow.is_degraded());
+    }
+
+    /// Home (127.0.0.2, tried first) and a phone with a cap (127.0.0.3), in data saver `mode`.
+    fn home_and_phone(mode: &str) -> (LinkTable, Arc<Link>, Arc<Link>) {
+        let cfg = Config::from_toml(&format!("[links]\ndata_saver = \"{mode}\"")).expect("valid");
+        let t = LinkTable::new(cfg).with_dest_policy(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+        let home = t.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::new(127, 0, 0, 2)), v6: None }, 10);
+        let phone = t.add_static("phone", LinkKind::Usb, LinkAddrs { v4: Some(Ipv4Addr::new(127, 0, 0, 3)), v6: None }, 1);
+        phone.set_data_cap(Some(1 << 30));
+        (t, home, phone)
+    }
+
+    /// Home answers after `home_delay` (or fails with `home_error`); the phone answers at once.
+    fn slow_home(
+        home_delay: Duration,
+        home_error: Option<io::ErrorKind>,
+    ) -> impl Fn(IpAddr, SocketAddr, Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<TcpStream>> + Send>>
+    + Clone
+    + Send
+    + Sync
+    + 'static {
+        move |local: IpAddr, remote: SocketAddr, _timeout: Duration| {
+            Box::pin(async move {
+                if local == DEAD_SOURCE {
+                    tokio::time::sleep(home_delay).await;
+                    if let Some(kind) = home_error {
+                        return Err(io::Error::from(kind));
+                    }
+                }
+                TcpStream::connect(remote).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_mode_does_not_race_a_slow_home_connect_onto_the_phone() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, home, phone) = home_and_phone("backup");
+        let start = std::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), slow_home(Duration::from_millis(2500), None)).await.expect("dial");
+        assert_eq!(d.link.id, home.id);
+        assert!(start.elapsed() >= Duration::from_millis(2500));
+        assert_eq!(phone.snapshot().total, 0, "the phone wasn't used");
+    }
+
+    #[tokio::test]
+    async fn backup_mode_falls_back_to_the_phone_when_home_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, _home, phone) = home_and_phone("backup");
+        let d = t
+            .dial_with(&target, Duration::from_secs(10), slow_home(Duration::from_millis(100), Some(io::ErrorKind::TimedOut)))
+            .await
+            .expect("dial");
+        assert_eq!(d.link.id, phone.id);
+    }
+
+    #[tokio::test]
+    async fn when_full_still_races_after_the_delay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, _home, phone) = home_and_phone("when_full");
+        let start = std::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), slow_home(Duration::from_millis(2500), None)).await.expect("dial");
+        assert_eq!(d.link.id, phone.id);
+        assert!(start.elapsed() < Duration::from_millis(2400));
+    }
+
+    #[tokio::test]
+    async fn a_dead_destination_does_not_degrade_the_links() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, fast) = race_table();
+        // The destination answers over no link at all: that's the destination, not the links.
+        for _ in 0..6 {
+            let connector = |_local: IpAddr, _remote: SocketAddr, _timeout: Duration| async move {
+                Err::<TcpStream, _>(io::Error::from(io::ErrorKind::TimedOut))
+            };
+            let _ = t.dial_with(&target, Duration::from_secs(2), connector).await;
+        }
+        assert!(!slow.is_degraded() && !fast.is_degraded());
     }
 }

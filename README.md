@@ -75,7 +75,7 @@ dark look (the colours of its icon), with short animations.
   [Data use history](#data-use-history)).
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
-  daily data caps and *Save mobile data*, notifications and start when I log in. Changes collect in a bar at the
+  daily data caps and *Mobile data* (Backup only / When full / Always), notifications and start when I log in. Changes collect in a bar at the
   bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
   your comments and every other setting, after checking the result is valid (the previous file
   is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
@@ -147,7 +147,7 @@ short steps instead of the screens. LinkFuse doesn't start until you press *Fini
    connections with the same public IP are one internet line, so using both adds no speed; the
    setup says so, and you can switch one off. *Check again* looks once more, for example after
    you plug in a phone.
-2. **Daily data caps**: *Save mobile data*, and a cap for each connection you kept on.
+2. **Daily data caps**: *Mobile data* (Backup only by default), and a cap for each connection you kept on.
    Connections that Windows marks as metered, or that look like phone USB tethering, are pointed
    out. LinkFuse only suggests: nothing gets a cap unless you switch it on (see
    [Mobile data](#mobile-data-daily-caps-and-data-saver)).
@@ -268,8 +268,8 @@ LAN-sharing feature) keep loading as long as those are off or empty.
   - If traffic shows trouble, the link is checked **immediately**, and one failed check marks it
     down. Trouble means a connection on the link fails, or the link has been sending for 2 s
     without receiving anything, which is what a silently dead link looks like.
-  - Adapters are rescanned every 2 s, and immediately when a socket reports that its address is
-    gone, so an unplugged phone is noticed in about 0–2 s.
+  - Adapters are rescanned every second, and immediately when a socket reports that its address
+    is gone, so an unplugged cable or phone is noticed in about 0–1 s.
   - New and reconnected links get traffic only after their first check passes.
 - **Scheduling**: weighted least-connections. TCP connections and UDP flows are balanced
   separately. A new connection starts on the best link. If it hasn't connected within 1.5 s,
@@ -320,24 +320,46 @@ to it. Give it a daily cap under *Settings → Daily data caps*, or in
 The *Daily data caps* card points out connections without a cap that Windows marks as metered
 or that look like phone USB tethering. It never sets a cap by itself: switch the cap on to use one.
 
-With a cap set, **Save mobile data** (on by default; `[links] data_saver`) keeps the phone for
-when it's needed:
+With a cap set, **Mobile data** (`[links] data_saver`) decides when the phone is used:
 
-- New connections go to your links without a cap. The phone gets them only while those links
-  are down or **busy**: each of the last three seconds at 70% or more of the best speed the
+| Setting | File value | Links with a cap get new connections… |
+|---|---|---|
+| **Backup only** (default) | `"backup"` | only while no link without a cap is healthy: all are down or **unreliable** |
+| **When full** | `"when_full"` | also while those links are **busy** |
+| **Always** | `"off"` | like any other link, until the cap is reached |
+
+Files from 0.2–0.4 keep working: `true` means *When full* and `false` means *Always*.
+
+- **Unreliable**: a link that is up but, within the last 30 s, failed 3 of its last 6 health
+  checks, or answered 3 checks in a row more than 4 times slower than its normal latency and
+  over 400 ms (not while the link is busy: a full line answers slowly). It is used again after
+  20 s without problems, so a line that keeps dropping out isn't trusted the moment it answers
+  again. Unreliable links are avoided in every mode while another link works. A failed new
+  connection only makes the next checks come sooner: a site can fail over one link and seem to
+  connect over another (mobile operators' proxies accept any port), so connections alone never
+  decide. If a link's normal latency goes up for good (a new route), it can count as unreliable
+  for up to 10 minutes.
+- **Busy** (*When full*): each of the last three seconds at 70% or more of the best speed the
   link has shown lately. A page loading doesn't make a link busy; a download does, from its
-  third second. Connections that are already open stay where they are.
-- Game traffic (game mode; calls included) stays on the links without a cap while one is up,
-  even if the phone has the better latency.
-- With `ipv6 = "route"`, links that have a cap don't carry IPv6. Otherwise every site that has
-  IPv6 would go over the phone, often the only link with IPv6; apps use IPv4 instead.
-- One exception: a connection that your other links haven't set up within 1.5 s is also tried
-  over the phone.
+  third second. LinkFuse learns each link's best speed as you use it (no speed tests).
+- Game traffic (game mode; calls included) follows the same rule, even if the phone has the
+  better latency.
+- With `ipv6 = "route"`, links that have a cap don't carry IPv6 (except with *Always*). Otherwise
+  every site that has IPv6 would go over the phone, often the only link with IPv6; apps use
+  IPv4 instead.
+- A new connection that your other links haven't set up within 1.5 s is also tried over the
+  phone, except with *Backup only* while the home line is healthy: then it gets its full time,
+  and the phone is tried only if it fails.
 
-LinkFuse learns each link's best speed as you use it (no speed tests). Until a link has shown
-it once, steady traffic at a lower rate can look like a busy link, so the phone may help a
-little earlier than needed. Switch *Save mobile data* off to share every connection between
-all links.
+**Using the backup** (*Backup only*): when the home line goes down or becomes unreliable, new
+connections go to the phone, the Overview shows *Using the backup since 21:04: Ethernet 2 is
+down*, and a notification says *Using mobile data*. Once the home line works again, new
+connections and UDP flows (games, calls) go back to it, and a second notification says how long
+the backup was used and how much data it took. A UDP flow that moved back doesn't move back
+again for 30 s. While the backup stands in for a line, that line's own "stopped working" and
+"working again" notifications are left out; other connections keep theirs. TCP connections
+already open over the phone stay there until they close (moving them needs a bonding server);
+the Overview says how many are left.
 
 - Upload and download both count, per local calendar day. The count is kept across restarts in
   `%APPDATA%\LinkFuse\usage.toml`.
@@ -419,7 +441,7 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
     (for example a phone on mobile data), and it counts toward their daily data caps. While no
     such link is up and under its cap, new IPv6 TCP connections get a reset and new IPv6 UDP
     flows are dropped, so apps fall back to IPv4; connections already open are never cut.
-    With *Save mobile data* on, links that have a cap don't count as such a link.
+    Unless *Mobile data* is *Always*, links that have a cap don't count as such a link.
   - `"pass"`: IPv6 keeps Windows' normal route and bypasses LinkFuse (no balancing, caps or
     destination rules for it).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid

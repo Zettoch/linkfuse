@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
-use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_core::safe_write;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -26,8 +26,8 @@ pub struct Settings {
     pub ipv6: Ipv6Mode,
     pub game_enabled: bool,
     pub auto_weights: bool,
-    /// Links with a daily cap are used only when the others are busy (`links.data_saver`).
-    pub data_saver: bool,
+    /// When links with a daily cap are used (`links.data_saver`).
+    pub data_saver: DataSaver,
     /// Daily caps in MiB by adapter name.
     pub data_caps: BTreeMap<String, u64>,
     /// Adapters LinkFuse must not use (`links.exclude`).
@@ -225,7 +225,7 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
         set_root_value(root, "links", "auto_weights", s.auto_weights.into())?;
     }
     if changed(&|c| c.data_saver == s.data_saver) {
-        set_root_value(root, "links", "data_saver", s.data_saver.into())?;
+        set_root_value(root, "links", "data_saver", s.data_saver.as_str().into())?;
     }
     if changed(&|c| c.excluded == s.excluded) {
         let list: Array = s.excluded.iter().map(String::as_str).collect();
@@ -287,12 +287,22 @@ mod tests {
 
     const USER_FILE: &str = "# My LinkFuse settings\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n\n[proxy]\nsocks_listen = \"127.0.0.1:1080\" # keep\n";
 
+    #[test]
+    fn settings_rewrites_bool_data_saver_as_string() {
+        let src = "# mine\n[links]\n# keep me\ndata_saver = true\n";
+        let mut s = Settings::from_config(&Config::from_toml(src).expect("valid"));
+        s.data_saver = DataSaver::Backup;
+        let out = apply(src, &s).expect("applies");
+        assert!(out.contains("# keep me\ndata_saver = \"backup\"\n"), "{out}");
+        assert_eq!(out.matches("data_saver").count(), 1, "{out}");
+    }
+
     fn wanted() -> Settings {
         Settings {
             ipv6: Ipv6Mode::Route,
             game_enabled: false,
             auto_weights: false,
-            data_saver: false,
+            data_saver: DataSaver::Off,
             data_caps: BTreeMap::from([("ethernet 3".to_string(), 2048), ("Wi-Fi".to_string(), 500)]),
             excluded: BTreeSet::new(),
             notifications: true,
@@ -330,7 +340,7 @@ mod tests {
         let cfg = Config::from_toml(&out).expect("valid");
         assert_eq!(cfg.system.ipv6, Ipv6Mode::Route);
         assert!(!cfg.game.enabled);
-        assert!(!cfg.links.data_saver);
+        assert_eq!(cfg.links.data_saver, DataSaver::Off);
         // Existing key spelling reused (no duplicate "ethernet 3"), new cap added.
         assert_eq!(cfg.links.data_caps.len(), 2);
         assert_eq!(cfg.links.data_cap_bytes("Ethernet 3"), Some(2048 * 1024 * 1024));
@@ -512,10 +522,10 @@ mod tests {
 
         // Turning data saver off later gives `[links]` its key, printed once.
         let mut s = only_a_cap();
-        s.data_saver = false;
+        s.data_saver = DataSaver::Off;
         save(&path, &s).expect("save");
         let text = std::fs::read_to_string(&path).expect("read");
-        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = false\n")), "{text}");
+        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = \"off\"\n")), "{text}");
         assert_eq!(header_lines(&text, "[links]"), 1, "{text}");
         assert_eq!(text.matches("data_saver").count(), 1, "{text}");
         assert_eq!(header_lines(&text, "[links.data_caps]"), 1, "{text}");
@@ -526,12 +536,12 @@ mod tests {
     #[test]
     fn a_new_file_with_a_links_key_and_a_cap() {
         let mut s = only_a_cap();
-        s.data_saver = false;
+        s.data_saver = DataSaver::Off;
         let out = apply(&format!("{NEW_FILE_HEADER}\n"), &s).expect("apply");
-        assert!(out.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = false\n")), "{out}");
+        assert!(out.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = \"off\"\n")), "{out}");
         assert_eq!(header_lines(&out, "[links]"), 1, "{out}");
         let at = |h: &str| out.find(h).unwrap_or(usize::MAX);
-        assert!(at("data_saver = false") < at("[links.data_caps]"), "{out}");
+        assert!(at("data_saver = \"off\"") < at("[links.data_caps]"), "{out}");
         assert!(out.contains("\"Ethernet 4\" = 1024"), "{out}");
         assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
     }

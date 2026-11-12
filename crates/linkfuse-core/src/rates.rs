@@ -175,6 +175,7 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
             tick.tick().await;
             let now = Instant::now();
             sample(&table, now.duration_since(last).as_secs_f64());
+            table.tick_backup(now);
             last = now;
         }
     })

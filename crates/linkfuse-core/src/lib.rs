@@ -2,9 +2,11 @@
 //! opens TCP connections pinned to a chosen link, monitors link health and decides which
 //! link each new connection should use.
 
+pub mod backup;
 pub mod clock;
 pub mod config;
 pub mod desktop;
+pub mod degraded;
 pub mod dial;
 pub mod hardening;
 pub mod health;
@@ -21,7 +23,7 @@ pub mod scheduler;
 pub mod usage;
 pub mod usage_history;
 
-pub use config::Config;
+pub use config::{Config, DataSaver};
 pub use dial::{Dialed, Target};
 pub use iface::{Interface, LinkKind};
 pub use link::{CapMove, Link, LinkSnapshot, LinkTable};

@@ -45,7 +45,10 @@ Every release:
       internet keeps working (a check every 0.5 s loses at most the request in flight), and a
       notification when it's back.
 - [ ] No WARN or ERROR lines in the log that the test didn't cause on purpose.
-- [ ] CPU and memory stay flat over a few hours of normal use.
+- [ ] CPU, handles and threads stay flat over a few hours of normal use, and memory levels off
+      (the window's private memory rises at first and settles, about 230 MB in the 0.3.0 test).
+      To tell a leak from a high-water mark, repeat a load (many short connections, or a few
+      big downloads) and check that each round adds nothing.
 
 0.2.0:
 

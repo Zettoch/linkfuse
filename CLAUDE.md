@@ -102,7 +102,7 @@ keys (and the `settings.rs` editor, Settings page and tray menu if user-facing).
 
 `.claude/agents/` defines a team for features: `orchestrator` (coordinates, decides when done),
 `researcher` (reads code and docs; sonnet), `planner`, `coder`, `reviewer` (opus), `tester`
-(sonnet), `security-auditor` (final gate; fable). Flow: researcher → planner → coder ⇄ tester →
+(sonnet), `security-auditor` (final gate; opus, xhigh effort). Flow: researcher → planner → coder ⇄ tester →
 reviewer → security-auditor. The main session usually plays orchestrator itself, so it can talk
 to the user; the `orchestrator` agent is for running the flow without the user in between.
 Read-only roles have no Edit/Write. No agent commits, pushes or changes system settings, and two

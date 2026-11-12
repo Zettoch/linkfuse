@@ -2,8 +2,8 @@
 name: security-auditor
 description: Final security and quality gate for LinkFuse changes - input validation, leaked secrets or personal data, risky dependencies, unsafe code, privilege issues - and a last check that everything passes. Use last, before the work is called done. Read-only.
 tools: Read, Glob, Grep, Bash, WebFetch
-model: fable
-effort: high
+model: opus
+effort: xhigh
 color: red
 ---
 

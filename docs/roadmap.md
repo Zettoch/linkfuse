@@ -1,6 +1,6 @@
 # Roadmap: 0.3 and 0.4
 
-0.3.0 is released. 0.4 is done but not released yet. Developing and testing needs Smart App
+0.3.0 and 0.4.0 are released. Developing and testing needs Smart App
 Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
 until Microsoft clears them.
 
@@ -40,7 +40,7 @@ behind to find out why.
   automatic tests cover.
 - No ipstack noise in the log in daily use.
 
-## 0.4: polish
+## 0.4: polish (released 2026-11-12)
 
 ### Done
 
@@ -56,6 +56,21 @@ behind to find out why.
 - **Data use history**: one line per day per connection in `usage-history.toml`, kept for 13
   months. The Overview shows "this month" per connection; the History screen shows the last 30
   days as bars plus monthly totals.
+- **Safer user files**: everything LinkFuse writes in `%APPDATA%` and `%LOCALAPPDATA%` goes
+  through a temporary file opened without following links, and is read with a size limit.
+
+### Test results
+
+- **Metered**: switching on Windows' *Metered connection* for the home line showed "metered" in
+  `linkfuse list` (the query takes about 40 ms) and the suggestion in the caps card and the setup.
+  Windows' Ethernet settings page can open the LinkFuse adapter instead of the real one: pick
+  the right adapter there.
+- **Phone**: the phone's USB tethering showed "phone" in the same places.
+- **First run** from the installed copy (as administrator, empty settings folder): nothing
+  started before *Finish*; the saved file held the chosen cap with its header comment first;
+  LinkFuse started, and start at login created the scheduled task.
+- **File-link tests** run in CI (GitHub's Windows runner can make file links; this PC can't
+  without Developer Mode, so they skip here and are made to fail in CI if they can't run).
 
 ### Deferred
 

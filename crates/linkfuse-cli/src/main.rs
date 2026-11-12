@@ -176,7 +176,7 @@ fn list(cfg: &Config, all: bool, source: &ConfigSource) -> Result<()> {
         Ok(c) => (c, None),
         Err(e) => (Default::default(), Some(e)),
     };
-    println!("{:<28} {:<9} {:<16} {:<26} {:<16} STATUS", "NAME", "TYPE", "IPv4", "IPv6", "GATEWAY");
+    let mut rows = vec![["NAME", "TYPE", "IPv4", "IPv6", "GATEWAY", "STATUS"].map(String::from)];
     for i in &ifaces {
         let status = if !i.is_usable() {
             if i.up { "no internet route" } else { "down" }
@@ -194,14 +194,17 @@ fn list(cfg: &Config, all: bool, source: &ConfigSource) -> Result<()> {
             Some(CapReason::Phone) => ", phone",
             None => "",
         };
-        println!(
-            "{:<28} {:<9} {:<16} {:<26} {:<16} {status}{note}",
-            truncate(&i.name, 28),
+        rows.push([
+            truncate(&i.name, MAX_NAME_CHARS),
             i.kind.to_string(),
             opt(i.usable_v4()),
             opt(i.usable_v6()),
             opt(gw),
-        );
+            format!("{status}{note}"),
+        ]);
+    }
+    for line in columns(&rows) {
+        println!("{line}");
     }
     if let Some(e) = costs_error {
         println!("Could not read Windows' metered flag: {e}");
@@ -229,6 +232,32 @@ fn list(cfg: &Config, all: bool, source: &ConfigSource) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Longer adapter names are cut in `list`.
+const MAX_NAME_CHARS: usize = 28;
+
+/// Lines of a table whose columns are as wide as their widest cell (an IPv6 address can be up
+/// to 39 characters), with two spaces between columns. The last column isn't padded.
+fn columns<const N: usize>(rows: &[[String; N]]) -> Vec<String> {
+    let mut widths = [0usize; N];
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (col, (cell, w)) in row.iter().zip(widths).enumerate() {
+                line.push_str(cell);
+                if col + 1 < N {
+                    line.extend(std::iter::repeat_n(' ', w - cell.chars().count() + 2));
+                }
+            }
+            line
+        })
+        .collect()
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -343,3 +372,30 @@ async fn run(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(cells: [&str; 3]) -> [String; 3] {
+        cells.map(String::from)
+    }
+
+    #[test]
+    fn columns_fit_the_widest_cell() {
+        let v6 = "2001:db8:1234:5678:9abc:def0:1234:5678";
+        let lines = columns(&[row(["NAME", "IPv6", "STATUS"]), row(["Ethernet 4", v6, "USABLE"]), row(["Wi-Fi", "-", "down"])]);
+        assert_eq!(lines[0], format!("NAME        IPv6{}  STATUS", " ".repeat(v6.len() - 4)));
+        assert_eq!(lines[1], format!("Ethernet 4  {v6}  USABLE"));
+        assert_eq!(lines[2], format!("Wi-Fi       -{}  down", " ".repeat(v6.len() - 1)));
+    }
+
+    #[test]
+    fn the_last_column_is_not_padded_and_names_are_cut() {
+        let lines = columns(&[row(["a", "b", "STATUS"]), row(["aaa", "b", "USABLE, metered"])]);
+        assert_eq!(lines, ["a    b  STATUS", "aaa  b  USABLE, metered"]);
+        let name = truncate("A very long adapter name that goes on and on", MAX_NAME_CHARS);
+        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
+        assert!(name.ends_with('…'));
+    }
+}

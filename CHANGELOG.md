@@ -1,5 +1,12 @@
 # Changelog
 
+## Not released yet
+
+### Fixed
+
+- `linkfuse list` lines its columns up again when an adapter has a long IPv6 address: each
+  column is now as wide as its widest entry.
+
 ## 0.4.0 (2026-11-12)
 
 ### Added

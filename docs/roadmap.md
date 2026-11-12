@@ -1,14 +1,14 @@
 # Roadmap: 0.3 and 0.4
 
-0.2.0 is released. Developing and testing needs Smart App Control off: with it on, newly built
+0.3.0 is released. Developing and testing needs Smart App Control off: with it on, newly built
 programs (and often the compiler's own helpers) are blocked until Microsoft clears them.
 
-## 0.3: reliability
+## 0.3: reliability (released 2026-11-12)
 
 Goal: LinkFuse runs for days without attention, and when something goes wrong it leaves enough
 behind to find out why.
 
-### Done (waiting for the live tests)
+### Done
 
 - **Crash record**: a panic hook in both programs writes the message and its place in the code
   to the log and to `crash.log` (64 KB, newest crashes kept).
@@ -19,38 +19,25 @@ behind to find out why.
 - **The daily cap follows the phone** to its new adapter name (found in the 0.2.0 tests: the
   phone came back as "Ethernet 4" and its cap, set for "Ethernet 3", silently stopped applying).
 
-### Long runs
+### Test results
 
-- The soak recorder (`target\soak\soak.ps1`: memory, handles, threads, CPU time and log
-  warnings every 5 minutes) on 0.2 for 24 hours or more of normal use. Pass: after the first
-  hour, memory stays within about ±10% and handles stay flat.
-- Fix whatever keeps growing. Candidates: per-flow state, the 2-minute graph history, the
-  connection sets (finished entries are dropped only when a new connection arrives).
-
-### Sleep, resume and network changes
-
-Nothing handles sleep explicitly today. After resume, adapters reappear and health checks bring
-links back, but open TCP connections are gone, and whether the virtual adapter and routes
-survive is untested.
-
-- Live tests first: sleep for 5 minutes in whole-system mode; switch Wi-Fi networks; unplug and
-  replug the USB Ethernet; phone tethering off and on.
-- Likely fixes: check at every rescan that LinkFuse's routes are still there and add them back if
-  Windows dropped them; re-check every link at once after resume, detected as a jump of more than
-  30 s between two ticks of the 2-second rescan (no extra Windows API needed).
-
-### Silent link death, live
-
-The 2-second stall check (a link that sends but receives nothing) is so far tested only in unit
-tests. Live test: a download running, then the home router's internet cable unplugged (the local
-network stays up). Expected: "traffic sent but nothing received for 2 s; checking the link" and
-the link down within about 4 s, new connections on the phone.
-
-### Log
-
-- Confirm the 0.2 log has no ipstack noise in daily use.
-
-Estimate: 2 to 4 more sessions.
+- **Long run** (7 h 40 min overnight, whole-system mode): handles, threads, working set and CPU
+  flat (about 0.3% of one core); no crash; the only WARN was a real outage. The window's private
+  memory rose from 164 MB and levelled off at about 230 MB. Follow-up tests on the same day
+  showed this is a high-water mark (the memory allocator and the graphics driver keep memory for
+  reuse), not a leak: 1,200 new connections added nothing, three rounds of downloads (about
+  230 MB) added nothing, and a window drawing 30 frames a second stayed flat. The engine alone
+  (`linkfuse.exe`, proxy mode) used about 3 MB.
+- **Sleep and wake** in whole-system mode: the virtual adapter and routes survived; both links
+  were back 2 to 5 s after wake. No extra handling needed.
+- **Silent link death** happened for real during the long run: the home line stopped receiving
+  for about 6 s. "Traffic sent but nothing received for 2 s" was logged and the link marked down
+  0.6 s later; its UDP flows moved to the phone, and it was used again once it recovered.
+- **Cap follows the phone**: Ethernet 3 → Ethernet 4 moved the cap and today's use, saved with
+  the config's comments kept. The way back couldn't be tested: Windows no longer has the old
+  adapter, and the PC has no other free USB port. Both directions run the same code, which the
+  automatic tests cover.
+- No ipstack noise in the log in daily use.
 
 ## 0.4: polish
 

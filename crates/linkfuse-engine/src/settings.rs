@@ -144,9 +144,14 @@ fn ipv6_text(m: Ipv6Mode) -> &'static str {
 
 /// A table under `parent`, created if missing. Errors (never panics) if the key holds something
 /// that isn't a table, e.g. a hand-edited `system = 5`.
+///
+/// A new table starts implicit: it gets no header of its own while it only holds sub-tables
+/// (no empty `[links]` above `[links.data_caps]`). It is printed once it has keys.
 fn child_table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike> {
     if parent.get(key).is_none() {
-        parent.insert(key, toml_edit::table());
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        parent.insert(key, Item::Table(t));
     }
     parent
         .get_mut(key)
@@ -230,7 +235,10 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
         set_root_value(root, "notifications", "enabled", s.notifications.into())?;
     }
     if changed(&|c| c.data_caps == s.data_caps) {
-        let caps = child_table(child_table(root, "links")?, "data_caps")?;
+        let links = child_table(root, "links")?;
+        child_table(links, "data_caps")?;
+        make_explicit(links, "data_caps");
+        let caps = child_table(links, "data_caps")?;
         // Remove caps that are no longer wanted (case-insensitive, like the config's own lookup)…
         let existing: Vec<String> = caps.iter().map(|(k, _)| k.to_string()).collect();
         for k in existing {
@@ -478,6 +486,66 @@ mod tests {
         assert_eq!(text.matches(NEW_FILE_HEADER).count(), 1, "{text}");
         assert_eq!(Settings::from_config(&Config::from_toml(&text).expect("valid")), s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn only_a_cap() -> Settings {
+        let mut s = Settings::from_config(&Config::default());
+        s.data_caps.insert("Ethernet 4".into(), 1024);
+        s
+    }
+
+    fn header_lines(text: &str, header: &str) -> usize {
+        text.lines().filter(|l| l.trim_end() == header).count()
+    }
+
+    #[test]
+    fn a_new_file_with_only_a_cap_has_no_empty_links_header() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-implicit-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&path, &only_a_cap()).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links.data_caps]\n")), "{text}");
+        assert_eq!(header_lines(&text, "[links]"), 0, "{text}");
+        assert!(text.contains("\"Ethernet 4\" = 1024"), "{text}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&text).expect("valid")), only_a_cap());
+
+        // Turning data saver off later gives `[links]` its key, printed once.
+        let mut s = only_a_cap();
+        s.data_saver = false;
+        save(&path, &s).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = false\n")), "{text}");
+        assert_eq!(header_lines(&text, "[links]"), 1, "{text}");
+        assert_eq!(text.matches("data_saver").count(), 1, "{text}");
+        assert_eq!(header_lines(&text, "[links.data_caps]"), 1, "{text}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&text).expect("valid")), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_with_a_links_key_and_a_cap() {
+        let mut s = only_a_cap();
+        s.data_saver = false;
+        let out = apply(&format!("{NEW_FILE_HEADER}\n"), &s).expect("apply");
+        assert!(out.starts_with(&format!("{NEW_FILE_HEADER}\n\n[links]\ndata_saver = false\n")), "{out}");
+        assert_eq!(header_lines(&out, "[links]"), 1, "{out}");
+        let at = |h: &str| out.find(h).unwrap_or(usize::MAX);
+        assert!(at("data_saver = false") < at("[links.data_caps]"), "{out}");
+        assert!(out.contains("\"Ethernet 4\" = 1024"), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+    }
+
+    #[test]
+    fn an_explicit_empty_links_header_is_kept() {
+        let file = "# mine\n\n[links]\n\n[links.data_caps]\n\"Ethernet 4\" = 1024\n";
+        let same = Settings::from_config(&Config::from_toml(file).expect("valid"));
+        assert_eq!(apply(file, &same).expect("apply"), file);
+        // Changing a cap keeps it too.
+        let mut s = same.clone();
+        s.data_caps.insert("Ethernet 4".into(), 2048);
+        let out = apply(file, &s).expect("apply");
+        assert_eq!(out, file.replace("1024", "2048"));
     }
 
     #[test]

@@ -35,6 +35,7 @@
 - Stopping LinkFuse just after midnight could save yesterday's data use as today's, so today's
   caps started part used. The old day is now finished properly first.
 - A new settings file now starts with its header comment. It used to end up below the settings.
+  It also no longer gets an empty `[links]` section above `[links.data_caps]`.
 
 ### Security
 

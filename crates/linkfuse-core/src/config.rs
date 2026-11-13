@@ -131,12 +131,22 @@ fn normalize_list(
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     let mut out = Vec::with_capacity(entries.len());
     for e in &entries {
-        let n = normalize(e).map_err(|why| format!("{list}: {e:?} {why}"))?;
+        let n = normalize(e).map_err(|why| format!("{list}: {} {why}", shown_entry(e)))?;
         if seen.insert(n.clone()) {
             out.push(n);
         }
     }
     Ok(out)
+}
+
+/// An entry as an error message shows it: quoted, and cut to 80 characters plus "…" so a huge
+/// entry doesn't fill the message.
+fn shown_entry(entry: &str) -> String {
+    const MAX_SHOWN: usize = 80;
+    match entry.char_indices().nth(MAX_SHOWN) {
+        Some((cut, _)) => format!("{:?}", format!("{}…", &entry[..cut])),
+        None => format!("{entry:?}"),
+    }
 }
 
 /// The tunnel server must be a normal IPv4 address with a port.
@@ -852,6 +862,37 @@ mod tests {
         }
     }
 
+    /// How an error shows an entry: quoted, cut to 80 characters plus "…".
+    fn shown(entry: &str) -> String {
+        if entry.chars().count() > 80 {
+            format!("{:?}", entry.chars().take(80).chain(['…']).collect::<String>())
+        } else {
+            format!("{entry:?}")
+        }
+    }
+
+    #[test]
+    fn a_long_bad_entry_is_cut_in_the_error() {
+        let long_domain = format!("{}.com", "a".repeat(1000));
+        let long_app = format!("{}.ex", "b".repeat(1000));
+        for (list, cfg) in [
+            ("tunnel.domains", TunnelConfig { domains: vec![long_domain.clone()], ..TunnelConfig::default() }),
+            ("tunnel.apps", TunnelConfig { apps: vec![long_app.clone()], ..TunnelConfig::default() }),
+        ] {
+            let err = cfg.normalized().expect_err("too long");
+            assert!(err.starts_with(list), "{err}");
+            assert!(err.len() < 250, "{} characters: {err}", err.len());
+            let cut = if list == "tunnel.apps" { &long_app } else { &long_domain };
+            assert!(err.contains(&shown(cut)), "{err}");
+        }
+        // Through the file too: the TOML error quotes only the `[tunnel]` line.
+        let err = Config::from_toml(&format!("[tunnel]\ndomains = [\"{long_domain}\"]")).expect_err("long").to_string();
+        assert!(err.len() < 400 && err.contains(&shown(&long_domain)), "{err}");
+        // A short entry is shown whole.
+        let err = TunnelConfig { apps: vec!["x.ex".into()], ..TunnelConfig::default() }.normalized().expect_err("bad");
+        assert!(err.contains("\"x.ex\" "), "{err}");
+    }
+
     #[test]
     fn bad_patterns_are_refused_with_the_entry() {
         for bad in [
@@ -877,7 +918,7 @@ mod tests {
             let err = Config::from_toml(&format!("[tunnel]\ndomains = [\"ok.com\", \"{bad}\"]"))
                 .expect_err(bad)
                 .to_string();
-            assert!(err.contains("tunnel.domains") && err.contains(&format!("{bad:?}")), "{bad}: {err}");
+            assert!(err.contains("tunnel.domains") && err.contains(&shown(bad)), "{bad}: {err}");
         }
         for bad in [
             "discord",
@@ -894,7 +935,7 @@ mod tests {
             let err = Config::from_toml(&format!("[tunnel]\napps = [\"ok.exe\", \"{toml_str}\"]"))
                 .expect_err(bad)
                 .to_string();
-            assert!(err.contains("tunnel.apps") && err.contains(&format!("{bad:?}")), "{bad}: {err}");
+            assert!(err.contains("tunnel.apps") && err.contains(&shown(bad)), "{bad}: {err}");
         }
         let many = |n: usize, f: &dyn Fn(usize) -> String| {
             (0..n).map(|i| format!("\"{}\"", f(i))).collect::<Vec<_>>().join(", ")

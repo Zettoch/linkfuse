@@ -162,7 +162,8 @@ sockets), never into the tunnel (no loops).
 - **Built-in direct list** (my call): private/LAN ranges, link-local, the server's own address,
   and LinkFuse's own sockets always go direct, whatever the mode.
 - **Suggested defaults** for *All except listed* (my call, editable): major Indonesian banks
-  (`klikbca.com`, `bca.co.id`, `bri.co.id`, `bankmandiri.co.id`, `bni.co.id`), `*.go.id`. The
+  (`klikbca.com`, `bca.co.id`, `bri.co.id`, `bankmandiri.co.id`, `bni.co.id`, each also as
+  `*.name` so their subdomains match), `*.go.id`. The
   user can clear them.
 
 ### The protocol (`linkfuse-wire`)

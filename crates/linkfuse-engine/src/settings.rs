@@ -281,11 +281,28 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
     Ok(text)
 }
 
+/// Lists longer than this are written one entry per line.
+const ONE_LINE_LIST_MAX: usize = 3;
+
+/// A `[tunnel]` list as a TOML array: on one line when short, else one entry per line.
+fn tunnel_list(entries: &[String]) -> Array {
+    let mut a: Array = entries.iter().map(String::as_str).collect();
+    if entries.len() > ONE_LINE_LIST_MAX {
+        for v in a.iter_mut() {
+            v.decor_mut().set_prefix("\n    ");
+            v.decor_mut().set_suffix("");
+        }
+        a.set_trailing_comma(true);
+        a.set_trailing("\n");
+    }
+    a
+}
+
 /// Write the `[tunnel]` keys whose setting differs from `current` (all of them if `None`). A new
 /// table and new keys get a short comment.
 fn apply_tunnel(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings>) -> Result<()> {
     let changed = |f: &dyn Fn(&Settings) -> bool| current.is_none_or(|c| !f(c));
-    let list = |v: &[String]| Some(Value::Array(v.iter().map(String::as_str).collect()));
+    let list = |v: &[String]| Some(Value::Array(tunnel_list(v)));
     // (key, new value or `None` to remove it, comment for a new key)
     let mut edits: Vec<(&str, Option<Value>, &str)> = Vec::new();
     if changed(&|c| c.tunnel_mode == s.tunnel_mode) {
@@ -517,8 +534,26 @@ mod tests {
         let cfg = Config::from_toml(&apply_pairing(example, server(), KEY).expect("pair")).expect("valid");
         assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
         assert_eq!(cfg.tunnel.domains, SUGGESTED_DIRECT_DOMAINS);
+        // In the example, the new keys come after its explanation, not above it.
+        let out = apply_pairing(example, server(), KEY).expect("pair");
+        let tunnel = &out[out.find("[tunnel]").expect("table")..];
+        let at = |s: &str| tunnel.find(s).unwrap_or_else(|| panic!("{s} missing:\n{tunnel}"));
+        assert!(at("# Domain names") < at("\nmode = \"all_except\""), "{tunnel}");
+        assert!(at("apps = []") < at("\nmode = \"all_except\""), "{tunnel}");
+        assert!(tunnel.trim_end().ends_with(']'), "nothing left below the new keys:\n{tunnel}");
         let kept = apply_pairing(USER_FILE, server(), KEY).expect("pair");
         assert!(kept.contains("# phone") && kept.contains("# keep"), "{kept}");
+    }
+
+    #[test]
+    fn a_long_list_is_written_one_entry_per_line() {
+        let out = apply_pairing("", server(), KEY).expect("pair");
+        let lines: String = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| format!("    \"{d}\",\n")).collect();
+        assert!(out.contains(&format!("domains = [\n{lines}]\n")), "{out}");
+        // Short lists stay on one line.
+        let mut s = Settings::from_config(&Config::default());
+        s.tunnel_apps = vec!["a.exe".into(), "b.exe".into(), "c.exe".into()];
+        assert!(apply("", &s).expect("apply").contains("apps = [\"a.exe\", \"b.exe\", \"c.exe\"]\n"));
     }
 
     #[test]

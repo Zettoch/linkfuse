@@ -121,12 +121,13 @@ enabled = true
 # carries IPv4 only.
 # server = "203.0.113.7:443"
 # server_key = "..."
-# Programs by file name only (no folder), ending in .exe, like "discord.exe". Case doesn't
-# matter. At most 256.
-apps = []
 # Domain names, like "klikbca.com" (that name only), or "*.go.id" (every name below go.id, but
-# not go.id itself: list both if you want both). Letters a-z, digits and '-'; write
-# international names in their xn-- form. Case doesn't matter. At most 256.
-# Pairing suggests: "klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id",
-# "*.go.id".
+# not go.id itself). Letters a-z, digits and '-'; write international names in their xn-- form.
+# Case doesn't matter. At most 256.
+# To cover a site and its subdomains, list both forms, as the suggestions do. Pairing suggests:
+# "klikbca.com", "*.klikbca.com", "bca.co.id", "*.bca.co.id", "bri.co.id", "*.bri.co.id",
+# "bankmandiri.co.id", "*.bankmandiri.co.id", "bni.co.id", "*.bni.co.id", "*.go.id".
 # domains = []
+# Programs by file name only (no folder), ending in .exe, like "discord.exe". Case doesn't
+# matter. At most 256. (Kept last here, so the keys pairing adds go below these notes.)
+apps = []

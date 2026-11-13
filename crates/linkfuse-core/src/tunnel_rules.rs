@@ -10,10 +10,22 @@ use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// Domains suggested as direct (not through the tunnel) when a server is first paired: major
-/// Indonesian banks and government sites, which may refuse or question foreign addresses. The
-/// user can edit or clear the list.
-pub const SUGGESTED_DIRECT_DOMAINS: &[&str] =
-    &["klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id", "*.go.id"];
+/// Indonesian banks and government sites, which may refuse or question foreign addresses. Each
+/// bank is listed twice: its name, and a wildcard for the names below it (`ibank.klikbca.com`),
+/// because a wildcard doesn't match the name itself. The user can edit or clear the list.
+pub const SUGGESTED_DIRECT_DOMAINS: &[&str] = &[
+    "klikbca.com",
+    "*.klikbca.com",
+    "bca.co.id",
+    "*.bca.co.id",
+    "bri.co.id",
+    "*.bri.co.id",
+    "bankmandiri.co.id",
+    "*.bankmandiri.co.id",
+    "bni.co.id",
+    "*.bni.co.id",
+    "*.go.id",
+];
 
 /// Longest domain name (without a trailing dot).
 const MAX_DOMAIN_LEN: usize = 253;
@@ -297,10 +309,50 @@ mod tests {
     }
 
     #[test]
+    fn the_suggested_list_keeps_the_banks_direct_under_all_except() {
+        let r = TunnelRules::new(&TunnelConfig {
+            mode: TunnelMode::AllExcept,
+            domains: SUGGESTED_DIRECT_DOMAINS.iter().map(|d| d.to_string()).collect(),
+            ..TunnelConfig::default()
+        });
+        for direct in [
+            "klikbca.com",
+            "ibank.klikbca.com",
+            "bca.co.id",
+            "www.bca.co.id",
+            "bri.co.id",
+            "ib.bri.co.id",
+            "bankmandiri.co.id",
+            "www.bankmandiri.co.id",
+            "bni.co.id",
+            "ibank.bni.co.id",
+            "x.go.id",
+            "djponline.pajak.go.id",
+        ] {
+            assert!(!r.wants_tunnel(None, Some(direct)), "{direct} must stay direct");
+        }
+        for tunnelled in ["example.com", "klikbca.com.evil.net", "notbca.co.id", "go.id"] {
+            assert!(r.wants_tunnel(None, Some(tunnelled)), "{tunnelled} goes through the tunnel");
+        }
+    }
+
+    #[test]
     fn suggested_direct_domains_are_valid_patterns() {
         assert_eq!(
             SUGGESTED_DIRECT_DOMAINS,
-            ["klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id", "*.go.id"]
+            [
+                "klikbca.com",
+                "*.klikbca.com",
+                "bca.co.id",
+                "*.bca.co.id",
+                "bri.co.id",
+                "*.bri.co.id",
+                "bankmandiri.co.id",
+                "*.bankmandiri.co.id",
+                "bni.co.id",
+                "*.bni.co.id",
+                "*.go.id",
+            ]
         );
         let list = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
         let cfg = crate::Config::from_toml(&format!("[tunnel]\ndomains = [{list}]")).expect("valid");

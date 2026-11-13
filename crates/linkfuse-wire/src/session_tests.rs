@@ -976,16 +976,102 @@ fn a_forged_packet_with_the_current_id_does_not_confirm_or_drop_previous() {
 }
 
 #[test]
-fn a_second_rotation_drops_the_oldest_session() {
+fn a_confirmed_session_survives_two_unconfirmed_rotations() {
     let now = Instant::now();
     let a = handshake(now);
+    let old_id = a.server.id();
     let mut old_client = a.client;
     let mut rot = Rotating::new(a.server);
-    let d = seal(&mut old_client, Kind::Data, 0, b"x");
-    rot.rotate(handshake(now).server);
-    rot.rotate(handshake(now).server);
     let mut got = Vec::new();
-    assert_eq!(rot.open(&d, &mut got), Err(SessionError::WrongSession));
+    // Confirm the first session.
+    let d = seal(&mut old_client, Kind::Data, 0, b"x");
+    assert!(rot.open(&d, &mut got).is_ok());
+    let d = seal(&mut old_client, Kind::Data, 0, b"y");
+    rot.rotate(handshake(now).server);
+    rot.rotate(handshake(now).server);
+    // The confirmed session is kept as previous; only the unconfirmed current was replaced.
+    assert_eq!(rot.previous().map(Session::id), Some(old_id));
+    assert_eq!(rot.open(&d, &mut got), Ok((Kind::Data, 0)));
+    assert_eq!(got, b"y");
+    rot.seal(Kind::Data, 0, b"z", &mut got).expect("seal");
+    assert_eq!(Header::parse(&got).expect("header").0.session, old_id);
+}
+
+#[test]
+fn a_confirmed_rotation_still_replaces_previous() {
+    let now = Instant::now();
+    let a = handshake(now);
+    let b = handshake(now);
+    let mut rot = Rotating::new(a.server);
+    rot.rotate(b.server);
+    let mut b_client = b.client;
+    let d = seal(&mut b_client, Kind::Data, 0, b"confirm b");
+    let mut got = Vec::new();
+    assert!(rot.open(&d, &mut got).is_ok());
+    assert!(rot.previous().is_none());
+    let b_id = rot.current().id();
+    rot.rotate(handshake(now).server);
+    assert_eq!(rot.previous().map(Session::id), Some(b_id));
+}
+
+#[test]
+fn a_lost_handshake_response_does_not_cut_traffic() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let s0 = p.server.id();
+    let mut client = Rotating::new(p.client);
+    let mut server = Rotating::new(p.server);
+    let mut out = Vec::new();
+    let mut got = Vec::new();
+
+    // The server has confirmed S0.
+    client
+        .seal(Kind::Data, 0, b"hello", &mut out)
+        .expect("seal");
+    assert!(server.open(&out, &mut got).is_ok());
+
+    // Rekey 1: the server answers, but the response is lost.
+    let t1 = now + Duration::from_secs(120);
+    let (_lost, msg1) = Initiator::new(&p.client_key, &p.server_key.public, t1).expect("init");
+    let mut responder = Responder::new();
+    let (s1, _resp1) = responder
+        .respond(&p.server_key, &p.client_key.public, &msg1, t1)
+        .expect("respond");
+    server.rotate(s1);
+
+    // Rekey 2: the client tries again.
+    let t2 = t1 + Duration::from_secs(5);
+    let (init2, msg2) = Initiator::new(&p.client_key, &p.server_key.public, t2).expect("init");
+    let (s2, resp2) = responder
+        .respond(&p.server_key, &p.client_key.public, &msg2, t2)
+        .expect("respond");
+    let s2_id = s2.id();
+    server.rotate(s2);
+
+    // Before resp2 arrives, traffic still flows under S0 in both directions.
+    client
+        .seal(Kind::Data, 0, b"still S0", &mut out)
+        .expect("seal");
+    assert_eq!(server.open(&out, &mut got), Ok((Kind::Data, 0)));
+    assert_eq!(got, b"still S0");
+    server
+        .seal(Kind::Data, 1, b"reply S0", &mut out)
+        .expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, s0);
+    assert_eq!(client.open(&out, &mut got), Ok((Kind::Data, 1)));
+    assert_eq!(got, b"reply S0");
+
+    // resp2 arrives: the client switches, and its first packet confirms S2 on the server.
+    client.rotate(init2.finish(&resp2).expect("finish"));
+    client.seal(Kind::Data, 0, b"S2", &mut out).expect("seal");
+    assert_eq!(server.open(&out, &mut got), Ok((Kind::Data, 0)));
+    assert!(server.previous().is_none());
+    server
+        .seal(Kind::Data, 0, b"reply S2", &mut out)
+        .expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, s2_id);
+    assert_eq!(client.open(&out, &mut got), Ok((Kind::Data, 0)));
+    assert!(client.previous().is_none());
 }
 
 #[test]

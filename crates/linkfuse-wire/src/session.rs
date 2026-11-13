@@ -19,6 +19,9 @@
 //! The handshake runs in `snow`. The transport does not: snow's transport has no associated
 //! data and never wipes its keys. We take the two keys from snow right after the handshake
 //! (`dangerously_get_raw_split`) and keep them in `AeadKey`, which wipes them on drop.
+//! Known limit: snow does not wipe its own copies. Its chaining key, handshake hash, BLAKE2s
+//! state, HKDF output and the temporary key copies inside `dangerously_get_raw_split` stay in
+//! freed memory. See `builder`.
 //!
 //! Rekeying is a fresh handshake (as in WireGuard), not a ratchet. `Rotating` keeps the old
 //! session until the new one is confirmed.
@@ -358,8 +361,9 @@ impl CryptoResolver for Resolver {
 /// A snow builder for our Noise parameters and resolver.
 ///
 /// Known limit: snow 0.10 does not wipe its handshake state. The chaining key, the handshake
-/// hash and the BLAKE2s state stay in freed memory after the handshake. Our DH private keys
-/// (x25519-dalek) and cipher keys (`AeadKey`) are wiped.
+/// hash, the BLAKE2s state, the HKDF output, and the temporary transport key copies inside
+/// `dangerously_get_raw_split` stay in freed memory after the handshake. Our DH private keys
+/// (x25519-dalek), cipher keys (`AeadKey`) and the arrays the split returns are wiped.
 pub(crate) fn builder(prologue: &[u8]) -> snow::Builder<'_> {
     let params: NoiseParams = NOISE_PARAMS
         .parse()
@@ -741,12 +745,21 @@ impl Rotating {
         }
     }
 
-    /// Makes `next` the current session; the current one becomes the previous one (an older
-    /// previous one is dropped).
+    /// Makes `next` the current session.
+    ///
+    /// Normally the current session becomes the previous one (an older previous one is
+    /// dropped). But while the current session is not confirmed and a previous one exists, the
+    /// previous one is the last session the peer is known to have, so it is kept and only the
+    /// unconfirmed current one is replaced. Otherwise a lost handshake response followed by a
+    /// second handshake would drop the only working keys (WireGuard's "next keypair" slot).
     pub fn rotate(&mut self, next: Session) {
-        self.confirmed = next.is_initiator();
-        let old = std::mem::replace(&mut self.current, next);
-        self.previous = Some(old);
+        if !self.confirmed && self.previous.is_some() {
+            self.current = next;
+        } else {
+            let old = std::mem::replace(&mut self.current, next);
+            self.previous = Some(old);
+        }
+        self.confirmed = self.current.is_initiator();
     }
 
     pub fn current(&self) -> &Session {

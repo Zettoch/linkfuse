@@ -1,0 +1,1183 @@
+//! Tunnel client tests against the real server core, in-process.
+//!
+//! Two loopback addresses stand in for two links: 127.0.0.2 ("home", no cap) and 127.0.0.3
+//! ("phone", with a daily cap). A shim between the client and its sockets can drop all
+//! datagrams of one link (both ways), break every open socket, and counts what each link sent.
+//!
+//! Time is tokio's paused clock, and it only moves when a test steps it. A blocking task holds
+//! back tokio's automatic time jumps for the whole test, and after each step the test waits a
+//! little real time, so the loopback datagrams of that step arrive before time moves on. The
+//! server's own clock is the real one; nothing in these tests depends on it.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use linkfuse_core::{Config, Link, LinkKind, LinkTable, link::LinkAddrs};
+use linkfuse_server::testing::{FakeDeviceHandle, fake_device};
+use linkfuse_server::{DEFAULT_CLIENT_INNER, ServerConfig};
+use linkfuse_wire::frame::{Header, Kind};
+use linkfuse_wire::keys::StaticKeypair;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::*;
+
+const HOME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const PHONE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+const CLIENT_INNER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const PUBLIC: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+// ---------------------------------------------------------------------------------------------
+// The shim.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct ShimState {
+    /// Links whose datagrams are lost, both ways.
+    dropped: Mutex<HashSet<Ipv4Addr>>,
+    /// Datagrams sent per link and kind byte (dropped ones included).
+    sent: Mutex<HashMap<(Ipv4Addr, u8), usize>>,
+    /// Sockets opened so far.
+    opened: AtomicUsize,
+    /// Sockets open now (not yet dropped).
+    live: AtomicUsize,
+    /// Sends the system refused with `WouldBlock`.
+    would_block: AtomicUsize,
+    serial: AtomicU64,
+    /// Every datagram sent, in order (dropped ones included).
+    log: Mutex<Vec<Sent>>,
+    /// UDP payload bytes that reached the client, per link.
+    received: Mutex<HashMap<Ipv4Addr, u64>>,
+    /// Answer every handshake init with forged responses that carry its session id.
+    forge_resp: AtomicBool,
+    /// Where to put datagrams that "arrive" on a link's current socket.
+    injectors: Mutex<HashMap<Ipv4Addr, UnboundedSender<Vec<u8>>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    at: Instant,
+    ip: Ipv4Addr,
+    kind: u8,
+    session: u32,
+    len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ShimNet {
+    state: Arc<ShimState>,
+    /// Sockets with a serial below this value are broken.
+    broken: Arc<watch::Sender<u64>>,
+}
+
+impl ShimNet {
+    fn new() -> ShimNet {
+        ShimNet {
+            state: Arc::new(ShimState::default()),
+            broken: Arc::new(watch::channel(0).0),
+        }
+    }
+
+    fn drop_link(&self, ip: Ipv4Addr, drop: bool) {
+        let mut d = self.state.dropped.lock().expect("lock");
+        if drop {
+            d.insert(ip);
+        } else {
+            d.remove(&ip);
+        }
+    }
+
+    fn sent(&self, ip: Ipv4Addr, kind: Kind) -> usize {
+        let sent = self.state.sent.lock().expect("lock");
+        sent.get(&(ip, kind as u8)).copied().unwrap_or(0)
+    }
+
+    fn handshakes(&self) -> usize {
+        self.sent(HOME, Kind::HandshakeInit) + self.sent(PHONE, Kind::HandshakeInit)
+    }
+
+    fn opened(&self) -> usize {
+        self.state.opened.load(Ordering::SeqCst)
+    }
+
+    fn would_block(&self) -> usize {
+        self.state.would_block.load(Ordering::SeqCst)
+    }
+
+    fn live(&self) -> usize {
+        self.state.live.load(Ordering::SeqCst)
+    }
+
+    fn log(&self) -> Vec<Sent> {
+        self.state.log.lock().expect("lock").clone()
+    }
+
+    /// Datagrams sent on all links, of all kinds.
+    fn total_sent(&self) -> usize {
+        self.state.log.lock().expect("lock").len()
+    }
+
+    fn bytes_sent(&self, ip: Ipv4Addr) -> u64 {
+        let log = self.state.log.lock().expect("lock");
+        log.iter().filter(|s| s.ip == ip).map(|s| s.len as u64).sum()
+    }
+
+    fn bytes_received(&self, ip: Ipv4Addr) -> u64 {
+        self.state.received.lock().expect("lock").get(&ip).copied().unwrap_or(0)
+    }
+
+    fn forge_responses(&self, on: bool) {
+        self.state.forge_resp.store(on, Ordering::SeqCst);
+    }
+
+    /// Makes `datagram` arrive on the link's current socket, as if the server sent it.
+    fn inject(&self, ip: Ipv4Addr, datagram: Vec<u8>) {
+        if let Some(tx) = self.state.injectors.lock().expect("lock").get(&ip) {
+            let _ = tx.send(datagram);
+        }
+    }
+
+    /// The session id of the newest transport datagram (data or keep-alive) the client sent.
+    fn last_transport_session(&self) -> Option<u32> {
+        let log = self.state.log.lock().expect("lock");
+        log.iter()
+            .rev()
+            .find(|s| s.kind == Kind::Keepalive as u8 || s.kind == Kind::Data as u8)
+            .map(|s| s.session)
+    }
+
+    /// Every socket open now fails from now on, the way sockets do after the PC slept.
+    fn break_all(&self) {
+        let next = self.state.serial.load(Ordering::SeqCst);
+        self.broken.send_replace(next);
+    }
+}
+
+struct ShimSocket {
+    inner: UdpSocket,
+    local: Ipv4Addr,
+    serial: u64,
+    state: Arc<ShimState>,
+    broken: watch::Receiver<u64>,
+    forged_tx: UnboundedSender<Vec<u8>>,
+    forged_rx: tokio::sync::Mutex<UnboundedReceiver<Vec<u8>>>,
+}
+
+impl Drop for ShimSocket {
+    fn drop(&mut self) {
+        self.state.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ShimSocket {
+    fn is_broken(&self) -> bool {
+        *self.broken.borrow() > self.serial
+    }
+
+    fn is_dropped(&self) -> bool {
+        self.state.dropped.lock().expect("lock").contains(&self.local)
+    }
+}
+
+fn broken_pipe() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the test broke this socket")
+}
+
+impl Net for ShimNet {
+    type Socket = ShimSocket;
+
+    fn open(&self, local: Ipv4Addr, server: SocketAddr) -> io::Result<ShimSocket> {
+        let inner = UdpNet.open(local, server)?;
+        self.state.opened.fetch_add(1, Ordering::SeqCst);
+        self.state.live.fetch_add(1, Ordering::SeqCst);
+        let (forged_tx, forged_rx) = mpsc::unbounded_channel();
+        self.state
+            .injectors
+            .lock()
+            .expect("lock")
+            .insert(local, forged_tx.clone());
+        Ok(ShimSocket {
+            inner,
+            local,
+            serial: self.state.serial.fetch_add(1, Ordering::SeqCst),
+            state: self.state.clone(),
+            broken: self.broken.subscribe(),
+            forged_tx,
+            forged_rx: tokio::sync::Mutex::new(forged_rx),
+        })
+    }
+}
+
+impl PathSocket for ShimSocket {
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
+        if self.is_broken() {
+            return Err(broken_pipe());
+        }
+        let kind = datagram.get(1).copied().unwrap_or(0);
+        // Only what really left the socket is counted (a refused send is a `WouldBlock`).
+        let result = if self.is_dropped() {
+            Ok(())
+        } else {
+            PathSocket::try_send(&self.inner, datagram)
+        };
+        if let Err(e) = &result {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.state.would_block.fetch_add(1, Ordering::SeqCst);
+            }
+            return result;
+        }
+        *self
+            .state
+            .sent
+            .lock()
+            .expect("lock")
+            .entry((self.local, kind))
+            .or_default() += 1;
+        let session = Header::parse(datagram).map_or(0, |(h, _)| h.session);
+        self.state.log.lock().expect("lock").push(Sent {
+            at: Instant::now(),
+            ip: self.local,
+            kind,
+            session,
+            len: datagram.len(),
+        });
+        if kind == Kind::HandshakeInit as u8 && self.state.forge_resp.load(Ordering::SeqCst) {
+            // Wrong answers with the right session id (it is in clear in the init). They
+            // reach the client before the server's real answer can.
+            let mut random = Vec::new();
+            Header::new(Kind::HandshakeResp, session, 0, 0).write(&mut random);
+            random.extend_from_slice(&[0x5a; linkfuse_wire::session::HANDSHAKE_RESP_LEN - 16]);
+            let mut empty = Vec::new();
+            Header::new(Kind::HandshakeResp, session, 0, 0).write(&mut empty);
+            let _ = self.forged_tx.send(random);
+            let _ = self.forged_tx.send(empty);
+        }
+        result
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut broken = self.broken.clone();
+        let serial = self.serial;
+        loop {
+            let mut forged = self.forged_rx.lock().await;
+            tokio::select! {
+                biased;
+                f = forged.recv() => {
+                    if let Some(d) = f {
+                        buf[..d.len()].copy_from_slice(&d);
+                        return Ok(d.len());
+                    }
+                }
+                got = self.inner.recv(buf) => {
+                    let n = got?;
+                    if self.is_broken() {
+                        return Err(broken_pipe());
+                    }
+                    if !self.is_dropped() {
+                        let mut got = self.state.received.lock().expect("lock");
+                        *got.entry(self.local).or_default() += n as u64;
+                        return Ok(n);
+                    }
+                }
+                _ = broken.wait_for(|&b| b > serial) => return Err(broken_pipe()),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Time.
+// ---------------------------------------------------------------------------------------------
+
+/// Holds back tokio's automatic time jumps while it lives (a running blocking task does that).
+struct Frozen {
+    _hold: std::sync::mpsc::Sender<()>,
+}
+
+fn freeze() -> Frozen {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = rx.recv();
+    });
+    Frozen { _hold: tx }
+}
+
+/// Lets loopback datagrams arrive and be handled, in real time, while the clock stands still.
+async fn settle() {
+    let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_micros(1500))).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server.
+// ---------------------------------------------------------------------------------------------
+
+struct Server {
+    task: JoinHandle<io::Result<()>>,
+    dev: FakeDeviceHandle,
+}
+
+fn copy_key(k: &StaticKeypair) -> StaticKeypair {
+    StaticKeypair::from_private_base64(&k.private_to_base64()).expect("key")
+}
+
+async fn start_server(addr: SocketAddr, key: &StaticKeypair, client: &StaticKeypair) -> (Server, SocketAddr) {
+    // After a restart the old socket may take a moment to close.
+    let mut socket = None;
+    for _ in 0..50 {
+        match UdpSocket::bind(addr).await {
+            Ok(s) => {
+                socket = Some(s);
+                break;
+            }
+            Err(_) => settle().await,
+        }
+    }
+    let socket = socket.expect("bind the server");
+    let addr = socket.local_addr().expect("addr");
+    let (device, dev) = fake_device();
+    let cfg = ServerConfig {
+        listen: addr,
+        keypair: copy_key(key),
+        client: client.public,
+        client_inner: DEFAULT_CLIENT_INNER,
+    };
+    let task = tokio::spawn(linkfuse_server::run(cfg, socket, device));
+    (Server { task, dev }, addr)
+}
+
+/// A well-formed IPv4 packet carrying `seq`.
+fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 24];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&24u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    p[20..24].copy_from_slice(&seq.to_be_bytes());
+    p
+}
+
+fn up_packet(seq: u32) -> Vec<u8> {
+    ipv4(CLIENT_INNER, PUBLIC, seq)
+}
+
+fn down_packet(seq: u32) -> Vec<u8> {
+    ipv4(PUBLIC, CLIENT_INNER, seq)
+}
+
+fn seq_of(p: &[u8]) -> u32 {
+    let b: [u8; 4] = p.get(20..24).and_then(|b| b.try_into().ok()).expect("a test packet");
+    u32::from_be_bytes(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rig.
+// ---------------------------------------------------------------------------------------------
+
+struct Rig {
+    // Dropped last, so time stays frozen while the rest shuts down.
+    client: Option<TunnelClient>,
+    server: Server,
+    addr: SocketAddr,
+    server_key: StaticKeypair,
+    client_key: StaticKeypair,
+    net: ShimNet,
+    home: Arc<Link>,
+    phone: Arc<Link>,
+    adapter: mpsc::Receiver<Vec<u8>>,
+    _table: Arc<LinkTable>,
+    _frozen: Frozen,
+}
+
+impl Rig {
+    async fn new() -> Rig {
+        Rig::build(true).await
+    }
+
+    /// `phone_cap`: whether the phone link has a daily cap (a capped standby path gets
+    /// keep-alives every 5 s, an uncapped one every second).
+    async fn build(phone_cap: bool) -> Rig {
+        let frozen = freeze();
+        let server_key = StaticKeypair::generate();
+        let client_key = StaticKeypair::generate();
+        let (server, addr) =
+            start_server("127.0.0.1:0".parse().expect("addr"), &server_key, &client_key).await;
+        let table = Arc::new(LinkTable::new(Config::default()));
+        let home = table.add_static(
+            "home",
+            LinkKind::Ethernet,
+            LinkAddrs { v4: Some(HOME), v6: None },
+            10,
+        );
+        let phone = table.add_static(
+            "phone",
+            LinkKind::Usb,
+            LinkAddrs { v4: Some(PHONE), v6: None },
+            1,
+        );
+        phone.set_data_cap(phone_cap.then_some(1 << 30));
+        let (to_adapter, adapter) = mpsc::channel(1024);
+        let net = ShimNet::new();
+        let params = TunnelParams {
+            server: addr,
+            server_key: server_key.public,
+            keypair: copy_key(&client_key),
+        };
+        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter);
+        Rig {
+            client: Some(client),
+            server,
+            addr,
+            server_key,
+            client_key,
+            net,
+            home,
+            phone,
+            adapter,
+            _table: table,
+            _frozen: frozen,
+        }
+    }
+
+    fn client(&self) -> &TunnelClient {
+        self.client.as_ref().expect("client")
+    }
+
+    fn state(&self) -> TunnelState {
+        self.client().state()
+    }
+
+    fn path(&self) -> Option<String> {
+        match self.state() {
+            TunnelState::Up { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Moves the clock by `d`, then lets the datagrams of that moment arrive.
+    async fn step(&self, d: Duration) {
+        tokio::time::advance(d).await;
+        settle().await;
+    }
+
+    async fn run_for(&self, total: Duration, step: Duration) {
+        let end = Instant::now() + total;
+        while Instant::now() < end {
+            self.step(step).await;
+        }
+    }
+
+    /// Steps 10 ms at a time until `cond` holds. Returns how long it took, or `None` after
+    /// `max`.
+    async fn wait_until(&mut self, max: Duration, mut cond: impl FnMut(&mut Rig) -> bool) -> Option<Duration> {
+        let start = Instant::now();
+        loop {
+            if cond(self) {
+                return Some(start.elapsed());
+            }
+            if start.elapsed() >= max {
+                return None;
+            }
+            self.step(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_up_on(&mut self, link: &str, max: Duration) -> Duration {
+        let link = link.to_string();
+        let took = self.wait_until(max, |r| r.path().as_deref() == Some(link.as_str())).await;
+        took.unwrap_or_else(|| panic!("not up on {link} after {max:?}: {:?}", self.state()))
+    }
+
+    /// The packets the server wrote to its device so far.
+    async fn device_packets(&mut self) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        while let Some(p) = self.server.dev.next_written(Duration::ZERO).await {
+            got.push(p);
+        }
+        got
+    }
+
+    fn adapter_packets(&mut self) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        while let Ok(p) = self.adapter.try_recv() {
+            got.push(p);
+        }
+        got
+    }
+
+    /// Checks both directions: one packet up to the server's device, one down to the adapter.
+    async fn both_ways(&mut self, seq: u32, max: Duration) -> bool {
+        self.device_packets().await;
+        self.adapter_packets();
+        let start = Instant::now();
+        let (mut up, mut down) = (false, false);
+        while start.elapsed() < max {
+            if !up {
+                let _ = self.client().send(&up_packet(seq));
+            }
+            if !down {
+                self.server.dev.inject(&down_packet(seq)).await.expect("inject");
+            }
+            self.step(Duration::from_millis(50)).await;
+            up |= self.device_packets().await.iter().any(|p| seq_of(p) == seq);
+            down |= self.adapter_packets().iter().any(|p| seq_of(p) == seq);
+            if up && down {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn restart_server(&mut self) {
+        self.server.task.abort();
+        let _ = (&mut self.server.task).await;
+        let (server, _) = start_server(self.addr, &self.server_key, &self.client_key).await;
+        self.server = server;
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.task.abort();
+        if let Some(c) = self.client.take() {
+            c.stop();
+        }
+    }
+}
+
+const SEC: Duration = Duration::from_secs(1);
+
+// ---------------------------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn packets_flow_through_the_tunnel() {
+    let mut r = Rig::new().await;
+    assert_eq!(r.state(), TunnelState::Connecting);
+    r.wait_up_on("home", 2 * SEC).await;
+
+    for seq in 0..5 {
+        r.client().send(&up_packet(seq)).expect("tunnel up");
+    }
+    for seq in 100..105 {
+        r.server.dev.inject(&down_packet(seq)).await.expect("inject");
+    }
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    let up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
+    assert_eq!(up, vec![0, 1, 2, 3, 4]);
+    let down: Vec<u32> = r.adapter_packets().iter().map(|p| seq_of(p)).collect();
+    assert_eq!(down, vec![100, 101, 102, 103, 104]);
+
+    // Data use is counted on the carrying link, keep-alives included.
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+    let home = r.home.snapshot();
+    let phone = r.phone.snapshot();
+    assert!(home.bytes_up > 5 * 24 && home.bytes_down > 5 * 24, "{home:?}");
+    assert!(phone.bytes_up > 0 && phone.bytes_down > 0, "phone keep-alives: {phone:?}");
+    assert_eq!(r.net.sent(PHONE, Kind::Data), 0, "the phone carries no data");
+    // The keep-alive answers give a round-trip time (zero here: time stands still).
+    assert!(matches!(r.state(), TunnelState::Up { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_long_and_unavailable_sends() {
+    let mut r = Rig::new().await;
+    // Not up yet: the caller must send directly.
+    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    r.wait_up_on("home", 2 * SEC).await;
+    // A packet longer than the tunnel carries is dropped, the next one goes through.
+    let mut long = up_packet(2);
+    long.resize(MAX_INNER_FOR_TEST + 1, 0);
+    assert_eq!(r.client().send(&long), Ok(()));
+    r.client().send(&up_packet(3)).expect("up");
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    let up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
+    assert_eq!(up, vec![3]);
+}
+
+const MAX_INNER_FOR_TEST: usize = linkfuse_wire::session::MAX_INNER;
+
+#[tokio::test(start_paused = true)]
+async fn active_path_death_switches_in_under_2s() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    r.device_packets().await;
+    let handshakes = r.net.handshakes();
+
+    // A stream of numbered packets, one every 20 ms, for 6 s; home dies after 1 s.
+    let start = Instant::now();
+    let mut arrivals: Vec<(u32, Duration)> = Vec::new();
+    let mut seq = 0u32;
+    while start.elapsed() < 6 * SEC {
+        if start.elapsed() >= SEC {
+            r.net.drop_link(HOME, true);
+        }
+        if start.elapsed().as_millis().is_multiple_of(20) {
+            r.client().send(&up_packet(seq)).expect("still up");
+            seq += 1;
+        }
+        r.step(Duration::from_millis(10)).await;
+        for p in r.device_packets().await {
+            arrivals.push((seq_of(&p), start.elapsed()));
+        }
+    }
+    assert!(arrivals.len() > 200, "{} packets arrived", arrivals.len());
+    let gap = arrivals
+        .windows(2)
+        .map(|w| w[1].1 - w[0].1)
+        .max()
+        .expect("arrivals");
+    assert!(gap < 2 * SEC, "the stream stopped for {gap:?}");
+    assert!(arrivals.last().expect("last").1 > 5 * SEC, "it goes on to the end");
+    assert_eq!(r.path().as_deref(), Some("phone"));
+    assert_eq!(r.net.handshakes(), handshakes, "no handshake in between");
+    assert!(r.both_ways(9999, SEC).await, "answers come back on the phone too");
+}
+
+#[tokio::test(start_paused = true)]
+async fn back_to_home_when_healthy() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.net.drop_link(HOME, true);
+    r.wait_up_on("phone", 3 * SEC).await;
+    assert!(r.both_ways(1, SEC).await);
+
+    r.net.drop_link(HOME, false);
+    let took = r.wait_up_on("home", 3 * SEC).await;
+    assert!(took <= 2 * SEC, "back home after {took:?}");
+    let before = r.net.sent(HOME, Kind::Data);
+    assert!(r.both_ways(2, SEC).await);
+    assert!(r.net.sent(HOME, Kind::Data) > before, "data goes over home again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_after_5s_then_recovers() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let took = r
+        .wait_until(6 * SEC, |r| matches!(r.state(), TunnelState::Unavailable { .. }))
+        .await
+        .expect("unavailable");
+    assert!(took <= 5 * SEC + Duration::from_millis(100), "after {took:?}");
+    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    // It stays unavailable while nothing answers, and keeps trying.
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    assert!(matches!(r.state(), TunnelState::Unavailable { .. }));
+
+    r.net.drop_link(HOME, false);
+    r.net.drop_link(PHONE, false);
+    let took = r.wait_up_on("home", 5 * SEC).await;
+    assert!(took < 2 * SEC, "up again after {took:?}");
+    assert!(r.both_ways(2, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_rehandshakes_after_server_restart() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    assert!(r.both_ways(1, SEC).await);
+    let handshakes = r.net.handshakes();
+
+    r.restart_server().await;
+    let start = Instant::now();
+    assert!(r.both_ways(2, 5 * SEC).await, "{:?}", r.state());
+    assert!(start.elapsed() < 5 * SEC);
+    assert!(r.net.handshakes() > handshakes, "a new handshake");
+    r.wait_up_on("home", SEC).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_recovers_when_all_sockets_fail() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    assert!(r.both_ways(1, SEC).await);
+    let opened = r.net.opened();
+
+    r.net.break_all();
+    let start = Instant::now();
+    r.step(Duration::from_millis(10)).await;
+    assert!(r.both_ways(2, 5 * SEC).await, "{:?}", r.state());
+    assert!(start.elapsed() < 5 * SEC);
+    assert!(r.net.opened() >= opened + 2, "both sockets were opened again");
+    assert_eq!(r.path().as_deref(), Some("home"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_rate_on_capped_standby_is_5s() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let phone = r.net.sent(PHONE, Kind::Keepalive);
+    let home = r.net.sent(HOME, Kind::Keepalive);
+
+    r.run_for(30 * SEC, Duration::from_millis(10)).await;
+    let phone = r.net.sent(PHONE, Kind::Keepalive) - phone;
+    let home = r.net.sent(HOME, Kind::Keepalive) - home;
+    assert!((5..=7).contains(&phone), "{phone} keep-alives on the phone in 30 s");
+    // The active path while idle: one every 250 ms.
+    assert!((110..=125).contains(&home), "{home} keep-alives on home in 30 s");
+    assert_eq!(r.path().as_deref(), Some("home"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rekey_keeps_the_tunnel_up() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    let handshakes = r.net.handshakes();
+    let start = Instant::now();
+    while start.elapsed() < 130 * SEC {
+        r.step(Duration::from_millis(50)).await;
+        assert!(matches!(r.state(), TunnelState::Up { .. }), "{:?}", r.state());
+    }
+    assert_eq!(r.net.handshakes(), handshakes + 1, "one rekey after 120 s");
+    assert!(r.both_ways(1, SEC).await);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests added by the tester (task 7).
+// ---------------------------------------------------------------------------------------------
+
+/// Header and body of a datagram that looks right but was not made by the server.
+fn forged(kind: Kind, session: u32, counter: u64, body_len: usize) -> Vec<u8> {
+    let mut d = Vec::new();
+    Header::new(kind, session, 0, counter).write(&mut d);
+    // Not a constant, so no check can pass by luck of a repeated pattern.
+    d.extend((0..body_len).map(|i| (counter as u8).wrapping_mul(31).wrapping_add(i as u8)));
+    d
+}
+
+fn is_sealed(kind: u8) -> bool {
+    kind != Kind::HandshakeInit as u8 && kind != Kind::HandshakeResp as u8
+}
+
+/// The times (since `t0`) of the handshake inits sent on `ip`.
+fn init_times(net: &ShimNet, ip: Ipv4Addr, t0: Instant) -> Vec<Duration> {
+    net.log()
+        .iter()
+        .filter(|s| s.ip == ip && s.kind == Kind::HandshakeInit as u8)
+        .map(|s| s.at - t0)
+        .collect()
+}
+
+fn near(a: Duration, b: Duration, tol: Duration) -> bool {
+    a.abs_diff(b) <= tol
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_handshake_responses_with_our_session_id_do_not_end_the_attempt() {
+    let mut r = Rig::new().await;
+    // Every init is answered, before the server can, by two wrong responses with its id.
+    r.net.forge_responses(true);
+    r.wait_up_on("home", 3 * SEC).await;
+    let first_init = r.net.log().iter().find(|s| s.kind == Kind::HandshakeInit as u8).map(|s| s.at).expect("an init");
+    let took = Instant::now() - first_init;
+    assert!(took < SEC / 2, "up {took:?} after the first init: it must not wait for the timeout");
+    assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 1, "one attempt on home");
+    assert_eq!(r.net.sent(PHONE, Kind::HandshakeInit), 0, "no fallback to the phone");
+    assert!(r.both_ways(1, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn garbage_with_the_right_session_id_does_not_keep_the_tunnel_alive() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let session = r.net.last_transport_session().expect("a session");
+
+    // The real links stop; only forged datagrams (right header, no valid tag) arrive.
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let start = Instant::now();
+    let mut counter = 1 << 20;
+    let mut unavailable = None;
+    while start.elapsed() < 15 * SEC {
+        if start.elapsed().as_millis().is_multiple_of(100) {
+            for ip in [HOME, PHONE] {
+                for (kind, len) in [
+                    (Kind::Keepalive, 8 + 16),
+                    (Kind::Data, 24 + 16),
+                    (Kind::PathActive, 1 + 16),
+                    (Kind::HandshakeResp, linkfuse_wire::session::HANDSHAKE_RESP_LEN - 16),
+                ] {
+                    r.net.inject(ip, forged(kind, session, counter, len));
+                    counter += 1;
+                }
+            }
+        }
+        r.step(Duration::from_millis(10)).await;
+        if unavailable.is_none() && matches!(r.state(), TunnelState::Unavailable { .. }) {
+            unavailable = Some(start.elapsed());
+        }
+    }
+    let at = unavailable.expect("garbage must not keep the tunnel up");
+    assert!(at <= 5 * SEC + Duration::from_millis(100), "unavailable after {at:?}");
+    assert!(matches!(r.state(), TunnelState::Unavailable { .. }), "{:?}", r.state());
+    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_counts_in_30s_with_a_capped_phone_are_exact() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(2 * SEC, Duration::from_millis(10)).await;
+    let before = (r.net.sent(HOME, Kind::Keepalive), r.net.sent(PHONE, Kind::Keepalive));
+    r.run_for(30 * SEC, Duration::from_millis(10)).await;
+    let home = r.net.sent(HOME, Kind::Keepalive) - before.0;
+    let phone = r.net.sent(PHONE, Kind::Keepalive) - before.1;
+    assert_eq!(home, 120, "active: one per 250 ms");
+    assert_eq!(phone, 6, "capped standby: one per 5 s");
+    assert_eq!(r.path().as_deref(), Some("home"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_counts_in_30s_with_an_uncapped_standby_are_exact() {
+    let mut r = Rig::build(false).await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(2 * SEC, Duration::from_millis(10)).await;
+    let before = (r.net.sent(HOME, Kind::Keepalive), r.net.sent(PHONE, Kind::Keepalive));
+    r.run_for(30 * SEC, Duration::from_millis(10)).await;
+    let home = r.net.sent(HOME, Kind::Keepalive) - before.0;
+    let phone = r.net.sent(PHONE, Kind::Keepalive) - before.1;
+    assert_eq!(home, 120, "active: one per 250 ms");
+    assert_eq!(phone, 30, "uncapped standby: one per second");
+    assert_eq!(r.path().as_deref(), Some("home"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_active_path_is_not_pinged_while_traffic_arrives() {
+    // A valid packet in the last 250 ms already shows the path works: no keep-alive then.
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(10)).await;
+    let before = r.net.sent(HOME, Kind::Keepalive);
+    let start = Instant::now();
+    let mut seq = 0;
+    while start.elapsed() < 10 * SEC {
+        // Server traffic every 100 ms.
+        if start.elapsed().as_millis().is_multiple_of(100) {
+            r.server.dev.inject(&down_packet(seq)).await.expect("inject");
+            seq += 1;
+        }
+        r.step(Duration::from_millis(10)).await;
+    }
+    let sent = r.net.sent(HOME, Kind::Keepalive) - before;
+    assert!(sent <= 2, "{sent} keep-alives on a busy path");
+    assert_eq!(r.adapter_packets().len() as u32, seq);
+}
+
+#[tokio::test(start_paused = true)]
+async fn data_use_is_added_to_the_link_that_carried_the_datagrams() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+
+    async fn traffic(r: &mut Rig, from: u32) {
+        for seq in from..from + 20 {
+            r.client().send(&up_packet(seq)).expect("up");
+            r.server.dev.inject(&down_packet(seq)).await.expect("inject");
+            r.step(Duration::from_millis(50)).await;
+        }
+        r.run_for(3 * SEC, Duration::from_millis(50)).await;
+        // Let the last datagrams in flight be counted.
+        for _ in 0..5 {
+            r.step(Duration::from_millis(1)).await;
+        }
+    }
+    let check = |r: &Rig| {
+        for (ip, link) in [(HOME, &r.home), (PHONE, &r.phone)] {
+            let s = link.snapshot();
+            assert_eq!(s.bytes_up, r.net.bytes_sent(ip), "bytes up on {ip}");
+            assert_eq!(s.bytes_down, r.net.bytes_received(ip), "bytes down on {ip}");
+        }
+    };
+
+    traffic(&mut r, 0).await;
+    check(&r);
+    let home_data = r.net.sent(HOME, Kind::Data);
+    assert_eq!(home_data, 20);
+    assert_eq!(r.net.sent(PHONE, Kind::Data), 0);
+    // A data datagram is header + packet + tag.
+    let data_len = r.net.log().iter().find(|s| s.kind == Kind::Data as u8).map(|s| s.len);
+    assert_eq!(data_len, Some(16 + 24 + 16));
+    let phone_before = r.phone.snapshot();
+
+    // Home stops answering: the data goes over the phone and is counted there.
+    r.net.drop_link(HOME, true);
+    r.wait_up_on("phone", 3 * SEC).await;
+    let home_frozen = r.home.snapshot();
+    traffic(&mut r, 100).await;
+    check(&r);
+    assert!(r.net.sent(PHONE, Kind::Data) >= 20, "the phone carries the data now");
+    let phone = r.phone.snapshot();
+    assert!(phone.bytes_up >= phone_before.bytes_up + 20 * (16 + 24 + 16));
+    // Home still gets its keep-alives, but none of the 20 data packets.
+    assert_eq!(r.net.sent(HOME, Kind::Data), home_data);
+    assert!(r.home.snapshot().bytes_up >= home_frozen.bytes_up);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_while_unavailable_fails_at_once_and_queues_nothing() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    r.wait_until(6 * SEC, |r| matches!(r.state(), TunnelState::Unavailable { .. }))
+        .await
+        .expect("unavailable");
+    r.device_packets().await;
+
+    let virtual_before = Instant::now();
+    let real = std::time::Instant::now();
+    for seq in 1000..11_000 {
+        assert_eq!(r.client().send(&up_packet(seq)), Err(TunnelDown));
+    }
+    assert!(real.elapsed() < Duration::from_secs(2), "send must not wait");
+    assert_eq!(Instant::now(), virtual_before, "send must not wait on the clock");
+
+    // When the tunnel is back, nothing sent while it was down comes out of a queue.
+    r.net.drop_link(HOME, false);
+    r.net.drop_link(PHONE, false);
+    r.wait_until(40 * SEC, |r| matches!(r.state(), TunnelState::Up { .. }))
+        .await
+        .expect("recovers");
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let stale = r.device_packets().await.iter().filter(|p| seq_of(p) >= 1000).count();
+    assert_eq!(stale, 0, "packets refused while unavailable were queued anyway");
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_while_connecting_to_a_dead_server_is_refused() {
+    let r = Rig::new().await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    assert_eq!(r.state(), TunnelState::Connecting);
+    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    r.run_for(SEC + SEC / 2, Duration::from_millis(50)).await;
+    assert_eq!(r.state(), TunnelState::Connecting, "the first round is still running");
+    assert_eq!(r.client().send(&up_packet(2)), Err(TunnelDown));
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_backoff_is_1_2_4_8_16_30_30_seconds() {
+    let r = Rig::new().await;
+    // Nothing gets through from the first moment on.
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let t0 = Instant::now();
+    let mut states = Vec::new();
+    while t0.elapsed() < 110 * SEC {
+        r.step(Duration::from_millis(50)).await;
+        let at = t0.elapsed();
+        if at == Duration::from_millis(1500) || at == Duration::from_millis(2100) {
+            states.push(r.state());
+        }
+    }
+    assert_eq!(states[0], TunnelState::Connecting);
+    assert!(matches!(states[1], TunnelState::Unavailable { .. }), "{:?}", states[1]);
+
+    // A round tries home, then (1 s later) the phone; it fails 2 s after it began. The next
+    // round starts after the backoff: rounds begin at 0, 3, 7, 13, 23, 41, 73, 105 s.
+    let tol = Duration::from_millis(60);
+    let starts = init_times(&r.net, HOME, t0);
+    let expected_secs = [0, 3, 7, 13, 23, 41, 73, 105];
+    assert_eq!(starts.len(), expected_secs.len(), "{starts:?}");
+    for (got, want) in starts.iter().zip(expected_secs) {
+        assert!(near(*got, Duration::from_secs(want), tol), "{starts:?}");
+    }
+    let phone = init_times(&r.net, PHONE, t0);
+    assert_eq!(phone.len(), expected_secs.len(), "{phone:?}");
+    for (got, want) in phone.iter().zip(expected_secs) {
+        assert!(near(*got, Duration::from_secs(want + 1), tol), "{phone:?}");
+    }
+    let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs() - 2).collect();
+    assert_eq!(gaps, vec![1, 2, 4, 8, 16, 30, 30]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completed_handshake_resets_the_backoff() {
+    let mut r = Rig::new().await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let t0 = Instant::now();
+    // Rounds at 0 and 3 s failed, the one at 7 s fails at 9 s: the wait is 4 s now.
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    r.net.drop_link(HOME, false);
+    r.net.drop_link(PHONE, false);
+    r.wait_up_on("home", 10 * SEC).await;
+
+    let up_at = Instant::now() - t0;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    r.run_for(25 * SEC, Duration::from_millis(50)).await;
+    let after: Vec<Duration> = init_times(&r.net, HOME, t0).into_iter().filter(|t| *t > up_at).collect();
+    assert!(after.len() >= 2, "{after:?}");
+    // The round after the failed one starts 2 s (the round) + 1 s (the first backoff) later,
+    // not after the 8 s the old backoff would have reached.
+    let gap = after[1] - after[0];
+    assert!(near(gap, 3 * SEC, Duration::from_millis(60)), "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rekey_at_120s_loses_no_packet_and_leaves_no_gap_in_a_continuous_stream() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(20)).await;
+    let handshakes = r.net.handshakes();
+    r.device_packets().await;
+    r.adapter_packets();
+
+    let start = Instant::now();
+    let mut up: Vec<(u32, Duration)> = Vec::new();
+    let mut down: Vec<(u32, Duration)> = Vec::new();
+    let mut sent = 0u32;
+    while start.elapsed() < 135 * SEC {
+        r.client().send(&up_packet(sent)).expect("up throughout");
+        r.server.dev.inject(&down_packet(sent)).await.expect("inject");
+        sent += 1;
+        r.step(Duration::from_millis(20)).await;
+        let now = start.elapsed();
+        up.extend(r.device_packets().await.iter().map(|p| (seq_of(p), now)));
+        down.extend(r.adapter_packets().iter().map(|p| (seq_of(p), now)));
+    }
+    for _ in 0..5 {
+        r.step(Duration::from_millis(20)).await;
+        let now = start.elapsed();
+        up.extend(r.device_packets().await.iter().map(|p| (seq_of(p), now)));
+        down.extend(r.adapter_packets().iter().map(|p| (seq_of(p), now)));
+    }
+    assert_eq!(r.net.handshakes(), handshakes + 1, "exactly one rekey");
+    for (name, got) in [("up", &up), ("down", &down)] {
+        let mut seqs: Vec<u32> = got.iter().map(|(s, _)| *s).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..sent).collect::<Vec<_>>(), "{name}: every packet once, none lost");
+        let gap = got.windows(2).map(|w| w[1].1 - w[0].1).max().expect("packets");
+        assert!(gap <= Duration::from_millis(60), "{name}: a gap of {gap:?}");
+    }
+    assert!(matches!(r.state(), TunnelState::Up { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_is_not_used_and_a_new_handshake_follows() {
+    let t0 = Instant::now();
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let old = r.net.last_transport_session().expect("a session");
+
+    // The links go away for good, as far as the 180 s of the session are concerned. The
+    // rekey at 120 s cannot finish, so the session ages to its end.
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    while Instant::now() - t0 < 200 * SEC {
+        r.step(Duration::from_millis(50)).await;
+    }
+    let log = r.net.log();
+    // The session is as old as the first handshake init that really went out.
+    let created = log.iter().find(|s| s.kind == Kind::HandshakeInit as u8).map(|s| s.at).expect("an init");
+    assert!(
+        log.iter().any(|s| is_sealed(s.kind) && s.session == old && s.at - t0 > 100 * SEC),
+        "the session is in use until it expires"
+    );
+    let late = log
+        .iter()
+        .filter(|s| is_sealed(s.kind) && s.session == old && s.at - created > 180 * SEC + Duration::from_millis(100))
+        .count();
+    assert_eq!(late, 0, "{late} datagrams sealed under a session older than 180 s");
+    assert!(matches!(r.state(), TunnelState::Unavailable { .. }));
+
+    // When the links return, a new handshake brings the tunnel back (after the backoff).
+    r.net.drop_link(HOME, false);
+    r.net.drop_link(PHONE, false);
+    r.wait_until(40 * SEC, |r| matches!(r.state(), TunnelState::Up { .. }))
+        .await
+        .expect("up again");
+    assert!(r.both_ways(7, 2 * SEC).await);
+    let new = r.net.last_transport_session().expect("session");
+    assert_ne!(new, old, "a new session, not the expired one");
+}
+
+/// After `stop`: every socket is closed, nothing is sent any more, the adapter queue is closed.
+async fn assert_silent_after_stop(r: &mut Rig) {
+    let client = r.client.take().expect("client");
+    client.stop();
+    for _ in 0..3 {
+        settle().await;
+    }
+    assert_eq!(r.net.live(), 0, "all sockets are closed");
+    let sent = r.net.total_sent();
+    let opened = r.net.opened();
+    // The server still talks to the old ports; nobody answers.
+    let _ = r.server.dev.inject(&down_packet(1)).await;
+    r.run_for(40 * SEC, Duration::from_millis(100)).await;
+    assert_eq!(r.net.total_sent(), sent, "stray datagrams after stop");
+    assert_eq!(r.net.opened(), opened, "no socket is opened again after stop");
+    assert_eq!(r.net.live(), 0);
+    loop {
+        match r.adapter.try_recv() {
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
+            Err(mpsc::error::TryRecvError::Empty) => panic!("the adapter queue is still open"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_every_task_while_the_tunnel_is_up() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.live(), 2);
+    assert_silent_after_stop(&mut r).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_every_task_while_waiting_to_retry_a_handshake() {
+    let mut r = Rig::new().await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    // In the middle of a backoff wait (the round at 3 s failed at 5 s).
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+    assert!(matches!(r.state(), TunnelState::Unavailable { .. }));
+    assert_silent_after_stop(&mut r).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_client_without_stop_also_ends_it() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    drop(r.client.take());
+    for _ in 0..3 {
+        settle().await;
+    }
+    assert_eq!(r.net.live(), 0);
+    let sent = r.net.total_sent();
+    r.run_for(10 * SEC, Duration::from_millis(100)).await;
+    assert_eq!(r.net.total_sent(), sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_handshake_goes_out_at_once() {
+    // A new tunnel must not lose its first handshake to a send the system refused: that costs
+    // a second (backoff), a spurious "unavailable" state and a fallback attempt on the phone.
+    let mut r = Rig::new().await;
+    let took = r.wait_up_on("home", 3 * SEC).await;
+    assert_eq!(r.net.would_block(), 0, "a send on a new socket was refused with WouldBlock");
+    assert!(took < SEC / 2, "up after {took:?}");
+    assert_eq!(r.net.sent(PHONE, Kind::HandshakeInit), 0, "no fallback attempt on the phone");
+    assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 1);
+}

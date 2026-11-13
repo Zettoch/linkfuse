@@ -1,0 +1,253 @@
+//! The tunnel client: an encrypted tunnel from this PC to the user's own server.
+//!
+//! One UDP socket per present link with an IPv4 address, each bound to that link's address
+//! (Windows' strong-host model then sends it through that adapter). These are the tunnel's
+//! paths. One path is active and carries the data; the others are standby. Each path gets
+//! keep-alives, so the client knows which paths work:
+//!
+//! - the active path: every 250 ms while nothing is received on it;
+//! - a standby path on a link with a daily cap (the phone): every 5 s;
+//! - any other standby path: every 1 s.
+//!
+//! A path is dead once 1 s passed since the first datagram sent on it that got no valid
+//! answer. Then the client moves to the best working path at once and tells the server with
+//! `PathActive`. With every path dead, it starts a new handshake (the server may have restarted).
+//!
+//! The tunnel is `Unavailable` after 5 s without a valid packet on any path, or when a
+//! handshake round fails. The caller then sends new flows directly (fail-open). Handshakes are
+//! retried after 1, 2, 4 … 30 s. Sessions are rekeyed when `Session::needs_rekey` says so.
+//!
+//! Every datagram sent or received, keep-alives included, counts as data use of its link.
+
+mod client;
+mod paths;
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use linkfuse_core::LinkTable;
+use linkfuse_wire::keys::{PublicKey, StaticKeypair};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub use self::paths::{
+    DEAD_AFTER, KEEPALIVE_ACTIVE, KEEPALIVE_STANDBY, KEEPALIVE_STANDBY_CAPPED,
+};
+
+/// No valid packet on any path for this long: the tunnel is unavailable.
+pub const UNAVAILABLE_AFTER: Duration = Duration::from_secs(5);
+
+/// How long one handshake attempt on one path waits for the server's answer.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The first wait after a failed handshake round. It doubles after each failed round.
+pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between handshake rounds.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Packets waiting to go into the tunnel. More are dropped, like on a full link.
+const UP_QUEUE: usize = 1024;
+
+/// What the tunnel client needs to reach the server.
+pub struct TunnelParams {
+    pub server: SocketAddr,
+    pub server_key: PublicKey,
+    pub keypair: StaticKeypair,
+}
+
+impl fmt::Debug for TunnelParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelParams")
+            .field("server", &self.server)
+            .field("server_key", &self.server_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The state of the tunnel, for the caller and the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelState {
+    /// Started; the first handshake has not finished or failed yet.
+    Connecting,
+    /// Packets can go through. `path`: the name of the link that carries them.
+    Up { path: String, rtt_ms: u32 },
+    /// The server cannot be reached. New flows must go directly.
+    Unavailable { since: Instant },
+}
+
+/// `TunnelClient::send` was called while the tunnel is not up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the tunnel is not available")]
+pub struct TunnelDown;
+
+/// State shared between the client task and the handle.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    state: Mutex<TunnelState>,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            state: Mutex::new(TunnelState::Connecting),
+        }
+    }
+
+    pub(crate) fn get(&self) -> TunnelState {
+        match self.state.lock() {
+            Ok(s) => s.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub(crate) fn set(&self, state: TunnelState) {
+        match self.state.lock() {
+            Ok(mut s) => *s = state,
+            Err(poisoned) => *poisoned.into_inner() = state,
+        }
+    }
+}
+
+/// The running tunnel client. Dropping it (or `stop`) ends it and closes its sockets.
+#[derive(Debug)]
+pub struct TunnelClient {
+    up: mpsc::Sender<Vec<u8>>,
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+impl TunnelClient {
+    /// Starts the client. It must be called inside a tokio runtime. Packets from the server
+    /// (raw IPv4) go to `to_adapter`; when that queue is full, they are dropped.
+    pub fn start(
+        params: TunnelParams,
+        table: Arc<LinkTable>,
+        to_adapter: mpsc::Sender<Vec<u8>>,
+    ) -> TunnelClient {
+        TunnelClient::start_with(UdpNet, params, table, to_adapter)
+    }
+
+    pub(crate) fn start_with<N: Net>(
+        net: N,
+        params: TunnelParams,
+        table: Arc<LinkTable>,
+        to_adapter: mpsc::Sender<Vec<u8>>,
+    ) -> TunnelClient {
+        let (up_tx, up_rx) = mpsc::channel(UP_QUEUE);
+        let shared = Arc::new(Shared::new());
+        let task = tokio::spawn(client::run(
+            net,
+            params,
+            table,
+            to_adapter,
+            up_rx,
+            shared.clone(),
+        ));
+        TunnelClient {
+            up: up_tx,
+            shared,
+            task,
+        }
+    }
+
+    /// Queues one raw IPv4 packet for the tunnel. Never waits. `Err` while the tunnel is not
+    /// up: the caller then sends the flow directly. A packet that does not fit the queue or
+    /// the tunnel is dropped.
+    pub fn send(&self, ip_packet: &[u8]) -> Result<(), TunnelDown> {
+        if !matches!(self.shared.get(), TunnelState::Up { .. }) {
+            return Err(TunnelDown);
+        }
+        match self.up.try_send(ip_packet.to_vec()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TunnelDown),
+        }
+    }
+
+    /// The tunnel's state now.
+    pub fn state(&self) -> TunnelState {
+        if self.task.is_finished() {
+            // Only a bug ends the task early; say so instead of showing a stale state.
+            return TunnelState::Unavailable {
+                since: Instant::now(),
+            };
+        }
+        self.shared.get()
+    }
+
+    /// Stops the client and closes its sockets.
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for TunnelClient {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Opens the path sockets. The real one is `UdpNet`; tests use a shim that can drop packets
+/// and break sockets.
+pub(crate) trait Net: Send + Sync + 'static {
+    type Socket: PathSocket;
+    /// A UDP socket bound to `local` (port chosen by the system) and connected to `server`.
+    fn open(&self, local: Ipv4Addr, server: SocketAddr) -> io::Result<Self::Socket>;
+}
+
+/// One path's socket.
+pub(crate) trait PathSocket: Send + Sync + 'static {
+    /// Sends one datagram without waiting. Only a really full socket buffer is `WouldBlock`.
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()>;
+    /// Receives one datagram.
+    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+/// Real UDP sockets.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UdpNet;
+
+impl Net for UdpNet {
+    type Socket = tokio::net::UdpSocket;
+
+    fn open(&self, local: Ipv4Addr, server: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+        let sock = std::net::UdpSocket::bind(SocketAddr::new(local.into(), 0))?;
+        // Connected: the system only gives us datagrams from the server's address.
+        sock.connect(server)?;
+        sock.set_nonblocking(true)?;
+        tokio::net::UdpSocket::from_std(sock)
+    }
+}
+
+impl PathSocket for tokio::net::UdpSocket {
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
+        // Not tokio's `try_send`: it answers `WouldBlock` until the reactor has seen the socket
+        // writable once, so the first datagrams on a new socket (the handshake) would be lost.
+        // A UDP send never needs to wait for readiness: send directly on the non-blocking socket.
+        socket2::SockRef::from(self).send(datagram).map(|_| ())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        tokio::net::UdpSocket::recv(self, buf).await
+    }
+}
+
+/// Errors that come from one moment or one ICMP message, not from a broken socket. Windows
+/// reports an ICMP "port unreachable" for an earlier send as a reset on the next call.
+pub(crate) fn is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+#[cfg(test)]
+mod tests;

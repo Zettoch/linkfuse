@@ -547,6 +547,14 @@ impl Initiator {
 
     /// Reads the server's `HandshakeResp` and returns the session.
     pub fn finish(mut self, resp: &[u8]) -> Result<Session, HandshakeError> {
+        self.try_finish(resp)
+    }
+
+    /// Like `finish`, but a refused response leaves the handshake as it was. The caller keeps
+    /// waiting for the real response until its own timeout, so one forged datagram (the session
+    /// id is in clear in the init) cannot end the attempt. snow rolls its state back when a
+    /// message fails to decrypt. After a success the handshake is used up: later calls fail.
+    pub fn try_finish(&mut self, resp: &[u8]) -> Result<Session, HandshakeError> {
         let (header, body) = Header::parse(resp)?;
         if header.kind != Kind::HandshakeResp {
             return Err(HandshakeError::WrongKind);
@@ -841,6 +849,16 @@ impl Rotating {
 
     pub fn previous(&self) -> Option<&Session> {
         self.previous.as_ref()
+    }
+
+    /// Drops the previous session once it is expired, which wipes its keys. Returns true when
+    /// the current session is expired too: then the caller must drop the whole `Rotating` and
+    /// handshake again.
+    pub fn drop_expired(&mut self, now: Instant) -> bool {
+        if self.previous.as_ref().is_some_and(|p| p.is_expired(now)) {
+            self.previous = None;
+        }
+        self.current.is_expired(now)
     }
 
     /// Seals under the current session, or under the previous one while the current one is

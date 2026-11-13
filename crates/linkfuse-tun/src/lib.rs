@@ -19,6 +19,7 @@ pub mod dll;
 pub mod flows;
 pub mod pipe;
 pub mod routes;
+pub mod tunnel;
 pub mod v6block;
 #[cfg(windows)]
 mod system;

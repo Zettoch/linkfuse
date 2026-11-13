@@ -407,9 +407,12 @@ async fn expired_previous_session_is_not_used() {
     let datagram = recv_within(&sock, ARRIVE).await.expect("a datagram");
     assert_eq!(session_of(&datagram), s1.id());
 
-    // At 181 s the old session has expired: it is used in neither direction.
+    // At 181 s the old session has expired and is dropped: it is used in neither direction.
+    // A packet from the device now goes under the new session, the only one left.
     h.advance(81);
     h.dev.inject(&ipv4(3)).await.expect("inject");
+    let datagram = recv_within(&sock, ARRIVE).await.expect("a datagram");
+    assert_eq!(session_of(&datagram), s2.id());
     assert_eq!(recv_within(&sock, SILENCE).await, None);
     h.send(&sock, &mut s1, Kind::Data, 0, &ipv4(4)).await;
     assert_eq!(h.dev.next_written(SILENCE).await, None);
@@ -1605,4 +1608,57 @@ async fn blocked_destination_from_a_foreign_source_and_malformed_packets_stay_si
     assert_eq!(h.dev.next_written(SILENCE).await, None);
     assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
     barrier(&h, &sock, &mut s, 0).await;
+}
+
+/// Lines of the shared test log that came after `start` bytes.
+fn log_since(start: usize) -> String {
+    let log = test_log().lock().expect("log");
+    String::from_utf8_lossy(&log[start.min(log.len())..]).into_owned()
+}
+
+#[tokio::test]
+async fn old_init_from_the_paired_pc_is_warned_once_a_minute() {
+    const WARNING: &str = "an init from the paired PC was refused as old (clock?)";
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let now = std::time::SystemTime::now();
+    let (init, msg) =
+        Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(now)).expect("init");
+    sock.send_to(&msg, h.addr).await.expect("send");
+    let resp = recv_within(&sock, ARRIVE).await.expect("a handshake response");
+    let mut s = init.finish(&resp).expect("finish");
+
+    // Old inits from the paired key. Each is new bytes, so the copy check does not drop it.
+    let old = |secs: u64| {
+        Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(now - Duration::from_secs(secs)))
+            .expect("init")
+            .1
+    };
+    // Other tests share the log, so count only the lines with this client's address.
+    let me = sock.local_addr().expect("local addr").to_string();
+    let count = |text: &str| {
+        text.lines()
+            .filter(|l| l.contains(&me) && l.contains(WARNING))
+            .count()
+    };
+
+    let start = test_log().lock().expect("log").len();
+    for i in 0..3 {
+        sock.send_to(&old(10 + i), h.addr).await.expect("send");
+        // A barrier: the server answers a keep-alive after the init above.
+        h.send(&sock, &mut s, Kind::Keepalive, 0, b"b").await;
+        recv_within(&sock, ARRIVE).await.expect("keep-alive answer");
+    }
+    let text = log_since(start);
+    assert_eq!(count(&text), 1, "one warning for three refusals:\n{text}");
+
+    h.advance(61);
+    let start = test_log().lock().expect("log").len();
+    sock.send_to(&old(20), h.addr).await.expect("send");
+    h.send(&sock, &mut s, Kind::Keepalive, 0, b"b").await;
+    recv_within(&sock, ARRIVE).await.expect("keep-alive answer");
+    let text = log_since(start);
+    assert_eq!(count(&text), 1, "warned again after a minute:\n{text}");
+    let line = text.lines().find(|l| l.contains(WARNING)).expect("line");
+    assert!(line.contains("WARN"), "{line}");
 }

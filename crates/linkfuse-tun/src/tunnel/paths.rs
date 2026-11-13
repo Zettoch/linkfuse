@@ -1,0 +1,187 @@
+//! The health of one tunnel path, without any I/O. The client feeds it what it sent and what
+//! it received; it says when the path is dead and when the next keep-alive is due.
+
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// Keep-alive interval on the active path while nothing is received on it.
+pub const KEEPALIVE_ACTIVE: Duration = Duration::from_millis(250);
+
+/// Keep-alive interval on a standby path whose link has a daily cap (the phone).
+pub const KEEPALIVE_STANDBY_CAPPED: Duration = Duration::from_secs(5);
+
+/// Keep-alive interval on a standby path whose link has no cap.
+pub const KEEPALIVE_STANDBY: Duration = Duration::from_secs(1);
+
+/// A path is dead once this long passed since the first unanswered datagram sent on it.
+pub const DEAD_AFTER: Duration = Duration::from_secs(1);
+
+/// What a path is used for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Active,
+    Standby { capped: bool },
+}
+
+impl Role {
+    fn interval(self) -> Duration {
+        match self {
+            Role::Active => KEEPALIVE_ACTIVE,
+            Role::Standby { capped: true } => KEEPALIVE_STANDBY_CAPPED,
+            Role::Standby { capped: false } => KEEPALIVE_STANDBY,
+        }
+    }
+}
+
+/// The health of one path.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Health {
+    /// When the last valid (authenticated) packet arrived on this path.
+    last_valid: Option<Instant>,
+    /// The first datagram sent since the last valid packet. `None`: everything sent was
+    /// answered.
+    unanswered_since: Option<Instant>,
+    /// When the last keep-alive was sent.
+    last_keepalive: Option<Instant>,
+    /// Smoothed round-trip time from keep-alive answers.
+    srtt: Option<Duration>,
+}
+
+impl Health {
+    /// Something was sent on this path.
+    pub(crate) fn on_send(&mut self, now: Instant) {
+        if self.unanswered_since.is_none() {
+            self.unanswered_since = Some(now);
+        }
+    }
+
+    /// A keep-alive was sent on this path.
+    pub(crate) fn on_keepalive(&mut self, now: Instant) {
+        self.last_keepalive = Some(now);
+        self.on_send(now);
+    }
+
+    /// A valid packet arrived on this path.
+    pub(crate) fn on_valid(&mut self, now: Instant) {
+        self.last_valid = Some(now);
+        self.unanswered_since = None;
+    }
+
+    /// A keep-alive answer measured this round-trip time.
+    pub(crate) fn on_rtt(&mut self, rtt: Duration) {
+        self.srtt = Some(match self.srtt {
+            // Like TCP: 7/8 of the old value, 1/8 of the new one.
+            Some(old) => (old * 7 + rtt) / 8,
+            None => rtt,
+        });
+    }
+
+    pub(crate) fn srtt(&self) -> Option<Duration> {
+        self.srtt
+    }
+
+    /// When the path counts as dead, if nothing valid arrives before. `None`: not waiting for
+    /// an answer.
+    pub(crate) fn dead_at(&self) -> Option<Instant> {
+        self.unanswered_since.map(|t| t + DEAD_AFTER)
+    }
+
+    pub(crate) fn is_dead(&self, now: Instant) -> bool {
+        self.dead_at().is_some_and(|t| now >= t)
+    }
+
+    /// When the next keep-alive is due in this role. `None`: now.
+    ///
+    /// On the active path a keep-alive is only needed while nothing arrives: a valid packet
+    /// received in the last 250 ms already shows that the path works.
+    pub(crate) fn next_keepalive(&self, role: Role) -> Option<Instant> {
+        let by_interval = self.last_keepalive.map(|t| t + role.interval());
+        match role {
+            Role::Active => {
+                let idle = self.last_valid.map(|t| t + KEEPALIVE_ACTIVE);
+                by_interval.max(idle)
+            }
+            Role::Standby { .. } => by_interval,
+        }
+    }
+
+    pub(crate) fn keepalive_due(&self, role: Role, now: Instant) -> bool {
+        self.next_keepalive(role).is_none_or(|t| now >= t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_new_path_is_alive_and_wants_a_keepalive_now() {
+        let h = Health::default();
+        let now = Instant::now();
+        assert!(!h.is_dead(now));
+        assert_eq!(h.dead_at(), None);
+        for role in [
+            Role::Active,
+            Role::Standby { capped: true },
+            Role::Standby { capped: false },
+        ] {
+            assert!(h.keepalive_due(role, now));
+        }
+    }
+
+    #[test]
+    fn dead_one_second_after_the_first_unanswered_send() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.on_send(t0);
+        h.on_send(t0 + 500 * MS);
+        assert!(!h.is_dead(t0 + 999 * MS));
+        assert!(h.is_dead(t0 + 1000 * MS));
+        // An answer brings it back at once.
+        h.on_valid(t0 + 1200 * MS);
+        assert!(!h.is_dead(t0 + 5000 * MS), "nothing sent since: not dead");
+        h.on_send(t0 + 6000 * MS);
+        assert_eq!(h.dead_at(), Some(t0 + 7000 * MS));
+    }
+
+    #[test]
+    fn active_keepalive_only_while_nothing_arrives() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.on_keepalive(t0);
+        h.on_valid(t0 + 10 * MS);
+        assert!(!h.keepalive_due(Role::Active, t0 + 249 * MS));
+        assert!(h.keepalive_due(Role::Active, t0 + 260 * MS));
+        // Traffic keeps arriving: no keep-alive needed.
+        for i in 1..20 {
+            h.on_valid(t0 + i * 100 * MS);
+            assert!(!h.keepalive_due(Role::Active, t0 + i * 100 * MS + 200 * MS));
+        }
+    }
+
+    #[test]
+    fn standby_intervals_follow_the_cap() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.on_keepalive(t0);
+        h.on_valid(t0 + 20 * MS);
+        let capped = Role::Standby { capped: true };
+        let free = Role::Standby { capped: false };
+        assert_eq!(h.next_keepalive(capped), Some(t0 + KEEPALIVE_STANDBY_CAPPED));
+        assert_eq!(h.next_keepalive(free), Some(t0 + KEEPALIVE_STANDBY));
+        assert!(!h.keepalive_due(capped, t0 + 4999 * MS));
+        assert!(h.keepalive_due(capped, t0 + 5000 * MS));
+    }
+
+    #[test]
+    fn rtt_is_smoothed() {
+        let mut h = Health::default();
+        h.on_rtt(80 * MS);
+        assert_eq!(h.srtt(), Some(80 * MS));
+        h.on_rtt(160 * MS);
+        assert_eq!(h.srtt(), Some(90 * MS));
+    }
+}

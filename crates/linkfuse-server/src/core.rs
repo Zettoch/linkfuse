@@ -28,11 +28,13 @@ use std::time::{Duration, Instant};
 
 use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
-use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, MAX_INNER, Mac1Key, Responder, Rotating};
+use linkfuse_wire::session::{
+    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating,
+};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -46,6 +48,9 @@ const RECV_BUF: usize = 65536;
 
 /// How often expired sessions are dropped when there is no traffic.
 const TICK: Duration = Duration::from_secs(1);
+
+/// The warning about inits refused as old is logged at most this often.
+pub(crate) const OLD_INIT_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
 ///
@@ -356,6 +361,8 @@ struct Server {
     /// The path of the last authenticated packet.
     last: Option<u8>,
     limit: RateLimit,
+    /// When an init from the client was last logged as refused for an old timestamp.
+    old_init_warned: Option<Instant>,
     clock: Clock,
     /// The datagram to send.
     out: Vec<u8>,
@@ -377,19 +384,20 @@ impl Server {
             active: None,
             last: None,
             limit: RateLimit::new(clock()),
+            old_init_warned: None,
             clock,
             out: Vec::with_capacity(MAX_DATAGRAM),
             plain: Vec::with_capacity(MAX_DATAGRAM),
         }
     }
 
-    /// Drops the sessions once the current one has expired. The previous one is older, so it
-    /// has expired too.
+    /// Drops an expired previous session (its keys are wiped), and all sessions once the
+    /// current one has expired.
     fn drop_expired(&mut self, now: Instant) {
         if self
             .sessions
-            .as_ref()
-            .is_some_and(|r| r.current().is_expired(now))
+            .as_mut()
+            .is_some_and(|r| r.drop_expired(now))
         {
             debug!("the session expired; the client must handshake again");
             self.sessions = None;
@@ -461,6 +469,21 @@ impl Server {
                 self.out.extend_from_slice(&resp);
                 Action::Send(from)
             }
+            Err(HandshakeError::Replayed) => {
+                // The init came from the paired PC (its key was checked first), but its
+                // timestamp is not newer than the last accepted one. A PC whose clock jumped
+                // forward once is refused like this until the server restarts, so say it at the
+                // default level, once a minute at most. A replayed capture looks the same.
+                debug!(%from, "dropped a handshake: its timestamp is old");
+                let due = self
+                    .old_init_warned
+                    .is_none_or(|t| now.saturating_duration_since(t) >= OLD_INIT_WARN_EVERY);
+                if due {
+                    self.old_init_warned = Some(now);
+                    warn!(%from, "an init from the paired PC was refused as old (clock?)");
+                }
+                Action::Nothing
+            }
             Err(e) => {
                 debug!(%from, error = %e, "dropped a handshake");
                 Action::Nothing
@@ -480,7 +503,7 @@ impl Server {
             debug!(%from, "dropped a datagram: no session");
             return Action::Nothing;
         };
-        // `Rotating` cannot drop an expired previous session by itself, so refuse it here.
+        // `drop_expired` above has removed an expired previous session. A second check.
         if sessions
             .previous()
             .is_some_and(|p| p.id() == session && p.is_expired(now))

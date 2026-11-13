@@ -1226,3 +1226,182 @@ fn expiry_is_reported_but_not_enforced_by_seal_and_open() {
     assert!(p.client.is_expired(now + Duration::from_secs(180)));
     assert!(!p.client.needs_rekey(now + Duration::from_secs(120) - tick));
 }
+
+#[test]
+fn forged_responses_do_not_end_the_handshake() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let other = StaticKeypair::generate();
+    let now = Instant::now();
+    let (mut init, msg) = Initiator::new(&client, &server.public, now).expect("init");
+    let (_, real) = Responder::new()
+        .respond(&server, &client.public, &msg, now)
+        .expect("respond");
+
+    // A real response to another init (here: to another server), with our session id put in.
+    let (_, msg2) = Initiator::new(&client, &other.public, now).expect("init");
+    let (_, mut wrong) = Responder::new()
+        .respond(&other, &client.public, &msg2, now)
+        .expect("respond");
+    wrong[4..8].copy_from_slice(&init.session_id().to_be_bytes());
+    // Random bytes with the right header and length (the session id is in clear in the init).
+    let mut random = Vec::new();
+    Header::new(Kind::HandshakeResp, init.session_id(), 0, 0).write(&mut random);
+    random.extend_from_slice(&[0x5a; HANDSHAKE_RESP_LEN - HEADER_LEN]);
+    // The real response with one bit changed.
+    let mut flipped = real.clone();
+    flipped[HEADER_LEN + 40] ^= 0x01;
+
+    for bad in [&wrong, &random, &flipped, &real[..10].to_vec(), &msg] {
+        assert!(init.try_finish(bad).is_err());
+    }
+    let mut s = init.try_finish(&real).expect("the real response still works");
+    assert!(s.is_initiator());
+    // Used up after the success.
+    assert!(init.try_finish(&real).is_err());
+    let mut out = Vec::new();
+    s.seal(Kind::Data, 0, b"x", &mut out).expect("seal");
+}
+
+#[test]
+fn drop_expired_drops_the_previous_session_and_reports_the_current() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut client = Rotating::new(p.client);
+    assert!(!client.drop_expired(now));
+
+    let later = now + Duration::from_secs(120);
+    let (init, msg) = Initiator::new(&p.client_key, &p.server_key.public, later).expect("init");
+    let (_, resp) = Responder::new()
+        .respond(&p.server_key, &p.client_key.public, &msg, later)
+        .expect("respond");
+    client.rotate(init.finish(&resp).expect("finish"));
+    assert!(client.previous().is_some());
+
+    let tick = Duration::from_nanos(1);
+    assert!(!client.drop_expired(now + Duration::from_secs(180) - tick));
+    assert!(client.previous().is_some(), "not expired yet");
+
+    take_dropped_keys();
+    assert!(!client.drop_expired(now + Duration::from_secs(180)));
+    assert!(client.previous().is_none(), "the expired previous session is gone");
+    assert_eq!(take_dropped_keys(), vec![[0u8; 32]; 2], "its two keys were wiped");
+
+    assert!(!client.drop_expired(later + Duration::from_secs(180) - tick));
+    assert!(client.drop_expired(later + Duration::from_secs(180)));
+}
+
+#[test]
+fn session_from_a_handshake_that_saw_forgeries_still_talks_to_the_server() {
+    // The forgeries must not disturb the Noise state: the keys after a refused response have
+    // to be the same as without it, or the two sides would never understand each other.
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let now = Instant::now();
+    let (mut init, msg) = Initiator::new(&client, &server.public, now).expect("init");
+    let (mut server_session, real) = Responder::new()
+        .respond(&server, &client.public, &msg, now)
+        .expect("respond");
+
+    // The server's real answer to an earlier init of the same client, relabelled with our id.
+    let (_, earlier) = Initiator::new(&client, &server.public, now).expect("init");
+    let (_, mut old_real) = Responder::new()
+        .respond(&server, &client.public, &earlier, now)
+        .expect("respond");
+    old_real[4..8].copy_from_slice(&init.session_id().to_be_bytes());
+    // The right header with an empty and with a too long body.
+    let mut empty = Vec::new();
+    Header::new(Kind::HandshakeResp, init.session_id(), 0, 0).write(&mut empty);
+    let mut long = empty.clone();
+    long.extend_from_slice(&[1u8; HANDSHAKE_RESP_LEN]);
+
+    for _ in 0..3 {
+        for bad in [&old_real, &empty, &long] {
+            assert!(init.try_finish(bad).is_err());
+        }
+    }
+    let mut client_session = init.try_finish(&real).expect("the real response");
+    let d = seal(&mut client_session, Kind::Data, 3, b"to the server");
+    assert_eq!(
+        open(&mut server_session, &d),
+        Ok((Kind::Data, 3, b"to the server".to_vec()))
+    );
+    let d = seal(&mut server_session, Kind::Data, 3, b"to the client");
+    assert_eq!(
+        open(&mut client_session, &d),
+        Ok((Kind::Data, 3, b"to the client".to_vec()))
+    );
+}
+
+fn rotate_in_a_new_session(
+    r: &mut Rotating,
+    keys: (&StaticKeypair, &StaticKeypair),
+    at: Instant,
+    initiator: bool,
+) {
+    let (init, msg) = Initiator::new(keys.0, &keys.1.public, at).expect("init");
+    let (server, resp) = Responder::new()
+        .respond(keys.1, &keys.0.public, &msg, at)
+        .expect("respond");
+    r.rotate(if initiator {
+        init.finish(&resp).expect("finish")
+    } else {
+        server
+    });
+}
+
+#[test]
+fn drop_expired_without_a_previous_session_only_reports_the_current() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut r = Rotating::new(p.client);
+    for secs in [0, 1, 179] {
+        assert!(!r.drop_expired(now + Duration::from_secs(secs)));
+    }
+    assert!(r.previous().is_none());
+    // Repeated calls are harmless, and an expired current session keeps being reported.
+    assert!(r.drop_expired(now + Duration::from_secs(180)));
+    assert!(r.drop_expired(now + Duration::from_secs(10_000)));
+    // It does not remove the current session itself; the caller drops the whole Rotating.
+    let mut out = Vec::new();
+    r.seal(Kind::Data, 0, b"x", &mut out).expect("still there");
+}
+
+#[test]
+fn drop_expired_never_drops_a_previous_session_that_is_still_valid() {
+    // The current session is older than the previous one only in time of creation order: the
+    // previous one (created first) expires first, the current one lives on.
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut r = Rotating::new(p.client);
+    rotate_in_a_new_session(&mut r, (&p.client_key, &p.server_key), now + Duration::from_secs(100), true);
+    assert!(r.previous().is_some());
+    assert!(!r.drop_expired(now + Duration::from_secs(179)));
+    assert!(r.previous().is_some(), "179 s old: still valid");
+    assert!(!r.drop_expired(now + Duration::from_secs(180)));
+    assert!(r.previous().is_none(), "180 s old: gone");
+    // The current session (100 s newer) is fine until 280 s.
+    assert!(!r.drop_expired(now + Duration::from_secs(279)));
+    assert!(r.drop_expired(now + Duration::from_secs(280)));
+}
+
+#[test]
+fn drop_expired_on_the_server_side_with_an_unconfirmed_rotation() {
+    // The server's new session is unconfirmed, so it keeps sealing under the previous one;
+    // once that expired, the previous one must be dropped and the current one used.
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut r = Rotating::new(p.server);
+    rotate_in_a_new_session(&mut r, (&p.client_key, &p.server_key), now + Duration::from_secs(120), false);
+    assert!(r.previous().is_some());
+    let prev_id = r.previous().expect("previous").id();
+    let cur_id = r.current().id();
+    let mut out = Vec::new();
+    r.seal(Kind::Data, 0, b"x", &mut out).expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, prev_id);
+
+    assert!(!r.drop_expired(now + Duration::from_secs(180)));
+    assert!(r.previous().is_none());
+    r.seal(Kind::Data, 0, b"x", &mut out).expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, cur_id);
+}

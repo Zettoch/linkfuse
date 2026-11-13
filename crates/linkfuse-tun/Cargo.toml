@@ -14,7 +14,11 @@ etherparse = "0.20.3"
 ipstack = "1.0.1"
 linkfuse-core = { path = "../linkfuse-core" }
 linkfuse-proxy = { path = "../linkfuse-proxy" }
+linkfuse-wire = { path = "../linkfuse-wire" }
 sha2 = "0.11.1"
+# A plain non-blocking send on the tunnel's UDP sockets (tokio's `try_send` refuses one until
+# the socket's first readiness event). Already in the tree through tokio.
+socket2 = "0.6.5"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
 tracing = "0.1.44"
@@ -23,4 +27,7 @@ tracing = "0.1.44"
 tun-rs = { version = "2.8.18", features = ["async"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+# The tunnel tests run the real server core in-process.
+linkfuse-server = { path = "../linkfuse-server" }
+# test-util: paused time for the tunnel client's timing tests.
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }

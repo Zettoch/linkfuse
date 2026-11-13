@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use linkfuse_wire::frame::{HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
-use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, Initiator, MAX_INNER, Session};
+use linkfuse_wire::session::{
+    HANDSHAKE_INIT_LEN, Initiator, MAC_LEN, MAX_INNER, Session, tai64n,
+};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
@@ -24,8 +26,10 @@ struct Harness {
     server: PublicKey,
     client: StaticKeypair,
     dev: FakeDeviceHandle,
-    /// Seconds added to the server's clock.
+    /// Milliseconds added to the server's clock.
     offset: Arc<AtomicU64>,
+    /// With a frozen clock, time moves only by `advance`.
+    frozen: Option<Instant>,
     task: JoinHandle<io::Result<()>>,
 }
 
@@ -37,6 +41,15 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start() -> Harness {
+        Harness::start_with(None).await
+    }
+
+    /// A server whose clock stands still unless the test moves it.
+    async fn start_frozen() -> Harness {
+        Harness::start_with(Some(Instant::now())).await
+    }
+
+    async fn start_with(frozen: Option<Instant>) -> Harness {
         test_log();
         let keypair = StaticKeypair::generate();
         let server = keypair.public;
@@ -46,12 +59,14 @@ impl Harness {
         let (device, dev) = fake_device();
         let offset = Arc::new(AtomicU64::new(0));
         let off = offset.clone();
-        let clock: Clock =
-            Arc::new(move || Instant::now() + Duration::from_secs(off.load(Ordering::SeqCst)));
+        let clock: Clock = Arc::new(move || {
+            frozen.unwrap_or_else(Instant::now) + Duration::from_millis(off.load(Ordering::SeqCst))
+        });
         let cfg = ServerConfig {
             listen: addr,
             keypair,
             client: client.public,
+            client_inner: DEFAULT_CLIENT_INNER,
         };
         let task = tokio::spawn(run_with_clock(cfg, socket, device, clock));
         Harness {
@@ -60,17 +75,28 @@ impl Harness {
             client,
             dev,
             offset,
+            frozen,
             task,
         }
     }
 
     fn advance(&self, secs: u64) {
-        self.offset.fetch_add(secs, Ordering::SeqCst);
+        self.advance_ms(secs * 1000);
+    }
+
+    fn advance_ms(&self, ms: u64) {
+        self.offset.fetch_add(ms, Ordering::SeqCst);
     }
 
     /// The server's clock, for the client's own session times.
     fn now(&self) -> Instant {
-        Instant::now() + Duration::from_secs(self.offset.load(Ordering::SeqCst))
+        self.frozen.unwrap_or_else(Instant::now)
+            + Duration::from_millis(self.offset.load(Ordering::SeqCst))
+    }
+
+    /// A valid init from the allowed client, not sent.
+    fn init(&self) -> (Initiator, Vec<u8>) {
+        Initiator::new(&self.client, &self.server, self.now()).expect("init")
     }
 
     async fn socket(&self) -> UdpSocket {
@@ -144,12 +170,25 @@ async fn recv_open(sock: &UdpSocket, s: &mut Session) -> (Kind, u8, Vec<u8>) {
     (kind, path, out)
 }
 
-/// A small IPv4-looking packet.
-fn ipv4(tag: u8) -> Vec<u8> {
-    let mut p = vec![0u8; 28];
+/// The client's inner address in the tests (inside `DEFAULT_CLIENT_INNER`).
+const CLIENT_IP: [u8; 4] = [198, 18, 0, 2];
+
+/// A well-formed IPv4 packet of `len` bytes from `src` (header checksum not set).
+fn ipv4_from(src: [u8; 4], len: usize, tag: u8) -> Vec<u8> {
+    let mut p = vec![0u8; len];
     p[0] = 0x45;
-    p[27] = tag;
+    p[2..4].copy_from_slice(&u16::try_from(len).expect("len").to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&[203, 0, 113, 9]);
+    p[len - 1] = tag;
     p
+}
+
+/// A small IPv4 packet from the client's inner address.
+fn ipv4(tag: u8) -> Vec<u8> {
+    ipv4_from(CLIENT_IP, 28, tag)
 }
 
 /// Waits until the server handled everything sent before on `sock`: a keepalive comes back.
@@ -397,37 +436,344 @@ async fn rekey_keeps_traffic_flowing() {
     assert_eq!(h.dev.next_written(SILENCE).await, None);
 }
 
-#[tokio::test]
-async fn handshake_flood_is_rate_limited() {
-    let h = Harness::start().await;
-    let sock = h.socket().await;
-    for _ in 0..30 {
-        let (_init, msg) = Initiator::new(&h.client, &h.server, h.now()).expect("init");
-        sock.send_to(&msg, h.addr).await.expect("send");
-    }
+/// Counts the datagrams that come back on `sock` until it is quiet.
+async fn count_answers(sock: &UdpSocket) -> usize {
     let mut answers = 0;
-    while recv_within(&sock, SILENCE).await.is_some() {
+    while recv_within(sock, SILENCE).await.is_some() {
         answers += 1;
     }
-    assert!((1..=10).contains(&answers), "{answers} answers");
+    answers
+}
+
+/// Sends `datagrams` to the server over and over from a socket of its own, until aborted.
+/// About 20 per millisecond at most, so the loopback socket buffer never fills up.
+fn spawn_flood(h: &Harness, datagrams: Vec<Vec<u8>>) -> JoinHandle<()> {
+    let addr = h.addr;
+    tokio::spawn(async move {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind flood");
+        loop {
+            for chunk in datagrams.chunks(20) {
+                for d in chunk {
+                    let _ = sock.send_to(d, addr).await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    })
+}
+
+/// A valid init from the allowed client with its mac1 broken.
+fn bad_mac1(h: &Harness) -> Vec<u8> {
+    let (_, mut msg) = h.init();
+    msg[HANDSHAKE_INIT_LEN - 1] ^= 0x01;
+    msg
+}
+
+#[tokio::test]
+async fn handshake_flood_is_rate_limited() {
+    // The server's clock stands still: all 100 inits come within its first second.
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let inits: Vec<Vec<u8>> = (0..100).map(|_| h.init().1).collect();
+    for msg in &inits {
+        sock.send_to(msg, h.addr).await.expect("send");
+    }
+    let answers = count_answers(&sock).await;
+    assert!(answers <= 10, "{answers} answers in the first second");
+    assert!(answers >= 1, "the first handshakes are answered");
+
+    // The bucket refills at 10 per second: after 100 ms, one more.
+    h.advance_ms(100);
+    let inits: Vec<Vec<u8>> = (0..20).map(|_| h.init().1).collect();
+    for msg in &inits {
+        sock.send_to(msg, h.addr).await.expect("send");
+    }
+    assert_eq!(count_answers(&sock).await, 1);
 }
 
 #[test]
-fn rate_limit_allows_ten_per_second() {
+fn rate_limit_is_a_token_bucket_of_ten_per_second() {
     let t0 = Instant::now();
-    let mut limit = RateLimit::new();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let mut limit = RateLimit::new(t0);
+    // A full bucket: a burst of 10.
     for i in 0..10 {
-        assert!(limit.allow(t0 + Duration::from_millis(i)), "handshake {i}");
+        assert!(limit.allow(ms(i)), "handshake {i}");
     }
-    assert!(!limit.allow(t0 + Duration::from_millis(500)));
-    assert!(!limit.allow(t0 + Duration::from_millis(999)));
-    assert!(limit.allow(t0 + Duration::from_millis(1000)));
+    assert!(!limit.allow(ms(10)));
+    assert!(!limit.allow(ms(99)));
+    // Then one token every 100 ms.
+    assert!(limit.allow(ms(100)));
+    assert!(!limit.allow(ms(150)));
+    assert!(limit.allow(ms(200)));
+    assert!(!limit.allow(ms(200)));
+    // A steady stream for one second: the burst of 10, then one per 100 ms.
+    let mut limit = RateLimit::new(t0);
+    let allowed = (900..1900u64).filter(|&i| limit.allow(ms(i))).count();
+    assert_eq!(allowed, 10 + 9);
+    // A long quiet time fills the bucket to 10, not more.
+    let mut limit = RateLimit::new(t0);
+    let later = t0 + Duration::from_secs(3600);
+    for i in 0..10 {
+        assert!(limit.allow(later), "handshake {i}");
+    }
+    assert!(!limit.allow(later));
     // A clock that goes back does not open the gate again.
-    let mut limit = RateLimit::new();
+    let mut limit = RateLimit::new(t0);
     for _ in 0..10 {
         assert!(limit.allow(t0 + Duration::from_secs(5)));
     }
     assert!(!limit.allow(t0));
+    assert!(!limit.allow(t0 + Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn handshake_without_valid_mac1_is_dropped_before_the_budget() {
+    // A frozen clock: the budget never refills during the test.
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let other_server = StaticKeypair::generate();
+    let mut bad = Vec::new();
+    for _ in 0..30 {
+        bad.push(bad_mac1(&h));
+        // A mac1 made for another server's key.
+        let (_, msg) = Initiator::new(&h.client, &other_server.public, h.now()).expect("init");
+        bad.push(msg);
+        // A valid body with the mac1 zeroed.
+        let (_, mut msg) = h.init();
+        msg[HANDSHAKE_INIT_LEN - MAC_LEN..].fill(0);
+        bad.push(msg);
+    }
+    for d in &bad {
+        sock.send_to(d, h.addr).await.expect("send");
+    }
+    assert_eq!(count_answers(&sock).await, 0);
+
+    // The whole burst of 10 is still there.
+    let mut answered = 0;
+    for _ in 0..10 {
+        let (init, msg) = h.init();
+        sock.send_to(&msg, h.addr).await.expect("send");
+        let resp = recv_within(&sock, ARRIVE).await.expect("a handshake response");
+        init.finish(&resp).expect("the response finishes the handshake");
+        answered += 1;
+    }
+    assert_eq!(answered, 10);
+}
+
+#[tokio::test]
+async fn flood_of_bad_mac1_does_not_block_the_real_client() {
+    let mut h = Harness::start().await;
+    let flood = spawn_flood(&h, (0..200).map(|_| bad_mac1(&h)).collect());
+    // Let the flood run for well over a second's budget first.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+    h.send(&sock, &mut s, Kind::Data, 0, &ipv4(1)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+    flood.abort();
+}
+
+#[tokio::test]
+async fn replayed_valid_init_does_not_use_the_budget() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    // An attacker captures the client's valid init (and its handshake is done).
+    let (init, captured) = h.init();
+    sock.send_to(&captured, h.addr).await.expect("send");
+    let resp = recv_within(&sock, ARRIVE).await.expect("a handshake response");
+    init.finish(&resp).expect("finish");
+
+    // Then replays it, without pause, while the real client handshakes again.
+    let flood = spawn_flood(&h, vec![captured; 20]);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut s = h.handshake(&sock).await;
+    h.send(&sock, &mut s, Kind::Data, 0, &ipv4(1)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+    // And once more, a full second's budget later: still fine.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut s = h.handshake(&sock).await;
+    h.send(&sock, &mut s, Kind::Data, 0, &ipv4(2)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(2)));
+    flood.abort();
+}
+
+#[test]
+fn seen_inits_is_a_bounded_lru() {
+    let mut seen = SeenInits::new();
+    let d = |i: u32| SeenInits::hash(&i.to_le_bytes());
+    // Checks and inserts like the server: a miss is remembered.
+    let mut check = |i: u32| {
+        let hit = seen.seen(&d(i));
+        if !hit {
+            seen.insert(d(i));
+        }
+        hit
+    };
+    for i in 0..SEEN_INITS as u32 {
+        assert!(!check(i), "{i}");
+    }
+    // All are remembered; a repeat refreshes its place.
+    for i in 0..SEEN_INITS as u32 {
+        assert!(check(i), "{i}");
+    }
+    assert!(check(0));
+    // One new entry pushes out the least recently seen (1), not the refreshed 0.
+    assert!(!check(1000));
+    assert!(check(0));
+    assert!(!check(1));
+    // Any number of new entries never grows it.
+    for i in 2000..3000u32 {
+        check(i);
+    }
+    assert_eq!(seen.len(), SEEN_INITS);
+    assert_ne!(d(1), d(2));
+}
+
+#[tokio::test]
+async fn path_address_change_is_followed() {
+    let mut h = Harness::start().await;
+    let a = h.socket().await;
+    let mut s = h.handshake(&a).await;
+    h.send(&a, &mut s, Kind::Data, 0, &ipv4(1)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+    h.send(&a, &mut s, Kind::PathActive, 0, &[0]).await;
+    barrier(&h, &a, &mut s, 0).await;
+    h.dev.inject(&ipv4(2)).await.expect("inject");
+    assert_eq!(recv_open(&a, &mut s).await, (Kind::Data, 0, ipv4(2)));
+
+    // The NAT gives path 0 a new source port: no new handshake, same session.
+    let b = h.socket().await;
+    h.send(&b, &mut s, Kind::Data, 0, &ipv4(3)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(3)));
+    h.dev.inject(&ipv4(4)).await.expect("inject");
+    assert_eq!(recv_open(&b, &mut s).await, (Kind::Data, 0, ipv4(4)));
+    assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+    // Keepalives are answered at the new address too.
+    barrier(&h, &b, &mut s, 0).await;
+    assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+}
+
+#[tokio::test]
+async fn old_timestamps_are_refused_after_restart_of_client() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let now = std::time::SystemTime::now();
+    let (init, msg) =
+        Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(now)).expect("init");
+    sock.send_to(&msg, h.addr).await.expect("send");
+    let resp = recv_within(&sock, ARRIVE).await.expect("a handshake response");
+    init.finish(&resp).expect("finish");
+
+    // The client restarts with a clock that is behind, or the same time: refused, silently.
+    for ts in [now - Duration::from_secs(60), now] {
+        let (_, msg) =
+            Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(ts)).expect("init");
+        sock.send_to(&msg, h.addr).await.expect("send");
+    }
+    assert_eq!(recv_within(&sock, SILENCE).await, None);
+
+    // A newer timestamp is accepted and works.
+    let later = now + Duration::from_secs(1);
+    let (init, msg) =
+        Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(later)).expect("init");
+    sock.send_to(&msg, h.addr).await.expect("send");
+    let resp = recv_within(&sock, ARRIVE).await.expect("a handshake response");
+    let mut s = init.finish(&resp).expect("finish");
+    h.send(&sock, &mut s, Kind::Data, 0, &ipv4(1)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+}
+
+#[tokio::test]
+async fn handshake_after_expiry_forgets_old_paths() {
+    let mut h = Harness::start().await;
+    let a = h.socket().await;
+    let mut s1 = h.handshake(&a).await;
+    h.send(&a, &mut s1, Kind::Data, 0, &ipv4(1)).await;
+    assert!(h.dev.next_written(ARRIVE).await.is_some());
+    h.send(&a, &mut s1, Kind::PathActive, 0, &[0]).await;
+    barrier(&h, &a, &mut s1, 0).await;
+
+    // The client restarts much later, from another address. Its new state has no paths yet.
+    h.advance(181);
+    let b = h.socket().await;
+    let mut s2 = h.handshake(&b).await;
+    h.dev.inject(&ipv4(2)).await.expect("inject");
+    assert_eq!(recv_within(&a, SILENCE).await, None);
+    assert_eq!(recv_within(&b, Duration::from_millis(100)).await, None);
+
+    // Its first packet sets the return path; the old PathActive is gone.
+    h.send(&b, &mut s2, Kind::Data, 1, &ipv4(3)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(3)));
+    h.dev.inject(&ipv4(4)).await.expect("inject");
+    assert_eq!(recv_open(&b, &mut s2).await, (Kind::Data, 1, ipv4(4)));
+    assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+}
+
+#[tokio::test]
+async fn data_with_foreign_source_address_is_dropped() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+
+    let mut short_total = ipv4(1);
+    short_total[2..4].copy_from_slice(&27u16.to_be_bytes());
+    let mut long_total = ipv4(1);
+    long_total[2..4].copy_from_slice(&29u16.to_be_bytes());
+    let mut ihl_4 = ipv4(1);
+    ihl_4[0] = 0x44;
+    let mut ihl_too_long = ipv4(1);
+    ihl_too_long[0] = 0x48;
+    let mut v6 = ipv4(1);
+    v6[0] = 0x65;
+    let bad: Vec<Vec<u8>> = vec![
+        ipv4_from([198, 18, 0, 4], 28, 1),
+        ipv4_from([198, 17, 255, 255], 28, 1),
+        ipv4_from([10, 0, 0, 2], 28, 1),
+        ipv4_from([0, 0, 0, 0], 28, 1),
+        ipv4_from([255, 255, 255, 255], 28, 1),
+        short_total,
+        long_total,
+        ihl_4,
+        ihl_too_long,
+        v6,
+        ipv4(1)[..19].to_vec(),
+        vec![0x45],
+        vec![],
+    ];
+    for p in &bad {
+        h.send(&sock, &mut s, Kind::Data, 0, p).await;
+    }
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+    assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
+
+    // Every address inside 198.18.0.0/30 is the client's.
+    for last in 0..4u8 {
+        let p = ipv4_from([198, 18, 0, last], 40, last);
+        h.send(&sock, &mut s, Kind::Data, 0, &p).await;
+        assert_eq!(h.dev.next_written(ARRIVE).await, Some(p));
+    }
+}
+
+#[test]
+fn ipv4_net_contains_only_its_addresses() {
+    use std::net::Ipv4Addr;
+    let net = DEFAULT_CLIENT_INNER;
+    assert_eq!((net.addr(), net.prefix()), (Ipv4Addr::new(198, 18, 0, 0), 30));
+    assert!(net.contains(Ipv4Addr::new(198, 18, 0, 0)));
+    assert!(net.contains(Ipv4Addr::new(198, 18, 0, 3)));
+    assert!(!net.contains(Ipv4Addr::new(198, 18, 0, 4)));
+    assert!(!net.contains(Ipv4Addr::new(199, 18, 0, 1)));
+    // Host bits in the address are cleared; prefixes over 32 are refused.
+    let n = Ipv4Net::new(Ipv4Addr::new(10, 1, 2, 3), 8).expect("net");
+    assert_eq!(n.addr(), Ipv4Addr::new(10, 0, 0, 0));
+    assert!(n.contains(Ipv4Addr::new(10, 255, 0, 1)));
+    assert!(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 33).is_none());
+    let all = Ipv4Net::new(Ipv4Addr::new(1, 2, 3, 4), 0).expect("net");
+    assert!(all.contains(Ipv4Addr::new(255, 255, 255, 255)));
+    let one = Ipv4Net::new(Ipv4Addr::new(1, 2, 3, 4), 32).expect("net");
+    assert!(one.contains(Ipv4Addr::new(1, 2, 3, 4)));
+    assert!(!one.contains(Ipv4Addr::new(1, 2, 3, 5)));
 }
 
 #[tokio::test]
@@ -511,8 +857,7 @@ async fn data_at_max_inner_is_delivered_and_oversized_datagrams_are_dropped() {
     let sock = h.socket().await;
     let mut s = h.handshake(&sock).await;
 
-    let mut big = vec![0x45u8; MAX_INNER];
-    big[1] = 7;
+    let big = ipv4_from(CLIENT_IP, MAX_INNER, 7);
     h.send(&sock, &mut s, Kind::Data, 0, &big).await;
     assert_eq!(h.dev.next_written(ARRIVE).await, Some(big.clone()));
 
@@ -613,6 +958,7 @@ fn server_path_table_is_a_fixed_array() {
         listen: "127.0.0.1:0".parse().expect("addr"),
         keypair: StaticKeypair::generate(),
         client: StaticKeypair::generate().public,
+        client_inner: DEFAULT_CLIENT_INNER,
     };
     let server = Server::new(cfg, Arc::new(Instant::now));
     assert_eq!(len_of(&server.paths), 256);
@@ -685,4 +1031,359 @@ async fn rekeys_while_traffic_flows_in_both_directions() {
         );
         s = s_new;
     }
+}
+
+// ---- Tester additions (Task 5) ----
+
+/// A valid init whose timestamp is `base + ms`, so a test can make many in a known order.
+fn init_at(h: &Harness, base: std::time::SystemTime, ms: u64) -> (Initiator, Vec<u8>) {
+    Initiator::with_timestamp(
+        &h.client,
+        &h.server,
+        h.now(),
+        tai64n(base + Duration::from_millis(ms)),
+    )
+    .expect("init")
+}
+
+/// Sends `msg` and returns whether a datagram came back.
+async fn answered(h: &Harness, sock: &UdpSocket, msg: &[u8]) -> bool {
+    sock.send_to(msg, h.addr).await.expect("send");
+    recv_within(sock, SILENCE).await.is_some()
+}
+
+/// Ten fresh handshakes in a row: the whole burst must still be available.
+async fn assert_full_burst(h: &Harness, sock: &UdpSocket) {
+    for i in 0..10 {
+        let (init, msg) = h.init();
+        sock.send_to(&msg, h.addr).await.expect("send");
+        let resp = recv_within(sock, ARRIVE).await.unwrap_or_else(|| panic!("answer {i}"));
+        init.finish(&resp).expect("finish");
+    }
+}
+
+#[tokio::test]
+async fn init_with_mac1_for_a_different_server_key_is_dropped_before_the_budget() {
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    // Real bodies for this server, but the mac1 is computed with another server's key.
+    let other = StaticKeypair::generate();
+    let wrong = Mac1Key::new(&other.public);
+    for _ in 0..40 {
+        let (_, mut msg) = h.init();
+        let body = HANDSHAKE_INIT_LEN - MAC_LEN;
+        let mac = wrong.mac(&msg[..body]);
+        msg[body..].copy_from_slice(&mac);
+        sock.send_to(&msg, h.addr).await.expect("send");
+    }
+    assert_eq!(count_answers(&sock).await, 0);
+    assert_full_burst(&h, &sock).await;
+}
+
+#[tokio::test]
+async fn truncated_init_is_dropped_before_the_budget() {
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    for cut in [1usize, 8, MAC_LEN - 1, MAC_LEN, MAC_LEN + 1, HEADER_LEN] {
+        for _ in 0..8 {
+            let (_, msg) = h.init();
+            sock.send_to(&msg[..HANDSHAKE_INIT_LEN - cut], h.addr).await.expect("send");
+        }
+    }
+    // One byte too long (an extra trailing byte after a valid mac1) is refused as well.
+    let (_, mut long) = h.init();
+    long.push(0);
+    sock.send_to(&long, h.addr).await.expect("send");
+    assert_eq!(count_answers(&sock).await, 0);
+    assert_full_burst(&h, &sock).await;
+}
+
+/// Sends 65 distinct valid inits (answered one by one, the bucket refilled between them) and
+/// leaves the bucket empty. Returns the inits in order.
+async fn fill_seen_set(h: &Harness, sock: &UdpSocket, base: std::time::SystemTime) -> Vec<Vec<u8>> {
+    let mut inits = Vec::new();
+    for i in 0..(SEEN_INITS as u64 + 1) {
+        if i >= 10 {
+            h.advance_ms(100);
+        }
+        let (init, msg) = init_at(h, base, i);
+        sock.send_to(&msg, h.addr).await.expect("send");
+        let resp = recv_within(sock, ARRIVE).await.unwrap_or_else(|| panic!("answer {i}"));
+        init.finish(&resp).expect("finish");
+        inits.push(msg);
+    }
+    inits
+}
+
+#[tokio::test]
+async fn the_65th_distinct_init_makes_the_server_forget_the_first() {
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let base = std::time::SystemTime::now();
+    let inits = fill_seen_set(&h, &sock, base).await;
+
+    // One token. A replay of init 0 is no longer remembered: it takes the token (and is then
+    // refused by the timestamp check), so a fresh init right after finds the bucket empty.
+    h.advance_ms(100);
+    sock.send_to(&inits[0], h.addr).await.expect("send");
+    assert_eq!(recv_within(&sock, SILENCE).await, None);
+    let (_, fresh) = init_at(&h, base, 1000);
+    assert!(!answered(&h, &sock, &fresh).await, "the token was used by the forgotten init");
+}
+
+#[tokio::test]
+async fn an_init_still_in_the_set_does_not_take_a_token() {
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let base = std::time::SystemTime::now();
+    let inits = fill_seen_set(&h, &sock, base).await;
+
+    // Init 1 and init 64 are still remembered (only init 0 was pushed out): dropped before the
+    // budget, so the one token is still there for a fresh init.
+    h.advance_ms(100);
+    sock.send_to(&inits[1], h.addr).await.expect("send");
+    sock.send_to(&inits[SEEN_INITS], h.addr).await.expect("send");
+    assert_eq!(recv_within(&sock, SILENCE).await, None);
+    let (_, fresh) = init_at(&h, base, 1000);
+    assert!(answered(&h, &sock, &fresh).await, "the token must be unused");
+}
+
+/// Sends `count` fresh inits at once and returns how many were answered.
+async fn burst(
+    h: &Harness,
+    sock: &UdpSocket,
+    base: std::time::SystemTime,
+    n: &mut u64,
+    count: u64,
+) -> usize {
+    for _ in 0..count {
+        *n += 1;
+        let (_, msg) = init_at(h, base, *n);
+        sock.send_to(&msg, h.addr).await.expect("send");
+    }
+    count_answers(sock).await
+}
+
+#[tokio::test]
+async fn token_bucket_refills_at_ten_per_second_on_the_server() {
+    let h = Harness::start_frozen().await;
+    let sock = h.socket().await;
+    let base = std::time::SystemTime::now();
+    let mut n = 0u64;
+    assert_eq!(burst(&h, &sock, base, &mut n, 15).await, 10);
+    // 500 ms: exactly 5 tokens.
+    h.advance_ms(500);
+    assert_eq!(burst(&h, &sock, base, &mut n, 15).await, 5);
+    // 99 ms: still none. 1 ms more: one.
+    h.advance_ms(99);
+    assert_eq!(burst(&h, &sock, base, &mut n, 3).await, 0);
+    h.advance_ms(1);
+    assert_eq!(burst(&h, &sock, base, &mut n, 3).await, 1);
+    // A long quiet time fills the bucket to 10 and no further.
+    h.advance(60);
+    assert_eq!(burst(&h, &sock, base, &mut n, 30).await, 10);
+}
+
+#[test]
+fn token_bucket_keeps_the_partial_refill() {
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let mut limit = RateLimit::new(t0);
+    for _ in 0..10 {
+        assert!(limit.allow(t0));
+    }
+    // 150 ms: one token; the other 50 ms are not lost: the next comes at 200 ms.
+    assert!(!limit.allow(ms(99)));
+    assert!(limit.allow(ms(150)));
+    assert!(!limit.allow(ms(199)));
+    assert!(limit.allow(ms(200)));
+    assert!(!limit.allow(ms(299)));
+    assert!(limit.allow(ms(300)));
+    // A partly drained bucket refills to 10 and no more.
+    let mut limit = RateLimit::new(t0);
+    for _ in 0..4 {
+        assert!(limit.allow(t0));
+    }
+    let later = ms(10_000);
+    for i in 0..10 {
+        assert!(limit.allow(later), "{i}");
+    }
+    assert!(!limit.allow(later));
+}
+
+#[test]
+fn ipv4_source_accepts_only_well_formed_packets() {
+    use std::net::Ipv4Addr;
+    let good = ipv4_from([198, 18, 0, 1], 28, 0);
+    assert_eq!(ipv4_source(&good), Some(Ipv4Addr::new(198, 18, 0, 1)));
+    // IHL 6 (24-byte header) is fine when it fits and the total length matches.
+    let mut opts = ipv4_from([198, 18, 0, 1], 28, 0);
+    opts[0] = 0x46;
+    assert_eq!(ipv4_source(&opts), Some(Ipv4Addr::new(198, 18, 0, 1)));
+    // Bad version nibble, IHL below 5, header longer than the packet.
+    for v in [0u8, 1, 5, 6, 7, 15] {
+        let mut p = good.clone();
+        p[0] = (v << 4) | 5;
+        assert_eq!(ipv4_source(&p), None, "version {v}");
+    }
+    for ihl in 0..5u8 {
+        let mut p = good.clone();
+        p[0] = 0x40 | ihl;
+        assert_eq!(ipv4_source(&p), None, "ihl {ihl}");
+    }
+    let mut p = ipv4_from([198, 18, 0, 1], 24, 0);
+    p[0] = 0x4F; // a 60-byte header in a 24-byte packet
+    assert_eq!(ipv4_source(&p), None);
+    // Claimed total length longer or shorter than the packet, or zero.
+    for total in [0u16, 1, 27, 29, 0xFFFF] {
+        let mut p = good.clone();
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        assert_eq!(ipv4_source(&p), None, "total {total}");
+    }
+    // Truncated below 20 bytes never panics and is refused.
+    for len in 0..20 {
+        assert_eq!(ipv4_source(&good[..len]), None, "len {len}");
+    }
+    assert_eq!(ipv4_source(&[0x60; 40]), None);
+}
+
+#[test]
+fn client_inner_edges_of_a_slash_30() {
+    use std::net::Ipv4Addr;
+    let net = DEFAULT_CLIENT_INNER;
+    // Network (.0) and broadcast (.3) addresses are inside: the check is the prefix only.
+    for last in 0..=3u8 {
+        assert!(net.contains(Ipv4Addr::new(198, 18, 0, last)), ".{last}");
+    }
+    for ip in [
+        Ipv4Addr::new(198, 18, 0, 4),
+        Ipv4Addr::new(198, 17, 255, 255),
+        Ipv4Addr::new(198, 18, 1, 0),
+        Ipv4Addr::new(198, 19, 0, 0),
+        Ipv4Addr::new(0, 0, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 255),
+    ] {
+        assert!(!net.contains(ip), "{ip}");
+    }
+    let n31 = Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 3), 31).expect("net");
+    assert_eq!(n31.addr(), Ipv4Addr::new(198, 18, 0, 2));
+    assert!(n31.contains(Ipv4Addr::new(198, 18, 0, 3)));
+    assert!(!n31.contains(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(!n31.contains(Ipv4Addr::new(198, 18, 0, 4)));
+}
+
+#[tokio::test]
+async fn each_malformed_data_packet_is_dropped_alone_and_the_session_survives() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut p = ipv4(1);
+    p[2..4].copy_from_slice(&1000u16.to_be_bytes());
+    cases.push(("length longer than payload", p));
+    let mut p = ipv4(1);
+    p[2..4].copy_from_slice(&20u16.to_be_bytes());
+    cases.push(("length shorter than payload", p));
+    for v in [0x05u8, 0x15, 0x55, 0x65, 0xF5] {
+        let mut p = ipv4(1);
+        p[0] = v;
+        cases.push(("bad version nibble", p));
+    }
+    for ihl in 0..5u8 {
+        let mut p = ipv4(1);
+        p[0] = 0x40 | ihl;
+        cases.push(("IHL below 5", p));
+    }
+    let mut p = ipv4(1);
+    p[0] = 0x4F;
+    cases.push(("IHL longer than packet", p));
+    let mut v6 = vec![0u8; 48];
+    v6[0] = 0x60;
+    v6[4..6].copy_from_slice(&8u16.to_be_bytes());
+    v6[6] = 17;
+    v6[7] = 64;
+    v6[8..24].copy_from_slice(&[0xFD; 16]);
+    cases.push(("IPv6", v6));
+    for (name, p) in &cases {
+        h.send(&sock, &mut s, Kind::Data, 0, p).await;
+        assert_eq!(h.dev.next_written(Duration::from_millis(150)).await, None, "{name}");
+    }
+    assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
+    // The session is intact: a good packet passes, and so does an IHL 6 packet.
+    let mut opts = ipv4(2);
+    opts[0] = 0x46;
+    for p in [ipv4(3), opts] {
+        h.send(&sock, &mut s, Kind::Data, 0, &p).await;
+        assert_eq!(h.dev.next_written(ARRIVE).await, Some(p));
+    }
+}
+
+#[tokio::test]
+async fn dropped_inner_packet_still_moves_the_path_because_it_authenticated() {
+    // Documented in the task 5 report: the path/last update happens before the inner check.
+    let mut h = Harness::start().await;
+    let a = h.socket().await;
+    let b = h.socket().await;
+    let mut s = h.handshake(&a).await;
+    h.send(&a, &mut s, Kind::Data, 0, &ipv4(1)).await;
+    assert!(h.dev.next_written(ARRIVE).await.is_some());
+    h.send(&b, &mut s, Kind::Data, 1, &ipv4_from([10, 0, 0, 1], 28, 2)).await;
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+    h.dev.inject(&ipv4(3)).await.expect("inject");
+    assert_eq!(recv_open(&b, &mut s).await, (Kind::Data, 1, ipv4(3)));
+}
+
+#[tokio::test]
+async fn client_restart_within_the_session_replies_follow_the_first_new_packet() {
+    let mut h = Harness::start().await;
+    let a = h.socket().await;
+    let mut s1 = h.handshake(&a).await;
+    h.send(&a, &mut s1, Kind::Data, 0, &ipv4(1)).await;
+    assert!(h.dev.next_written(ARRIVE).await.is_some());
+
+    // The client restarts: new socket, new handshake (newer timestamp), session still alive.
+    let b = h.socket().await;
+    let mut s2 = h.handshake(&b).await;
+    // The handshake alone does not set a path (paths survive a rotation).
+    h.dev.inject(&ipv4(2)).await.expect("inject");
+    assert_eq!(recv_open(&a, &mut s1).await, (Kind::Data, 0, ipv4(2)));
+    assert_eq!(recv_within(&b, Duration::from_millis(100)).await, None);
+    // The first packet from the new port on the same path id moves it, and replies are
+    // sealed under the new session.
+    h.send(&b, &mut s2, Kind::Data, 0, &ipv4(3)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(3)));
+    h.dev.inject(&ipv4(4)).await.expect("inject");
+    assert_eq!(recv_open(&b, &mut s2).await, (Kind::Data, 0, ipv4(4)));
+    assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+}
+
+#[tokio::test]
+async fn client_restart_after_expiry_replies_go_to_the_new_port_on_the_same_path_id() {
+    let mut h = Harness::start().await;
+    let a = h.socket().await;
+    let mut s1 = h.handshake(&a).await;
+    h.send(&a, &mut s1, Kind::Data, 0, &ipv4(1)).await;
+    assert!(h.dev.next_written(ARRIVE).await.is_some());
+    h.send(&a, &mut s1, Kind::PathActive, 0, &[0]).await;
+    barrier(&h, &a, &mut s1, 0).await;
+
+    h.advance(200);
+    let b = h.socket().await;
+    let mut s2 = h.handshake(&b).await;
+    // Fresh state: nothing to send to until the new client speaks (not even to old path 0).
+    h.dev.inject(&ipv4(2)).await.expect("inject");
+    assert_eq!(recv_within(&a, SILENCE).await, None);
+    assert_eq!(recv_within(&b, Duration::from_millis(100)).await, None);
+    // Same path id 0, new port: replies go there and never to the old address.
+    h.send(&b, &mut s2, Kind::Data, 0, &ipv4(3)).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(3)));
+    for i in 4..8u8 {
+        h.dev.inject(&ipv4(i)).await.expect("inject");
+        assert_eq!(recv_open(&b, &mut s2).await, (Kind::Data, 0, ipv4(i)));
+    }
+    barrier(&h, &b, &mut s2, 0).await;
+    assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+    // The old session and its old address are dead.
+    h.send(&a, &mut s1, Kind::Data, 0, &ipv4(9)).await;
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
 }

@@ -20,6 +20,9 @@ chacha20poly1305 = { version = "0.10.1", default-features = false }
 # X25519 for the handshake (through our snow resolver): wipes private keys on drop and reports
 # low-order (all-zero) shared secrets.
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+# mac1 on the handshake init (keyed BLAKE2s, as in WireGuard). The same crate and version snow
+# uses for its BLAKE2s.
+blake2 = { version = "0.10.6", default-features = false }
 thiserror = "2.0.21"
 zeroize = "1.9.1"
 

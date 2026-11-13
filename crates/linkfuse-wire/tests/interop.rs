@@ -18,7 +18,7 @@ use clatter::{NqHandshake, transportstate::TransportState};
 use linkfuse_wire::frame::{HEADER_LEN, Header, Kind};
 use linkfuse_wire::keys::StaticKeypair;
 use linkfuse_wire::session::{
-    HandshakeError, Initiator, PROLOGUE, Responder, Session, TAG_LEN, tai64n,
+    HandshakeError, Initiator, MAC_LEN, Mac1Key, PROLOGUE, Responder, Session, TAG_LEN, tai64n,
 };
 
 type Hs = NqHandshake<X25519, ChaChaPoly, Blake2s>;
@@ -156,7 +156,11 @@ where
     let mut buf = [0u8; 256];
     let ts = tai64n(SystemTime::now());
     let n = hs.write_message(&ts, &mut buf).expect("write init");
-    (hs, [header, buf[..n].to_vec()].concat())
+    let mut init = [header, buf[..n].to_vec()].concat();
+    // mac1 is outside Noise; the client adds it to the datagram.
+    let mac = Mac1Key::new(&linkfuse_wire::keys::PublicKey(server)).mac(&init);
+    init.extend_from_slice(&mac);
+    (hs, init)
 }
 
 #[test]
@@ -218,6 +222,8 @@ fn interop_with_second_noise_implementation() {
     let (server_c, server_ours) = real_pair(random_secret());
     let (init, msg) = Initiator::new(&client, &server_ours.public, now).expect("init");
     let (ih, body) = Header::parse(&msg).expect("header");
+    // The Noise message is the body without the mac1 at its end.
+    let body = &body[..body.len() - MAC_LEN];
     let prologue = [PROLOGUE, &msg[..HEADER_LEN]].concat();
     let mut hs = Hs::new(
         noise_ik(),
@@ -282,6 +288,8 @@ fn low_order_ephemeral_key_from_a_server_is_refused() {
     let (server_c, server_ours) = real_pair(random_secret());
     let (init, msg) = Initiator::new(&client, &server_ours.public, Instant::now()).expect("init");
     let (ih, body) = Header::parse(&msg).expect("header");
+    // The Noise message is the body without the mac1 at its end.
+    let body = &body[..body.len() - MAC_LEN];
     let prologue = [PROLOGUE, &msg[..HEADER_LEN]].concat();
     let bad_e = clatter_pair([0u8; 32], MARKER);
     let mut hs = AttackerHs::new(

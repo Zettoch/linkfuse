@@ -3,9 +3,13 @@
 //! The client is always the initiator; the server is the responder and knows the one client
 //! key it accepts. A handshake is two datagrams:
 //!
-//! - `HandshakeInit` = header + Noise IK message 1. The header is mixed into the handshake as
-//!   part of the prologue, so it cannot be changed. The encrypted payload is a 12-byte TAI64N
-//!   timestamp; the server refuses one that is not newer than the last it accepted.
+//! - `HandshakeInit` = header + Noise IK message 1 + mac1. The header is mixed into the
+//!   handshake as part of the prologue, so it cannot be changed. The encrypted payload is a
+//!   12-byte TAI64N timestamp; the server refuses one that is not newer than the last it
+//!   accepted. mac1 (as in WireGuard) is a keyed BLAKE2s-128 over everything before it, keyed
+//!   with BLAKE2s-256("mac1----" || server public key). Only a sender that knows the server's
+//!   public key can make it, and the server checks it before any DH, so random datagrams cost
+//!   the server almost nothing.
 //! - `HandshakeResp` = header + Noise IK message 2. The encrypted payload is a copy of the
 //!   header, which the client compares.
 //!
@@ -73,8 +77,11 @@ const INIT_NOISE_LEN: usize = KEY_LEN + (KEY_LEN + TAG_LEN) + (TIMESTAMP_LEN + T
 /// Noise IK message 2: ephemeral key, encrypted copy of the header.
 const RESP_NOISE_LEN: usize = KEY_LEN + (HEADER_LEN + TAG_LEN);
 
+/// Length of mac1 at the end of the `HandshakeInit` datagram.
+pub const MAC_LEN: usize = 16;
+
 /// Length of the `HandshakeInit` datagram.
-pub const HANDSHAKE_INIT_LEN: usize = HEADER_LEN + INIT_NOISE_LEN;
+pub const HANDSHAKE_INIT_LEN: usize = HEADER_LEN + INIT_NOISE_LEN + MAC_LEN;
 
 /// Length of the `HandshakeResp` datagram.
 pub const HANDSHAKE_RESP_LEN: usize = HEADER_LEN + RESP_NOISE_LEN;
@@ -106,6 +113,8 @@ pub enum HandshakeError {
     WrongKind,
     #[error("the handshake message has the wrong length")]
     WrongLength,
+    #[error("the handshake init has a wrong mac1")]
+    BadMac1,
     #[error("the handshake response belongs to another handshake")]
     WrongSession,
     #[error("the handshake failed: wrong or low-order key, or a changed message")]
@@ -407,6 +416,60 @@ fn split(hs: &mut snow::HandshakeState) -> Result<(AeadKey, AeadKey), HandshakeE
 }
 
 // ---------------------------------------------------------------------------------------------
+// mac1.
+// ---------------------------------------------------------------------------------------------
+
+/// The key of mac1 for one server: BLAKE2s-256("mac1----" || server public key), as in
+/// WireGuard. It comes from a public key, so it is not secret.
+#[derive(Clone)]
+pub struct Mac1Key([u8; KEY_LEN]);
+
+impl fmt::Debug for Mac1Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mac1Key")
+    }
+}
+
+impl Mac1Key {
+    /// The mac1 key of the server with this public key.
+    pub fn new(server: &PublicKey) -> Mac1Key {
+        use blake2::Digest;
+        let hash = blake2::Blake2s256::new()
+            .chain_update(b"mac1----")
+            .chain_update(server.0)
+            .finalize();
+        Mac1Key(hash.into())
+    }
+
+    fn mac_state(&self, msg: &[u8]) -> Blake2sMac128 {
+        use blake2::digest::{KeyInit, Mac};
+        let mut mac = <Blake2sMac128 as KeyInit>::new((&self.0).into());
+        mac.update(msg);
+        mac
+    }
+
+    /// mac1 of `msg` (the init datagram without its mac1).
+    pub fn mac(&self, msg: &[u8]) -> [u8; MAC_LEN] {
+        use blake2::digest::Mac;
+        self.mac_state(msg).finalize().into_bytes().into()
+    }
+
+    /// True when `init` is exactly `HANDSHAKE_INIT_LEN` bytes and ends with a valid mac1 for
+    /// the rest. The compare takes the same time wherever the bytes differ.
+    pub fn verify(&self, init: &[u8]) -> bool {
+        use blake2::digest::Mac;
+        if init.len() != HANDSHAKE_INIT_LEN {
+            return false;
+        }
+        let (msg, mac) = init.split_at(HANDSHAKE_INIT_LEN - MAC_LEN);
+        self.mac_state(msg).verify_slice(mac).is_ok()
+    }
+}
+
+/// Keyed BLAKE2s with a 16-byte output.
+type Blake2sMac128 = blake2::Blake2sMac<blake2::digest::consts::U16>;
+
+// ---------------------------------------------------------------------------------------------
 // Handshake.
 // ---------------------------------------------------------------------------------------------
 
@@ -462,6 +525,8 @@ impl Initiator {
         let mut datagram = Vec::with_capacity(HANDSHAKE_INIT_LEN);
         datagram.extend_from_slice(&header);
         datagram.extend_from_slice(&msg);
+        let mac = Mac1Key::new(server).mac(&datagram);
+        datagram.extend_from_slice(&mac);
         Ok((
             Initiator {
                 hs,
@@ -515,8 +580,9 @@ impl Responder {
     }
 
     /// Reads a `HandshakeInit` and returns the session and the `HandshakeResp` datagram.
-    /// Refuses any client key other than `allowed`, and a timestamp not newer than the last
-    /// accepted one. Nothing is remembered from a refused init.
+    /// Refuses a wrong mac1 (before any DH), any client key other than `allowed`, and a
+    /// timestamp not newer than the last accepted one. Nothing is remembered from a refused
+    /// init.
     pub fn respond(
         &mut self,
         local: &StaticKeypair,
@@ -528,9 +594,13 @@ impl Responder {
         if header.kind != Kind::HandshakeInit {
             return Err(HandshakeError::WrongKind);
         }
-        if body.len() != INIT_NOISE_LEN {
+        if body.len() != INIT_NOISE_LEN + MAC_LEN {
             return Err(HandshakeError::WrongLength);
         }
+        if !Mac1Key::new(&local.public).verify(init) {
+            return Err(HandshakeError::BadMac1);
+        }
+        let body = &body[..INIT_NOISE_LEN];
         let prologue = [PROLOGUE, &header_bytes(header)].concat();
         let mut hs = builder(&prologue)
             .local_private_key(local.private_bytes())

@@ -7,4 +7,4 @@
 mod core;
 pub mod testing;
 
-pub use crate::core::{PacketDevice, ServerConfig, run};
+pub use crate::core::{DEFAULT_CLIENT_INNER, Ipv4Net, PacketDevice, ServerConfig, run};

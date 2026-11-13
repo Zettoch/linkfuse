@@ -107,6 +107,74 @@ fn handshake_messages_have_the_documented_sizes() {
     assert_eq!(rh.session, h.session);
 }
 
+/// mac1 as WireGuard computes it, written out again with the `blake2` crate directly.
+fn reference_mac1(server: &PublicKey, msg: &[u8]) -> [u8; MAC_LEN] {
+    use blake2::digest::consts::U16;
+    use blake2::digest::{Digest, KeyInit, Mac};
+    let key = blake2::Blake2s256::new()
+        .chain_update(b"mac1----")
+        .chain_update(server.0)
+        .finalize();
+    let mut mac = <blake2::Blake2sMac<U16> as KeyInit>::new_from_slice(&key).expect("key");
+    mac.update(msg);
+    mac.finalize().into_bytes().into()
+}
+
+#[test]
+fn init_ends_with_a_mac1_over_the_rest() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+    assert_eq!(HANDSHAKE_INIT_LEN, 16 + 32 + 48 + 28 + 16);
+    assert_eq!(msg.len(), HANDSHAKE_INIT_LEN);
+    let (body, mac) = msg.split_at(HANDSHAKE_INIT_LEN - MAC_LEN);
+    assert_eq!(mac, reference_mac1(&server.public, body));
+    let key = Mac1Key::new(&server.public);
+    assert_eq!(key.mac(body), reference_mac1(&server.public, body));
+    assert!(key.verify(&msg));
+    // A mac1 for another server's key does not verify.
+    let other = StaticKeypair::generate();
+    assert!(!Mac1Key::new(&other.public).verify(&msg));
+}
+
+#[test]
+fn init_with_a_bad_mac1_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+    let key = Mac1Key::new(&server.public);
+    for i in HANDSHAKE_INIT_LEN - MAC_LEN..HANDSHAKE_INIT_LEN {
+        let mut bad = msg.clone();
+        bad[i] ^= 0x80;
+        assert!(!key.verify(&bad), "mac byte {i}");
+        let r = Responder::new().respond(&server, &client.public, &bad, Instant::now());
+        assert_eq!(r.map(|_| ()), Err(HandshakeError::BadMac1), "mac byte {i}");
+    }
+    // A body byte changed without a new mac1 fails the mac1 check too.
+    let mut bad = msg.clone();
+    bad[HEADER_LEN + 40] ^= 1;
+    assert!(!key.verify(&bad));
+    // Short, empty and over-long inputs are refused without a panic.
+    assert!(!key.verify(&[]));
+    assert!(!key.verify(&msg[..MAC_LEN - 1]));
+    assert!(!key.verify(&msg[..msg.len() - 1]));
+    let mut long = msg.clone();
+    long.push(0);
+    assert!(!key.verify(&long));
+    // A mac1 made for the wrong server is refused.
+    let other = StaticKeypair::generate();
+    let (_, wrong) = Initiator::new(&client, &other.public, Instant::now()).expect("init");
+    let r = Responder::new().respond(&server, &client.public, &wrong, Instant::now());
+    assert_eq!(r.map(|_| ()), Err(HandshakeError::BadMac1));
+}
+
+/// Replaces the mac1 at the end of `init` with a valid one for `server`.
+fn remac(server: &PublicKey, init: &mut [u8]) {
+    let n = init.len() - MAC_LEN;
+    let mac = Mac1Key::new(server).mac(&init[..n]);
+    init[n..].copy_from_slice(&mac);
+}
+
 #[test]
 fn unknown_client_key_is_refused() {
     let client = StaticKeypair::generate();
@@ -131,7 +199,13 @@ fn init_for_another_server_is_refused() {
     let client = StaticKeypair::generate();
     let server = StaticKeypair::generate();
     let other = StaticKeypair::generate();
-    let (_, msg) = Initiator::new(&client, &other.public, Instant::now()).expect("init");
+    let (_, mut msg) = Initiator::new(&client, &other.public, Instant::now()).expect("init");
+    let err = Responder::new()
+        .respond(&server, &client.public, &msg, Instant::now())
+        .expect_err("refused");
+    assert_eq!(err, HandshakeError::BadMac1);
+    // Even with a mac1 for this server, Noise refuses it.
+    remac(&server.public, &mut msg);
     let err = Responder::new()
         .respond(&server, &client.public, &msg, Instant::now())
         .expect_err("refused");
@@ -203,6 +277,16 @@ fn tampered_handshake_messages_fail_without_panic() {
     for i in 0..msg.len() {
         let mut bad = msg.clone();
         bad[i] ^= 0x01;
+        assert!(
+            Responder::new()
+                .respond(&server, &client.public, &bad, now)
+                .is_err(),
+            "init byte {i}"
+        );
+        // With a fresh mac1 the change must still fail: Noise itself refuses it.
+        if i < HANDSHAKE_INIT_LEN - MAC_LEN {
+            remac(&server.public, &mut bad);
+        }
         assert!(
             Responder::new()
                 .respond(&server, &client.public, &bad, now)
@@ -564,6 +648,8 @@ fn low_order_ephemeral_in_init_is_refused() {
     for bad in low_order_points() {
         let mut m = msg.clone();
         m[HEADER_LEN..HEADER_LEN + 32].copy_from_slice(&bad);
+        // A valid mac1, so the DH itself is what refuses it.
+        remac(&server.public, &mut m);
         let r = Responder::new().respond(&server, &client.public, &m, Instant::now());
         assert_eq!(r.map(|_| ()), Err(HandshakeError::Crypto));
     }

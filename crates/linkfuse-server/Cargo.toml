@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 linkfuse-wire = { path = "../linkfuse-wire" }
+# Hashes of recently seen handshake inits. The same crate linkfuse-wire uses for mac1.
+blake2 = { version = "0.10.6", default-features = false }
 tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
 tracing = "0.1.44"
 

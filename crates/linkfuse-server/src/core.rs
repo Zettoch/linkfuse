@@ -4,25 +4,31 @@
 //! - Nothing is ever sent in reply to a datagram that does not authenticate (bad header,
 //!   unknown key, failed decryption, replay). Such datagrams are logged at debug level only,
 //!   without their contents.
-//! - At most `HANDSHAKES_PER_SECOND` handshakes are answered per second; the rest get silence.
+//! - A handshake init is checked in this order: length, mac1, then whether the same bytes were
+//!   seen recently. Only then does it take a token from the handshake budget (a token bucket:
+//!   `HANDSHAKES_PER_SECOND` per second, bursts of as many). So random datagrams and replays of
+//!   a captured init cost no DH and cannot use up the real client's handshakes.
+//! - A handshake that starts a new client state (no session at all) forgets all paths.
 //! - A path id maps to the source address of the last authenticated packet on that path. A
 //!   handshake does not set a path: only transport packets do.
 //! - Packets from the device go to the path named by the last authenticated `PathActive`, else
 //!   to the path of the last authenticated packet.
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
-//! Payloads: `Data` is one raw IPv4 packet. `Keepalive` is answered with a `Keepalive` on the
+//! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner`;
+//! anything else is dropped. `Keepalive` is answered with a `Keepalive` on the
 //! same path, with the same payload, so the client can time each path. `PathActive` is one
 //! byte: the path id to send on.
 
+use std::collections::VecDeque;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
-use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, MAX_INNER, Responder, Rotating};
+use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, MAX_INNER, Mac1Key, Responder, Rotating};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -60,6 +66,56 @@ pub struct ServerConfig {
     pub keypair: StaticKeypair,
     /// The one client key that is accepted.
     pub client: PublicKey,
+    /// The client's inner addresses. Data from any other source address is dropped.
+    pub client_inner: Ipv4Net,
+}
+
+/// The default inner network of the client: 198.18.0.0/30.
+pub const DEFAULT_CLIENT_INNER: Ipv4Net = Ipv4Net {
+    addr: Ipv4Addr::new(198, 18, 0, 0),
+    prefix: 30,
+};
+
+/// An IPv4 network: an address and a prefix length (0 to 32). The host bits are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Net {
+    addr: Ipv4Addr,
+    prefix: u8,
+}
+
+impl Ipv4Net {
+    /// The network of `addr` with `prefix` bits. The host bits of `addr` are cleared.
+    /// `None` for a prefix over 32.
+    pub fn new(addr: Ipv4Addr, prefix: u8) -> Option<Ipv4Net> {
+        let mask = Ipv4Net::mask_of(prefix)?;
+        Some(Ipv4Net {
+            addr: Ipv4Addr::from(u32::from(addr) & mask),
+            prefix,
+        })
+    }
+
+    fn mask_of(prefix: u8) -> Option<u32> {
+        match prefix {
+            0 => Some(0),
+            1..=32 => Some(u32::MAX << (32 - u32::from(prefix))),
+            _ => None,
+        }
+    }
+
+    pub fn addr(&self) -> Ipv4Addr {
+        self.addr
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// True when `ip` is in this network.
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        // The fields are only set by `new` and the default, so the prefix is at most 32.
+        let mask = Ipv4Net::mask_of(self.prefix).unwrap_or(u32::MAX);
+        u32::from(ip) & mask == u32::from(self.addr)
+    }
 }
 
 /// The time source. Tests move it forward.
@@ -180,33 +236,97 @@ enum Action {
     Device,
 }
 
-/// At most `HANDSHAKES_PER_SECOND` per one-second window.
-#[derive(Debug, Default)]
+/// A token bucket: `HANDSHAKES_PER_SECOND` tokens at most, one more every
+/// 1 / `HANDSHAKES_PER_SECOND` second. It starts full.
+#[derive(Debug)]
 pub(crate) struct RateLimit {
-    start: Option<Instant>,
-    count: u32,
+    tokens: u32,
+    /// When the last token was added (or the bucket became full).
+    refilled: Instant,
 }
 
+/// The time for one new token.
+const TOKEN_EVERY: Duration = Duration::from_millis(1000 / HANDSHAKES_PER_SECOND as u64);
+
 impl RateLimit {
-    pub(crate) fn new() -> RateLimit {
-        RateLimit::default()
+    pub(crate) fn new(now: Instant) -> RateLimit {
+        RateLimit {
+            tokens: HANDSHAKES_PER_SECOND,
+            refilled: now,
+        }
     }
 
     pub(crate) fn allow(&mut self, now: Instant) -> bool {
-        // A clock that goes back keeps the current window (the duration saturates to 0).
-        let fresh = match self.start {
-            Some(start) => now.saturating_duration_since(start) >= Duration::from_secs(1),
-            None => true,
-        };
-        if fresh {
-            self.start = Some(now);
-            self.count = 0;
+        // A clock that goes back adds nothing (the duration saturates to 0).
+        let elapsed = now.saturating_duration_since(self.refilled);
+        let new = elapsed.as_nanos() / TOKEN_EVERY.as_nanos();
+        if new > 0 {
+            let room = HANDSHAKES_PER_SECOND - self.tokens;
+            match u32::try_from(new) {
+                Ok(n) if n < room => {
+                    self.tokens += n;
+                    self.refilled += TOKEN_EVERY * n;
+                }
+                _ => {
+                    self.tokens = HANDSHAKES_PER_SECOND;
+                    self.refilled = now;
+                }
+            }
         }
-        if self.count >= HANDSHAKES_PER_SECOND {
+        if self.tokens == 0 {
             return false;
         }
-        self.count += 1;
+        self.tokens -= 1;
         true
+    }
+}
+
+/// How many recent handshake inits are remembered.
+pub(crate) const SEEN_INITS: usize = 64;
+
+/// The BLAKE2s-256 hashes of the most recent handshake inits that passed mac1 and used the
+/// budget, least recently seen first. A copy of one of them is dropped before the budget, so a
+/// replayed init (which the timestamp check would only refuse after the DH) cannot use up the
+/// handshakes of the real client. Its size is fixed.
+pub(crate) struct SeenInits {
+    hashes: VecDeque<[u8; 32]>,
+}
+
+impl SeenInits {
+    pub(crate) fn new() -> SeenInits {
+        SeenInits {
+            hashes: VecDeque::with_capacity(SEEN_INITS),
+        }
+    }
+
+    pub(crate) fn hash(init: &[u8]) -> [u8; 32] {
+        use blake2::Digest;
+        blake2::Blake2s256::digest(init).into()
+    }
+
+    /// True when `hash` was seen before. A hit moves it to the most recent place, so an init
+    /// that is replayed without pause is never pushed out.
+    pub(crate) fn seen(&mut self, hash: &[u8; 32]) -> bool {
+        let Some(i) = self.hashes.iter().position(|h| h == hash) else {
+            return false;
+        };
+        if let Some(h) = self.hashes.remove(i) {
+            self.hashes.push_back(h);
+        }
+        true
+    }
+
+    /// Remembers `hash`, pushing out the least recently seen one when full.
+    pub(crate) fn insert(&mut self, hash: [u8; 32]) {
+        if self.hashes.len() >= SEEN_INITS {
+            self.hashes.pop_front();
+        }
+        self.hashes.push_back(hash);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.hashes.len()
     }
 }
 
@@ -214,6 +334,10 @@ impl RateLimit {
 struct Server {
     keypair: StaticKeypair,
     client: PublicKey,
+    client_inner: Ipv4Net,
+    /// The mac1 key of this server, checked on every init before anything else.
+    mac1: Mac1Key,
+    seen: SeenInits,
     /// One responder for the server's lifetime: it remembers the newest handshake timestamp.
     responder: Responder,
     sessions: Option<Rotating>,
@@ -234,14 +358,17 @@ struct Server {
 impl Server {
     fn new(cfg: ServerConfig, clock: Clock) -> Server {
         Server {
+            mac1: Mac1Key::new(&cfg.keypair.public),
             keypair: cfg.keypair,
             client: cfg.client,
+            client_inner: cfg.client_inner,
+            seen: SeenInits::new(),
             responder: Responder::new(),
             sessions: None,
             paths: [None; 256],
             active: None,
             last: None,
-            limit: RateLimit::new(),
+            limit: RateLimit::new(clock()),
             clock,
             out: Vec::with_capacity(MAX_DATAGRAM),
             plain: Vec::with_capacity(MAX_DATAGRAM),
@@ -283,15 +410,27 @@ impl Server {
     }
 
     fn on_handshake(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> Action {
-        // A cheap check first, so wrong-sized datagrams do not use up the rate limit.
+        // Cheap checks first, so they do not use up the rate limit: the length, mac1 (only a
+        // sender that knows the server's public key can make it), then exact repeats.
         if datagram.len() != HANDSHAKE_INIT_LEN {
             debug!(%from, "dropped a handshake: wrong length");
+            return Action::Nothing;
+        }
+        if !self.mac1.verify(datagram) {
+            debug!(%from, "dropped a handshake: wrong mac1");
+            return Action::Nothing;
+        }
+        let hash = SeenInits::hash(datagram);
+        if self.seen.seen(&hash) {
+            debug!(%from, "dropped a handshake: a copy of a recent one");
             return Action::Nothing;
         }
         if !self.limit.allow(now) {
             debug!(%from, "dropped a handshake: rate limit reached");
             return Action::Nothing;
         }
+        // This init now costs a DH: never again for the same bytes.
+        self.seen.insert(hash);
         match self
             .responder
             .respond(&self.keypair, &self.client, datagram, now)
@@ -300,7 +439,14 @@ impl Server {
                 self.drop_expired(now);
                 match self.sessions.as_mut() {
                     Some(sessions) => sessions.rotate(session),
-                    None => self.sessions = Some(Rotating::new(session)),
+                    None => {
+                        // A new client state (first start, or a restart after the session
+                        // expired). Paths from before are stale: forget them.
+                        self.paths = [None; 256];
+                        self.active = None;
+                        self.last = None;
+                        self.sessions = Some(Rotating::new(session));
+                    }
                 }
                 debug!(%from, "handshake done");
                 self.out.clear();
@@ -347,14 +493,17 @@ impl Server {
         self.last = Some(path);
 
         match kind {
-            Kind::Data => {
-                if is_ipv4(&self.plain) {
-                    Action::Device
-                } else {
-                    debug!("dropped a data packet: not IPv4");
+            Kind::Data => match ipv4_source(&self.plain) {
+                Some(src) if self.client_inner.contains(src) => Action::Device,
+                Some(_) => {
+                    debug!("dropped a data packet: its source is not the client's address");
                     Action::Nothing
                 }
-            }
+                None => {
+                    debug!("dropped a data packet: not a well-formed IPv4 packet");
+                    Action::Nothing
+                }
+            },
             Kind::Keepalive => {
                 if seal(
                     &mut self.sessions,
@@ -437,6 +586,22 @@ fn seal(
         return false;
     }
     true
+}
+
+/// The source address of a well-formed IPv4 packet: version 4, a header of at least 20 bytes
+/// that fits in the packet, and a total length equal to the packet's length.
+fn ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
+    let (&first, _) = packet.split_first()?;
+    let header_len = usize::from(first & 0x0F) * 4;
+    if first >> 4 != 4 || header_len < 20 || header_len > packet.len() {
+        return None;
+    }
+    let total = u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]);
+    if usize::from(total) != packet.len() {
+        return None;
+    }
+    let src: [u8; 4] = packet.get(12..16)?.try_into().ok()?;
+    Some(Ipv4Addr::from(src))
 }
 
 /// True for a non-empty packet whose IP version is 4.

@@ -1965,6 +1965,7 @@ dependencies = [
 name = "linkfuse-server"
 version = "0.5.0"
 dependencies = [
+ "blake2",
  "linkfuse-wire",
  "tokio",
  "tracing",
@@ -1991,6 +1992,7 @@ name = "linkfuse-wire"
 version = "0.5.0"
 dependencies = [
  "base64",
+ "blake2",
  "chacha20poly1305",
  "clatter",
  "proptest",

@@ -15,6 +15,7 @@ pub mod latency;
 pub mod link;
 pub mod metered;
 pub mod policy;
+pub mod procinfo;
 pub mod publicip;
 pub mod names;
 pub mod rates;

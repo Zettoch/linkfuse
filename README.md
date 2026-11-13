@@ -422,7 +422,7 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   written to a new temporary file that is opened without following links, then renamed into
   place; the logs also start as new files that way, and no file is read through a link. LinkFuse
   doesn't write there at all if its folder in `%APPDATA%` or `%LOCALAPPDATA%` is itself a link.
-- `unsafe` is denied across the workspace, with four small, documented exceptions:
+- `unsafe` is denied across the workspace, with five small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
     bounded, unaligned reads. It also reads each adapter's id (a GUID, at most 64 bytes);
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
@@ -430,7 +430,12 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
     is light or dark, for the tray icon's colour), into a 4-byte value of fixed size;
   - two calls in `crates/linkfuse-core/src/hardening.rs`: `SetProcessMitigationPolicy`
     (Redirection Guard), which Windows reads a fixed-size struct from, and
-    `GetSystemDirectoryW`, which writes into a fixed-size buffer.
+    `GetSystemDirectoryW`, which writes into a fixed-size buffer;
+  - the app lookup for the tunnel (`crates/linkfuse-core/src/procinfo.rs`): Windows'
+    read-only TCP and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer
+    of at most 16 MiB, read only within the row count and the buffer, and the owning program's
+    path (`OpenProcess` with limited query rights, `QueryFullProcessImageNameW` into a
+    fixed-size buffer; the handle is always closed).
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):

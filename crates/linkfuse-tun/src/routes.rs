@@ -229,7 +229,9 @@ impl DnsGuard {
         }
     }
 
-    /// Remove any DNS server set on interface `if_index`, such as one left by a crash.
+    /// Remove any DNS server set on interface `if_index`, such as one left by a crash. netsh
+    /// may report a failure when there is nothing to remove: the caller logs it at debug
+    /// level and goes on.
     pub fn clear_leftover(if_index: u32) -> io::Result<()> {
         Self::clear_leftover_with(if_index, run_netsh)
     }

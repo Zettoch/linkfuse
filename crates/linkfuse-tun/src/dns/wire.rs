@@ -241,6 +241,20 @@ pub fn parse_message(msg: &[u8]) -> Result<Message, Malformed> {
     Ok(Message { header, question, complete: records.len() == total, records })
 }
 
+/// Lowers the UDP answer size of the message's EDNS OPT record to at most `max`. A message
+/// without OPT is left as it is (none is added).
+pub fn cap_edns_size(msg: &mut [u8], max: u16) {
+    let Ok(parsed) = parse_message(msg) else { return };
+    for r in parsed.records.iter().filter(|r| r.section == Section::Additional && r.rtype == TYPE_OPT) {
+        // The OPT record keeps the size in its class field, just before the TTL.
+        if r.class > max
+            && let Some(b) = r.ttl_at.checked_sub(2).and_then(|at| msg.get_mut(at..at + 2))
+        {
+            b.copy_from_slice(&max.to_be_bytes());
+        }
+    }
+}
+
 /// Writes a new message id.
 pub fn set_id(msg: &mut [u8], id: u16) {
     if let Some(b) = msg.get_mut(..2) {

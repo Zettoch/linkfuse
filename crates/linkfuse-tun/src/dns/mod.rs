@@ -23,7 +23,7 @@
 
 pub mod wire;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -33,7 +33,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use linkfuse_core::config::TunnelMode;
-use linkfuse_core::tunnel_rules::LiveRules;
+use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use self::wire::{CLASS_IN, FLAG_QR, FLAG_TC, MAX_ANSWER, MAX_QUERY, Message, Name, Question, Section, rcode};
@@ -63,8 +64,15 @@ pub const CACHE_TTL_MAX: Duration = Duration::from_secs(3600);
 /// Longest time a negative answer (no such name, or no address of that type) is cached.
 pub const NEGATIVE_TTL_MAX: Duration = Duration::from_secs(30);
 
-/// Most addresses in the domain table.
+/// Most names in the domain table, over all addresses.
 pub const DOMAIN_TABLE_MAX: usize = 4096;
+/// Most names kept for one address.
+pub const NAMES_PER_IP: usize = 8;
+/// Most answers being worked on at once. One more gets REFUSED at once.
+pub const MAX_IN_FLIGHT: usize = 256;
+/// The largest EDNS UDP answer size asked of an upstream server (the DNS Flag Day 2020 value:
+/// fits one packet on almost every path).
+pub const UPSTREAM_EDNS_MAX: u16 = 1232;
 /// Shortest time an address is kept in the domain table, even if its TTL is shorter (programs
 /// often connect a bit after the TTL ran out).
 pub const DOMAIN_TTL_MIN: Duration = Duration::from_secs(30);
@@ -75,12 +83,24 @@ pub const DOMAIN_TTL_MAX: Duration = Duration::from_secs(3600);
 const MAX_CHAIN: usize = 8;
 
 /// The names of the well-known public DoH services. Their subdomains count too.
-const DOH_NAMES: [&str; 5] = ["dns.google", "cloudflare-dns.com", "one.one.one.one", "dns.quad9.net", "doh.opendns.com"];
+const DOH_NAMES: [&str; 10] = [
+    "dns.google",
+    "cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.quad9.net",
+    "dns9.quad9.net",
+    "dns10.quad9.net",
+    "dns11.quad9.net",
+    "doh.opendns.com",
+    "dns.nextdns.io",
+    "dns.adguard-dns.com",
+];
 /// Firefox turns its automatic DoH off when this name does not exist.
 const FIREFOX_CANARY: &str = "use-application-dns.net";
 
-/// The addresses of the well-known public DoH services (Google, Cloudflare, Quad9, OpenDNS).
-const DOH_V4: [Ipv4Addr; 8] = [
+/// The addresses of the well-known public DoH services (Google, Cloudflare and its filtering
+/// variants, Quad9 and its variants, OpenDNS, AdGuard).
+const DOH_V4: [Ipv4Addr; 18] = [
     Ipv4Addr::new(8, 8, 8, 8),
     Ipv4Addr::new(8, 8, 4, 4),
     Ipv4Addr::new(1, 1, 1, 1),
@@ -89,8 +109,18 @@ const DOH_V4: [Ipv4Addr; 8] = [
     Ipv4Addr::new(149, 112, 112, 112),
     Ipv4Addr::new(208, 67, 222, 222),
     Ipv4Addr::new(208, 67, 220, 220),
+    Ipv4Addr::new(1, 1, 1, 2),
+    Ipv4Addr::new(1, 1, 1, 3),
+    Ipv4Addr::new(1, 0, 0, 2),
+    Ipv4Addr::new(1, 0, 0, 3),
+    Ipv4Addr::new(9, 9, 9, 10),
+    Ipv4Addr::new(9, 9, 9, 11),
+    Ipv4Addr::new(149, 112, 112, 10),
+    Ipv4Addr::new(149, 112, 112, 11),
+    Ipv4Addr::new(94, 140, 14, 14),
+    Ipv4Addr::new(94, 140, 15, 15),
 ];
-const DOH_V6: [Ipv6Addr; 8] = [
+const DOH_V6: [Ipv6Addr; 18] = [
     Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
     Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844),
     Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
@@ -99,6 +129,16 @@ const DOH_V6: [Ipv6Addr; 8] = [
     Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x9),
     Ipv6Addr::new(0x2620, 0x119, 0x35, 0, 0, 0, 0, 0x35),
     Ipv6Addr::new(0x2620, 0x119, 0x53, 0, 0, 0, 0, 0x53),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1112),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1002),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1113),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1003),
+    Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x10),
+    Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0xfe, 0x10),
+    Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x11),
+    Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0xfe, 0x11),
+    Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0xad1, 0xff),
+    Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0xad2, 0xff),
 ];
 
 /// Whether `ip:port` is a well-known public DoH or DNS-over-TLS service (ports 443 and 853).
@@ -132,6 +172,9 @@ pub trait DirectUpstream: Send + Sync {
 }
 
 /// Asks a DNS server through the tunnel (raw IPv4/UDP packets to `server` port 53).
+///
+/// An implementation must use a new random local port for each question, and accept only a
+/// reply from `server` port 53 to that port (the service also checks the id and the question).
 pub trait TunnelUpstream: Send + Sync {
     fn query<'a>(&'a self, server: Ipv4Addr, query: &'a [u8], timeout: Duration) -> UpstreamFuture<'a>;
 }
@@ -175,10 +218,102 @@ enum Via {
     Tunnel,
 }
 
-/// Address → the name a program looked up, from recent answers. Shared with the splitter.
+/// One name of an address in the [`DomainTable`].
+#[derive(Debug)]
+struct Named {
+    name: Arc<str>,
+    expires: Instant,
+    /// When it was last recorded (a counter: higher is newer). Also its key in `Names::order`.
+    recorded: u64,
+}
+
+/// How many of the table's oldest names are looked at for one that may go, before the oldest
+/// goes anyway. Keeps the work per new name small when the table is full.
+const KEEP_SCAN: usize = 64;
+/// When the table is full, its expired names are cleaned up at most this often (a clean-up
+/// looks at every name).
+const PURGE_EVERY: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct Names {
+    by_ip: HashMap<Ipv4Addr, Vec<Named>>,
+    /// Every name held, by when it was recorded: oldest first.
+    order: BTreeMap<u64, Ipv4Addr>,
+    next: u64,
+    last_purge: Option<Instant>,
+}
+
+impl Names {
+    fn total(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Removes the expired names of `ip`.
+    fn drop_expired_of(&mut self, ip: Ipv4Addr, now: Instant) {
+        let Some(list) = self.by_ip.get_mut(&ip) else { return };
+        let order = &mut self.order;
+        list.retain(|n| {
+            let live = n.expires > now;
+            if !live {
+                order.remove(&n.recorded);
+            }
+            live
+        });
+        if list.is_empty() {
+            self.by_ip.remove(&ip);
+        }
+    }
+
+    /// Removes the expired names of every address.
+    fn drop_expired(&mut self, now: Instant) {
+        let order = &mut self.order;
+        self.by_ip.retain(|_, list| {
+            list.retain(|n| {
+                let live = n.expires > now;
+                if !live {
+                    order.remove(&n.recorded);
+                }
+                live
+            });
+            !list.is_empty()
+        });
+        self.last_purge = Some(now);
+    }
+
+    /// Removes the name recorded as `seq`.
+    fn remove(&mut self, seq: u64) {
+        let Some(ip) = self.order.remove(&seq) else { return };
+        if let Some(list) = self.by_ip.get_mut(&ip) {
+            list.retain(|n| n.recorded != seq);
+            if list.is_empty() {
+                self.by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Of `candidates` (oldest first), the one to drop: the first that is expired or that
+    /// `keep` doesn't want kept, else the first.
+    fn pick(&self, candidates: &[(u64, Ipv4Addr)], now: Instant, keep: &dyn Fn(&str) -> bool) -> Option<u64> {
+        for (seq, ip) in candidates {
+            let named = self.by_ip.get(ip).and_then(|list| list.iter().find(|n| n.recorded == *seq));
+            if named.is_some_and(|n| n.expires <= now || !keep(&n.name)) {
+                return Some(*seq);
+            }
+        }
+        candidates.first().map(|(seq, _)| *seq)
+    }
+}
+
+/// Address → the names programs looked up, from recent answers. Shared with the splitter.
+///
+/// One address can have several names (shared CDN addresses, or a page that looks up a name of
+/// its own pointing at a bank's address): up to [`NAMES_PER_IP`] each, each with its own
+/// expiry, and at most [`DOMAIN_TABLE_MAX`] names in all. The splitter sends a new flow direct
+/// if **any** live name of its address is direct by the current rules, so a later name can't
+/// pull a bank's flows into the tunnel.
 #[derive(Debug, Default)]
 pub struct DomainTable {
-    map: Mutex<HashMap<Ipv4Addr, (Arc<str>, Instant)>>,
+    inner: Mutex<Names>,
 }
 
 impl DomainTable {
@@ -186,44 +321,83 @@ impl DomainTable {
         Self::default()
     }
 
-    /// Notes that `ip` is an address of `name`, for `ttl` (kept at least [`DOMAIN_TTL_MIN`],
-    /// at most [`DOMAIN_TTL_MAX`]). A newer answer for the same address wins. When the table
-    /// is full, expired entries go first, then the ones that expire soonest.
+    /// Notes that `ip` is an address of `name`, without any name to protect: see
+    /// [`DomainTable::record_with`].
     pub fn record(&self, ip: Ipv4Addr, name: &str, ttl: Duration) {
+        self.record_with(ip, name, ttl, &|_| false);
+    }
+
+    /// Notes that `ip` is an address of `name`, for `ttl` (kept at least [`DOMAIN_TTL_MIN`],
+    /// at most [`DOMAIN_TTL_MAX`]). A name already held for `ip` gets the new expiry. A new
+    /// name always gets in. When `ip` already has [`NAMES_PER_IP`] names, or the table holds
+    /// [`DOMAIN_TABLE_MAX`] names, one makes room: an expired name first, then the oldest
+    /// recorded name for which `keep` is false, and only if `keep` is true for all of them the
+    /// oldest. For the whole table only the [`KEEP_SCAN`] oldest names are looked at. The
+    /// service's `keep` is "direct by the current rules".
+    pub fn record_with(&self, ip: Ipv4Addr, name: &str, ttl: Duration, keep: &dyn Fn(&str) -> bool) {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if name.is_empty() || name.len() > 253 {
             return;
         }
         let now = Instant::now();
         let expires = now + ttl.clamp(DOMAIN_TTL_MIN, DOMAIN_TTL_MAX);
-        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if !map.contains_key(&ip) && map.len() >= DOMAIN_TABLE_MAX {
-            map.retain(|_, (_, exp)| *exp > now);
-            if map.len() >= DOMAIN_TABLE_MAX
-                && let Some(oldest) = map.iter().min_by_key(|(_, (_, exp))| *exp).map(|(ip, _)| *ip)
+        let mut names = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = &mut *names;
+        let recorded = names.next;
+        names.next += 1;
+        if let Some(held) = names.by_ip.get_mut(&ip).and_then(|list| list.iter_mut().find(|n| *n.name == *name)) {
+            names.order.remove(&held.recorded);
+            names.order.insert(recorded, ip);
+            held.expires = expires;
+            held.recorded = recorded;
+            return;
+        }
+        // Room for one more name of this address.
+        if names.by_ip.get(&ip).is_some_and(|list| list.len() >= NAMES_PER_IP) {
+            names.drop_expired_of(ip, now);
+            if let Some(list) = names.by_ip.get(&ip)
+                && list.len() >= NAMES_PER_IP
             {
-                map.remove(&oldest);
+                let mut candidates: Vec<(u64, Ipv4Addr)> = list.iter().map(|n| (n.recorded, ip)).collect();
+                candidates.sort_unstable();
+                if let Some(seq) = names.pick(&candidates, now, keep) {
+                    names.remove(seq);
+                }
             }
         }
-        map.insert(ip, (Arc::from(name), expires));
-    }
-
-    /// The name looked up for `ip`, if an answer gave that address recently.
-    pub fn lookup(&self, ip: Ipv4Addr) -> Option<Arc<str>> {
-        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        match map.get(&ip) {
-            Some((name, exp)) if *exp > Instant::now() => Some(name.clone()),
-            Some(_) => {
-                map.remove(&ip);
-                None
+        // Room for one more name in the table.
+        if names.total() >= DOMAIN_TABLE_MAX {
+            if names.last_purge.is_none_or(|last| now.duration_since(last) >= PURGE_EVERY) {
+                names.drop_expired(now);
             }
-            None => None,
+            if names.total() >= DOMAIN_TABLE_MAX {
+                let candidates: Vec<(u64, Ipv4Addr)> =
+                    names.order.iter().take(KEEP_SCAN).map(|(seq, ip)| (*seq, *ip)).collect();
+                if let Some(seq) = names.pick(&candidates, now, keep) {
+                    names.remove(seq);
+                }
+            }
         }
+        names.by_ip.entry(ip).or_default().push(Named { name: Arc::from(name), expires, recorded });
+        names.order.insert(recorded, ip);
     }
 
-    /// How many addresses are held (expired ones included until they are cleaned up).
+    /// The live names looked up for `ip`, oldest first; empty if no recent answer gave that
+    /// address.
+    pub fn lookup(&self, ip: Ipv4Addr) -> Vec<Arc<str>> {
+        let now = Instant::now();
+        let mut names = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        names.drop_expired_of(ip, now);
+        let Some(list) = names.by_ip.get(&ip) else { return Vec::new() };
+        let mut live: Vec<&Named> = list.iter().collect();
+        live.sort_by_key(|n| n.recorded);
+        live.into_iter().map(|n| n.name.clone()).collect()
+    }
+
+    /// How many names are held over all addresses (expired ones included until they are
+    /// cleaned up).
     pub fn len(&self) -> usize {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).total()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -251,6 +425,8 @@ pub struct DnsService {
     tunnel: Arc<dyn TunnelUpstream>,
     tunnel_up: TunnelUp,
     cache: Mutex<HashMap<CacheKey, Cached>>,
+    /// One permit per answer being worked on.
+    in_flight: Semaphore,
 }
 
 impl std::fmt::Debug for DnsService {
@@ -267,14 +443,23 @@ impl DnsService {
         tunnel: Arc<dyn TunnelUpstream>,
         tunnel_up: TunnelUp,
     ) -> Self {
-        Self { rules, table, direct, tunnel, tunnel_up, cache: Mutex::new(HashMap::new()) }
+        Self {
+            rules,
+            table,
+            direct,
+            tunnel,
+            tunnel_up,
+            cache: Mutex::new(HashMap::new()),
+            in_flight: Semaphore::new(MAX_IN_FLIGHT),
+        }
     }
 
     /// The reply to one DNS message sent to the adapter's DNS server by a program, carried by
     /// `link`. Always a reply with the query's id: the answer, SERVFAIL when no server
     /// answered, FORMERR for a bad question, NOTIMP for what is not supported (other opcodes,
-    /// other classes than IN). Empty only when there is nothing to answer: fewer bytes than a
-    /// header, or a message that is itself a reply.
+    /// other classes than IN), REFUSED at once while [`MAX_IN_FLIGHT`] answers are being worked
+    /// on. Empty only when there is nothing to answer: fewer bytes than a header, or a message
+    /// that is itself a reply.
     pub async fn answer(&self, query: &[u8], link: &LinkDns) -> Vec<u8> {
         let Some(h) = wire::header(query) else { return Vec::new() };
         if h.flags & FLAG_QR != 0 {
@@ -295,6 +480,10 @@ impl DnsService {
         if q.qclass != CLASS_IN {
             return wire::error_reply(query, Some(q.end), rcode::NOTIMP);
         }
+        // Held until the answer is ready: a flood of questions can't start unbounded work.
+        let Ok(_permit) = self.in_flight.try_acquire() else {
+            return wire::error_reply(query, Some(q.end), rcode::REFUSED);
+        };
 
         let rules = self.rules.get();
         let name = q.name.text();
@@ -309,14 +498,14 @@ impl DnsService {
         };
 
         if let Some(reply) = self.cached_reply(&q, via, query) {
-            self.record(&q, &reply);
+            self.record(&q, &reply, &rules);
             return reply;
         }
         match self.ask(query, &q, via, link).await {
             Some((mut reply, msg, used)) => {
                 finish(&mut reply, query, &q);
                 self.store(&q, used, &reply, &msg);
-                self.record(&q, &reply);
+                self.record(&q, &reply, &rules);
                 reply
             }
             None => wire::error_reply(query, Some(q.end), rcode::SERVFAIL),
@@ -329,6 +518,7 @@ impl DnsService {
         let id = random_id();
         let mut upstream_query = query.to_vec();
         wire::set_id(&mut upstream_query, id);
+        wire::cap_edns_size(&mut upstream_query, UPSTREAM_EDNS_MAX);
         let upstream_query = &upstream_query[..];
 
         if via == Via::Tunnel {
@@ -394,8 +584,9 @@ impl DnsService {
     }
 
     /// Notes the IPv4 addresses of an A answer under the name that was asked for, following
-    /// CNAMEs within the answer (the addresses usually belong to a CDN's name).
-    fn record(&self, q: &Question, reply: &[u8]) {
+    /// CNAMEs within the answer (the addresses usually belong to a CDN's name). Names that
+    /// `rules` send direct are the last to make room for others.
+    fn record(&self, q: &Question, reply: &[u8], rules: &TunnelRules) {
         if q.qtype != wire::TYPE_A {
             return;
         }
@@ -428,7 +619,8 @@ impl DnsService {
                 && let Some(d) = reply.get(r.rdata.clone())
                 && let Ok(octets) = <[u8; 4]>::try_from(d)
             {
-                self.table.record(Ipv4Addr::from(octets), &asked, Duration::from_secs(u64::from(r.ttl)));
+                let keep = |name: &str| !rules.wants_tunnel(None, Some(name));
+                self.table.record_with(Ipv4Addr::from(octets), &asked, Duration::from_secs(u64::from(r.ttl)), &keep);
             }
         }
     }

@@ -248,9 +248,9 @@ async fn answers_are_recorded_ip_to_domain() {
     let out = s.service.answer(&query(7, "WWW.Example.com", TYPE_A), &link()).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(a_records(&out), [CDN_SG, Ipv4Addr::new(104, 16, 0, 2)]);
-    assert_eq!(s.table.lookup(CDN_SG).as_deref(), Some("www.example.com"), "stored lower-case");
-    assert_eq!(s.table.lookup(Ipv4Addr::new(104, 16, 0, 2)).as_deref(), Some("www.example.com"));
-    assert_eq!(s.table.lookup(CDN_ID), None);
+    assert_eq!(names_of(&s.table, CDN_SG), ["www.example.com"], "stored lower-case");
+    assert_eq!(names_of(&s.table, Ipv4Addr::new(104, 16, 0, 2)), ["www.example.com"]);
+    assert_eq!(names_of(&s.table, CDN_ID), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -451,8 +451,8 @@ async fn cname_answers_record_the_asked_name() {
         Rec::A("unrelated.net", Ipv4Addr::new(5, 5, 5, 5), 300),
     ]));
     s.service.answer(&query(1, "www.example.com", TYPE_A), &link()).await;
-    assert_eq!(s.table.lookup(CDN_SG).as_deref(), Some("www.example.com"));
-    assert_eq!(s.table.lookup(Ipv4Addr::new(5, 5, 5, 5)), None);
+    assert_eq!(names_of(&s.table, CDN_SG), ["www.example.com"]);
+    assert_eq!(names_of(&s.table, Ipv4Addr::new(5, 5, 5, 5)), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -485,7 +485,7 @@ async fn compressed_cname_chain_is_followed() {
     );
     let out = service.answer(&q, &link()).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
-    assert_eq!(s.table.lookup(CDN_SG).as_deref(), Some("a.example.com"));
+    assert_eq!(names_of(&s.table, CDN_SG), ["a.example.com"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -635,13 +635,13 @@ fn domain_table_ttl_is_clamped_and_bounded() {
         let b = Ipv4Addr::new(1, 2, 3, 5);
         t.record(a, "Short.Example.", Duration::from_secs(1));
         t.record(b, "long.example", Duration::from_secs(86_400));
-        assert_eq!(t.lookup(a).as_deref(), Some("short.example"));
+        assert_eq!(names_of(&t, a), ["short.example"]);
         tokio::time::advance(DOMAIN_TTL_MIN - Duration::from_secs(1)).await;
-        assert!(t.lookup(a).is_some(), "kept at least {DOMAIN_TTL_MIN:?}");
+        assert!(!t.lookup(a).is_empty(), "kept at least {DOMAIN_TTL_MIN:?}");
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(t.lookup(a).is_none());
+        assert!(t.lookup(a).is_empty());
         tokio::time::advance(DOMAIN_TTL_MAX - DOMAIN_TTL_MIN).await;
-        assert!(t.lookup(b).is_none(), "kept at most {DOMAIN_TTL_MAX:?}");
+        assert!(t.lookup(b).is_empty(), "kept at most {DOMAIN_TTL_MAX:?}");
 
         // Bounded: the oldest go first.
         let t = DomainTable::new();
@@ -649,11 +649,11 @@ fn domain_table_ttl_is_clamped_and_bounded() {
             t.record(Ipv4Addr::from(0x0a00_0000 + i), "n.example", Duration::from_secs(60 + u64::from(i)));
         }
         assert_eq!(t.len(), DOMAIN_TABLE_MAX);
-        assert!(t.lookup(Ipv4Addr::from(0x0a00_0000)).is_none());
-        assert!(t.lookup(Ipv4Addr::from(0x0a00_0000 + DOMAIN_TABLE_MAX as u32 + 49)).is_some());
-        // A newer answer for the same address replaces the name.
+        assert!(t.lookup(Ipv4Addr::from(0x0a00_0000)).is_empty());
+        assert!(!t.lookup(Ipv4Addr::from(0x0a00_0000 + DOMAIN_TABLE_MAX as u32 + 49)).is_empty());
+        // An address that was dropped can be recorded again.
         t.record(Ipv4Addr::from(0x0a00_0005), "other.example", Duration::from_secs(60));
-        assert_eq!(t.lookup(Ipv4Addr::from(0x0a00_0005)).as_deref(), Some("other.example"));
+        assert_eq!(names_of(&t, Ipv4Addr::from(0x0a00_0005)), ["other.example"]);
         assert_eq!(t.len(), DOMAIN_TABLE_MAX);
         // Expired entries make room before anything live is dropped.
         tokio::time::advance(Duration::from_secs(3600)).await;
@@ -661,7 +661,7 @@ fn domain_table_ttl_is_clamped_and_bounded() {
         assert_eq!(t.len(), 1);
         // Empty names are ignored.
         t.record(Ipv4Addr::new(9, 9, 9, 8), ".", Duration::from_secs(60));
-        assert!(t.lookup(Ipv4Addr::new(9, 9, 9, 8)).is_none());
+        assert!(t.lookup(Ipv4Addr::new(9, 9, 9, 8)).is_empty());
     });
 }
 
@@ -1090,7 +1090,7 @@ async fn a_cname_loop_does_not_hang_and_is_recorded_under_the_asked_name() {
     ]));
     let out = s.service.answer(&query(1, "A.Example.com", TYPE_A), &link()).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
-    assert_eq!(s.table.lookup(CDN_SG).as_deref(), Some("a.example.com"));
+    assert_eq!(names_of(&s.table, CDN_SG), ["a.example.com"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1100,9 +1100,9 @@ async fn domain_table_ttl_from_answers_is_clamped_through_the_service() {
         s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, ttl)]));
         s.service.answer(&query(1, "example.com", TYPE_A), &link()).await;
         tokio::time::advance(Duration::from_secs(kept_secs)).await;
-        assert!(s.table.lookup(CDN_SG).is_some(), "ttl {ttl}: still there after {kept_secs} s");
+        assert!(!s.table.lookup(CDN_SG).is_empty(), "ttl {ttl}: still there after {kept_secs} s");
         tokio::time::advance(Duration::from_secs(gone_secs - kept_secs)).await;
-        assert!(s.table.lookup(CDN_SG).is_none(), "ttl {ttl}: gone after {gone_secs} s");
+        assert!(s.table.lookup(CDN_SG).is_empty(), "ttl {ttl}: gone after {gone_secs} s");
     }
 }
 
@@ -1118,11 +1118,11 @@ async fn domain_table_stays_bounded_and_drops_expired_entries_first() {
         t.record(Ipv4Addr::from(0x0b00_0000 + i), "new.example", Duration::from_secs(60));
         assert!(t.len() <= DOMAIN_TABLE_MAX);
     }
-    assert!(t.lookup(Ipv4Addr::from(0x0a00_0000)).is_none());
-    assert!(t.lookup(Ipv4Addr::from(0x0b00_0000 + DOMAIN_TABLE_MAX as u32 * 2 - 1)).is_some());
+    assert!(t.lookup(Ipv4Addr::from(0x0a00_0000)).is_empty());
+    assert!(!t.lookup(Ipv4Addr::from(0x0b00_0000 + DOMAIN_TABLE_MAX as u32 * 2 - 1)).is_empty());
     // A name of 254 or more bytes is not stored.
     t.record(Ipv4Addr::new(2, 2, 2, 2), &"a".repeat(254), Duration::from_secs(60));
-    assert!(t.lookup(Ipv4Addr::new(2, 2, 2, 2)).is_none());
+    assert!(t.lookup(Ipv4Addr::new(2, 2, 2, 2)).is_empty());
 }
 
 // ---- answers that don't belong to the question ----
@@ -1154,7 +1154,7 @@ async fn a_late_tunnel_answer_is_not_used_and_the_link_dns_answers_within_the_ca
     assert_eq!((id_of(&out), rcode_of(&out)), (4, rcode::NOERROR));
     assert_eq!(a_records(&out), [CDN_ID], "the link's answer, not the late tunnel one");
     assert!(start.elapsed() <= ANSWER_BUDGET, "{:?}", start.elapsed());
-    assert!(s.table.lookup(CDN_SG).is_none(), "the late answer left no trace");
+    assert!(s.table.lookup(CDN_SG).is_empty(), "the late answer left no trace");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1436,7 +1436,7 @@ fn doh_endpoint_ports_and_address_families() {
     assert!(is_doh_endpoint(ip("::ffff:9.9.9.9"), 853));
     assert!(!is_doh_endpoint(ip("::ffff:8.8.8.9"), 443));
     // Neighbours of listed addresses, and the unspecified and loopback addresses.
-    for other in ["8.8.8.7", "1.1.1.2", "1.0.0.2", "9.9.9.10", "149.112.112.113", "208.67.222.221", "2001:4860:4860::8887", "2606:4700:4700::1112", "2620:fe::fd", "::", "::1", "0.0.0.0"] {
+    for other in ["8.8.8.7", "1.1.1.4", "1.0.0.4", "9.9.9.12", "149.112.112.113", "208.67.222.221", "2001:4860:4860::8887", "2606:4700:4700::1114", "2620:fe::fd", "::", "::1", "0.0.0.0"] {
         assert!(!is_doh_endpoint(ip(other), 443), "{other}");
     }
 }
@@ -1530,4 +1530,293 @@ async fn udp_direct_late_answer_after_the_timeout_is_not_returned_and_does_not_l
     tokio::time::sleep(Duration::from_millis(400)).await; // the late answer arrives (nobody listens)
     let answer = up.query(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, &q, Duration::from_secs(5)).await.expect("answer");
     assert_eq!(a_records(&answer), [CDN_ID]);
+}
+
+// ======================================================================================
+// Fix round 1: several names per address, a limit on answers in flight, EDNS size, DoH list.
+// ======================================================================================
+
+fn names_of(t: &DomainTable, ip: Ipv4Addr) -> Vec<String> {
+    let mut v: Vec<String> = t.lookup(ip).iter().map(|n| n.to_string()).collect();
+    v.sort();
+    v
+}
+
+const BANK_IP: Ipv4Addr = Ipv4Addr::new(103, 28, 0, 7);
+
+#[tokio::test(start_paused = true)]
+async fn domain_table_keeps_every_live_name_of_an_address() {
+    let t = DomainTable::new();
+    t.record(BANK_IP, "klikbca.com", Duration::from_secs(30));
+    t.record(BANK_IP, "evil.example", Duration::from_secs(600));
+    assert_eq!(names_of(&t, BANK_IP), ["evil.example", "klikbca.com"], "a later name does not hide an earlier one");
+    assert_eq!(t.len(), 2, "counted per name");
+    // Each name expires on its own.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(names_of(&t, BANK_IP), ["evil.example"]);
+    // A fresh answer for a name already there refreshes it.
+    t.record(BANK_IP, "evil.example", Duration::from_secs(30));
+    t.record(BANK_IP, "evil.example", Duration::from_secs(600));
+    assert_eq!(t.len(), 1, "not stored twice");
+    tokio::time::advance(Duration::from_secs(590)).await;
+    assert_eq!(names_of(&t, BANK_IP), ["evil.example"], "refreshed to 600 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_name_survives_a_flood_of_names_for_its_address() {
+    let keep = |n: &str| n == "klikbca.com";
+    let t = DomainTable::new();
+    t.record_with(BANK_IP, "klikbca.com", Duration::from_secs(600), &keep);
+    for i in 0..NAMES_PER_IP + 4 {
+        t.record_with(BANK_IP, &format!("evil{i}.example"), Duration::from_secs(600), &keep);
+    }
+    let names = names_of(&t, BANK_IP);
+    assert_eq!(names.len(), NAMES_PER_IP);
+    assert!(names.contains(&"klikbca.com".to_string()), "kept: {names:?}");
+    assert!(names.contains(&format!("evil{}.example", NAMES_PER_IP + 3)), "the newest got in: {names:?}");
+    assert!(!names.contains(&"evil0.example".to_string()), "the oldest unkept went: {names:?}");
+
+    // Without a keep rule, the oldest goes.
+    let t = DomainTable::new();
+    t.record(BANK_IP, "klikbca.com", Duration::from_secs(600));
+    for i in 0..NAMES_PER_IP {
+        t.record(BANK_IP, &format!("evil{i}.example"), Duration::from_secs(600));
+    }
+    assert!(!names_of(&t, BANK_IP).contains(&"klikbca.com".to_string()));
+
+    // Every name kept: the oldest goes, and the new name still gets in.
+    let t = DomainTable::new();
+    for i in 0..NAMES_PER_IP {
+        t.record_with(BANK_IP, &format!("bank{i}.example"), Duration::from_secs(600), &|_| true);
+    }
+    t.record_with(BANK_IP, "new.example", Duration::from_secs(600), &|_| true);
+    let names = names_of(&t, BANK_IP);
+    assert!(names.contains(&"new.example".to_string()) && !names.contains(&"bank0.example".to_string()), "{names:?}");
+
+    // Expired names make room first.
+    let t = DomainTable::new();
+    t.record_with(BANK_IP, "short.example", Duration::from_secs(30), &keep);
+    for i in 0..NAMES_PER_IP - 1 {
+        t.record_with(BANK_IP, &format!("keep{i}.example"), Duration::from_secs(600), &|_| true);
+    }
+    tokio::time::advance(Duration::from_secs(31)).await;
+    t.record_with(BANK_IP, "new.example", Duration::from_secs(600), &|_| true);
+    let names = names_of(&t, BANK_IP);
+    assert_eq!(names.len(), NAMES_PER_IP);
+    assert!(names.contains(&"keep0.example".to_string()) && !names.contains(&"short.example".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bank_name_asked_after_a_flood_gets_in() {
+    let keep = |n: &str| n == "klikbca.com";
+    let t = DomainTable::new();
+    for i in 0..NAMES_PER_IP {
+        t.record_with(BANK_IP, &format!("evil{i}.example"), Duration::from_secs(600), &keep);
+    }
+    t.record_with(BANK_IP, "klikbca.com", Duration::from_secs(600), &keep);
+    assert!(names_of(&t, BANK_IP).contains(&"klikbca.com".to_string()));
+    // And later floods don't push it out.
+    for i in 0..3 * NAMES_PER_IP {
+        t.record_with(BANK_IP, &format!("more{i}.example"), Duration::from_secs(600), &keep);
+    }
+    assert!(names_of(&t, BANK_IP).contains(&"klikbca.com".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn domain_table_total_is_bounded_per_name() {
+    let t = DomainTable::new();
+    for ip in 0..(DOMAIN_TABLE_MAX / NAMES_PER_IP + 100) as u32 {
+        for n in 0..NAMES_PER_IP {
+            t.record(Ipv4Addr::from(0x0a00_0000 + ip), &format!("n{n}.example"), Duration::from_secs(600));
+            assert!(t.len() <= DOMAIN_TABLE_MAX);
+        }
+    }
+    assert_eq!(t.len(), DOMAIN_TABLE_MAX);
+    // The newest are there.
+    let last = Ipv4Addr::from(0x0a00_0000 + (DOMAIN_TABLE_MAX / NAMES_PER_IP + 99) as u32);
+    assert_eq!(names_of(&t, last).len(), NAMES_PER_IP);
+}
+
+/// Answers every A question with one address, under the asked name, by either way.
+struct SameIp(Ipv4Addr);
+impl SameIp {
+    fn answer(&self, q: &[u8]) -> Vec<u8> {
+        let mut r = reply_full(q, rcode::NOERROR, &[], None);
+        r[7] = 1;
+        push_record(&mut r, &[0xc0, 12], TYPE_A, 600, &self.0.octets());
+        r
+    }
+}
+impl TunnelUpstream for SameIp {
+    fn query<'a>(&'a self, _s: Ipv4Addr, q: &'a [u8], _t: Duration) -> UpstreamFuture<'a> {
+        let r = self.answer(q);
+        Box::pin(async move { Ok(r) })
+    }
+}
+impl DirectUpstream for SameIp {
+    fn query<'a>(&'a self, _l: Ipv4Addr, _s: Ipv4Addr, q: &'a [u8], _t: Duration) -> UpstreamFuture<'a> {
+        let r = self.answer(q);
+        Box::pin(async move { Ok(r) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_service_keeps_names_that_the_rules_send_direct() {
+    let s = bank_setup();
+    let service = DnsService::new(
+        s.rules.clone(),
+        s.table.clone(),
+        Arc::new(SameIp(BANK_IP)),
+        Arc::new(SameIp(BANK_IP)),
+        Arc::new(|| true),
+    );
+    service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link()).await;
+    // A page looks up names of its own that point at the bank's address.
+    for i in 0..NAMES_PER_IP + 2 {
+        service.answer(&query(2, &format!("evil{i}.example"), TYPE_A), &link()).await;
+    }
+    let names = names_of(&s.table, BANK_IP);
+    assert_eq!(names.len(), NAMES_PER_IP);
+    assert!(names.contains(&"ibank.klikbca.com".to_string()), "{names:?}");
+}
+
+#[tokio::test]
+async fn answers_in_flight_are_limited() {
+    let s = bank_setup();
+    s.tunnel.set(Behaviour::Hang);
+    s.direct.set(Behaviour::Hang);
+    let service = Arc::new(s.service);
+    let mut running = Vec::new();
+    for i in 0..MAX_IN_FLIGHT {
+        let service = service.clone();
+        let q = query(u16::try_from(i).expect("small"), &format!("n{i}.example.com"), TYPE_A);
+        running.push(tokio::spawn(async move { service.answer(&q, &link()).await }));
+    }
+    // Wait until each of them is asking upstream.
+    let start = std::time::Instant::now();
+    while s.tunnel.calls().len() < MAX_IN_FLIGHT {
+        assert!(start.elapsed() < Duration::from_secs(2), "tasks did not start");
+        tokio::task::yield_now().await;
+    }
+    let q = query(0x7777, "one-more.example.com", TYPE_A);
+    let started = std::time::Instant::now();
+    let out = service.answer(&q, &link()).await;
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert_eq!((id_of(&out), rcode_of(&out)), (0x7777, rcode::REFUSED));
+    assert_eq!(&out[12..], &q[12..], "the question is echoed");
+    assert_eq!(s.tunnel.calls().len(), MAX_IN_FLIGHT, "no upstream question for the refused one");
+    for task in &running {
+        task.abort();
+    }
+    for task in running {
+        let _ = task.await;
+    }
+    // Once they are gone, answers work again.
+    s.tunnel.set(Behaviour::Answer(vec![Rec::A("one-more.example.com", CDN_SG, 60)]));
+    let out = service.answer(&q, &link()).await;
+    assert_eq!(rcode_of(&out), rcode::NOERROR);
+}
+
+/// Keeps the questions it is sent.
+struct Keeps(Mutex<Vec<Vec<u8>>>);
+impl TunnelUpstream for Keeps {
+    fn query<'a>(&'a self, _s: Ipv4Addr, q: &'a [u8], _t: Duration) -> UpstreamFuture<'a> {
+        self.0.lock().expect("lock").push(q.to_vec());
+        let r = reply(q, &[]);
+        Box::pin(async move { Ok(r) })
+    }
+}
+
+fn with_opt(id: u16, name: &str, size: u16) -> Vec<u8> {
+    let mut q = query(id, name, TYPE_A);
+    q[11] = 1; // ARCOUNT 1
+    q.extend_from_slice(&[0, 0, 41]); // root name, type OPT
+    q.extend_from_slice(&size.to_be_bytes()); // UDP payload size in the class field
+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // extended rcode and flags, no options
+    q
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_edns_size_asked_upstream_is_at_most_1232() {
+    let s = bank_setup();
+    let keeps = Arc::new(Keeps(Mutex::new(Vec::new())));
+    struct Shared(Arc<Keeps>);
+    impl TunnelUpstream for Shared {
+        fn query<'a>(&'a self, s: Ipv4Addr, q: &'a [u8], t: Duration) -> UpstreamFuture<'a> {
+            self.0.query(s, q, t)
+        }
+    }
+    let service = DnsService::new(
+        s.rules.clone(),
+        s.table.clone(),
+        Arc::new(FakeDirect(s.direct.clone())),
+        Arc::new(Shared(keeps.clone())),
+        Arc::new(|| true),
+    );
+    let opt_size = |m: &[u8]| u16::from_be_bytes([m[m.len() - 8], m[m.len() - 7]]);
+    for (asked, sent) in [(4096u16, 1232u16), (1232, 1232), (1400, 1232), (512, 512)] {
+        let q = with_opt(1, &format!("s{asked}.example.com"), asked);
+        let out = service.answer(&q, &link()).await;
+        assert_eq!(rcode_of(&out), rcode::NOERROR);
+        let up = keeps.0.lock().expect("lock").last().cloned().expect("asked");
+        assert_eq!(up.len(), q.len(), "nothing added or removed");
+        assert_eq!(opt_size(&up), sent, "asked {asked}");
+        assert_eq!(opt_size(&q), asked, "the program's own query is not changed");
+    }
+    // No OPT: none is added.
+    let q = query(2, "plain.example.com", TYPE_A);
+    service.answer(&q, &link()).await;
+    let up = keeps.0.lock().expect("lock").last().cloned().expect("asked");
+    assert_eq!(up.len(), q.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn more_doh_names_are_refused() {
+    let s = bank_setup();
+    for name in [
+        "dns9.quad9.net",
+        "dns10.quad9.net",
+        "dns11.quad9.net",
+        "dns.nextdns.io",
+        "abc123.dns.nextdns.io",
+        "dns.adguard-dns.com",
+        "family.dns.adguard-dns.com",
+    ] {
+        let out = s.service.answer(&query(3, name, TYPE_A), &link()).await;
+        assert_eq!(rcode_of(&out), rcode::NXDOMAIN, "{name}");
+    }
+    for name in ["nextdns.io", "adguard-dns.com", "dns12.quad9.net"] {
+        let out = s.service.answer(&query(3, name, TYPE_A), &link()).await;
+        assert_eq!(rcode_of(&out), rcode::NOERROR, "{name}");
+    }
+}
+
+#[test]
+fn more_doh_addresses() {
+    for ip in [
+        "1.1.1.2",
+        "1.1.1.3",
+        "1.0.0.2",
+        "1.0.0.3",
+        "9.9.9.10",
+        "9.9.9.11",
+        "149.112.112.10",
+        "149.112.112.11",
+        "94.140.14.14",
+        "94.140.15.15",
+        "2606:4700:4700::1112",
+        "2606:4700:4700::1002",
+        "2606:4700:4700::1113",
+        "2606:4700:4700::1003",
+        "2620:fe::10",
+        "2620:fe::fe:10",
+        "2620:fe::11",
+        "2620:fe::fe:11",
+        "2a10:50c0::ad1:ff",
+        "2a10:50c0::ad2:ff",
+    ] {
+        let ip: IpAddr = ip.parse().expect("ip");
+        assert!(is_doh_endpoint(ip, 443) && is_doh_endpoint(ip, 853), "{ip}");
+        assert!(!is_doh_endpoint(ip, 53), "{ip}");
+    }
 }

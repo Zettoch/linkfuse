@@ -99,3 +99,34 @@ public_ip_interval_secs = 600
 # Windows notifications from the LinkFuse window when a connection stops working (for 3 s or
 # more), comes back, or reaches its daily data cap.
 enabled = true
+
+[tunnel]
+# Encrypted tunnel to your own server (whole-system mode only). Tunnelled connections keep
+# working when the line they use drops, because the tunnel moves to another link. If the server
+# can't be reached, new connections go direct, as without the tunnel.
+#
+# Which new connections use the tunnel:
+#   "off"         none;
+#   "all"         all of them;
+#   "only_listed" only those of the apps or to the domains listed below;
+#   "all_except"  all except those of the apps or to the domains listed below.
+# The default is "off". Pairing with a server sets "all_except" if no mode is set here yet, and
+# then also suggests a few domains to keep direct if there is no domains list yet. That is why
+# mode and domains are left out below. Changes to the mode and the lists apply to new
+# connections at once. Local network traffic (LAN, link-local, loopback) never uses the tunnel.
+# mode = "off"
+# The server's IPv4 address and UDP port (the default port is 443), and its public key (44
+# characters of base64, printed by the server's install script). Both are set by pairing.
+# Without both, the tunnel stays off whatever the mode. Only IPv4 servers work: the tunnel
+# carries IPv4 only.
+# server = "203.0.113.7:443"
+# server_key = "..."
+# Programs by file name only (no folder), ending in .exe, like "discord.exe". Case doesn't
+# matter. At most 256.
+apps = []
+# Domain names, like "klikbca.com" (that name only), or "*.go.id" (every name below go.id, but
+# not go.id itself: list both if you want both). Letters a-z, digits and '-'; write
+# international names in their xn-- form. Case doesn't matter. At most 256.
+# Pairing suggests: "klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id",
+# "*.go.id".
+# domains = []

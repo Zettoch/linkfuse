@@ -512,6 +512,7 @@ mod tests {
             data_caps: BTreeMap::new(),
             excluded: excluded.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
             notifications: true,
+            ..Settings::from_config(&linkfuse_core::Config::default())
         }
     }
 

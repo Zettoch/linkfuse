@@ -1901,6 +1901,8 @@ dependencies = [
 name = "linkfuse-core"
 version = "0.5.0"
 dependencies = [
+ "base64",
+ "linkfuse-wire",
  "serde",
  "thiserror 2.0.21",
  "tokio",

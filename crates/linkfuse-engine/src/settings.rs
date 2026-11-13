@@ -1,16 +1,19 @@
 //! Changing the settings the GUI controls, in `linkfuse.toml`, without disturbing anything else.
 //!
 //! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights`,
-//! `links.data_saver`, `links.exclude`, `notifications.enabled` and the entries of
-//! `[links.data_caps]`. Comments, ordering and every other setting are kept (`toml_edit`). The
+//! `links.data_saver`, `links.exclude`, `notifications.enabled`, the entries of
+//! `[links.data_caps]`, and `tunnel.mode`, `tunnel.server`, `tunnel.server_key`, `tunnel.apps`
+//! and `tunnel.domains`. Comments, ordering and every other setting are kept (`toml_edit`). The
 //! result must pass [`Config::from_toml`] before it is written; the file is written atomically
 //! (temp file + rename, without following links) and the previous version is kept as `.bak`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
-use linkfuse_core::config::{DataSaver, Ipv6Mode};
+use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelMode};
 use linkfuse_core::safe_write;
+use linkfuse_core::tunnel_rules::SUGGESTED_DIRECT_DOMAINS;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
@@ -19,6 +22,9 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// The first line of a config file that [`save`] creates.
 const NEW_FILE_HEADER: &str = "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.";
+
+/// The comment above a `[tunnel]` table that [`apply`] creates.
+const TUNNEL_COMMENT: &str = "\n# Encrypted tunnel to your own server (whole-system mode only). See linkfuse.example.toml.\n";
 
 /// The settings the GUI edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +40,16 @@ pub struct Settings {
     pub excluded: BTreeSet<String>,
     /// Windows notifications from the LinkFuse window.
     pub notifications: bool,
+    /// Which new flows use the tunnel (`tunnel.mode`).
+    pub tunnel_mode: TunnelMode,
+    /// The tunnel server's IPv4 address and port (`tunnel.server`). Set by pairing.
+    pub tunnel_server: Option<SocketAddr>,
+    /// The tunnel server's public key in base64 (`tunnel.server_key`). Set by pairing.
+    pub tunnel_server_key: Option<String>,
+    /// Programs the tunnel mode's list names (`tunnel.apps`), lower-case.
+    pub tunnel_apps: Vec<String>,
+    /// Domains the tunnel mode's list names (`tunnel.domains`), lower-case.
+    pub tunnel_domains: Vec<String>,
 }
 
 impl Settings {
@@ -46,6 +62,11 @@ impl Settings {
             data_caps: cfg.links.data_caps.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             excluded: cfg.links.exclude.iter().cloned().collect(),
             notifications: cfg.notifications.enabled,
+            tunnel_mode: cfg.tunnel.mode,
+            tunnel_server: cfg.tunnel.server,
+            tunnel_server_key: cfg.tunnel.server_key.clone(),
+            tunnel_apps: cfg.tunnel.apps.clone(),
+            tunnel_domains: cfg.tunnel.domains.clone(),
         }
     }
 
@@ -253,10 +274,95 @@ pub fn apply(original: &str, s: &Settings) -> Result<String> {
             set_value(caps, key.as_deref().unwrap_or(name), mib.into());
         }
     }
+    apply_tunnel(root, s, current.as_ref())?;
 
     let text = doc.to_string();
     Config::from_toml(&text).context("the new settings are not valid")?;
     Ok(text)
+}
+
+/// Write the `[tunnel]` keys whose setting differs from `current` (all of them if `None`). A new
+/// table and new keys get a short comment.
+fn apply_tunnel(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings>) -> Result<()> {
+    let changed = |f: &dyn Fn(&Settings) -> bool| current.is_none_or(|c| !f(c));
+    let list = |v: &[String]| Some(Value::Array(v.iter().map(String::as_str).collect()));
+    // (key, new value or `None` to remove it, comment for a new key)
+    let mut edits: Vec<(&str, Option<Value>, &str)> = Vec::new();
+    if changed(&|c| c.tunnel_mode == s.tunnel_mode) {
+        let comment = "# Which new flows use the tunnel: \"off\", \"all\", \"only_listed\" or \"all_except\".";
+        edits.push(("mode", Some(s.tunnel_mode.as_str().into()), comment));
+    }
+    if changed(&|c| c.tunnel_server == s.tunnel_server) {
+        let comment = "# The server's IPv4 address and UDP port. Set by pairing.";
+        edits.push(("server", s.tunnel_server.map(|a| a.to_string().into()), comment));
+    }
+    if changed(&|c| c.tunnel_server_key == s.tunnel_server_key) {
+        let comment = "# The server's public key. Set by pairing.";
+        edits.push(("server_key", s.tunnel_server_key.as_deref().map(Value::from), comment));
+    }
+    if changed(&|c| c.tunnel_apps == s.tunnel_apps) {
+        edits.push(("apps", list(&s.tunnel_apps), "# Programs by file name, like \"discord.exe\"."));
+    }
+    if changed(&|c| c.tunnel_domains == s.tunnel_domains) {
+        let comment = "# Domains, like \"klikbca.com\". \"*.go.id\" matches names below go.id, not go.id itself.";
+        edits.push(("domains", list(&s.tunnel_domains), comment));
+    }
+    if edits.is_empty() || (edits.iter().all(|(_, v, _)| v.is_none()) && root.get("tunnel").is_none()) {
+        return Ok(());
+    }
+    if root.get("tunnel").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.decor_mut().set_prefix(TUNNEL_COMMENT);
+        root.insert("tunnel", Item::Table(t));
+    }
+    make_explicit(root, "tunnel");
+    let t = child_table(root, "tunnel")?;
+    for (key, v, comment) in edits {
+        match v {
+            None => {
+                t.remove(key);
+            }
+            Some(v) if t.get(key).is_none() => {
+                t.insert(key, Item::Value(v));
+                if let Some(mut k) = t.key_mut(key) {
+                    k.leaf_decor_mut().set_prefix(format!("{comment}\n"));
+                }
+            }
+            Some(v) => set_value(t, key, v),
+        }
+    }
+    Ok(())
+}
+
+/// The text of the config file after pairing with a tunnel server: sets `tunnel.server` and
+/// `tunnel.server_key`. On the first pairing (no `tunnel.mode` in the file yet) it also sets
+/// `mode = "all_except"` and, if there is no `tunnel.domains` yet, the suggested direct domains.
+/// A mode or list already in the file (even `"off"` or an empty list) is kept.
+pub fn apply_pairing(original: &str, server: SocketAddr, server_key: &str) -> Result<String> {
+    let cfg = Config::from_toml(original).context("the config file is not valid")?;
+    let doc: DocumentMut = original.parse().context("the config file is not valid TOML")?;
+    let tunnel = doc.get("tunnel").and_then(Item::as_table_like);
+    let has = |key: &str| tunnel.is_some_and(|t| t.contains_key(key));
+    let mut s = Settings::from_config(&cfg);
+    s.tunnel_server = Some(server);
+    s.tunnel_server_key = Some(server_key.to_string());
+    if !has("mode") {
+        s.tunnel_mode = TunnelMode::AllExcept;
+        if !has("domains") {
+            s.tunnel_domains = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| d.to_string()).collect();
+        }
+    }
+    apply(original, &s)
+}
+
+/// [`apply_pairing`] on the config file at `path` (created if missing), written like [`save`].
+/// Returns the new config.
+pub fn save_pairing(path: &Path, server: SocketAddr, server_key: &str) -> Result<Config> {
+    let existing = read(path)?;
+    let original = existing.clone().unwrap_or_else(|| format!("{NEW_FILE_HEADER}\n"));
+    let text = apply_pairing(&original, server, server_key)?;
+    write(path, existing.as_deref(), &text)?;
+    Config::from_toml(&text).context("re-reading the saved config")
 }
 
 /// Apply `s` to the config file at `path` (created if missing, starting with a header comment).
@@ -306,7 +412,164 @@ mod tests {
             data_caps: BTreeMap::from([("ethernet 3".to_string(), 2048), ("Wi-Fi".to_string(), 500)]),
             excluded: BTreeSet::new(),
             notifications: true,
+            tunnel_mode: TunnelMode::Off,
+            tunnel_server: None,
+            tunnel_server_key: None,
+            tunnel_apps: Vec::new(),
+            tunnel_domains: Vec::new(),
         }
+    }
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const OTHER_KEY: &str = "HwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn server() -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 7], 443))
+    }
+
+    const TUNNEL_FILE: &str = "# mine\n\n[tunnel]\n# my server\nmode = \"all_except\" # was all\n\
+        server = \"203.0.113.7:443\"\nserver_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\
+        apps = [\"discord.exe\"] # chat\n# banks\ndomains = [ \"klikbca.com\",  \"*.go.id\" ]\n";
+
+    #[test]
+    fn settings_round_trip_keeps_comments() {
+        let cfg = Config::from_toml(TUNNEL_FILE).expect("valid");
+        let same = Settings::from_config(&cfg);
+        assert_eq!(same.tunnel_mode, TunnelMode::AllExcept);
+        assert_eq!(same.tunnel_server, Some(server()));
+        assert_eq!(same.tunnel_server_key.as_deref(), Some(KEY));
+        assert_eq!(same.tunnel_apps, ["discord.exe"]);
+        assert_eq!(same.tunnel_domains, ["klikbca.com", "*.go.id"]);
+        assert_eq!(apply(TUNNEL_FILE, &same).expect("apply"), TUNNEL_FILE, "unchanged: byte for byte");
+
+        // Change the mode and the apps only: those two values are rewritten, nothing else.
+        let mut s = same.clone();
+        s.tunnel_mode = TunnelMode::OnlyListed;
+        s.tunnel_apps.push("steam.exe".into());
+        let out = apply(TUNNEL_FILE, &s).expect("apply");
+        assert!(out.contains("# my server\nmode = \"only_listed\" # was all\n"), "{out}");
+        assert!(out.contains("apps = [\"discord.exe\", \"steam.exe\"] # chat\n"), "{out}");
+        assert!(out.contains("# banks\ndomains = [ \"klikbca.com\",  \"*.go.id\" ]\n"), "untouched:\n{out}");
+        assert!(out.contains("server = \"203.0.113.7:443\"\n"), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+
+        // Each mode is written as its string; a new key and server replace the old ones.
+        for mode in [TunnelMode::Off, TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+            let mut s = same.clone();
+            s.tunnel_mode = mode;
+            let out = apply(TUNNEL_FILE, &s).expect("apply");
+            assert!(out.contains(&format!("mode = \"{}\"", mode.as_str())), "{out}");
+            assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+        }
+        let mut s = same.clone();
+        s.tunnel_server = Some(SocketAddr::from(([198, 51, 100, 2], 51820)));
+        s.tunnel_server_key = Some(OTHER_KEY.into());
+        let out = apply(TUNNEL_FILE, &s).expect("apply");
+        assert!(out.contains("server = \"198.51.100.2:51820\"\n") && out.contains(OTHER_KEY), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+
+        // Clearing the server and key removes them; clearing a list leaves an empty one.
+        let mut s = same.clone();
+        s.tunnel_server = None;
+        s.tunnel_server_key = None;
+        s.tunnel_domains.clear();
+        let out = apply(TUNNEL_FILE, &s).expect("apply");
+        assert!(!out.contains("server =") && !out.contains("server_key") && out.contains("domains = []"), "{out}");
+        assert!(out.contains("# my server") && out.contains("# chat"), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+
+        // A bad entry is refused, not written.
+        let mut s = same.clone();
+        s.tunnel_domains.push("not a domain".into());
+        assert!(apply(TUNNEL_FILE, &s).is_err());
+    }
+
+    #[test]
+    fn a_new_tunnel_section_gets_comments() {
+        let mut s = wanted();
+        s.tunnel_mode = TunnelMode::All;
+        s.tunnel_apps = vec!["discord.exe".into()];
+        let out = apply(&format!("{NEW_FILE_HEADER}\n"), &s).expect("apply");
+        assert!(out.starts_with(&format!("{NEW_FILE_HEADER}\n\n[")), "{out}");
+        let tunnel = out.get(out.find("[tunnel]").expect("a [tunnel] table")..).expect("slice");
+        assert!(out[..out.find("[tunnel]").expect("table")].trim_end().ends_with(TUNNEL_COMMENT.trim_end()), "{out}");
+        assert!(tunnel.contains("mode = \"all\""), "{out}");
+        assert!(tunnel.contains("# Which new flows use the tunnel: \"off\", \"all\", \"only_listed\" or \"all_except\".\nmode"), "{out}");
+        assert!(tunnel.contains("apps = [\"discord.exe\"]"), "{out}");
+        assert!(!tunnel.contains("domains"), "unchanged lists are not written:\n{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s);
+    }
+
+    #[test]
+    fn first_pairing_on_a_fresh_file_writes_all_except_and_the_suggested_list() {
+        for original in [String::new(), format!("{NEW_FILE_HEADER}\n"), USER_FILE.to_string()] {
+            let out = apply_pairing(&original, server(), KEY).expect("pair");
+            let cfg = Config::from_toml(&out).expect("valid");
+            assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept, "{out}");
+            assert_eq!(cfg.tunnel.server, Some(server()));
+            assert_eq!(cfg.tunnel.server_key.as_deref(), Some(KEY));
+            assert_eq!(cfg.tunnel.domains, SUGGESTED_DIRECT_DOMAINS, "{out}");
+            assert!(cfg.tunnel.apps.is_empty());
+            assert!(out.contains(TUNNEL_COMMENT.trim()), "{out}");
+        }
+        // A copy of the example file counts as fresh too: it leaves mode and domains out.
+        let example = include_str!("../../../linkfuse.example.toml");
+        let cfg = Config::from_toml(&apply_pairing(example, server(), KEY).expect("pair")).expect("valid");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
+        assert_eq!(cfg.tunnel.domains, SUGGESTED_DIRECT_DOMAINS);
+        let kept = apply_pairing(USER_FILE, server(), KEY).expect("pair");
+        assert!(kept.contains("# phone") && kept.contains("# keep"), "{kept}");
+    }
+
+    #[test]
+    fn first_pairing_keeps_an_existing_mode_and_list() {
+        // A mode the user chose (even "off") and the lists stay; only server and key change.
+        let file = "[tunnel]\nmode = \"off\" # not yet\ndomains = [\"example.com\"]\n";
+        let out = apply_pairing(file, server(), KEY).expect("pair");
+        let cfg = Config::from_toml(&out).expect("valid");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::Off);
+        assert_eq!(cfg.tunnel.domains, ["example.com"]);
+        assert!(out.contains("mode = \"off\" # not yet"), "{out}");
+        assert_eq!((cfg.tunnel.server, cfg.tunnel.server_key.as_deref()), (Some(server()), Some(KEY)));
+
+        // No mode yet but a list: the mode is set, the list is kept (even an empty one).
+        for (file, want) in [
+            ("[tunnel]\ndomains = [\"example.com\"]\n", vec!["example.com"]),
+            ("[tunnel]\ndomains = []\n", vec![]),
+        ] {
+            let cfg = Config::from_toml(&apply_pairing(file, server(), KEY).expect("pair")).expect("valid");
+            assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
+            assert_eq!(cfg.tunnel.domains, want);
+        }
+
+        // Pairing again with a new server keeps everything the user set meanwhile.
+        let paired = apply_pairing("", server(), KEY).expect("pair");
+        let mut s = Settings::from_config(&Config::from_toml(&paired).expect("valid"));
+        s.tunnel_mode = TunnelMode::All;
+        s.tunnel_domains.retain(|d| d != "*.go.id");
+        let edited = apply(&paired, &s).expect("apply");
+        let again = Config::from_toml(&apply_pairing(&edited, server(), OTHER_KEY).expect("pair")).expect("valid");
+        assert_eq!(again.tunnel.mode, TunnelMode::All);
+        assert_eq!(again.tunnel.domains, s.tunnel_domains);
+        assert_eq!(again.tunnel.server_key.as_deref(), Some(OTHER_KEY));
+
+        assert!(apply_pairing("", server(), "not a key").is_err(), "a bad key is refused");
+    }
+
+    #[test]
+    fn save_pairing_writes_the_file() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-pair-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = save_pairing(&path, server(), KEY).expect("save");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with(NEW_FILE_HEADER), "{text}");
+        assert_eq!(Config::from_toml(&text).expect("valid").tunnel, cfg.tunnel);
+        let cfg = save_pairing(&path, server(), OTHER_KEY).expect("save again");
+        assert_eq!(cfg.tunnel.server_key.as_deref(), Some(OTHER_KEY));
+        assert!(std::fs::read_to_string(path.with_extension("toml.bak")).expect("bak").contains(KEY));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

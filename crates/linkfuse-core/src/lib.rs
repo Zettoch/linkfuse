@@ -20,11 +20,13 @@ pub mod names;
 pub mod rates;
 pub mod safe_write;
 pub mod scheduler;
+pub mod tunnel_rules;
 pub mod usage;
 pub mod usage_history;
 
-pub use config::{Config, DataSaver};
+pub use config::{Config, DataSaver, TunnelConfig, TunnelMode};
 pub use dial::{Dialed, Target};
 pub use iface::{Interface, LinkKind};
 pub use link::{CapMove, Link, LinkSnapshot, LinkTable};
 pub use policy::DestPolicy;
+pub use tunnel_rules::{LiveRules, TunnelRules};

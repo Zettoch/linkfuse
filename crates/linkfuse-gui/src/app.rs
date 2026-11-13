@@ -1005,6 +1005,7 @@ mod tests {
             data_caps: BTreeMap::new(),
             excluded: BTreeSet::new(),
             notifications: true,
+            ..Settings::from_config(&linkfuse_core::Config::default())
         }
     }
 

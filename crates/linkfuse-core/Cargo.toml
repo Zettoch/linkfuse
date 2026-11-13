@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
@@ -21,3 +22,5 @@ windows = { version = "0.62.2", features = ["Foundation_Collections", "Networkin
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util"] }
+# Only to check that the config's server_key check agrees with the tunnel's key parser.
+linkfuse-wire = { path = "../linkfuse-wire" }

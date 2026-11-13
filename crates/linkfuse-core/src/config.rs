@@ -31,6 +31,205 @@ pub struct Config {
     pub system: SystemConfig,
     pub game: GameConfig,
     pub notifications: NotificationsConfig,
+    pub tunnel: TunnelConfig,
+}
+
+/// The UDP port of the tunnel server when the pairing flow is given an address without one.
+pub const DEFAULT_TUNNEL_PORT: u16 = 443;
+
+/// Most entries in `tunnel.apps` and in `tunnel.domains` (each).
+pub const MAX_TUNNEL_ENTRIES: usize = 256;
+
+/// The encrypted tunnel to your own server (whole-system mode only).
+///
+/// The tunnel works only when both `server` and `server_key` are set. With a mode other than
+/// `Off` but no server or key, the file is still valid: the tunnel just stays off and every flow
+/// goes direct (see [`TunnelConfig::effective_mode`]).
+///
+/// When read from a file, the lists are checked, lower-cased, a trailing dot is removed from
+/// domains, and duplicates are dropped (the first one is kept, in order).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawTunnelConfig")]
+pub struct TunnelConfig {
+    pub mode: TunnelMode,
+    /// The server's IPv4 address and UDP port (`"ip:port"`). The tunnel is IPv4 only.
+    pub server: Option<SocketAddr>,
+    /// The server's public key: 32 bytes as standard base64 (44 characters).
+    pub server_key: Option<String>,
+    /// Program file names, such as `discord.exe` (lower-case).
+    pub apps: Vec<String>,
+    /// Domain names (`klikbca.com`) and wildcards (`*.go.id`, which matches names below `go.id`
+    /// but not `go.id` itself), lower-case.
+    pub domains: Vec<String>,
+}
+
+/// `[tunnel]` as written in the file, before it is checked.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTunnelConfig {
+    mode: TunnelMode,
+    server: Option<SocketAddr>,
+    server_key: Option<String>,
+    apps: Vec<String>,
+    domains: Vec<String>,
+}
+
+impl Default for RawTunnelConfig {
+    fn default() -> Self {
+        let TunnelConfig { mode, server, server_key, apps, domains } = TunnelConfig::default();
+        Self { mode, server, server_key, apps, domains }
+    }
+}
+
+impl TryFrom<RawTunnelConfig> for TunnelConfig {
+    type Error = String;
+    fn try_from(r: RawTunnelConfig) -> Result<Self, String> {
+        TunnelConfig { mode: r.mode, server: r.server, server_key: r.server_key, apps: r.apps, domains: r.domains }
+            .normalized()
+    }
+}
+
+impl TunnelConfig {
+    /// Whether a server and its key are set, so the tunnel can run.
+    pub fn is_paired(&self) -> bool {
+        self.server.is_some() && self.server_key.is_some()
+    }
+
+    /// The mode that applies: `Off` until a server and key are set.
+    pub fn effective_mode(&self) -> TunnelMode {
+        if self.is_paired() { self.mode } else { TunnelMode::Off }
+    }
+
+    /// Checks every value and returns the lists in their stored form (see [`TunnelConfig`]).
+    /// The error names the bad entry and its list.
+    pub fn normalized(self) -> Result<Self, String> {
+        if let Some(addr) = self.server {
+            check_tunnel_server(addr)?;
+        }
+        if let Some(key) = &self.server_key
+            && !is_public_key(key)
+        {
+            return Err("tunnel.server_key is not a public key: it must be 44 characters of base64 (32 bytes), \
+                        as printed by the server's install script"
+                .into());
+        }
+        let apps = normalize_list("tunnel.apps", self.apps, crate::tunnel_rules::normalize_app)?;
+        let domains = normalize_list("tunnel.domains", self.domains, crate::tunnel_rules::normalize_domain)?;
+        Ok(Self { apps, domains, ..self })
+    }
+}
+
+/// Checks each entry of a list and drops duplicates, keeping the first one.
+fn normalize_list(
+    list: &str,
+    entries: Vec<String>,
+    normalize: fn(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    if entries.len() > MAX_TUNNEL_ENTRIES {
+        return Err(format!("{list} may list at most {MAX_TUNNEL_ENTRIES} entries (it has {})", entries.len()));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let n = normalize(e).map_err(|why| format!("{list}: {e:?} {why}"))?;
+        if seen.insert(n.clone()) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// The tunnel server must be a normal IPv4 address with a port.
+fn check_tunnel_server(addr: SocketAddr) -> Result<(), String> {
+    let SocketAddr::V4(v4) = addr else {
+        return Err(format!(
+            "tunnel.server {addr}: the tunnel only works over IPv4; use the server's IPv4 address"
+        ));
+    };
+    let ip = v4.ip();
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(format!("tunnel.server {addr}: not a normal unicast IPv4 address"));
+    }
+    if v4.port() == 0 {
+        return Err(format!("tunnel.server {addr}: port 0 is not allowed"));
+    }
+    Ok(())
+}
+
+/// Reads a tunnel server address typed in the pairing flow: `ip` or `ip:port`, IPv4 only. The
+/// port defaults to [`DEFAULT_TUNNEL_PORT`].
+pub fn parse_tunnel_server(text: &str) -> Result<SocketAddr, String> {
+    let text = text.trim();
+    let addr = if let Ok(addr) = text.parse::<SocketAddr>() {
+        addr
+    } else if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, DEFAULT_TUNNEL_PORT)
+    } else {
+        return Err(format!("{text:?} is not an IPv4 address or ip:port"));
+    };
+    check_tunnel_server(addr)?;
+    Ok(addr)
+}
+
+/// Whether `s` is a public key in the form the tunnel uses: standard base64 with padding,
+/// 44 characters, 32 bytes. The same rule as `linkfuse_wire::keys::PublicKey::from_base64`
+/// (a test checks that they agree); checked here so this crate needs no crypto crates.
+fn is_public_key(s: &str) -> bool {
+    use base64::Engine as _;
+    if s.len() != 44 {
+        return false;
+    }
+    let mut out = [0u8; 33];
+    matches!(base64::engine::general_purpose::STANDARD.decode_slice(s, &mut out), Ok(32))
+}
+
+/// Which new flows use the tunnel. In the file: `"off"`, `"all"`, `"only_listed"` or
+/// `"all_except"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunnelMode {
+    /// No flow uses the tunnel.
+    #[default]
+    Off,
+    /// Every flow uses the tunnel.
+    All,
+    /// Only flows of the listed apps or to the listed domains.
+    OnlyListed,
+    /// Every flow except those of the listed apps or to the listed domains.
+    AllExcept,
+}
+
+impl TunnelMode {
+    /// The value as written in `linkfuse.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::OnlyListed => "only_listed",
+            Self::AllExcept => "all_except",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TunnelMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = TunnelMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r#""off", "all", "only_listed" or "all_except""#)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<TunnelMode, E> {
+                match v {
+                    "off" => Ok(TunnelMode::Off),
+                    "all" => Ok(TunnelMode::All),
+                    "only_listed" => Ok(TunnelMode::OnlyListed),
+                    "all_except" => Ok(TunnelMode::AllExcept),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// Windows notifications from the LinkFuse window (a link stops working or comes back, a daily
@@ -443,6 +642,8 @@ impl Config {
         if g.bulk_udp_ports.contains(&0) {
             return invalid("game.bulk_udp_ports must not contain port 0");
         }
+        // Already checked when read from a file; this covers a config made in code.
+        self.tunnel.clone().normalized().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 }
@@ -485,6 +686,7 @@ mod tests {
         let text = include_str!("../../../linkfuse.example.toml");
         let cfg = Config::from_toml(text).expect("example config must parse");
         assert_eq!(cfg.proxy.max_connections, 1024);
+        assert_eq!(cfg.tunnel, TunnelConfig::default());
     }
 
     #[test]
@@ -578,6 +780,149 @@ mod tests {
     #[test]
     fn rejects_both_listeners_disabled() {
         assert!(Config::from_toml("[proxy]\nsocks_listen = \"\"\nhttp_listen = \"\"").is_err());
+    }
+
+    #[test]
+    fn tunnel_modes_parse_and_default_off() {
+        let mode = |s: &str| Config::from_toml(s).map(|c| c.tunnel.mode);
+        assert_eq!(Config::default().tunnel.mode, TunnelMode::Off);
+        assert_eq!(mode("").expect("no section"), TunnelMode::Off);
+        assert_eq!(mode("[tunnel]\napps = []").expect("no mode key"), TunnelMode::Off);
+        for (text, want) in [
+            ("off", TunnelMode::Off),
+            ("all", TunnelMode::All),
+            ("only_listed", TunnelMode::OnlyListed),
+            ("all_except", TunnelMode::AllExcept),
+        ] {
+            assert_eq!(mode(&format!("[tunnel]\nmode = \"{text}\"")).expect(text), want);
+            assert_eq!(want.as_str(), text, "written as read");
+        }
+        for bad in ["\"ALL\"", "\"sometimes\"", "\"\"", "true", "1"] {
+            let err = mode(&format!("[tunnel]\nmode = {bad}")).expect_err(bad).to_string();
+            for allowed in ["off", "all", "only_listed", "all_except"] {
+                assert!(err.contains(allowed), "{bad}: {err}");
+            }
+        }
+        // A mode without a server or key is not an error: the tunnel just stays off.
+        let cfg = Config::from_toml("[tunnel]\nmode = \"all\"").expect("valid");
+        assert!(!cfg.tunnel.is_paired());
+        assert_eq!(cfg.tunnel.effective_mode(), TunnelMode::Off);
+        assert!(Config::from_toml("[tunnel]\nmodes = \"all\"").is_err(), "unknown key");
+    }
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    #[test]
+    fn tunnel_server_and_key() {
+        let cfg = Config::from_toml(&format!(
+            "[tunnel]\nmode = \"all_except\"\nserver = \"203.0.113.7:443\"\nserver_key = \"{KEY}\""
+        ))
+        .expect("valid");
+        assert_eq!(cfg.tunnel.server, Some(SocketAddr::from(([203, 0, 113, 7], 443))));
+        assert_eq!(cfg.tunnel.server_key.as_deref(), Some(KEY));
+        assert!(cfg.tunnel.is_paired());
+        assert_eq!(cfg.tunnel.effective_mode(), TunnelMode::AllExcept);
+
+        let err = Config::from_toml("[tunnel]\nserver = \"[2001:db8::1]:443\"").expect_err("v6").to_string();
+        assert!(err.contains("IPv4"), "{err}");
+        for bad in ["\"203.0.113.7\"", "\"203.0.113.7:0\"", "\"0.0.0.0:443\"", "\"224.0.0.1:443\"", "\"server:443\""] {
+            assert!(Config::from_toml(&format!("[tunnel]\nserver = {bad}")).is_err(), "{bad}");
+        }
+        for bad in ["", "AAEC", " AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "!AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="] {
+            let err = Config::from_toml(&format!("[tunnel]\nserver_key = \"{bad}\"")).expect_err(bad).to_string();
+            assert!(err.contains("server_key"), "{bad}: {err}");
+        }
+        // The pairing flow's address parser: the port is optional and defaults to 443.
+        assert_eq!(parse_tunnel_server("203.0.113.7"), Ok(SocketAddr::from(([203, 0, 113, 7], DEFAULT_TUNNEL_PORT))));
+        assert_eq!(parse_tunnel_server(" 203.0.113.7:51820 "), Ok(SocketAddr::from(([203, 0, 113, 7], 51820))));
+        assert!(parse_tunnel_server("[2001:db8::1]:443").expect_err("v6").contains("IPv4"));
+        assert!(parse_tunnel_server("example.com").is_err());
+    }
+
+    #[test]
+    fn tunnel_key_check_agrees_with_the_wire_crate() {
+        for _ in 0..20 {
+            let key = linkfuse_wire::keys::StaticKeypair::generate().public.to_base64();
+            Config::from_toml(&format!("[tunnel]\nserver_key = \"{key}\"")).expect("a real key is accepted");
+        }
+        // Too short, too long, and 44 characters that decode to 33 bytes.
+        for bad in [&KEY[..43], &format!("{KEY}A"), "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"] {
+            assert!(linkfuse_wire::keys::PublicKey::from_base64(bad).is_err());
+            assert!(Config::from_toml(&format!("[tunnel]\nserver_key = \"{bad}\"")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bad_patterns_are_refused_with_the_entry() {
+        for bad in [
+            "com",
+            "*.com",
+            "*",
+            "*.",
+            "a..com",
+            ".example.com",
+            "-bad.com",
+            "bad-.com",
+            "ex ample.com",
+            "foo.*.com",
+            "*foo.com",
+            "**.foo.com",
+            "fo_o.com",
+            "bücher.de",
+            "1.2.3.4",
+            "example.com..",
+            &format!("{}.com", "a".repeat(64)),
+            &format!("{}comx", "abcdefghi.".repeat(25)), // 254 characters
+        ] {
+            let err = Config::from_toml(&format!("[tunnel]\ndomains = [\"ok.com\", \"{bad}\"]"))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("tunnel.domains") && err.contains(&format!("{bad:?}")), "{bad}: {err}");
+        }
+        for bad in [
+            "discord",
+            "discord.ex",
+            ".exe",
+            "C:\\Apps\\discord.exe",
+            "apps/discord.exe",
+            "c:discord.exe",
+            "dis*cord.exe",
+            " discord.exe",
+            &format!("{}.exe", "a".repeat(252)),
+        ] {
+            let toml_str = bad.replace('\\', "\\\\");
+            let err = Config::from_toml(&format!("[tunnel]\napps = [\"ok.exe\", \"{toml_str}\"]"))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("tunnel.apps") && err.contains(&format!("{bad:?}")), "{bad}: {err}");
+        }
+        let many = |n: usize, f: &dyn Fn(usize) -> String| {
+            (0..n).map(|i| format!("\"{}\"", f(i))).collect::<Vec<_>>().join(", ")
+        };
+        assert!(Config::from_toml(&format!("[tunnel]\ndomains = [{}]", many(256, &|i| format!("d{i}.com")))).is_ok());
+        let err = Config::from_toml(&format!("[tunnel]\ndomains = [{}]", many(257, &|i| format!("d{i}.com"))))
+            .expect_err("too many")
+            .to_string();
+        assert!(err.contains("tunnel.domains") && err.contains("256"), "{err}");
+        let err = Config::from_toml(&format!("[tunnel]\napps = [{}]", many(257, &|i| format!("a{i}.exe"))))
+            .expect_err("too many")
+            .to_string();
+        assert!(err.contains("tunnel.apps") && err.contains("256"), "{err}");
+    }
+
+    #[test]
+    fn tunnel_lists_are_lower_cased_and_deduplicated() {
+        let cfg = Config::from_toml(
+            "[tunnel]\napps = [\"Discord.EXE\", \"steam.exe\", \"discord.exe\"]\n\
+             domains = [\"KlikBCA.com.\", \"*.Go.ID\", \"klikbca.com\", \"x-1.example.co.id\"]",
+        )
+        .expect("valid");
+        assert_eq!(cfg.tunnel.apps, ["discord.exe", "steam.exe"]);
+        assert_eq!(cfg.tunnel.domains, ["klikbca.com", "*.go.id", "x-1.example.co.id"]);
+        let longest = format!("{}.exe", "a".repeat(251));
+        Config::from_toml(&format!("[tunnel]\napps = [\"{longest}\"]")).expect("255 characters is fine");
+        let longest = format!("*.{}com", "abcdefghi.".repeat(25));
+        Config::from_toml(&format!("[tunnel]\ndomains = [\"{longest}\"]")).expect("253 characters after *. is fine");
     }
 
     #[test]

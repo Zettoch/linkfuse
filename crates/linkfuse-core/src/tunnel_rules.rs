@@ -1,0 +1,309 @@
+//! Which new flows go through the tunnel: the mode and the app and domain lists of `[tunnel]`.
+//!
+//! [`TunnelRules`] is one fixed rule set, asked once per new flow. [`LiveRules`] holds the
+//! current set and lets the engine swap in a new one when the mode or a list changes, so the
+//! change applies to new flows at once while running flows keep their decision.
+
+use crate::config::{TunnelConfig, TunnelMode};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Arc, PoisonError, RwLock};
+
+/// Domains suggested as direct (not through the tunnel) when a server is first paired: major
+/// Indonesian banks and government sites, which may refuse or question foreign addresses. The
+/// user can edit or clear the list.
+pub const SUGGESTED_DIRECT_DOMAINS: &[&str] =
+    &["klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id", "*.go.id"];
+
+/// Longest domain name (without a trailing dot).
+const MAX_DOMAIN_LEN: usize = 253;
+/// Longest label in a domain name.
+const MAX_LABEL_LEN: usize = 63;
+/// Longest program file name.
+const MAX_APP_LEN: usize = 255;
+
+/// Checks a domain pattern from `tunnel.domains` and returns its stored form: lower-case,
+/// without a trailing dot. Allowed: `name.tld` or `*.name.tld`. Labels use `a-z`, `0-9` and `-`
+/// (not at either end), 1 to 63 characters; the name is at most 253 characters and has at least
+/// two labels (after `*.`). `*` is only allowed as the whole first label. The error says why,
+/// without the entry (the caller adds it).
+pub fn normalize_domain(pattern: &str) -> Result<String, String> {
+    let lower = pattern.to_ascii_lowercase();
+    let name = lower.strip_suffix('.').unwrap_or(&lower);
+    let base = name.strip_prefix("*.").unwrap_or(name);
+    if base.len() > MAX_DOMAIN_LEN {
+        return Err(format!("is longer than {MAX_DOMAIN_LEN} characters"));
+    }
+    let labels: Vec<&str> = base.split('.').collect();
+    if labels.len() < 2 {
+        return Err("needs at least two parts, like example.com or *.example.com".into());
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > MAX_LABEL_LEN {
+            return Err(format!("has an empty part or a part longer than {MAX_LABEL_LEN} characters"));
+        }
+        if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err("may only use letters a-z, digits, '-', '.' and a leading '*.' \
+                        (write international names in their xn-- form)"
+                .into());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("has a part that starts or ends with '-'".into());
+        }
+    }
+    if labels.last().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("is not a domain name (IP addresses can't be listed)".into());
+    }
+    Ok(name.to_string())
+}
+
+/// Checks a program name from `tunnel.apps` and returns its stored form (lower-case). It must be
+/// a file name only (no folder), end in `.exe`, and be at most 255 characters. The error says
+/// why, without the entry (the caller adds it).
+pub fn normalize_app(name: &str) -> Result<String, String> {
+    if name.chars().count() > MAX_APP_LEN {
+        return Err(format!("is longer than {MAX_APP_LEN} characters"));
+    }
+    if name.contains(['\\', '/', ':']) {
+        return Err("must be a file name only, like discord.exe, without a folder".into());
+    }
+    if name.chars().any(|c| c.is_control() || "<>\"|?*".contains(c)) || name.trim() != name {
+        return Err("is not a valid file name".into());
+    }
+    let lower = name.to_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stem) if !stem.is_empty() => Ok(lower),
+        _ => Err("must be a program file name ending in .exe, like discord.exe".into()),
+    }
+}
+
+/// One fixed rule set: which new flows go through the tunnel.
+///
+/// The built-in always-direct traffic (private and LAN ranges, link-local, loopback, the
+/// adapter's own subnet, the tunnel server, LinkFuse's own sockets) is not handled here; the
+/// splitter checks it before asking these rules.
+#[derive(Debug, Clone, Default)]
+pub struct TunnelRules {
+    mode: TunnelMode,
+    /// Program file names, lower-case.
+    apps: HashSet<String>,
+    /// Exact domain names, lower-case.
+    exact: HashSet<String>,
+    /// The part after `*.` of each wildcard, lower-case.
+    wildcards: HashSet<String>,
+}
+
+impl TunnelRules {
+    /// The rules of a `[tunnel]` section. Uses `cfg.mode` as it is; pass a config whose mode is
+    /// [`TunnelConfig::effective_mode`] if an unpaired tunnel must count as off.
+    pub fn new(cfg: &TunnelConfig) -> Self {
+        let mut rules = Self { mode: cfg.mode, ..Self::default() };
+        rules.apps = cfg.apps.iter().map(|a| a.to_lowercase()).collect();
+        for d in &cfg.domains {
+            let d = d.to_ascii_lowercase();
+            let d = d.strip_suffix('.').unwrap_or(&d);
+            match d.strip_prefix("*.") {
+                Some(base) => rules.wildcards.insert(base.to_string()),
+                None => rules.exact.insert(d.to_string()),
+            };
+        }
+        rules
+    }
+
+    pub fn mode(&self) -> TunnelMode {
+        self.mode
+    }
+
+    /// Whether a new flow goes through the tunnel. `app` is the program's file name or full path
+    /// (`None` if unknown); `domain` is the name the program looked up (`None` if unknown).
+    ///
+    /// Off: never. All: always. Only listed: when the app or the domain is listed. All except:
+    /// unless the app or the domain is listed. Matching ignores case. A domain matches an exact
+    /// entry, or a wildcard `*.x.y` when it ends in `.x.y`; `*.x.y` does not match `x.y` itself.
+    /// A trailing dot on the domain is ignored.
+    pub fn wants_tunnel(&self, app: Option<&str>, domain: Option<&str>) -> bool {
+        match self.mode {
+            TunnelMode::Off => false,
+            TunnelMode::All => true,
+            TunnelMode::OnlyListed => self.listed(app, domain),
+            TunnelMode::AllExcept => !self.listed(app, domain),
+        }
+    }
+
+    fn listed(&self, app: Option<&str>, domain: Option<&str>) -> bool {
+        app.is_some_and(|a| self.app_listed(a)) || domain.is_some_and(|d| self.domain_listed(d))
+    }
+
+    fn app_listed(&self, app: &str) -> bool {
+        if self.apps.is_empty() {
+            return false;
+        }
+        let file = app.rsplit(['\\', '/']).next().unwrap_or(app);
+        self.apps.contains(&*lower(file, str::to_lowercase, |c: char| c.is_lowercase() || !c.is_alphabetic()))
+    }
+
+    fn domain_listed(&self, domain: &str) -> bool {
+        if self.exact.is_empty() && self.wildcards.is_empty() {
+            return false;
+        }
+        let name = domain.strip_suffix('.').unwrap_or(domain);
+        let name = lower(name, str::to_ascii_lowercase, |c: char| !c.is_ascii_uppercase());
+        if self.exact.contains(&*name) {
+            return true;
+        }
+        // Each suffix after a dot: for "a.b.go.id" that is "b.go.id", "go.id", "id".
+        name.match_indices('.').any(|(i, _)| name.get(i + 1..).is_some_and(|s| self.wildcards.contains(s)))
+    }
+}
+
+/// `s` lower-cased, without a copy when it already is.
+fn lower<'a>(s: &'a str, to_lower: fn(&str) -> String, is_lower: impl Fn(char) -> bool) -> Cow<'a, str> {
+    if s.chars().all(is_lower) { Cow::Borrowed(s) } else { Cow::Owned(to_lower(s)) }
+}
+
+/// The current rule set, shared by every new flow and swapped as a whole when the settings
+/// change. A flow that already holds a set (from [`LiveRules::get`]) keeps it.
+#[derive(Debug, Default)]
+pub struct LiveRules(RwLock<Arc<TunnelRules>>);
+
+impl LiveRules {
+    pub fn new(rules: TunnelRules) -> Self {
+        Self(RwLock::new(Arc::new(rules)))
+    }
+
+    /// The current rule set. Cheap: one shared lock and a reference count.
+    pub fn get(&self) -> Arc<TunnelRules> {
+        // A panic while the lock was held can't leave a half-written Arc: use the value as is.
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Use `rules` for every flow that starts from now on.
+    pub fn replace(&self, rules: TunnelRules) {
+        let new = Arc::new(rules);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = new;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{TunnelConfig, TunnelMode};
+
+    fn rules(mode: TunnelMode) -> TunnelRules {
+        TunnelRules::new(&TunnelConfig {
+            mode,
+            apps: vec!["discord.exe".into()],
+            domains: vec!["klikbca.com".into(), "*.go.id".into()],
+            ..TunnelConfig::default()
+        })
+    }
+
+    #[test]
+    fn wants_tunnel_per_mode_and_list() {
+        use TunnelMode::*;
+        // (app, domain) cases: app listed, domain listed, both, neither, none given.
+        let cases: [(Option<&str>, Option<&str>); 5] = [
+            (Some("discord.exe"), Some("example.com")),
+            (Some("chrome.exe"), Some("klikbca.com")),
+            (Some("discord.exe"), Some("klikbca.com")),
+            (Some("chrome.exe"), Some("example.com")),
+            (None, None),
+        ];
+        let table = [
+            (Off, [false, false, false, false, false]),
+            (All, [true, true, true, true, true]),
+            (OnlyListed, [true, true, true, false, false]),
+            (AllExcept, [false, false, false, true, true]),
+        ];
+        for (mode, want) in table {
+            let r = rules(mode);
+            for ((app, domain), want) in cases.iter().zip(want) {
+                assert_eq!(r.wants_tunnel(*app, *domain), want, "{mode:?} app={app:?} domain={domain:?}");
+            }
+        }
+        // Only one of the two known.
+        let only = rules(OnlyListed);
+        assert!(only.wants_tunnel(Some("discord.exe"), None));
+        assert!(only.wants_tunnel(None, Some("klikbca.com")));
+        assert!(!only.wants_tunnel(None, Some("example.com")));
+        let except = rules(AllExcept);
+        assert!(!except.wants_tunnel(None, Some("klikbca.com")));
+        assert!(except.wants_tunnel(Some("chrome.exe"), None));
+    }
+
+    #[test]
+    fn matching_details() {
+        let r = rules(TunnelMode::OnlyListed);
+        let d = |name: &str| r.wants_tunnel(None, Some(name));
+        // A wildcard matches names below it, not the name itself.
+        assert!(d("pajak.go.id") && d("www.djp.pajak.go.id"));
+        assert!(!d("go.id"), "*.go.id does not match go.id");
+        assert!(!d("xgo.id") && !d("id"));
+        // Exact names match only themselves.
+        assert!(d("klikbca.com"));
+        assert!(!d("www.klikbca.com") && !d("klikbca.com.evil.net") && !d("aklikbca.com"));
+        // Case and a trailing dot don't matter.
+        assert!(d("KlikBCA.COM") && d("klikbca.com.") && d("PAJAK.Go.Id."));
+        assert!(!d("") && !d("."));
+        // Apps: by file name, any case, a full path is fine.
+        let a = |app: &str| r.wants_tunnel(Some(app), None);
+        assert!(a("Discord.EXE"));
+        assert!(a("C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0\\Discord.exe"));
+        assert!(a("\\Device\\HarddiskVolume3\\Apps\\discord.exe") && a("/x/discord.exe"));
+        assert!(!a("discord.exe.bak") && !a("mydiscord.exe") && !a("C:\\discord.exe\\other.exe"));
+    }
+
+    #[test]
+    fn rules_built_from_a_hand_made_config_still_match() {
+        // Config files are lower-cased on load; a config made in code may not be.
+        let r = TunnelRules::new(&TunnelConfig {
+            mode: TunnelMode::OnlyListed,
+            apps: vec!["Steam.exe".into()],
+            domains: vec!["Example.COM.".into(), "*.Example.NET".into()],
+            ..TunnelConfig::default()
+        });
+        assert!(r.wants_tunnel(Some("steam.exe"), None));
+        assert!(r.wants_tunnel(None, Some("example.com")));
+        assert!(r.wants_tunnel(None, Some("a.example.net")));
+        assert!(!r.wants_tunnel(None, Some("example.net")));
+    }
+
+    #[test]
+    fn live_rules_replace_is_seen_by_the_next_get() {
+        let live = LiveRules::new(rules(TunnelMode::All));
+        let old = live.get();
+        assert!(old.wants_tunnel(None, Some("example.com")));
+        live.replace(rules(TunnelMode::AllExcept));
+        // The old set stays valid for whoever still holds it (a flow that already decided).
+        assert!(old.wants_tunnel(None, Some("klikbca.com")));
+        assert_eq!(old.mode(), TunnelMode::All);
+        let new = live.get();
+        assert_eq!(new.mode(), TunnelMode::AllExcept);
+        assert!(!new.wants_tunnel(None, Some("klikbca.com")));
+        assert_eq!(LiveRules::default().get().mode(), TunnelMode::Off);
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_panic() {
+        let live = LiveRules::new(rules(TunnelMode::All));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = live.0.write().expect("not poisoned yet");
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err() && live.0.is_poisoned());
+        assert_eq!(live.get().mode(), TunnelMode::All);
+        live.replace(rules(TunnelMode::Off));
+        assert_eq!(live.get().mode(), TunnelMode::Off);
+    }
+
+    #[test]
+    fn suggested_direct_domains_are_valid_patterns() {
+        assert_eq!(
+            SUGGESTED_DIRECT_DOMAINS,
+            ["klikbca.com", "bca.co.id", "bri.co.id", "bankmandiri.co.id", "bni.co.id", "*.go.id"]
+        );
+        let list = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
+        let cfg = crate::Config::from_toml(&format!("[tunnel]\ndomains = [{list}]")).expect("valid");
+        assert_eq!(cfg.tunnel.domains, SUGGESTED_DIRECT_DOMAINS);
+    }
+}

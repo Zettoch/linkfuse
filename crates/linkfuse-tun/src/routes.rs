@@ -11,8 +11,13 @@
 //! console window (the LinkFuse window has none to share, so each run would otherwise
 //! flash one). The routes are added, and removed, all at once: each netsh run takes about a
 //! tenth of a second.
+//!
+//! For the tunnel's domain rules the adapter can also get a DNS server inside its own subnet
+//! (answered by LinkFuse) and the lowest interface metric, so Windows sends its DNS questions
+//! there ([`DnsGuard`]).
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -135,6 +140,116 @@ impl Drop for RouteGuard {
     }
 }
 
+/// The interface metric the adapter gets while LinkFuse answers its DNS. Windows asks the DNS
+/// servers of the adapter with the lowest metric first.
+pub const ADAPTER_METRIC: u32 = 1;
+
+/// Arguments for giving interface `if_index` the metric [`ADAPTER_METRIC`] until the next boot.
+pub fn metric_args(if_index: u32) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "set".into(),
+        "interface".into(),
+        format!("interface={if_index}"),
+        format!("metric={ADAPTER_METRIC}"),
+        "store=active".into(),
+    ]
+}
+
+/// Arguments for making `server` the only IPv4 DNS server of interface `if_index`. No dynamic
+/// DNS registration, and no check of the server (it would wait for an answer that LinkFuse
+/// itself gives only once the adapter runs).
+pub fn dns_set_args(if_index: u32, server: Ipv4Addr) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "set".into(),
+        "dnsservers".into(),
+        format!("name={if_index}"),
+        "source=static".into(),
+        format!("address={server}"),
+        "register=none".into(),
+        "validate=no".into(),
+    ]
+}
+
+/// Arguments for removing every IPv4 DNS server set on interface `if_index`.
+pub fn dns_clear_args(if_index: u32) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "delete".into(),
+        "dnsservers".into(),
+        format!("name={if_index}"),
+        "address=all".into(),
+        "validate=no".into(),
+    ]
+}
+
+/// The adapter's DNS server and interface metric, set by LinkFuse. Dropping it removes the DNS
+/// server again.
+///
+/// netsh has no "for now only" option for DNS servers: Windows keeps them with the adapter's
+/// settings. The adapter is removed when LinkFuse stops, but call
+/// [`DnsGuard::clear_leftover`] after creating it, in case a crash left the setting behind.
+/// The metric is set with `store=active` and can't be put back to "automatic" by netsh, so it
+/// is left as it is; it goes with the adapter.
+#[derive(Debug)]
+pub struct DnsGuard {
+    if_index: u32,
+    dns_set: bool,
+    run: Runner,
+}
+
+impl DnsGuard {
+    /// Make `server` the DNS server of interface `if_index` and give it the lowest metric. Both
+    /// or neither: if one fails, the DNS server is taken back.
+    pub fn set(if_index: u32, server: Ipv4Addr) -> io::Result<Self> {
+        Self::set_with(if_index, server, run_netsh)
+    }
+
+    fn set_with(if_index: u32, server: Ipv4Addr, run: Runner) -> io::Result<Self> {
+        let commands = [dns_set_args(if_index, server), metric_args(if_index)];
+        let mut results = all_at_once(&commands, |args| run(args)).into_iter();
+        let (dns, metric) = (results.next(), results.next());
+        let mut guard = DnsGuard { if_index, dns_set: false, run };
+        let mut first_error = None;
+        match dns {
+            Some(Ok(())) => guard.dns_set = true,
+            Some(Err(e)) => first_error = Some(e),
+            None => {}
+        }
+        if let Some(Err(e)) = metric {
+            first_error.get_or_insert(e);
+        }
+        match first_error {
+            Some(e) => Err(e), // `guard` drops here and removes the DNS server if it was set
+            None => Ok(guard),
+        }
+    }
+
+    /// Remove any DNS server set on interface `if_index`, such as one left by a crash.
+    pub fn clear_leftover(if_index: u32) -> io::Result<()> {
+        Self::clear_leftover_with(if_index, run_netsh)
+    }
+
+    fn clear_leftover_with(if_index: u32, run: Runner) -> io::Result<()> {
+        run(&dns_clear_args(if_index))
+    }
+}
+
+impl Drop for DnsGuard {
+    fn drop(&mut self) {
+        if self.dns_set
+            && let Err(e) = (self.run)(&dns_clear_args(self.if_index))
+        {
+            // Not fatal: the adapter is removed at stop anyway.
+            tracing::debug!(error = %e, "removing the adapter's DNS server failed");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +312,112 @@ mod tests {
         assert_eq!(calls.len(), 3, "two adds, then removing the one that worked: {calls:?}");
         assert!(calls.contains(&"interface ipv4 delete route prefix=0.0.0.0/1 interface=7 nexthop=0.0.0.0 store=active".to_string()));
         assert!(!calls.iter().any(|c| c.contains("delete") && c.contains("128.0.0.0/1")), "never added, so not removed");
+    }
+
+    const DNS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 2);
+    const SET_METRIC: &str = "interface ipv4 set interface interface=7 metric=1 store=active";
+    const SET_DNS: &str = "interface ipv4 set dnsservers name=7 source=static address=198.18.0.2 register=none validate=no";
+    const CLEAR_DNS: &str = "interface ipv4 delete dnsservers name=7 address=all validate=no";
+
+    #[test]
+    fn dns_and_metric_arguments_are_fixed() {
+        assert_eq!(metric_args(7).join(" "), SET_METRIC);
+        assert_eq!(dns_set_args(7, DNS).join(" "), SET_DNS);
+        assert_eq!(dns_clear_args(7).join(" "), CLEAR_DNS);
+    }
+
+    static DNS_OK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn dns_all_succeed(args: &[String]) -> io::Result<()> {
+        DNS_OK.lock().expect("lock").push(args.join(" "));
+        Ok(())
+    }
+
+    #[test]
+    fn dns_and_metric_are_set_and_dns_undone_on_drop() {
+        let guard = DnsGuard::set_with(7, DNS, dns_all_succeed).expect("set");
+        let mut calls = DNS_OK.lock().expect("lock").clone();
+        calls.sort();
+        assert_eq!(calls, [SET_DNS, SET_METRIC]);
+        drop(guard);
+        let calls = DNS_OK.lock().expect("lock").clone();
+        // The metric is only set for now (store=active) and goes with the adapter.
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], CLEAR_DNS);
+    }
+
+    static METRIC_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn metric_refused(args: &[String]) -> io::Result<()> {
+        METRIC_REFUSED.lock().expect("lock").push(args.join(" "));
+        if args.iter().any(|a| a == "metric=1") { Err(io::Error::other("refused")) } else { Ok(()) }
+    }
+
+    static DNS_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn dns_refused(args: &[String]) -> io::Result<()> {
+        DNS_REFUSED.lock().expect("lock").push(args.join(" "));
+        if args.iter().any(|a| a == "dnsservers") { Err(io::Error::other("refused")) } else { Ok(()) }
+    }
+
+    #[test]
+    fn if_dns_or_metric_fails_what_was_set_is_taken_back() {
+        assert!(DnsGuard::set_with(7, DNS, metric_refused).is_err());
+        let calls = METRIC_REFUSED.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 3, "both set, then the DNS server taken back: {calls:?}");
+        assert_eq!(calls[2], CLEAR_DNS);
+
+        assert!(DnsGuard::set_with(7, DNS, dns_refused).is_err());
+        let calls = DNS_REFUSED.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 2, "the DNS server was never set, so nothing to take back: {calls:?}");
+        assert!(!calls.contains(&CLEAR_DNS.to_string()));
+    }
+
+    static LEFTOVER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn leftover(args: &[String]) -> io::Result<()> {
+        LEFTOVER.lock().expect("lock").push(args.join(" "));
+        Ok(())
+    }
+
+    #[test]
+    fn a_leftover_dns_server_can_be_cleared() {
+        DnsGuard::clear_leftover_with(7, leftover).expect("cleared");
+        assert_eq!(*LEFTOVER.lock().expect("lock"), [CLEAR_DNS]);
+    }
+
+    static CLEAR_FAILS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn clear_fails(args: &[String]) -> io::Result<()> {
+        CLEAR_FAILS.lock().expect("lock").push(args.join(" "));
+        if args.iter().any(|a| a == "delete") { Err(io::Error::other("netsh failed")) } else { Ok(()) }
+    }
+
+    #[test]
+    fn dropping_the_dns_guard_survives_a_failing_clear_and_clears_once() {
+        let guard = DnsGuard::set_with(7, DNS, clear_fails).expect("set");
+        drop(guard); // must not panic
+        let calls = CLEAR_FAILS.lock().expect("lock").clone();
+        assert_eq!(calls.iter().filter(|c| c.as_str() == CLEAR_DNS).count(), 1, "{calls:?}");
+    }
+
+    static BOTH_FAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn both_fail(args: &[String]) -> io::Result<()> {
+        BOTH_FAIL.lock().expect("lock").push(args.join(" "));
+        Err(io::Error::other("refused"))
+    }
+
+    #[test]
+    fn if_both_commands_fail_nothing_is_cleared_and_leftover_errors_are_reported() {
+        assert!(DnsGuard::set_with(7, DNS, both_fail).is_err());
+        let calls = BOTH_FAIL.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 2, "no clear for a server that was never set: {calls:?}");
+        assert!(DnsGuard::clear_leftover_with(7, both_fail).is_err());
+        assert_eq!(BOTH_FAIL.lock().expect("lock").last().map(String::as_str), Some(CLEAR_DNS));
+    }
+
+    #[test]
+    fn dns_arguments_use_the_index_and_server_given() {
+        assert!(dns_set_args(0, Ipv4Addr::new(1, 2, 3, 4)).contains(&"name=0".to_string()));
+        assert!(dns_set_args(4_294_967_295, Ipv4Addr::new(1, 2, 3, 4)).contains(&"address=1.2.3.4".to_string()));
+        for args in [metric_args(12), dns_set_args(12, DNS), dns_clear_args(12)] {
+            assert!(args.iter().all(|a| !a.contains(' ') && !a.is_empty()), "one token per argument: {args:?}");
+        }
     }
 
     #[test]

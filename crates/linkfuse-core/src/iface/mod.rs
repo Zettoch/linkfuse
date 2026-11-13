@@ -52,6 +52,8 @@ pub struct Interface {
     /// Windows' id for the adapter: a GUID in uppercase, without braces. Used to match the
     /// adapter with what Windows says about the connection (for example, metered).
     pub adapter_id: Option<String>,
+    /// The adapter's DNS servers, in Windows' order (see [`dns_servers`]).
+    pub dns: Vec<IpAddr>,
 }
 
 impl Interface {
@@ -89,6 +91,29 @@ impl Interface {
             && self.kind != LinkKind::Virtual
             && (self.usable_v4().is_some() || self.usable_v6().is_some())
     }
+}
+
+/// Most DNS servers kept per adapter.
+pub const MAX_DNS_SERVERS: usize = 8;
+
+/// The usable DNS servers from an adapter's list: without unspecified addresses, without the
+/// site-local `fec0::/10` placeholders Windows lists on adapters that have no IPv6 DNS server,
+/// and without repeats. At most [`MAX_DNS_SERVERS`], in the given order.
+pub fn dns_servers(found: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for ip in found {
+        if out.len() >= MAX_DNS_SERVERS {
+            break;
+        }
+        let placeholder = match ip {
+            IpAddr::V4(v) => v.is_unspecified(),
+            IpAddr::V6(v) => v.is_unspecified() || (v.segments()[0] & 0xffc0) == 0xfec0,
+        };
+        if !placeholder && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 fn is_global_v6(v: &Ipv6Addr) -> bool {
@@ -195,7 +220,50 @@ mod tests {
             addrs: addrs.iter().map(|a| a.parse().expect("ip")).collect(),
             gateways: gws.iter().map(|a| a.parse().expect("ip")).collect(),
             adapter_id: None,
+            dns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn dns_servers_skip_placeholders_and_repeats() {
+        let ips = |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|a| a.parse().expect("ip")).collect() };
+        assert_eq!(
+            dns_servers(ips(&[
+                "192.168.1.1",
+                "0.0.0.0",
+                "::",
+                "fec0:0:0:ffff::1", // Windows' site-local placeholders
+                "fec0:0:0:ffff::2",
+                "fe80::1",
+                "2001:4860:4860::8888",
+                "192.168.1.1",
+                "8.8.8.8",
+            ])),
+            ips(&["192.168.1.1", "fe80::1", "2001:4860:4860::8888", "8.8.8.8"])
+        );
+        let many: Vec<IpAddr> = (0..100u8).map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, 0, i))).collect();
+        assert_eq!(dns_servers(many).len(), MAX_DNS_SERVERS);
+        assert!(iface(&[], &[]).dns.is_empty());
+    }
+
+    #[test]
+    fn dns_servers_site_local_range_edges_and_cap_after_filtering() {
+        let ips = |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|a| a.parse().expect("ip")).collect() };
+        // fec0::/10 is fec0 to feff: all dropped. Just outside (febf, ff02) is kept.
+        assert_eq!(
+            dns_servers(ips(&["fec0::1", "fed0::1", "feff::1", "febf::1", "ff02::1", "fe80::1"])),
+            ips(&["febf::1", "ff02::1", "fe80::1"])
+        );
+        // Placeholders and repeats don't use up the cap.
+        let mut list: Vec<IpAddr> = ips(&["0.0.0.0", "::", "fec0:0:0:ffff::1"]);
+        list.extend((0..4u8).flat_map(|i| [IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)); 3]));
+        list.extend((4..12u8).map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, 0, i))));
+        let got = dns_servers(list);
+        assert_eq!(got.len(), MAX_DNS_SERVERS);
+        assert_eq!(got[0], IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)));
+        assert_eq!(got[7], IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)));
+        assert!(dns_servers(Vec::<IpAddr>::new()).is_empty());
+        assert!(dns_servers(ips(&["0.0.0.0", "::"])).is_empty());
     }
 
     #[test]

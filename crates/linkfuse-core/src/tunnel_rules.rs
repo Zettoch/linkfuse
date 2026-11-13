@@ -126,6 +126,12 @@ impl TunnelRules {
         self.mode
     }
 
+    /// Whether the domain list has any entry. While it does, the DNS resolver refuses the
+    /// browsers' encrypted DNS services, so domain rules can see the names.
+    pub fn has_domains(&self) -> bool {
+        !self.exact.is_empty() || !self.wildcards.is_empty()
+    }
+
     /// Whether a new flow goes through the tunnel. `app` is the program's file name or full path
     /// (`None` if unknown); `domain` is the name the program looked up (`None` if unknown).
     ///
@@ -241,6 +247,22 @@ mod tests {
         let except = rules(AllExcept);
         assert!(!except.wants_tunnel(None, Some("klikbca.com")));
         assert!(except.wants_tunnel(Some("chrome.exe"), None));
+    }
+
+    #[test]
+    fn has_domains_counts_exact_and_wildcard_entries() {
+        let only = |domains: &[&str]| {
+            TunnelRules::new(&TunnelConfig {
+                mode: TunnelMode::AllExcept,
+                apps: vec!["discord.exe".into()],
+                domains: domains.iter().map(|d| d.to_string()).collect(),
+                ..TunnelConfig::default()
+            })
+            .has_domains()
+        };
+        assert!(!only(&[]), "apps alone are not domain rules");
+        assert!(only(&["klikbca.com"]) && only(&["*.go.id"]));
+        assert!(!TunnelRules::default().has_domains());
     }
 
     #[test]

@@ -1989,6 +1989,7 @@ dependencies = [
  "linkfuse-proxy",
  "linkfuse-server",
  "linkfuse-wire",
+ "proptest",
  "sha2 0.11.1",
  "socket2",
  "thiserror 2.0.21",

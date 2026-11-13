@@ -5,13 +5,12 @@
 //! correctly sized and aligned buffer, and that buffer stays alive for the whole parse.
 #![allow(unsafe_code)]
 
-use super::{Error, Interface, classify, parse_adapter_guid, sanitize_label};
+use super::{Error, Interface, classify, dns_servers, parse_adapter_guid, sanitize_label};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::core::{PSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
@@ -24,7 +23,8 @@ const MAX_ADAPTERS: usize = 512;
 const MAX_ADDRS_PER_ADAPTER: usize = 256;
 
 pub fn list() -> Result<Vec<Interface>, Error> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // DNS servers are included: whole-system mode asks a link's own DNS servers for direct names.
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size: u32 = 16 * 1024;
 
     // The adapter set can grow between calls, so retry a few times on ERROR_BUFFER_OVERFLOW.
@@ -95,6 +95,18 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
             g = ga.Next;
         }
 
+        let mut dns = Vec::new();
+        let mut d = a.FirstDnsServerAddress;
+        while let Some(da) = unsafe { d.as_ref() } {
+            if dns.len() >= MAX_ADDRS_PER_ADAPTER {
+                break;
+            }
+            if let Some(ip) = unsafe { sockaddr_to_ip(&da.Address) } {
+                dns.push(ip);
+            }
+            d = da.Next;
+        }
+
         out.push(Interface {
             kind: classify(a.IfType, &description),
             name,
@@ -103,6 +115,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
             addrs,
             gateways,
             adapter_id,
+            dns: dns_servers(dns),
         });
         p = a.Next;
     }

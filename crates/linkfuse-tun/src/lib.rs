@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dll;
+pub mod dns;
 pub mod flows;
 pub mod pipe;
 pub mod routes;

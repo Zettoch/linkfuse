@@ -29,5 +29,7 @@ tun-rs = { version = "2.8.18", features = ["async"] }
 [dev-dependencies]
 # The tunnel tests run the real server core in-process.
 linkfuse-server = { path = "../linkfuse-server" }
+# Random malformed DNS messages for the resolver tests (already used by linkfuse-wire).
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # test-util: paused time for the tunnel client's timing tests.
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }

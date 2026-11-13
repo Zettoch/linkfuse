@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod frame;
 pub mod keys;
 
 /// The Noise pattern and algorithms of the tunnel.

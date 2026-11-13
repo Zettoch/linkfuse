@@ -169,8 +169,10 @@ sockets), never into the tunnel (no loops).
 
 - **Handshake**: Noise **IK** (client knows the server's static key; server knows exactly one
   client static key), X25519, ChaCha20-Poly1305, BLAKE2s: WireGuard's suite. Implemented with an
-  audited Noise library (my call: `snow`; the builder confirms its audit status and licence fit
-  `deny.toml`). A pre-shared key layer is optional (builder's call).
+  mature Noise library, `snow` (the user's decision, 2026-11-13: snow has no formal audit of
+  its own; its primitives, RustCrypto `chacha20poly1305` and `curve25519-dalek`, have been
+  audited). Compensating checks: tests against the official Noise test vectors (cacophony) and a
+  cross-check with a second Noise implementation, plus the security audit of how we use it. A pre-shared key layer is optional (builder's call).
 - **Sessions**: rekey every 2 minutes or 2^60 messages, whichever first (WireGuard's timers);
   keys zeroised on drop; a 64-bit counter nonce per direction; a sliding **anti-replay window**
   (at least 2,048 packets, so reordering across two paths is tolerated).

@@ -5,13 +5,15 @@
 #   sudo bash scripts/server-install.sh
 #
 # What it does:
-# - installs the packages it needs (compiler, nftables) when they are missing;
-# - installs Rust with the official rustup installer when it is missing (the only download
-#   that is piped to a shell), then builds linkfuse-server from this source;
+# - installs the packages it needs (compiler, nftables, iproute2, iptables) when they are
+#   missing;
+# - installs Rust with the official rustup installer when it is missing (downloaded over HTTPS,
+#   checked, then run), then builds linkfuse-server from this source with stable Rust;
 # - creates the system user "linkfuse" and /etc/linkfuse;
 # - makes the server's key and config on the first run (never replaces them later);
-# - turns on IPv4 forwarding, writes the NAT and MSS clamp rules, and opens UDP port 443 in
-#   iptables (Oracle's Ubuntu images block everything but SSH);
+# - turns on IPv4 forwarding, and writes the nftables rules (NAT, MSS clamp, what the tunnel
+#   may reach) and the iptables rules (Oracle's Ubuntu images block everything but SSH). The
+#   service loads both when it starts and removes them when it stops;
 # - installs and enables the systemd service, and starts it once the PC's key is set.
 #
 # Running it again updates the server in place: it rebuilds, reinstalls and restarts.
@@ -19,8 +21,15 @@
 
 set -euo pipefail
 
+# Tools are run from these folders only, never from a PATH that a user set.
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+# These must match scripts/linkfuse-server.service and the config file. The script refuses a
+# config that differs.
 readonly PORT=443
 readonly TUN_NAME="lf0"
+readonly TUN_ADDRESS="10.66.0.1/30"
 readonly CLIENT_NET="198.18.0.0/30"
 readonly SERVICE_USER="linkfuse"
 readonly BIN="/usr/local/bin/linkfuse-server"
@@ -28,8 +37,12 @@ readonly ETC_DIR="/etc/linkfuse"
 readonly CONFIG="${ETC_DIR}/server.toml"
 readonly KEY="${ETC_DIR}/server.key"
 readonly NFT_RULES="${ETC_DIR}/nftables.conf"
+readonly IPT_SCRIPT="${ETC_DIR}/iptables.sh"
 readonly UNIT="/etc/systemd/system/linkfuse-server.service"
 readonly SYSCTL_FILE="/etc/sysctl.d/90-linkfuse.conf"
+readonly IP="/usr/sbin/ip"
+readonly NFT="/usr/sbin/nft"
+readonly IPTABLES="/usr/sbin/iptables"
 
 say() {
     printf '%s\n' "$*"
@@ -58,19 +71,26 @@ fi
 missing=()
 command -v cc >/dev/null 2>&1 || missing+=("build-essential")
 command -v curl >/dev/null 2>&1 || missing+=("curl" "ca-certificates")
-[ -x /usr/sbin/nft ] || missing+=("nftables")
-[ -x /usr/sbin/ip ] || missing+=("iproute2")
-command -v iptables >/dev/null 2>&1 || missing+=("iptables")
+[ -x "${NFT}" ] || missing+=("nftables")
+[ -x "${IP}" ] || missing+=("iproute2")
+[ -x "${IPTABLES}" ] || missing+=("iptables")
 if [ "${#missing[@]}" -gt 0 ]; then
     say "Installing packages: ${missing[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get update -q
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${missing[@]}"
 fi
+for tool in "${IP}" "${NFT}" "${IPTABLES}"; do
+    [ -x "${tool}" ] || fail "${tool} is missing. Install it (iproute2, nftables, iptables) and run this script again."
+done
 
 # --- Build ---------------------------------------------------------------------------------
 
-# Build as the owner of the source folder, never as root unless root owns it.
+# Build as the owner of the source folder, never as root unless root owns it. Root later runs
+# what that user built, so the owner must be the user who ran sudo (or root).
 BUILD_USER="$(stat -c '%U' -- "${REPO_DIR}")"
+if [ "${BUILD_USER}" != "root" ] && [ "${BUILD_USER}" != "${SUDO_USER:-}" ]; then
+    fail "${REPO_DIR} belongs to ${BUILD_USER}, not to you (${SUDO_USER:-root}). Run the script from your own copy of the source."
+fi
 BUILD_HOME="$(getent passwd "${BUILD_USER}" | cut -d: -f6 || true)"
 if [ -z "${BUILD_HOME}" ] || [ ! -d "${BUILD_HOME}" ]; then
     fail "the owner of ${REPO_DIR} (${BUILD_USER}) has no home folder."
@@ -84,20 +104,50 @@ as_builder() {
         "$@"
 }
 
-if [ ! -x "${CARGO_BIN}/cargo" ]; then
+if [ ! -x "${CARGO_BIN}/rustup" ]; then
     say "Installing Rust for ${BUILD_USER} with the official installer (rustup.rs)..."
-    # The official rustup installer, over HTTPS only. This is the one curl | sh in this script.
-    as_builder sh -c \
-        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+    # Download the official installer over HTTPS to a file, check that the whole download
+    # worked and that it is a shell script, then run it.
+    as_builder bash -c '
+        set -euo pipefail
+        dir="$(mktemp -d)"
+        cleanup() { rm -rf -- "${dir}"; }
+        trap cleanup EXIT
+        curl --proto "=https" --tlsv1.2 -sSf -o "${dir}/rustup-init.sh" https://sh.rustup.rs
+        if [ "$(head -c 2 -- "${dir}/rustup-init.sh")" != "#!" ]; then
+            echo "Error: the Rust installer download is not a script." >&2
+            exit 1
+        fi
+        sh "${dir}/rustup-init.sh" -y --profile minimal --default-toolchain stable --no-modify-path
+    '
 else
     say "Updating Rust..."
-    as_builder "${CARGO_BIN}/rustup" update stable --no-self-update
+    as_builder "${CARGO_BIN}/rustup" toolchain install stable --profile minimal --no-self-update
 fi
 
 say "Building linkfuse-server (this takes a few minutes the first time)..."
-as_builder bash -c 'cd -- "$1" && cargo build --release --locked -p linkfuse-server' \
+# "+stable": stable Rust even if the user set another default toolchain.
+as_builder bash -c 'cd -- "$1" && cargo +stable build --release --locked -p linkfuse-server' \
     _ "${REPO_DIR}"
-install -o root -g root -m 0755 -- "${REPO_DIR}/target/release/linkfuse-server" "${BIN}"
+
+# Copies a file from the source folder to a root-owned place. It is read with the builder's
+# rights, so a link in the source folder cannot make root copy a file the builder cannot read.
+copy_from_source() {
+    local src="$1" dest="$2" mode="$3" tmp
+    if [ -L "${src}" ] || [ ! -f "${src}" ]; then
+        fail "${src} is not a regular file."
+    fi
+    tmp="$(mktemp -- "${dest}.XXXXXX")"
+    if ! as_builder cat -- "${src}" >"${tmp}"; then
+        rm -f -- "${tmp}"
+        fail "could not read ${src}."
+    fi
+    chown root:root -- "${tmp}"
+    chmod "${mode}" -- "${tmp}"
+    mv -f -- "${tmp}" "${dest}"
+}
+
+copy_from_source "${REPO_DIR}/target/release/linkfuse-server" "${BIN}" 0755
 
 # --- User, folder, key and config --------------------------------------------------------
 
@@ -107,13 +157,40 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
 fi
 install -d -o root -g "${SERVICE_USER}" -m 0750 -- "${ETC_DIR}"
 
+# Refuses a config whose settings differ from what this script and the service unit use.
+# Sets CLIENT_KEY to "set" or "not set".
+CLIENT_KEY=""
+check_config() {
+    local out listen key_file tun_name tun_address
+    out="$("${BIN}" check-config --config "${CONFIG}")" ||
+        fail "${CONFIG} is not valid. Fix it and run this script again."
+    listen="$(printf '%s\n' "${out}" | sed -n 's/^listen=//p')"
+    key_file="$(printf '%s\n' "${out}" | sed -n 's/^key_file=//p')"
+    tun_name="$(printf '%s\n' "${out}" | sed -n 's/^tun_name=//p')"
+    tun_address="$(printf '%s\n' "${out}" | sed -n 's/^tun_address=//p')"
+    CLIENT_KEY="$(printf '%s\n' "${out}" | sed -n 's/^client_key=//p')"
+    [ "${listen##*:}" = "${PORT}" ] ||
+        fail "${CONFIG} sets listen to ${listen}. This script and the firewall use port ${PORT}."
+    [ "${key_file}" = "${KEY}" ] ||
+        fail "${CONFIG} sets key_file to ${key_file}. This script supports only ${KEY}."
+    [ "${tun_name}" = "${TUN_NAME}" ] ||
+        fail "${CONFIG} sets tun_name to ${tun_name}. The service makes the device ${TUN_NAME}."
+    [ "${tun_address}" = "${TUN_ADDRESS}" ] ||
+        fail "${CONFIG} sets tun_address to ${tun_address}. The service uses ${TUN_ADDRESS}."
+}
+
 if [ ! -e "${KEY}" ]; then
+    # Check an existing config first, so the key is not written somewhere else.
+    if [ -e "${CONFIG}" ]; then
+        check_config
+    fi
     # Makes the key (mode 0600) and, when missing, the config file.
     "${BIN}" init --config "${CONFIG}"
 elif [ ! -e "${CONFIG}" ]; then
     fail "${KEY} exists but ${CONFIG} is missing. Restore the config, or move the key away to make a new one (the PC must then be paired again)."
 fi
-# The service reads both. Nobody else may read the key.
+check_config
+# The service reads both. Nobody else may read the key. Only root may change the config.
 chown root:"${SERVICE_USER}" -- "${CONFIG}"
 chmod 0640 -- "${CONFIG}"
 chown "${SERVICE_USER}:${SERVICE_USER}" -- "${KEY}"
@@ -121,19 +198,33 @@ chmod 0600 -- "${KEY}"
 
 # --- Forwarding, NAT and firewall --------------------------------------------------------
 
-WAN="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
+WAN="$("${IP}" -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
 if ! [[ "${WAN}" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
     fail "could not find the network interface of the default route."
 fi
 say "Internet interface: ${WAN}"
+
+# Forwarding is turned on for all interfaces. The linkfuse rules only control the tunnel, so
+# check that something else stops other forwarded traffic (Oracle's images reject it).
+forward_rules="$("${IPTABLES}" -S FORWARD)"
+if ! printf '%s\n' "${forward_rules}" | grep -Eq '^-P FORWARD DROP$' &&
+    ! printf '%s\n' "${forward_rules}" | grep -E '^-A FORWARD ' | tail -n 1 |
+        grep -Eq '^-A FORWARD -j (DROP|REJECT)( |$)'; then
+    say "Warning: the iptables FORWARD chain does not end in DROP or REJECT, and its policy is"
+    say "not DROP. With IPv4 forwarding on, this machine may forward traffic between its other"
+    say "interfaces too. Consider: sudo iptables -P FORWARD DROP"
+fi
 
 printf 'net.ipv4.ip_forward = 1\n' >"${SYSCTL_FILE}"
 chmod 0644 -- "${SYSCTL_FILE}"
 sysctl -q -p "${SYSCTL_FILE}"
 
 # Loaded by the service before it starts (ExecStartPre) and removed when it stops.
-# Only packets from the tunnel are forwarded, only out to the internet, and only answers come
-# back in. The TCP MSS is clamped to the route's MTU in both directions.
+# - The tunnel may not reach local, private or special addresses: the cloud metadata service
+#   (169.254.169.254), the cloud's private networks, loopback, multicast and broadcast.
+# - Only packets from the PC's addresses are forwarded, only out to the internet, and only
+#   answers come back. The server's own programs cannot start connections into the tunnel.
+# - The TCP MSS is clamped to the route's MTU in both directions.
 umask 077
 cat >"${NFT_RULES}.new" <<EOF
 # Written by scripts/server-install.sh. Running the script again rewrites it.
@@ -142,6 +233,7 @@ delete table ip linkfuse
 table ip linkfuse {
     chain forward {
         type filter hook forward priority mangle; policy accept;
+        iifname "${TUN_NAME}" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } drop
         iifname "${TUN_NAME}" ip saddr != ${CLIENT_NET} drop
         iifname "${TUN_NAME}" oifname != "${WAN}" drop
         oifname "${TUN_NAME}" ct state != { established, related } drop
@@ -153,6 +245,10 @@ table ip linkfuse {
         iifname "${TUN_NAME}" ip protocol icmp accept
         iifname "${TUN_NAME}" drop
     }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        oifname "${TUN_NAME}" ct state != { established, related } drop
+    }
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         iifname "${TUN_NAME}" oifname "${WAN}" ip saddr ${CLIENT_NET} masquerade
@@ -160,41 +256,56 @@ table ip linkfuse {
 }
 EOF
 umask 022
-/usr/sbin/nft -c -f "${NFT_RULES}.new"
+"${NFT}" -c -f "${NFT_RULES}.new"
 chown root:root -- "${NFT_RULES}.new"
 chmod 0600 -- "${NFT_RULES}.new"
 mv -f -- "${NFT_RULES}.new" "${NFT_RULES}"
 
-# Oracle's Ubuntu images reject everything but SSH in iptables (INPUT and FORWARD). Open UDP
-# port ${PORT} and let tunnel traffic through. Each rule is added once.
-add_rule() {
-    local chain="$1"
+# Oracle's Ubuntu images reject everything but SSH in iptables (INPUT and FORWARD). The service
+# runs this when it starts ("add") and stops ("remove"), so only these rules come and go, and
+# nothing else in iptables is saved or changed.
+umask 077
+cat >"${IPT_SCRIPT}.new" <<EOF
+#!/bin/sh
+# Written by scripts/server-install.sh. Running the script again rewrites it.
+# Adds or removes the iptables rules for the LinkFuse tunnel: sh ${IPT_SCRIPT} add|remove
+set -eu
+action="\${1:-}"
+case "\${action}" in
+    add | remove) ;;
+    *) echo "usage: sh ${IPT_SCRIPT} add|remove" >&2; exit 2 ;;
+esac
+rule() {
+    chain="\$1"
     shift
-    if ! iptables -C "${chain}" "$@" 2>/dev/null; then
-        iptables -I "${chain}" 1 "$@"
+    if [ "\${action}" = add ]; then
+        ${IPTABLES} -w -C "\${chain}" "\$@" 2>/dev/null || ${IPTABLES} -w -I "\${chain}" 1 "\$@"
+    else
+        while ${IPTABLES} -w -C "\${chain}" "\$@" 2>/dev/null; do
+            ${IPTABLES} -w -D "\${chain}" "\$@"
+        done
     fi
 }
-add_rule INPUT -p udp --dport "${PORT}" -j ACCEPT
-add_rule FORWARD -i "${TUN_NAME}" -o "${WAN}" -s "${CLIENT_NET}" -j ACCEPT
-add_rule FORWARD -i "${WAN}" -o "${TUN_NAME}" -d "${CLIENT_NET}" \
-    -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-if command -v netfilter-persistent >/dev/null 2>&1; then
-    netfilter-persistent save
-else
-    say "Warning: netfilter-persistent is not installed, so the iptables rules above are lost"
-    say "at the next reboot. Run this script again after a reboot, or install iptables-persistent."
-fi
+rule INPUT -p udp --dport ${PORT} -j ACCEPT
+rule FORWARD -i ${TUN_NAME} -o ${WAN} -s ${CLIENT_NET} -j ACCEPT
+rule FORWARD -i ${WAN} -o ${TUN_NAME} -d ${CLIENT_NET} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+EOF
+umask 022
+sh -n "${IPT_SCRIPT}.new"
+chown root:root -- "${IPT_SCRIPT}.new"
+chmod 0600 -- "${IPT_SCRIPT}.new"
+mv -f -- "${IPT_SCRIPT}.new" "${IPT_SCRIPT}"
 
 # --- Service -----------------------------------------------------------------------------
 
-install -o root -g root -m 0644 -- "${SCRIPT_DIR}/linkfuse-server.service" "${UNIT}"
+copy_from_source "${SCRIPT_DIR}/linkfuse-server.service" "${UNIT}" 0644
 systemctl daemon-reload
 systemctl enable linkfuse-server.service >/dev/null
 
 say ""
 "${BIN}" public-key --config "${CONFIG}"
 say ""
-if grep -Eq '^[[:space:]]*client_key[[:space:]]*=' -- "${CONFIG}"; then
+if [ "${CLIENT_KEY}" = "set" ]; then
     systemctl restart linkfuse-server.service
     say "The server is running. Check it with: systemctl status linkfuse-server"
 else

@@ -152,19 +152,22 @@ pub enum SessionError {
 
 /// A ChaCha20-Poly1305 key. Used by snow during the handshake (as its `Cipher`) and by the
 /// sessions for the transport. The key is wiped on drop; `chacha20poly1305` wipes its own
-/// short-lived copy too.
+/// short-lived copy too. The key is on the heap, so moving a `Session` copies only a pointer
+/// and leaves no copy of the key behind.
 #[derive(Default)]
 pub(crate) struct AeadKey {
-    key: [u8; KEY_LEN],
+    key: Box<[u8; KEY_LEN]>,
 }
 
 impl AeadKey {
     pub(crate) fn new(key: &[u8; KEY_LEN]) -> AeadKey {
-        AeadKey { key: *key }
+        let mut boxed = Box::new([0u8; KEY_LEN]);
+        boxed.copy_from_slice(key);
+        AeadKey { key: boxed }
     }
 
     fn aead(&self) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new((&self.key).into())
+        ChaCha20Poly1305::new((&*self.key).into())
     }
 
     /// Noise's nonce: 4 zero bytes, then the counter as little-endian u64.
@@ -233,7 +236,7 @@ impl Cipher for AeadKey {
     }
 
     fn set(&mut self, key: &[u8; KEY_LEN]) {
-        self.key = *key;
+        self.key.copy_from_slice(key);
     }
 
     fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {

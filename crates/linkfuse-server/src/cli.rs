@@ -15,6 +15,8 @@ Usage:
       Prints the server's public key.
   linkfuse-server set-client <PC public key> [--config <path>]
       Sets the one PC that may connect.
+  linkfuse-server check-config [--config <path>]
+      Checks the config file and prints the settings in effect (not the keys).
   linkfuse-server run [--config <path>] [--debug]
       Runs the server (systemd starts this).
 
@@ -24,6 +26,7 @@ The config file is /etc/linkfuse/server.toml unless --config says otherwise.";
 pub enum Command {
     Init { config: PathBuf, force: bool },
     PublicKey { config: PathBuf },
+    CheckConfig { config: PathBuf },
     SetClient { config: PathBuf, key: PublicKey },
     Run { config: PathBuf, debug: bool },
     Help,
@@ -76,6 +79,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                 .map_err(|e| format!("that is not a valid key: {e}"))?;
             Ok(Command::SetClient { config, key })
         }
+        "check-config" => {
+            no_more(&positional)?;
+            Ok(Command::CheckConfig { config })
+        }
         "run" => {
             no_more(&positional)?;
             Ok(Command::Run { config, debug })
@@ -118,6 +125,10 @@ mod tests {
             Ok(Command::PublicKey { config: default.clone() })
         );
         assert_eq!(
+            p(&["check-config", "--config", "/c.toml"]),
+            Ok(Command::CheckConfig { config: PathBuf::from("/c.toml") })
+        );
+        assert_eq!(
             p(&["set-client", KEY]),
             Ok(Command::SetClient { config: default.clone(), key: PublicKey([7; 32]) })
         );
@@ -139,6 +150,8 @@ mod tests {
             &["set-client", KEY, KEY],
             &["set-client", "not-a-key"],
             &["public-key", "--what"],
+            &["check-config", "extra"],
+            &["check-config", "--force"],
         ] {
             assert!(p(args).is_err(), "{args:?}");
         }

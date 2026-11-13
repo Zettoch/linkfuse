@@ -1,8 +1,8 @@
 //! The server's private key file: the key as base64 and a newline.
 //!
 //! It is created only when there is none (an existing key is replaced only with `--force`,
-//! because the PC must then be paired again). On Unix its mode is 0600, and a key file that
-//! others can read is refused.
+//! because the PC must then be paired again; the new file keeps the old file's owner). On Unix
+//! its mode is 0600, a key file that others can read is refused, and a link is never followed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -36,13 +36,14 @@ pub enum KeyFileError {
 }
 
 /// Makes a new key pair and writes it to `path`. Fails with `Exists` when the file exists,
-/// unless `force` is set; then the old key is replaced in one step (new file, then rename).
+/// unless `force` is set; then the old key is replaced in one step (new file, then rename), and
+/// on Unix the new file gets the old file's owner and group.
 pub fn create(path: &Path, force: bool) -> Result<StaticKeypair, KeyFileError> {
     let keypair = StaticKeypair::try_generate().map_err(KeyFileError::Generate)?;
     let mut text = keypair.private_to_base64();
     text.push('\n');
     if !force {
-        return match write_new(path, text.as_bytes()) {
+        return match write_new(path, text.as_bytes(), None) {
             Ok(()) => Ok(keypair),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 Err(KeyFileError::Exists(path.display().to_string()))
@@ -50,12 +51,19 @@ pub fn create(path: &Path, force: bool) -> Result<StaticKeypair, KeyFileError> {
             Err(e) => Err(e.into()),
         };
     }
+    let owner = match fs::symlink_metadata(path) {
+        Ok(old) if !old.file_type().is_file() => return Err(KeyFileError::NotAFile),
+        Ok(old) => owner_of(&old),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let temp = sibling(path, ".new")?;
     match fs::remove_file(&temp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let result = write_new(&temp, text.as_bytes()).and_then(|()| fs::rename(&temp, path));
+    let result =
+        write_new(&temp, text.as_bytes(), owner).and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -63,8 +71,24 @@ pub fn create(path: &Path, force: bool) -> Result<StaticKeypair, KeyFileError> {
     Ok(keypair)
 }
 
-/// Creates `path` (never an existing file or link), mode 0600 on Unix, with `bytes`.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// A file's owner and group (user id, group id).
+type Owner = (u32, u32);
+
+/// The owner and group of a file on Unix. Elsewhere there is nothing to keep.
+#[cfg(unix)]
+fn owner_of(meta: &fs::Metadata) -> Option<Owner> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.uid(), meta.gid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_meta: &fs::Metadata) -> Option<Owner> {
+    None
+}
+
+/// Creates `path` (never an existing file or link), mode 0600 on Unix, with `bytes`. On Unix
+/// the file gets `owner` (owner and group) before the key is written to it.
+fn write_new(path: &Path, bytes: &[u8], owner: Option<Owner>) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -73,17 +97,47 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
+    #[cfg(unix)]
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid)).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("could not give the new key file the old one's owner ({e}). Run this as root"),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = owner;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Opens `path` for reading. On Unix a link is never followed (`O_NOFOLLOW`, so nothing can
+/// swap in a link between a check and the open), and a FIFO does not block (`O_NONBLOCK`).
+fn open_no_follow(path: &Path) -> Result<File, KeyFileError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Ok(file) => Ok(file),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(KeyFileError::NotAFile),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Reads the key pair from `path`. Refuses a link, a file over 1 KiB, and on Unix a file that
 /// the group or others can read or write.
 pub fn read(path: &Path) -> Result<StaticKeypair, KeyFileError> {
+    // A clear error for a folder or a link. The open below is what makes it safe.
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(KeyFileError::NotAFile);
     }
-    let file = File::open(path)?;
+    let file = open_no_follow(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(KeyFileError::NotAFile);
@@ -171,14 +225,14 @@ mod tests {
             b"\xff\xfe",
         ] {
             let _ = fs::remove_file(&path);
-            write_new(&path, content).expect("write");
+            write_new(&path, content, None).expect("write");
             assert!(
                 matches!(read(&path), Err(KeyFileError::BadKey(_))),
                 "{content:?}"
             );
         }
         let _ = fs::remove_file(&path);
-        write_new(&path, &vec![b'A'; 2000]).expect("write");
+        write_new(&path, &vec![b'A'; 2000], None).expect("write");
         assert!(matches!(read(&path), Err(KeyFileError::BadKey(_))));
 
         // Without and with a trailing newline (also CRLF), a good key is read.
@@ -188,7 +242,7 @@ mod tests {
             b"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\r\n",
         ] {
             let _ = fs::remove_file(&path);
-            write_new(&path, content).expect("write");
+            write_new(&path, content, None).expect("write");
             let pair = read(&path).expect("good");
             assert_eq!(pair.public, StaticKeypair::from_private([7; 32]).public);
         }
@@ -215,6 +269,26 @@ mod tests {
         create(&path, true).expect("replaced");
         let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_followed_and_force_keeps_the_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("link");
+        let path = dir.join("server.key");
+        create(&path, false).expect("created");
+        let before = fs::metadata(&path).expect("meta");
+        create(&path, true).expect("replaced");
+        let after = fs::metadata(&path).expect("meta");
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+
+        let link = dir.join("link.key");
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        assert!(matches!(read(&link), Err(KeyFileError::NotAFile)));
+        assert!(matches!(open_no_follow(&link), Err(KeyFileError::NotAFile)));
+        assert!(matches!(create(&link, true), Err(KeyFileError::NotAFile)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

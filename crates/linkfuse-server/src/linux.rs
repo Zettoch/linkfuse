@@ -1,13 +1,17 @@
-//! The Linux daemon: commands, the TUN device and the route to the PC's addresses.
+//! The Linux daemon: commands, and attaching to the TUN device.
+//!
+//! The daemon does not need CAP_NET_ADMIN. systemd makes the TUN device before the server
+//! starts (`ExecStartPre=+`, as root): a persistent device owned by the `linkfuse` user, with
+//! its address, MTU and the route to the PC's addresses. The server only attaches to it.
 //!
 //! Exit codes: 0 done, 1 runtime error, 2 bad command line, 78 config error. systemd does not
 //! restart the server after 78 (`RestartPreventExitStatus=78`), so a missing PC key does not
 //! make a restart loop.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Command as Process, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use linkfuse_server::cli::{self, Command, USAGE};
@@ -21,9 +25,6 @@ use tracing::{error, info};
 
 /// The config is wrong or incomplete (sysexits.h EX_CONFIG).
 const EXIT_CONFIG: u8 = 78;
-
-/// `ip` from iproute2, by full path. It inherits the service's network capability.
-const IP_TOOL: &str = "/usr/sbin/ip";
 
 /// Why a command failed, and the exit code.
 struct Failure {
@@ -62,6 +63,7 @@ pub fn main() -> ExitCode {
         }
         Command::Init { config, force } => init(&config, force),
         Command::PublicKey { config } => public_key(&config),
+        Command::CheckConfig { config } => check_config(&config),
         Command::SetClient { config, key } => set_client(&config, &key),
         Command::Run { config, debug } => run(&config, debug),
     };
@@ -93,7 +95,27 @@ fn init(path: &Path, force: bool) -> Result<(), Failure> {
     let cfg = config::read(path).map_err(Failure::config)?;
     let keypair = keyfile::create(&cfg.key_file, force).map_err(Failure::runtime)?;
     println!("Wrote the server's key to {}.", cfg.key_file.display());
+    owner_hint(&cfg.key_file);
     print_public_key(&keypair.public);
+    Ok(())
+}
+
+/// The service runs as `linkfuse` and must be able to read the key. A key made by root for the
+/// first time belongs to root: say how to fix that.
+fn owner_hint(key_file: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::symlink_metadata(key_file).is_ok_and(|m| m.uid() == 0) {
+        println!(
+            "The key belongs to root. If the service uses it, run: chown linkfuse:linkfuse {}",
+            key_file.display()
+        );
+    }
+}
+
+/// Checks the config and prints the settings in effect, one `name=value` per line.
+fn check_config(path: &Path) -> Result<(), Failure> {
+    let cfg = config::read(path).map_err(Failure::config)?;
+    println!("{}", cfg.summary());
     Ok(())
 }
 
@@ -142,6 +164,8 @@ fn run(path: &Path, debug: bool) -> Result<(), Failure> {
         .with_writer(io::stderr)
         .init();
 
+    // The config decides which PC may connect: refuse one that others could change.
+    config::check_safe_location(path).map_err(Failure::config)?;
     let cfg = config::read(path).map_err(Failure::config)?;
     let client = cfg.client_key.ok_or_else(|| {
         Failure::config(
@@ -167,15 +191,29 @@ fn run(path: &Path, debug: bool) -> Result<(), Failure> {
 }
 
 async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> io::Result<()> {
-    let mtu = u16::try_from(MAX_INNER).unwrap_or(1420);
+    // Attach only: no address, MTU or up/down change, so no CAP_NET_ADMIN is needed. Attaching
+    // to a persistent device works for its owner (`ip tuntap add ... user linkfuse`).
     let device = tun_rs::DeviceBuilder::new()
         .name(cfg.tun_name.as_str())
-        .ipv4(cfg.tun_address, cfg.tun_prefix, None::<Ipv4Addr>)
-        .mtu(mtu)
-        .enable(true)
+        .inherit_enable_state()
         .build_async()
-        .map_err(|e| io::Error::new(e.kind(), format!("could not make the TUN device: {e}")))?;
-    add_client_route(&cfg.tun_name)?;
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "could not open the TUN device {} ({e}). systemd makes it before the server starts: start the server with systemctl",
+                    cfg.tun_name
+                ),
+            )
+        })?;
+    // Packets longer than MAX_INNER cannot go through the tunnel and would be dropped.
+    let mtu = device.mtu()?;
+    if usize::from(mtu) > MAX_INNER {
+        return Err(io::Error::other(format!(
+            "the TUN device {} has MTU {mtu}; it must be at most {MAX_INNER}",
+            cfg.tun_name
+        )));
+    }
     let socket = UdpSocket::bind(SocketAddr::V4(cfg.listen))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("could not listen on {}: {e}", cfg.listen)))?;
@@ -191,29 +229,6 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> io::Re
         client_inner: DEFAULT_CLIENT_INNER,
     };
     linkfuse_server::run(server_cfg, socket, Arc::new(Tun(device))).await
-}
-
-/// Routes the PC's tunnel addresses (198.18.0.0/30) to the TUN device. The route goes away
-/// with the device when the server stops.
-fn add_client_route(tun_name: &str) -> io::Result<()> {
-    let net = format!(
-        "{}/{}",
-        DEFAULT_CLIENT_INNER.addr(),
-        DEFAULT_CLIENT_INNER.prefix()
-    );
-    let status = Process::new(IP_TOOL)
-        .args(["-4", "route", "replace", net.as_str(), "dev", tun_name])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::new(e.kind(), format!("could not run {IP_TOOL}: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "could not add the route to {net} ({IP_TOOL} {status})"
-        )));
-    }
-    Ok(())
 }
 
 /// The Linux TUN device as the server's packet device.

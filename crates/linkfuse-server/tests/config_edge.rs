@@ -161,3 +161,35 @@ fn set_client_on_a_broken_or_missing_config_changes_nothing() {
     assert!(config::with_client_key(DEFAULT_CONFIG_TEXT, &PublicKey([1; 32])).is_ok());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn listen_port_zero_is_refused_and_the_port_range_edges_work() {
+    for bad in ["0.0.0.0:0", "127.0.0.1:0", "0.0.0.0:00", "0.0.0.0:65536", "0.0.0.0:-1", "0.0.0.0:+0"] {
+        let r = parse(&format!("listen = \"{bad}\"\n"));
+        assert!(matches!(r, Err(ConfigError::BadListen)), "{bad:?}: {r:?}");
+    }
+    assert_eq!(parse("listen = \"0.0.0.0:1\"\n").expect("port 1").listen.port(), 1);
+    assert_eq!(parse("listen = \"0.0.0.0:65535\"\n").expect("port 65535").listen.port(), 65535);
+}
+
+#[test]
+fn owner_and_mode_check_covers_every_write_bit() {
+    use linkfuse_server::config::is_safe_owner_and_mode;
+    for mode in [0o020, 0o002, 0o022, 0o777, 0o2775, 0o100_666] {
+        assert!(!is_safe_owner_and_mode(0, mode), "{mode:o}");
+    }
+    for uid in [1, 1000, u32::MAX] {
+        assert!(!is_safe_owner_and_mode(uid, 0o600), "{uid}");
+    }
+    for mode in [0o000, 0o400, 0o444, 0o640, 0o755, 0o4755] {
+        assert!(is_safe_owner_and_mode(0, mode), "{mode:o}");
+    }
+}
+
+#[test]
+fn key_file_with_control_characters_is_refused() {
+    for bad in [r"/etc/a\nb", r"/etc/a\tb", r"/etc/a\u0000b"] {
+        let r = parse(&format!("key_file = \"{bad}\"\n"));
+        assert!(matches!(r, Err(ConfigError::BadKeyFile)), "{bad:?}: {r:?}");
+    }
+}

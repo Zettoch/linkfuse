@@ -10,8 +10,11 @@ What it does and does not do:
 - It accepts one PC only: the one whose key you set.
 - It never answers a packet that does not come from that PC. Port scans see nothing.
 - It carries IPv4 only.
-- It runs as the user `linkfuse`, with only the rights to make its network device and to use
-  port 443.
+- It sends the PC's traffic to the internet only. It never forwards it to local, private or
+  special addresses, such as the cloud's metadata service (169.254.169.254) or the cloud's
+  private networks.
+- It runs as the user `linkfuse`, with only the right to use port 443. systemd makes its
+  network device before it starts, so the server cannot change the network settings.
 
 The server is tested in design for Ubuntu on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
@@ -28,8 +31,11 @@ systemd, nftables and iptables should work too.
       Destination port range: `443`.
    5. Save.
 3. Log in to the VM with SSH.
-4. Put the LinkFuse source on the VM. For example with git (the repository is private, so use
-   a GitHub token or an SSH key), or copy the folder with `scp`.
+4. Put the LinkFuse source on the VM, in a folder that belongs to your own user. Either copy
+   the folder from your PC with `scp`, or clone it with git using a read-only deploy key
+   (the repository is private). Do not put a GitHub token in the clone URL: git stores it in
+   plain text in `.git/config` on a machine that is on the internet. When you are done,
+   remove the deploy key from the VM and from GitHub.
 5. In the source folder, run:
 
    ```bash
@@ -44,13 +50,23 @@ The script also does this:
 - creates the user `linkfuse` and the folder `/etc/linkfuse`;
 - makes the server's key `/etc/linkfuse/server.key` (only the `linkfuse` user can read it) and
   the config `/etc/linkfuse/server.toml`;
-- turns on IPv4 forwarding (`/etc/sysctl.d/90-linkfuse.conf`);
-- writes the NAT and TCP MSS rules to `/etc/linkfuse/nftables.conf`. The service loads them
-  when it starts and removes them when it stops. Only traffic from the tunnel is sent on, only
-  to the internet interface, and only answers come back;
-- opens UDP port 443 in iptables and lets tunnel traffic through, and saves the rules with
-  `netfilter-persistent` (Oracle's Ubuntu images block everything but SSH);
-- installs and enables the service `linkfuse-server`.
+- turns on IPv4 forwarding (`/etc/sysctl.d/90-linkfuse.conf`). It warns when the iptables
+  FORWARD chain does not stop other forwarded traffic;
+- writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
+  from the tunnel is sent on, only to the internet interface and never to local or private
+  addresses, and only answers come back;
+- writes `/etc/linkfuse/iptables.sh`, which opens UDP port 443 in iptables and lets tunnel
+  traffic through (Oracle's Ubuntu images block everything but SSH). Nothing else in iptables
+  is changed or saved;
+- installs and enables the service `linkfuse-server`. When the service starts, it loads both
+  rule sets and makes the tunnel device `lf0`. When it stops, it removes them again.
+
+The script stops with an error when the config file uses other settings than the defaults
+(see Settings).
+
+If you turn on the `nftables` service later, it clears all nftables rules when it starts,
+including the LinkFuse rules. Restart LinkFuse after it: `sudo systemctl restart
+linkfuse-server`. The server itself still refuses local and private addresses.
 
 ## Pair the PC
 
@@ -64,6 +80,10 @@ The script also does this:
    ```
 
 To see the server's public key again: `sudo linkfuse-server public-key`.
+
+Keep the server's public key private. It is not a secret, but only someone who knows it can
+make the server do any work at all. Do not post it publicly. If it gets out, make a new key
+(see below).
 
 To check the server: `systemctl status linkfuse-server` and `journalctl -u linkfuse-server`.
 The service does not start before the PC's key is set.
@@ -80,8 +100,14 @@ The service does not start before the PC's key is set.
 | `tun_name` | `"lf0"` | The tunnel's network device. |
 | `tun_address` | `"10.66.0.1/30"` | The server's address on that device. |
 
-The firewall rules use port 443 and the device name `lf0`. If you change `listen` or
-`tun_name`, change `PORT` or `TUN_NAME` in the script too and run it again.
+The firewall rules and the service use port 443, the key file `/etc/linkfuse/server.key`,
+the device `lf0` and the address `10.66.0.1/30`. Keep these defaults: the install script
+refuses a config with other values. You may change the address part of `listen` (for
+example to one of the VM's addresses), but not the port. To see the settings in effect:
+`sudo linkfuse-server check-config`.
+
+Only root may change the config file and its folder: it decides which PC may connect. The
+server does not start when others could change them.
 
 Restart the service after a change: `sudo systemctl restart linkfuse-server`.
 
@@ -89,11 +115,11 @@ Restart the service after a change: `sudo systemctl restart linkfuse-server`.
 
 ```bash
 sudo linkfuse-server init --force
-sudo chown linkfuse:linkfuse /etc/linkfuse/server.key
 sudo systemctl restart linkfuse-server
 ```
 
-Then enter the new public key in LinkFuse on the PC.
+The new key file keeps the owner of the old one. Then enter the new public key in LinkFuse on
+the PC. The old public key no longer works.
 
 ## Update
 
@@ -109,22 +135,20 @@ If the VM's internet interface changes, run the script again too.
 
 ## Uninstall
 
+Stopping the service removes its nftables and iptables rules and the device `lf0`.
+
 ```bash
 sudo systemctl disable --now linkfuse-server
 sudo rm /etc/systemd/system/linkfuse-server.service
 sudo systemctl daemon-reload
 sudo rm /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf
-sudo sysctl -w net.ipv4.ip_forward=0
 ```
 
-Remove the iptables rules. `<wan>` is the internet interface the script printed (for example
-`enp0s6`):
+Turn off IPv4 forwarding only if nothing else on the machine needs it (for example Docker or
+another VPN):
 
 ```bash
-sudo iptables -D INPUT -p udp --dport 443 -j ACCEPT
-sudo iptables -D FORWARD -i lf0 -o <wan> -s 198.18.0.0/30 -j ACCEPT
-sudo iptables -D FORWARD -i <wan> -o lf0 -d 198.18.0.0/30 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-sudo netfilter-persistent save
+sudo sysctl -w net.ipv4.ip_forward=0
 ```
 
 Delete the key and the config (this cannot be undone), and the user:

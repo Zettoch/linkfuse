@@ -1,5 +1,8 @@
 # LinkFuse tunnel server. Installed by scripts/server-install.sh to
 # /etc/systemd/system/linkfuse-server.service. See docs/server.md.
+#
+# The device name (lf0), its address (10.66.0.1/30) and the PC's addresses (198.18.0.0/30) here
+# must match /etc/linkfuse/server.toml. The install script refuses a config that differs.
 
 [Unit]
 Description=LinkFuse tunnel server
@@ -13,9 +16,24 @@ Type=simple
 User=linkfuse
 Group=linkfuse
 ExecStart=/usr/local/bin/linkfuse-server run --config /etc/linkfuse/server.toml
-# NAT and the TCP MSS clamp for the tunnel. "+" runs these two as root, outside the sandbox.
-# The rules file is written by the install script and is owned by root.
+
+# Setup as root ("+": outside the sandbox and with full rights), so the server itself needs no
+# network admin rights. The files under /etc/linkfuse are written by the install script and
+# belong to root.
+# 1. The nftables rules: NAT, the TCP MSS clamp, and what the tunnel may reach.
 ExecStartPre=+/usr/sbin/nft -f /etc/linkfuse/nftables.conf
+# 2. The iptables rules that let the tunnel through on Oracle's images.
+ExecStartPre=+/bin/sh /etc/linkfuse/iptables.sh add
+# 3. The TUN device, owned by the linkfuse user: the server only attaches to it. A device left
+#    over from a crash is removed first ("-": a missing one is fine).
+ExecStartPre=+-/usr/sbin/ip link delete dev lf0
+ExecStartPre=+/usr/sbin/ip tuntap add dev lf0 mode tun user linkfuse group linkfuse
+ExecStartPre=+/usr/sbin/ip address add 10.66.0.1/30 dev lf0
+ExecStartPre=+/usr/sbin/ip link set dev lf0 mtu 1420 up
+ExecStartPre=+/usr/sbin/ip -4 route replace 198.18.0.0/30 dev lf0
+# Undo all of it when the server stops. The route goes away with the device.
+ExecStopPost=+-/usr/sbin/ip link delete dev lf0
+ExecStopPost=+-/bin/sh /etc/linkfuse/iptables.sh remove
 ExecStopPost=+-/usr/sbin/nft delete table ip linkfuse
 
 # The server ends on errors that are not transient; start it again.
@@ -24,13 +42,15 @@ RestartSec=2
 # 78: the config is wrong or the PC's key is not set yet. Restarting would not help.
 RestartPreventExitStatus=78
 
-# Only what the server needs: make the TUN device and its route, and bind UDP port 443.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+# Only what the server needs: bind UDP port 443. No CAP_NET_ADMIN.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateIPC=yes
+RemoveIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ProtectKernelTunables=yes
@@ -39,7 +59,10 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+ProtectProc=invisible
+ProcSubset=pid
+# AF_INET for the UDP socket and the TUN device's settings; AF_UNIX for the journal.
+RestrictAddressFamilies=AF_INET AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -47,8 +70,11 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 UMask=0077
+# No crash dumps: they would hold the keys.
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

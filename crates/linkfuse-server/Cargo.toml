@@ -21,6 +21,10 @@ thiserror = "2.0.21"
 toml_edit = "0.25.18"
 zeroize = "1.9.1"
 
+# O_NOFOLLOW and O_NONBLOCK for opening the key file. Their values differ between CPU types.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 # The daemon itself runs only on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 # The TUN device. No default features: "address-management" would add netlink crates; the

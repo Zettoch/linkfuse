@@ -70,7 +70,7 @@ pub enum ConfigError {
     UnknownKey(String),
     #[error("\"{0}\" must be a text value in quotes")]
     NotText(&'static str),
-    #[error("\"listen\" must be an IPv4 address and port, like \"0.0.0.0:443\"")]
+    #[error("\"listen\" must be an IPv4 address and a port from 1 to 65535, like \"0.0.0.0:443\"")]
     BadListen,
     #[error("\"key_file\" must be an absolute path, like \"/etc/linkfuse/server.key\"")]
     BadKeyFile,
@@ -84,6 +84,10 @@ pub enum ConfigError {
     BadTunAddress,
     #[error("\"tun_address\" overlaps the PC's tunnel addresses (198.18.0.0/30)")]
     TunOverlapsClient,
+    #[error(
+        "others could change {0}. It must belong to root and must not be writable by its group or others. Run: chown root {0} && chmod go-w {0}"
+    )]
+    Unsafe(String),
 }
 
 const KEYS: [&str; 5] = ["listen", "key_file", "client_key", "tun_name", "tun_address"];
@@ -109,6 +113,10 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         None => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 443),
         Some(s) => s.parse().map_err(|_| ConfigError::BadListen)?,
     };
+    // Port 0 would listen on a random port that the PC and the firewall do not know.
+    if listen.port() == 0 {
+        return Err(ConfigError::BadListen);
+    }
     let key_file = match text_of("key_file")? {
         None => PathBuf::from("/etc/linkfuse/server.key"),
         Some(s) if is_absolute_unix_path(s) => PathBuf::from(s),
@@ -139,6 +147,26 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         tun_address,
         tun_prefix,
     })
+}
+
+impl Config {
+    /// The effective settings, one `name=value` per line, for `check-config`. The install
+    /// script compares them with its own values. The PC's key is shown only as set or not set.
+    pub fn summary(&self) -> String {
+        format!(
+            "listen={}
+key_file={}
+tun_name={}
+tun_address={}/{}
+client_key={}",
+            self.listen,
+            self.key_file.display(),
+            self.tun_name,
+            self.tun_address,
+            self.tun_prefix,
+            if self.client_key.is_some() { "set" } else { "not set" }
+        )
+    }
 }
 
 /// `config_text` with `client_key` set to `key`. Comments and the other settings are kept.
@@ -180,6 +208,30 @@ pub fn read_text(path: &Path) -> Result<String, ConfigError> {
 /// Reads and checks the config file.
 pub fn read(path: &Path) -> Result<Config, ConfigError> {
     parse(&read_text(path)?)
+}
+
+/// True for a file or folder that only root can change: owned by root, and not writable by its
+/// group or others. `mode` may include the file type bits.
+pub fn is_safe_owner_and_mode(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
+/// Refuses a config file, or the folder it is in, that anyone but root can change. The config
+/// decides which PC may use the server, so whoever can write it can pair their own PC.
+#[cfg(unix)]
+pub fn check_safe_location(path: &Path) -> Result<(), ConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    for p in [path, folder] {
+        let meta = fs::metadata(p)?;
+        if !is_safe_owner_and_mode(meta.uid(), meta.mode()) {
+            return Err(ConfigError::Unsafe(p.display().to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Writes a new config file. Fails if the file exists. On Unix its mode is 0640 (the service's
@@ -249,8 +301,12 @@ pub(crate) fn sibling(path: &Path, suffix: &str) -> io::Result<PathBuf> {
     Ok(path.with_file_name(name))
 }
 
+/// An absolute path without "..", and without control characters (so `check-config` prints it
+/// on one line).
 fn is_absolute_unix_path(s: &str) -> bool {
-    s.starts_with('/') && !s.contains('\0') && s.split('/').all(|part| part != "..")
+    s.starts_with('/')
+        && !s.chars().any(char::is_control)
+        && s.split('/').all(|part| part != "..")
 }
 
 /// Linux allows up to 15 bytes. This allows a safe subset.
@@ -346,14 +402,18 @@ mod tests {
     #[test]
     fn bad_values_are_refused() {
         type Expected = fn(&ConfigError) -> bool;
-        let cases: [(&str, Expected); 16] = [
+        let cases: [(&str, Expected); 19] = [
             ("nope = 1", |e| matches!(e, ConfigError::UnknownKey(_))),
             ("[listen]\nx = 1", |e| matches!(e, ConfigError::NotText("listen"))),
             ("listen = \"[::]:443\"", |e| matches!(e, ConfigError::BadListen)),
             ("listen = \"0.0.0.0\"", |e| matches!(e, ConfigError::BadListen)),
             ("listen = \"0.0.0.0:70000\"", |e| matches!(e, ConfigError::BadListen)),
+            ("listen = \"0.0.0.0:0\"", |e| matches!(e, ConfigError::BadListen)),
             ("key_file = \"server.key\"", |e| matches!(e, ConfigError::BadKeyFile)),
             ("key_file = \"/etc/../root/k\"", |e| matches!(e, ConfigError::BadKeyFile)),
+            // TOML escapes: a newline or a tab inside the path.
+            ("key_file = \"/etc/k\\nkey_file=/x\"", |e| matches!(e, ConfigError::BadKeyFile)),
+            ("key_file = \"/etc/k\\t\"", |e| matches!(e, ConfigError::BadKeyFile)),
             ("tun_name = \"\"", |e| matches!(e, ConfigError::BadTunName)),
             ("tun_name = \"-lf0\"", |e| matches!(e, ConfigError::BadTunName)),
             ("tun_name = \"lf 0\"", |e| matches!(e, ConfigError::BadTunName)),
@@ -375,6 +435,38 @@ mod tests {
         assert!(parse("tun_name = \"abcdefghijklmno\"").is_ok());
         assert!(parse("tun_address = \"192.168.77.1/24\"").is_ok());
         assert!(parse("listen = \"127.0.0.1:51820\"").is_ok());
+    }
+
+    #[test]
+    fn only_root_owned_files_that_others_cannot_change_are_safe() {
+        // root:linkfuse 0640 (the config) and root:root 0755 (a folder) are fine.
+        assert!(is_safe_owner_and_mode(0, 0o640));
+        assert!(is_safe_owner_and_mode(0, 0o750));
+        assert!(is_safe_owner_and_mode(0, 0o755));
+        assert!(is_safe_owner_and_mode(0, 0o600));
+        // Another owner, or writable by the group or others, is refused.
+        assert!(!is_safe_owner_and_mode(1000, 0o640));
+        assert!(!is_safe_owner_and_mode(1000, 0o400));
+        assert!(!is_safe_owner_and_mode(0, 0o660));
+        assert!(!is_safe_owner_and_mode(0, 0o642));
+        assert!(!is_safe_owner_and_mode(0, 0o1777));
+        // The file type bits are ignored.
+        assert!(is_safe_owner_and_mode(0, 0o100_640));
+        assert!(is_safe_owner_and_mode(0, 0o040_750));
+    }
+
+    #[test]
+    fn effective_settings_are_printed_one_per_line() {
+        let cfg = parse(DEFAULT_CONFIG_TEXT).expect("valid");
+        assert_eq!(
+            cfg.summary(),
+            "listen=0.0.0.0:443\nkey_file=/etc/linkfuse/server.key\ntun_name=lf0\n\
+             tun_address=10.66.0.1/30\nclient_key=not set"
+        );
+        let paired = parse(&full(KEY)).expect("valid");
+        // The PC's public key is not printed, only whether it is set.
+        assert!(paired.summary().ends_with("client_key=set"), "{}", paired.summary());
+        assert!(!paired.summary().contains(KEY));
     }
 
     #[test]
@@ -435,6 +527,25 @@ mod tests {
         let big = dir.join("big.toml");
         fs::write(&big, vec![b'#'; MAX_CONFIG_BYTES as usize + 1]).expect("write");
         assert!(matches!(read_text(&big), Err(ConfigError::TooBig)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_others_can_change_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("safe");
+        let path = dir.join("server.toml");
+        write_new(&path, DEFAULT_CONFIG_TEXT).expect("written");
+        let result = check_safe_location(&path);
+        // As root the temp file belongs to root: then only a writable mode is refused.
+        let uid = fs::metadata(&path).map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+        if uid.ok() == Some(0) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod");
+            assert!(matches!(check_safe_location(&path), Err(ConfigError::Unsafe(_))));
+        } else {
+            assert!(matches!(result, Err(ConfigError::Unsafe(_))), "{result:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,8 +15,8 @@
 //!   to the path of the last authenticated packet.
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
-//! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner`;
-//! anything else is dropped. `Keepalive` is answered with a `Keepalive` on the
+//! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
+//! whose destination is a public address (`is_blocked_destination`); anything else is dropped. `Keepalive` is answered with a `Keepalive` on the
 //! same path, with the same payload, so the client can time each path. `PathActive` is one
 //! byte: the path id to send on.
 
@@ -92,6 +92,14 @@ impl Ipv4Net {
             addr: Ipv4Addr::from(u32::from(addr) & mask),
             prefix,
         })
+    }
+
+    /// A constant network. The host bits must already be zero and the prefix at most 32.
+    const fn from_parts(addr: [u8; 4], prefix: u8) -> Ipv4Net {
+        Ipv4Net {
+            addr: Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]),
+            prefix,
+        }
     }
 
     fn mask_of(prefix: u8) -> Option<u32> {
@@ -493,12 +501,16 @@ impl Server {
         self.last = Some(path);
 
         match kind {
-            Kind::Data => match ipv4_source(&self.plain) {
-                Some(src) if self.client_inner.contains(src) => Action::Device,
-                Some(_) => {
+            Kind::Data => match ipv4_addresses(&self.plain) {
+                Some((src, _)) if !self.client_inner.contains(src) => {
                     debug!("dropped a data packet: its source is not the client's address");
                     Action::Nothing
                 }
+                Some((_, dst)) if is_blocked_destination(dst) => {
+                    debug!("dropped a data packet: its destination is not a public address");
+                    Action::Nothing
+                }
+                Some(_) => Action::Device,
                 None => {
                     debug!("dropped a data packet: not a well-formed IPv4 packet");
                     Action::Nothing
@@ -588,9 +600,39 @@ fn seal(
     true
 }
 
-/// The source address of a well-formed IPv4 packet: version 4, a header of at least 20 bytes
-/// that fits in the packet, and a total length equal to the packet's length.
-fn ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
+/// Destinations the server never forwards to. The PC sends these ranges directly, never
+/// through the tunnel, so only a misused key or a bug could ask for them. On a cloud VM they
+/// reach the metadata service (169.254.169.254, with the VM's credentials) and the cloud's
+/// private networks. The install script's nftables rules drop the same list.
+const BLOCKED_DESTINATIONS: [Ipv4Net; 10] = [
+    // "This network".
+    Ipv4Net::from_parts([0, 0, 0, 0], 8),
+    // Private networks (RFC 1918).
+    Ipv4Net::from_parts([10, 0, 0, 0], 8),
+    // Carrier-grade NAT (RFC 6598).
+    Ipv4Net::from_parts([100, 64, 0, 0], 10),
+    // Loopback.
+    Ipv4Net::from_parts([127, 0, 0, 0], 8),
+    // Link-local, including the cloud metadata service.
+    Ipv4Net::from_parts([169, 254, 0, 0], 16),
+    Ipv4Net::from_parts([172, 16, 0, 0], 12),
+    // IETF protocol assignments.
+    Ipv4Net::from_parts([192, 0, 0, 0], 24),
+    Ipv4Net::from_parts([192, 168, 0, 0], 16),
+    // Benchmarking; the tunnel's own addresses are in it.
+    Ipv4Net::from_parts([198, 18, 0, 0], 15),
+    // Multicast, reserved and the broadcast address.
+    Ipv4Net::from_parts([224, 0, 0, 0], 3),
+];
+
+/// True when the server must not forward a packet to `dst`.
+fn is_blocked_destination(dst: Ipv4Addr) -> bool {
+    BLOCKED_DESTINATIONS.iter().any(|net| net.contains(dst))
+}
+
+/// The source and destination addresses of a well-formed IPv4 packet: version 4, a header of at
+/// least 20 bytes that fits in the packet, and a total length equal to the packet's length.
+fn ipv4_addresses(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     let (&first, _) = packet.split_first()?;
     let header_len = usize::from(first & 0x0F) * 4;
     if first >> 4 != 4 || header_len < 20 || header_len > packet.len() {
@@ -601,7 +643,8 @@ fn ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
         return None;
     }
     let src: [u8; 4] = packet.get(12..16)?.try_into().ok()?;
-    Some(Ipv4Addr::from(src))
+    let dst: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
+    Some((Ipv4Addr::from(src), Ipv4Addr::from(dst)))
 }
 
 /// True for a non-empty packet whose IP version is 4.

@@ -186,6 +186,18 @@ fn ipv4_from(src: [u8; 4], len: usize, tag: u8) -> Vec<u8> {
     p
 }
 
+/// `ipv4_from` with the destination `dst`.
+fn ipv4_to(src: [u8; 4], dst: [u8; 4], len: usize, tag: u8) -> Vec<u8> {
+    let mut p = ipv4_from(src, len, tag);
+    p[16..20].copy_from_slice(&dst);
+    p
+}
+
+/// The source address of a well-formed IPv4 packet.
+fn ipv4_source(packet: &[u8]) -> Option<std::net::Ipv4Addr> {
+    ipv4_addresses(packet).map(|(src, _)| src)
+}
+
 /// A small IPv4 packet from the client's inner address.
 fn ipv4(tag: u8) -> Vec<u8> {
     ipv4_from(CLIENT_IP, 28, tag)
@@ -753,6 +765,105 @@ async fn data_with_foreign_source_address_is_dropped() {
         h.send(&sock, &mut s, Kind::Data, 0, &p).await;
         assert_eq!(h.dev.next_written(ARRIVE).await, Some(p));
     }
+}
+
+#[tokio::test]
+async fn data_to_private_or_link_local_destination_is_dropped() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+
+    let blocked: [[u8; 4]; 14] = [
+        [169, 254, 169, 254], // the cloud metadata service
+        [169, 254, 0, 1],
+        [10, 0, 0, 1],
+        [172, 16, 0, 1],
+        [192, 168, 1, 1],
+        [100, 64, 0, 1],
+        [127, 0, 0, 1],
+        [0, 0, 0, 0],
+        [224, 0, 0, 251],
+        [239, 255, 255, 250],
+        [255, 255, 255, 255],
+        [192, 0, 0, 170],
+        [198, 18, 0, 1],
+        [10, 66, 0, 1], // the server's own tunnel address
+    ];
+    for dst in blocked {
+        let p = ipv4_to(CLIENT_IP, dst, 28, 1);
+        h.send(&sock, &mut s, Kind::Data, 0, &p).await;
+    }
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+    // Silently: no answer of any kind.
+    assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
+
+    // The session still works, and a public destination passes.
+    let p = ipv4_to(CLIENT_IP, [8, 8, 8, 8], 28, 2);
+    h.send(&sock, &mut s, Kind::Data, 0, &p).await;
+    assert_eq!(h.dev.next_written(ARRIVE).await, Some(p));
+}
+
+#[test]
+fn blocked_destinations_are_the_local_and_special_ranges() {
+    use std::net::Ipv4Addr;
+    // Each range: its first and last address are blocked.
+    let ranges: [([u8; 4], [u8; 4]); 10] = [
+        ([0, 0, 0, 0], [0, 255, 255, 255]),           // "this network"
+        ([10, 0, 0, 0], [10, 255, 255, 255]),         // RFC 1918
+        ([100, 64, 0, 0], [100, 127, 255, 255]),      // CGNAT
+        ([127, 0, 0, 0], [127, 255, 255, 255]),       // loopback
+        ([169, 254, 0, 0], [169, 254, 255, 255]),     // link-local, metadata
+        ([172, 16, 0, 0], [172, 31, 255, 255]),       // RFC 1918
+        ([192, 0, 0, 0], [192, 0, 0, 255]),           // IETF protocol assignments
+        ([192, 168, 0, 0], [192, 168, 255, 255]),     // RFC 1918
+        ([198, 18, 0, 0], [198, 19, 255, 255]),       // benchmarking, the tunnel
+        ([224, 0, 0, 0], [255, 255, 255, 255]),       // multicast, reserved, broadcast
+    ];
+    for (first, last) in ranges {
+        assert!(is_blocked_destination(Ipv4Addr::from(first)), "{first:?}");
+        assert!(is_blocked_destination(Ipv4Addr::from(last)), "{last:?}");
+    }
+    assert!(is_blocked_destination(Ipv4Addr::new(169, 254, 169, 254)));
+    // The constants have no host bits set.
+    for net in BLOCKED_DESTINATIONS {
+        assert_eq!(Ipv4Net::new(net.addr(), net.prefix()), Some(net), "{net:?}");
+    }
+    // Public addresses, including the neighbours of each range, pass.
+    for ip in [
+        [8, 8, 8, 8],
+        [1, 1, 1, 1],
+        [203, 0, 113, 9],
+        [1, 0, 0, 0],
+        [9, 255, 255, 255],
+        [11, 0, 0, 0],
+        [100, 63, 255, 255],
+        [100, 128, 0, 0],
+        [126, 255, 255, 255],
+        [128, 0, 0, 0],
+        [169, 253, 255, 255],
+        [169, 255, 0, 0],
+        [172, 15, 255, 255],
+        [172, 32, 0, 0],
+        [191, 255, 255, 255],
+        [192, 0, 1, 0],
+        [192, 167, 255, 255],
+        [192, 169, 0, 0],
+        [198, 17, 255, 255],
+        [198, 20, 0, 0],
+        [223, 255, 255, 255],
+    ] {
+        assert!(!is_blocked_destination(Ipv4Addr::from(ip)), "{ip:?}");
+    }
+}
+
+#[test]
+fn ipv4_addresses_reads_source_and_destination() {
+    use std::net::Ipv4Addr;
+    let p = ipv4_to([198, 18, 0, 2], [93, 184, 216, 34], 28, 0);
+    assert_eq!(
+        ipv4_addresses(&p),
+        Some((Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(93, 184, 216, 34)))
+    );
 }
 
 #[test]
@@ -1386,4 +1497,112 @@ async fn client_restart_after_expiry_replies_go_to_the_new_port_on_the_same_path
     // The old session and its old address are dead.
     h.send(&a, &mut s1, Kind::Data, 0, &ipv4(9)).await;
     assert_eq!(h.dev.next_written(SILENCE).await, None);
+}
+
+#[test]
+fn blocked_range_edges_and_public_neighbours_by_test_addresses() {
+    use std::net::Ipv4Addr;
+    // First and last address of each range, and the address just outside both ends.
+    for (before, first, last, after) in [
+        ([255, 255, 255, 255], [0, 0, 0, 0], [0, 255, 255, 255], [1, 0, 0, 0]),
+        ([9, 255, 255, 255], [10, 0, 0, 0], [10, 255, 255, 255], [11, 0, 0, 0]),
+        ([100, 63, 255, 255], [100, 64, 0, 0], [100, 127, 255, 255], [100, 128, 0, 0]),
+        ([126, 255, 255, 255], [127, 0, 0, 0], [127, 255, 255, 255], [128, 0, 0, 0]),
+        ([169, 253, 255, 255], [169, 254, 0, 0], [169, 254, 255, 255], [169, 255, 0, 0]),
+        ([172, 15, 255, 255], [172, 16, 0, 0], [172, 31, 255, 255], [172, 32, 0, 0]),
+        ([191, 255, 255, 255], [192, 0, 0, 0], [192, 0, 0, 255], [192, 0, 1, 0]),
+        ([192, 167, 255, 255], [192, 168, 0, 0], [192, 168, 255, 255], [192, 169, 0, 0]),
+        ([198, 17, 255, 255], [198, 18, 0, 0], [198, 19, 255, 255], [198, 20, 0, 0]),
+        ([223, 255, 255, 255], [224, 0, 0, 0], [255, 255, 255, 255], [0, 0, 0, 0]),
+    ] {
+        assert!(is_blocked_destination(Ipv4Addr::from(first)), "first {first:?}");
+        assert!(is_blocked_destination(Ipv4Addr::from(last)), "last {last:?}");
+        // 255.255.255.255 and 0.0.0.0 are the wrap-around neighbours of the first and last
+        // ranges and are blocked themselves; every other neighbour is public.
+        for outside in [before, after] {
+            let wraps = outside == [255, 255, 255, 255] || outside == [0, 0, 0, 0];
+            assert_eq!(is_blocked_destination(Ipv4Addr::from(outside)), wraps, "{outside:?}");
+        }
+    }
+    assert!(is_blocked_destination(Ipv4Addr::BROADCAST));
+    assert!(!is_blocked_destination(Ipv4Addr::new(1, 1, 1, 1)));
+    // The documentation ranges (192.0.2/24, 198.51.100/24, 203.0.113/24) are not blocked on
+    // purpose: the other tests use 203.0.113.9 as a public destination.
+    assert!(!is_blocked_destination(Ipv4Addr::new(203, 0, 113, 10)));
+    assert!(!is_blocked_destination(Ipv4Addr::new(192, 0, 2, 1)));
+    assert!(!is_blocked_destination(Ipv4Addr::new(198, 51, 100, 1)));
+}
+
+#[tokio::test]
+async fn blocked_range_edges_end_to_end_get_no_reply_and_public_neighbours_pass() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+
+    let blocked: [[u8; 4]; 20] = [
+        [0, 0, 0, 0],
+        [0, 255, 255, 255],
+        [10, 0, 0, 0],
+        [10, 255, 255, 255],
+        [100, 64, 0, 0],
+        [100, 127, 255, 255],
+        [127, 0, 0, 0],
+        [127, 255, 255, 255],
+        [169, 254, 0, 0],
+        [169, 254, 255, 255],
+        [172, 16, 0, 0],
+        [172, 31, 255, 255],
+        [192, 0, 0, 0],
+        [192, 0, 0, 255],
+        [192, 168, 0, 0],
+        [192, 168, 255, 255],
+        [198, 18, 0, 0],
+        [198, 19, 255, 255],
+        [224, 0, 0, 0],
+        [255, 255, 255, 255],
+    ];
+    for dst in blocked {
+        h.send(&sock, &mut s, Kind::Data, 0, &ipv4_to(CLIENT_IP, dst, 28, 1)).await;
+    }
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+    assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
+
+    // Just outside each range, and a really public address, all pass.
+    let public: [[u8; 4]; 11] = [
+        [1, 1, 1, 1],
+        [1, 0, 0, 0],
+        [11, 0, 0, 0],
+        [100, 63, 255, 255],
+        [100, 128, 0, 0],
+        [128, 0, 0, 0],
+        [172, 15, 255, 255],
+        [172, 32, 0, 0],
+        [192, 169, 0, 0],
+        [198, 20, 0, 0],
+        [223, 255, 255, 255],
+    ];
+    for (i, dst) in public.into_iter().enumerate() {
+        let p = ipv4_to(CLIENT_IP, dst, 28, u8::try_from(i).expect("small"));
+        h.send(&sock, &mut s, Kind::Data, 0, &p).await;
+        assert_eq!(h.dev.next_written(ARRIVE).await, Some(p), "{dst:?}");
+    }
+    // Dropped packets used up counters in a way the session survives: keepalive still works,
+    // and a replay of an old (dropped) counter is not delivered.
+    barrier(&h, &sock, &mut s, 0).await;
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+}
+
+#[tokio::test]
+async fn blocked_destination_from_a_foreign_source_and_malformed_packets_stay_silent() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+    // Both checks fail; still silent. Also a total-length mismatch to a blocked address.
+    h.send(&sock, &mut s, Kind::Data, 0, &ipv4_to([8, 8, 8, 8], [10, 0, 0, 1], 28, 1)).await;
+    let mut bad_len = ipv4_to(CLIENT_IP, [10, 0, 0, 1], 28, 1);
+    bad_len[2..4].copy_from_slice(&40u16.to_be_bytes());
+    h.send(&sock, &mut s, Kind::Data, 0, &bad_len).await;
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+    assert_eq!(recv_within(&sock, Duration::from_millis(50)).await, None);
+    barrier(&h, &sock, &mut s, 0).await;
 }

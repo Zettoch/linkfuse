@@ -664,6 +664,24 @@ fn session_keys_zeroised_on_drop() {
 }
 
 #[test]
+fn moving_a_session_does_not_copy_its_keys() {
+    // The keys live on the heap: a move copies only pointers, so no copy of a key is left
+    // behind in the old place.
+    let s = Session::from_keys(1, &[1; 32], &[2; 32], true, Instant::now());
+    let before = (
+        std::ptr::from_ref(s.send.key_for_test()),
+        std::ptr::from_ref(s.recv.key_for_test()),
+    );
+    let moved = Box::new(Some(s));
+    let s = moved.as_ref().as_ref().expect("session");
+    let after = (
+        std::ptr::from_ref(s.send.key_for_test()),
+        std::ptr::from_ref(s.recv.key_for_test()),
+    );
+    assert_eq!(before, after);
+}
+
+#[test]
 fn low_order_server_key_is_refused() {
     let client = StaticKeypair::generate();
     for bad in low_order_points() {

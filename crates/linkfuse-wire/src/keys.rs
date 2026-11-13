@@ -5,7 +5,7 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use snow::resolvers::{CryptoResolver, DefaultResolver};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of a key in bytes.
 pub const KEY_LEN: usize = 32;
@@ -20,6 +20,8 @@ pub enum KeyError {
     BadBase64,
     #[error("the key is not {KEY_LEN} bytes long")]
     WrongLength,
+    #[error("the system's random source failed")]
+    NoRandom,
 }
 
 /// A public key: 32 bytes.
@@ -34,24 +36,31 @@ impl PublicKey {
 
     /// Reads a key written by `to_base64`. Whitespace is refused, also at the ends.
     pub fn from_base64(s: &str) -> Result<PublicKey, KeyError> {
-        // Check the length first, so a huge input is never decoded.
-        if s.len() != BASE64_LEN {
-            return Err(if s.bytes().all(is_base64_byte) {
-                KeyError::WrongLength
-            } else {
-                KeyError::BadBase64
-            });
-        }
-        let mut out = [0u8; KEY_LEN + 1];
-        let n = STANDARD
-            .decode_slice(s, &mut out)
-            .map_err(|_| KeyError::BadBase64)?;
-        let bytes: [u8; KEY_LEN] = out
-            .get(..n)
-            .and_then(|b| b.try_into().ok())
-            .ok_or(KeyError::WrongLength)?;
-        Ok(PublicKey(bytes))
+        decode_key(s).map(PublicKey)
     }
+}
+
+/// Decodes 32 key bytes from standard base64 with padding. Whitespace is refused. The
+/// decode buffer is wiped, so this is also used for private keys.
+fn decode_key(s: &str) -> Result<[u8; KEY_LEN], KeyError> {
+    // Check the length first, so a huge input is never decoded.
+    if s.len() != BASE64_LEN {
+        return Err(if s.bytes().all(is_base64_byte) {
+            KeyError::WrongLength
+        } else {
+            KeyError::BadBase64
+        });
+    }
+    let mut out = [0u8; KEY_LEN + 1];
+    let result = match STANDARD.decode_slice(s, &mut out) {
+        Ok(n) => out
+            .get(..n)
+            .and_then(|b| <[u8; KEY_LEN]>::try_from(b).ok())
+            .ok_or(KeyError::WrongLength),
+        Err(_) => Err(KeyError::BadBase64),
+    };
+    out.zeroize();
+    result
 }
 
 impl fmt::Debug for PublicKey {
@@ -74,16 +83,39 @@ pub struct StaticKeypair {
 impl StaticKeypair {
     /// A new random key pair. The private key comes from the system's random source,
     /// read through `snow`'s resolver.
+    ///
+    /// Panics when the random source fails. Use `try_generate` where that must not panic.
     pub fn generate() -> StaticKeypair {
-        let mut rng = DefaultResolver
-            .resolve_rng()
-            .expect("the default resolver has a random source");
+        StaticKeypair::try_generate().expect("the system's random source works")
+    }
+
+    /// A new random key pair, or `KeyError::NoRandom` when the system's random source fails.
+    pub fn try_generate() -> Result<StaticKeypair, KeyError> {
+        let mut rng = DefaultResolver.resolve_rng().ok_or(KeyError::NoRandom)?;
         let mut private = [0u8; KEY_LEN];
-        rng.try_fill_bytes(&mut private)
-            .expect("the system's random source works");
-        let keypair = StaticKeypair::from_private(private);
+        let filled = rng.try_fill_bytes(&mut private);
+        let result = match filled {
+            Ok(()) => Ok(StaticKeypair::from_private(private)),
+            Err(_) => Err(KeyError::NoRandom),
+        };
         private.zeroize();
-        keypair
+        result
+    }
+
+    /// Reads a private key written by `private_to_base64`. The public key is derived from it.
+    pub fn from_private_base64(s: &str) -> Result<StaticKeypair, KeyError> {
+        let mut bytes = decode_key(s)?;
+        let pair = StaticKeypair::from_private(bytes);
+        bytes.zeroize();
+        Ok(pair)
+    }
+
+    /// The private key as standard base64 with padding, for the server's key file. The text
+    /// is wiped from memory when dropped. Never log it.
+    pub fn private_to_base64(&self) -> Zeroizing<String> {
+        let mut text = Zeroizing::new(String::with_capacity(BASE64_LEN));
+        STANDARD.encode_string(self.private, &mut text);
+        text
     }
 
     /// The key pair for a stored private key. The public key is derived from it.
@@ -185,6 +217,49 @@ mod tests {
         assert_ne!(a.public, b.public);
         assert_ne!(a.private, b.private);
         assert_ne!(a.private, [0; 32]);
+    }
+
+    #[test]
+    fn try_generate_makes_working_distinct_keys() {
+        let a = StaticKeypair::try_generate().expect("random source");
+        let b = StaticKeypair::try_generate().expect("random source");
+        assert_ne!(a.public, b.public);
+        assert_ne!(a.private, [0; 32]);
+        assert_eq!(StaticKeypair::from_private(a.private).public, a.public);
+    }
+
+    #[test]
+    fn private_key_round_trips_through_base64() {
+        let a = StaticKeypair::generate();
+        let text = a.private_to_base64();
+        assert_eq!(text.len(), 44);
+        assert_eq!(*text, STANDARD.encode(a.private));
+        let b = StaticKeypair::from_private_base64(&text).expect("valid");
+        assert_eq!(a.public, b.public);
+        assert_eq!(a.private, b.private);
+    }
+
+    #[test]
+    fn bad_private_key_text_is_refused() {
+        let good = StaticKeypair::from_private([7; 32]).private_to_base64();
+        assert!(StaticKeypair::from_private_base64(&good).is_ok());
+        for text in [
+            "",
+            "not base64!",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+            " BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n",
+        ] {
+            assert!(
+                StaticKeypair::from_private_base64(text).is_err(),
+                "accepted {text:?}"
+            );
+        }
+        assert_eq!(
+            StaticKeypair::from_private_base64("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==").err(),
+            Some(KeyError::WrongLength)
+        );
     }
 
     #[test]

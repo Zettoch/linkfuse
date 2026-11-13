@@ -8,3 +8,6 @@ assets/icons/*.ico binary
 # Windows scripts: CRLF line endings on every checkout (cmd.exe expects them).
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Linux server files: LF line endings on every checkout (bash and systemd need them).
+*.sh text eol=lf
+*.service text eol=lf

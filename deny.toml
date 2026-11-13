@@ -36,6 +36,17 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Older RustCrypto versions that snow 0.10 (and the blake2 0.10 we share with it) need, next to
+# the newer ones used elsewhere. They go away when snow moves to the new RustCrypto releases.
+skip = [
+    { crate = "block-buffer@0.10.4", reason = "snow 0.10 and blake2 0.10 use the older RustCrypto digest stack" },
+    { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 (snow's AEAD, also ours) uses the older chacha20" },
+    { crate = "cpufeatures@0.2.17", reason = "the older RustCrypto crates that snow 0.10 needs use cpufeatures 0.2" },
+    { crate = "crypto-common@0.1.7", reason = "snow 0.10 and blake2 0.10 use the older RustCrypto digest stack" },
+    { crate = "digest@0.10.7", reason = "snow 0.10 and blake2 0.10 use digest 0.10" },
+    { crate = "getrandom@0.3.4", reason = "snow 0.10's random source uses getrandom 0.3" },
+    { crate = "rand_core@0.6.4", reason = "snow 0.10 and x25519-dalek 2 use rand_core 0.6" },
+]
 allow-wildcard-paths = true
 
 [sources]

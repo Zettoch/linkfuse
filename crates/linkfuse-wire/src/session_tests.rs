@@ -120,6 +120,40 @@ fn reference_mac1(server: &PublicKey, msg: &[u8]) -> [u8; MAC_LEN] {
     mac.finalize().into_bytes().into()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A known answer, computed once outside Rust, so a mistake shared by `Mac1Key` and
+/// `reference_mac1` (both use the `blake2` crate) is still caught.
+///
+/// Computed with Python 3's hashlib (its own BLAKE2 code, not RustCrypto):
+///
+/// ```text
+/// import hashlib
+/// pk = bytes(range(32))     # server public key 00 01 .. 1f
+/// msg = bytes(range(100))   # message 00 01 .. 63
+/// k = hashlib.blake2s(b"mac1----" + pk, digest_size=32).digest()
+/// k.hex()                                                # the mac1 key
+/// hashlib.blake2s(msg, digest_size=16, key=k).hexdigest()  # mac1 of msg
+/// hashlib.blake2s(b"", digest_size=16, key=k).hexdigest()  # mac1 of an empty msg
+/// ```
+#[test]
+fn mac1_matches_a_known_answer_from_python_hashlib() {
+    let mut pk = [0u8; 32];
+    for (i, b) in pk.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let msg: Vec<u8> = (0..100u8).collect();
+    let key = Mac1Key::new(&PublicKey(pk));
+    assert_eq!(
+        hex(&key.0),
+        "4fb2527ac956001553dc1ad9b55171b7d9daa3de1cdbcd71451830170c7e6cac"
+    );
+    assert_eq!(hex(&key.mac(&msg)), "eb9c42cc3a932ba428e627847384fc25");
+    assert_eq!(hex(&key.mac(&[])), "f3746d8804ac15d109b1d49ada51ccee");
+}
+
 #[test]
 fn init_ends_with_a_mac1_over_the_rest() {
     let client = StaticKeypair::generate();

@@ -5,6 +5,8 @@
 
 pub mod frame;
 pub mod keys;
+pub mod replay;
+pub mod session;
 
 /// The Noise pattern and algorithms of the tunnel.
 pub const NOISE_PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";

@@ -1,0 +1,12 @@
+cacophony-noise-ik-25519-chachapoly-blake2s.json
+
+What: the one test vector for Noise_IK_25519_ChaChaPoly_BLAKE2s from the official Noise
+test vectors made by cacophony (a Haskell Noise implementation). Copied unchanged except that
+only this one entry of the "vectors" list is kept.
+
+Source: https://github.com/haskell-cryptography/cacophony/blob/master/vectors/cacophony.txt
+Copied from the identical file shipped in the snow 0.10.0 crate (tests/vectors/cacophony.txt).
+
+Licence: The Unlicense (public domain dedication), the licence of the cacophony repository.
+Note: "Unlicense" is not in deny.toml's allow list. This file is test data only; it is not a
+dependency and is not built into LinkFuse.

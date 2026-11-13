@@ -12,9 +12,20 @@ workspace = true
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # No "std" feature: in snow 0.10 it also builds ring and sha2, which we do not use.
-snow = { version = "0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+# "risky-raw-split": we take the two transport keys after the handshake and run the transport
+# AEAD ourselves, because snow's transport has no associated data and never wipes its keys.
+snow = { version = "0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "risky-raw-split"] }
+# The transport AEAD. The same crate and version snow uses; it wipes its key on drop.
+chacha20poly1305 = { version = "0.10.1", default-features = false }
+# X25519 for the handshake (through our snow resolver): wipes private keys on drop and reports
+# low-order (all-zero) shared secrets.
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
 thiserror = "2.0.21"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+# A second, independent Noise implementation, only to test that our handshake and transport
+# interoperate with it. Not built into LinkFuse.
+clatter = { version = "2.3.0", default-features = false, features = ["std", "use-25519", "use-chacha20poly1305", "use-blake2"] }
+serde_json = "1"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

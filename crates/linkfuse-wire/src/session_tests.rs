@@ -1,0 +1,1004 @@
+//! Tests of the handshake and the sessions.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::frame::{FrameError, HEADER_LEN, Header, Kind};
+use crate::keys::StaticKeypair;
+
+thread_local! {
+    /// The key bytes of every `AeadKey` dropped on this thread, read after the wipe.
+    static DROPPED_KEYS: RefCell<Vec<[u8; 32]>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Called by `AeadKey::drop` in test builds, after the key was wiped.
+pub(super) fn note_dropped_key(key: &[u8; 32]) {
+    DROPPED_KEYS.with(|k| k.borrow_mut().push(*key));
+}
+
+fn take_dropped_keys() -> Vec<[u8; 32]> {
+    DROPPED_KEYS.with(|k| std::mem::take(&mut *k.borrow_mut()))
+}
+
+struct Pair {
+    client_key: StaticKeypair,
+    server_key: StaticKeypair,
+    client: Session,
+    server: Session,
+}
+
+fn handshake(now: Instant) -> Pair {
+    let client_key = StaticKeypair::generate();
+    let server_key = StaticKeypair::generate();
+    let (init, msg) = Initiator::new(&client_key, &server_key.public, now).expect("init");
+    let mut responder = Responder::new();
+    let (server, resp) = responder
+        .respond(&server_key, &client_key.public, &msg, now)
+        .expect("respond");
+    let client = init.finish(&resp).expect("finish");
+    Pair {
+        client_key,
+        server_key,
+        client,
+        server,
+    }
+}
+
+fn seal(s: &mut Session, kind: Kind, path: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    s.seal(kind, path, payload, &mut out).expect("seal");
+    out
+}
+
+fn open(s: &mut Session, datagram: &[u8]) -> Result<(Kind, u8, Vec<u8>), SessionError> {
+    let mut out = Vec::new();
+    let (kind, path) = s.open(datagram, &mut out)?;
+    Ok((kind, path, out))
+}
+
+#[test]
+fn handshake_completes_and_data_flows_both_ways() {
+    let now = Instant::now();
+    let mut p = handshake(now);
+    assert_eq!(p.client.id(), p.server.id());
+    assert!(p.client.is_initiator());
+    assert!(!p.server.is_initiator());
+
+    let d = seal(&mut p.client, Kind::Data, 2, b"hello server");
+    assert_eq!(d.len(), HEADER_LEN + 12 + TAG_LEN);
+    assert_eq!(
+        open(&mut p.server, &d),
+        Ok((Kind::Data, 2, b"hello server".to_vec()))
+    );
+
+    let d = seal(&mut p.server, Kind::Keepalive, 1, b"");
+    assert_eq!(
+        open(&mut p.client, &d),
+        Ok((Kind::Keepalive, 1, Vec::new()))
+    );
+
+    for i in 0..10u8 {
+        let d = seal(&mut p.server, Kind::PathActive, i, &[i; 3]);
+        assert_eq!(
+            open(&mut p.client, &d),
+            Ok((Kind::PathActive, i, vec![i; 3]))
+        );
+    }
+    // The plaintext is not in the datagram.
+    let d = seal(&mut p.client, Kind::Data, 0, b"secret words here");
+    assert!(!d.windows(6).any(|w| w == b"secret"));
+}
+
+#[test]
+fn handshake_messages_have_the_documented_sizes() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+    assert_eq!(msg.len(), HANDSHAKE_INIT_LEN);
+    let (h, _) = Header::parse(&msg).expect("header");
+    assert_eq!(h.kind, Kind::HandshakeInit);
+    let (_, resp) = Responder::new()
+        .respond(&server, &client.public, &msg, Instant::now())
+        .expect("respond");
+    assert_eq!(resp.len(), HANDSHAKE_RESP_LEN);
+    let (rh, _) = Header::parse(&resp).expect("header");
+    assert_eq!(rh.kind, Kind::HandshakeResp);
+    assert_eq!(rh.session, h.session);
+}
+
+#[test]
+fn unknown_client_key_is_refused() {
+    let client = StaticKeypair::generate();
+    let other = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+    let mut responder = Responder::new();
+    let err = responder
+        .respond(&server, &other.public, &msg, Instant::now())
+        .expect_err("refused");
+    assert_eq!(err, HandshakeError::UnknownPeer);
+    // The refusal did not record the timestamp: the allowed key still works.
+    assert!(
+        responder
+            .respond(&server, &client.public, &msg, Instant::now())
+            .is_ok()
+    );
+}
+
+#[test]
+fn init_for_another_server_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let other = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &other.public, Instant::now()).expect("init");
+    let err = Responder::new()
+        .respond(&server, &client.public, &msg, Instant::now())
+        .expect_err("refused");
+    assert_eq!(err, HandshakeError::Crypto);
+}
+
+#[test]
+fn replayed_handshake_init_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let now = Instant::now();
+    let older = tai64n(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let newer = tai64n(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_001));
+    let (_, old_msg) =
+        Initiator::with_timestamp(&client, &server.public, now, older).expect("init");
+    let (_, new_msg) =
+        Initiator::with_timestamp(&client, &server.public, now, newer).expect("init");
+
+    let mut responder = Responder::new();
+    assert!(
+        responder
+            .respond(&server, &client.public, &new_msg, now)
+            .is_ok()
+    );
+    // The same init again (equal timestamp) and an older one are refused.
+    assert_eq!(
+        responder
+            .respond(&server, &client.public, &new_msg, now)
+            .map(|_| ()),
+        Err(HandshakeError::Replayed)
+    );
+    assert_eq!(
+        responder
+            .respond(&server, &client.public, &old_msg, now)
+            .map(|_| ()),
+        Err(HandshakeError::Replayed)
+    );
+    // A fresh init (real clock, later than 2023) is accepted.
+    let (_, fresh) = Initiator::new(&client, &server.public, now).expect("init");
+    assert!(
+        responder
+            .respond(&server, &client.public, &fresh, now)
+            .is_ok()
+    );
+}
+
+#[test]
+fn tai64n_is_ordered_and_12_bytes() {
+    // Windows keeps SystemTime in 100 ns steps.
+    let t = std::time::UNIX_EPOCH + Duration::new(1_800_000_000, 500);
+    let a = tai64n(t);
+    let b = tai64n(t + Duration::from_nanos(100));
+    let c = tai64n(t + Duration::from_secs(1));
+    assert_eq!(a.len(), TIMESTAMP_LEN);
+    assert!(a < b && b < c);
+    assert_eq!(&a[8..], &500u32.to_be_bytes());
+    assert_eq!(
+        u64::from_be_bytes(a[..8].try_into().expect("8 bytes")),
+        (1 << 62) + 10 + 1_800_000_000
+    );
+}
+
+#[test]
+fn tampered_handshake_messages_fail_without_panic() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let now = Instant::now();
+    let (_, msg) = Initiator::new(&client, &server.public, now).expect("init");
+    for i in 0..msg.len() {
+        let mut bad = msg.clone();
+        bad[i] ^= 0x01;
+        assert!(
+            Responder::new()
+                .respond(&server, &client.public, &bad, now)
+                .is_err(),
+            "init byte {i}"
+        );
+    }
+    assert!(
+        Responder::new()
+            .respond(&server, &client.public, &msg[..msg.len() - 1], now)
+            .is_err()
+    );
+
+    for i in 0..HANDSHAKE_RESP_LEN {
+        let (init, msg) = Initiator::new(&client, &server.public, now).expect("init");
+        let (_, mut resp) = Responder::new()
+            .respond(&server, &client.public, &msg, now)
+            .expect("respond");
+        resp[i] ^= 0x01;
+        assert!(init.finish(&resp).is_err(), "resp byte {i}");
+    }
+}
+
+#[test]
+fn response_for_another_handshake_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let now = Instant::now();
+    let (first, _) = Initiator::new(&client, &server.public, now).expect("init");
+    let (_, msg2) = Initiator::new(&client, &server.public, now).expect("init");
+    let (_, resp2) = Responder::new()
+        .respond(&server, &client.public, &msg2, now)
+        .expect("respond");
+    assert!(first.finish(&resp2).is_err());
+}
+
+#[test]
+fn handshake_kind_mismatch_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let now = Instant::now();
+    let (init, msg) = Initiator::new(&client, &server.public, now).expect("init");
+    assert_eq!(
+        init.finish(&msg).map(|_| ()),
+        Err(HandshakeError::WrongKind)
+    );
+    let mut p = handshake(now);
+    let d = seal(&mut p.client, Kind::Data, 0, b"x");
+    assert_eq!(
+        Responder::new()
+            .respond(&p.server_key, &p.client_key.public, &d, now)
+            .map(|_| ()),
+        Err(HandshakeError::WrongKind)
+    );
+}
+
+#[test]
+fn version_mismatch_is_refused_with_a_clear_message() {
+    let now = Instant::now();
+    let mut p = handshake(now);
+    let mut d = seal(&mut p.client, Kind::Data, 0, b"x");
+    d[0] = 2;
+    let err = open(&mut p.server, &d).expect_err("refused");
+    assert_eq!(err, SessionError::Frame(FrameError::BadVersion(2)));
+    let text = err.to_string();
+    assert!(
+        text.contains("version 2") && text.contains("version 1"),
+        "{text}"
+    );
+
+    let (_, mut msg) = Initiator::new(&p.client_key, &p.server_key.public, now).expect("init");
+    msg[0] = 2;
+    let err = Responder::new()
+        .respond(&p.server_key, &p.client_key.public, &msg, now)
+        .map(|_| ())
+        .expect_err("refused");
+    assert_eq!(err, HandshakeError::Frame(FrameError::BadVersion(2)));
+    assert!(err.to_string().contains("version 2"), "{err}");
+}
+
+#[test]
+fn tampered_data_fails_to_open() {
+    let mut p = handshake(Instant::now());
+    let d = seal(&mut p.client, Kind::Data, 3, b"some payload");
+    for i in 0..d.len() {
+        for bit in [0x01u8, 0x80] {
+            let mut bad = d.clone();
+            bad[i] ^= bit;
+            assert!(open(&mut p.server, &bad).is_err(), "byte {i} bit {bit:#x}");
+        }
+    }
+    // Truncated.
+    assert!(open(&mut p.server, &d[..d.len() - 1]).is_err());
+    assert_eq!(
+        open(&mut p.server, &d[..HEADER_LEN + TAG_LEN - 1]),
+        Err(SessionError::TooShort)
+    );
+    // None of the failures touched the replay window: the real packet still opens.
+    assert_eq!(
+        open(&mut p.server, &d),
+        Ok((Kind::Data, 3, b"some payload".to_vec()))
+    );
+}
+
+#[test]
+fn header_fields_are_authenticated() {
+    let mut p = handshake(Instant::now());
+    let d = seal(&mut p.client, Kind::Data, 3, b"payload");
+    let (h, body) = Header::parse(&d).expect("header");
+    // Another path or kind, written as a valid header, fails.
+    for changed in [
+        Header::new(Kind::Keepalive, h.session, h.path, h.counter),
+        Header::new(Kind::Data, h.session, 4, h.counter),
+        Header::new(Kind::Data, h.session, h.path, h.counter + 1),
+    ] {
+        let mut bad = Vec::new();
+        changed.write(&mut bad);
+        bad.extend_from_slice(body);
+        assert_eq!(open(&mut p.server, &bad), Err(SessionError::Decrypt));
+    }
+    let mut bad = Vec::new();
+    Header::new(Kind::Data, h.session ^ 1, h.path, h.counter).write(&mut bad);
+    bad.extend_from_slice(body);
+    assert_eq!(open(&mut p.server, &bad), Err(SessionError::WrongSession));
+}
+
+#[test]
+fn failed_open_does_not_move_the_replay_window() {
+    let mut p = handshake(Instant::now());
+    let first = seal(&mut p.client, Kind::Data, 0, b"first");
+    // A forged packet with a huge counter and a wrong tag.
+    let mut forged = Vec::new();
+    Header::new(Kind::Data, p.server.id(), 0, 1 << 40).write(&mut forged);
+    forged.extend_from_slice(&[0u8; 5 + TAG_LEN]);
+    assert_eq!(open(&mut p.server, &forged), Err(SessionError::Decrypt));
+    assert!(open(&mut p.server, &first).is_ok());
+}
+
+#[test]
+fn packets_open_out_of_order_once() {
+    let mut p = handshake(Instant::now());
+    let packets: Vec<Vec<u8>> = (0..100u8)
+        .map(|i| seal(&mut p.client, Kind::Data, i % 2, &[i]))
+        .collect();
+    // Two paths: the odd ones arrive first, backwards.
+    let order: Vec<usize> = (0..100)
+        .filter(|i| i % 2 == 1)
+        .rev()
+        .chain((0..100).step_by(2))
+        .collect();
+    for &i in &order {
+        let (_, path, payload) = open(&mut p.server, &packets[i]).expect("opens");
+        assert_eq!(payload, vec![i as u8]);
+        assert_eq!(path, (i % 2) as u8);
+    }
+    for (i, d) in packets.iter().enumerate() {
+        assert_eq!(
+            open(&mut p.server, d),
+            Err(SessionError::Replayed),
+            "packet {i}"
+        );
+    }
+}
+
+#[test]
+fn too_old_packets_are_refused() {
+    let mut p = handshake(Instant::now());
+    let old = seal(&mut p.client, Kind::Data, 0, b"old");
+    let mut last = Vec::new();
+    for _ in 0..crate::replay::WINDOW {
+        last = seal(&mut p.client, Kind::Data, 0, b"new");
+    }
+    assert!(open(&mut p.server, &last).is_ok());
+    assert_eq!(open(&mut p.server, &old), Err(SessionError::Replayed));
+}
+
+#[test]
+fn seal_refuses_a_payload_over_max_inner() {
+    let mut p = handshake(Instant::now());
+    let mut out = Vec::new();
+    p.client
+        .seal(Kind::Data, 0, &[7; MAX_INNER], &mut out)
+        .expect("max fits");
+    assert_eq!(out.len(), 1452);
+    assert_eq!(out.len(), HEADER_LEN + MAX_INNER + TAG_LEN);
+    assert!(out.len() <= crate::frame::MAX_DATAGRAM);
+    assert_eq!(open(&mut p.server, &out).map(|r| r.2.len()), Ok(MAX_INNER));
+    assert_eq!(
+        p.client.seal(Kind::Data, 0, &[7; MAX_INNER + 1], &mut out),
+        Err(SessionError::TooLong)
+    );
+}
+
+#[test]
+fn seal_refuses_handshake_kinds_and_open_refuses_them_too() {
+    let mut p = handshake(Instant::now());
+    let mut out = Vec::new();
+    for kind in [Kind::HandshakeInit, Kind::HandshakeResp] {
+        assert_eq!(
+            p.client.seal(kind, 0, b"x", &mut out),
+            Err(SessionError::WrongKind)
+        );
+    }
+    let d = seal(&mut p.client, Kind::Data, 0, b"x");
+    let mut bad = d.clone();
+    bad[1] = Kind::HandshakeInit as u8;
+    assert_eq!(open(&mut p.server, &bad), Err(SessionError::WrongKind));
+}
+
+#[test]
+fn needs_rekey_after_120s() {
+    let now = Instant::now();
+    let p = handshake(now);
+    for s in [&p.client, &p.server] {
+        assert!(!s.needs_rekey(now));
+        assert!(!s.needs_rekey(now + Duration::from_secs(119)));
+        assert!(s.needs_rekey(now + Duration::from_secs(120)));
+        assert!(!s.is_expired(now + Duration::from_secs(179)));
+        assert!(s.is_expired(now + Duration::from_secs(180)));
+    }
+    // A clock that seems to go backwards does not panic.
+    let earlier = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+    assert!(!p.client.needs_rekey(earlier));
+}
+
+#[test]
+fn needs_rekey_and_refuses_to_seal_at_2_pow_60_messages() {
+    let now = Instant::now();
+    let mut p = handshake(now);
+    p.client.next_send = REKEY_AFTER_MESSAGES - 1;
+    assert!(!p.client.needs_rekey(now));
+    let d = seal(&mut p.client, Kind::Data, 0, b"last");
+    assert!(p.client.needs_rekey(now));
+    assert!(open(&mut p.server, &d).is_ok());
+    let mut out = Vec::new();
+    assert_eq!(
+        p.client.seal(Kind::Data, 0, b"one more", &mut out),
+        Err(SessionError::Exhausted)
+    );
+    assert_eq!(p.client.next_send, REKEY_AFTER_MESSAGES);
+    // A received counter at or over the limit is refused before decrypting.
+    let mut forged = Vec::new();
+    Header::new(Kind::Data, p.server.id(), 0, REKEY_AFTER_MESSAGES).write(&mut forged);
+    forged.extend_from_slice(&[0; TAG_LEN]);
+    assert_eq!(open(&mut p.server, &forged), Err(SessionError::Exhausted));
+}
+
+#[test]
+fn rekey_keeps_old_session_until_new_confirmed() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut client = Rotating::new(p.client);
+    let mut server = Rotating::new(p.server);
+    let mut out = Vec::new();
+
+    // Sent under the old keys, still in flight during the rekey.
+    let mut old = Vec::new();
+    for i in 0..3u8 {
+        client.seal(Kind::Data, 0, &[i], &mut out).expect("seal");
+        old.push(out.clone());
+    }
+
+    // Rekey: a fresh IK handshake.
+    let later = now + Duration::from_secs(120);
+    let (init, msg) = Initiator::new(&p.client_key, &p.server_key.public, later).expect("init");
+    let mut responder = Responder::new();
+    let (s2, resp) = responder
+        .respond(&p.server_key, &p.client_key.public, &msg, later)
+        .expect("respond");
+    let old_id = server.current().id();
+    server.rotate(s2);
+    let c2 = init.finish(&resp).expect("finish");
+    let new_id = c2.id();
+    client.rotate(c2);
+    assert!(server.previous().is_some());
+
+    // Old packets still open on the server.
+    let mut got = Vec::new();
+    assert_eq!(server.open(&old[0], &mut got), Ok((Kind::Data, 0)));
+    assert_eq!(got, [0]);
+    // Until confirmed, the server keeps sending under the old keys.
+    server
+        .seal(Kind::Data, 1, b"reply", &mut out)
+        .expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, old_id);
+    assert_eq!(client.open(&out, &mut got), Ok((Kind::Data, 1)));
+    assert!(client.previous().is_some());
+
+    // One packet under the new keys confirms them; the old session is dropped.
+    client.seal(Kind::Data, 0, b"new", &mut out).expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, new_id);
+    assert_eq!(server.open(&out, &mut got), Ok((Kind::Data, 0)));
+    assert!(server.previous().is_none());
+    assert_eq!(
+        server.open(&old[1], &mut got),
+        Err(SessionError::WrongSession)
+    );
+
+    // Now the server sends under the new keys, and the client drops its old ones.
+    server
+        .seal(Kind::Data, 0, b"new reply", &mut out)
+        .expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, new_id);
+    assert_eq!(client.open(&out, &mut got), Ok((Kind::Data, 0)));
+    assert_eq!(got, b"new reply");
+    assert!(client.previous().is_none());
+}
+
+#[test]
+fn rotating_with_equal_session_ids_tries_both() {
+    let now = Instant::now();
+    let a = handshake(now);
+    let b = handshake(now);
+    let mut sender_old = a.client;
+    let mut server_old = a.server;
+    let mut server_new = b.server;
+    // Force a session id collision.
+    server_new.id = server_old.id;
+    sender_old.id = server_old.id;
+    let d = seal(&mut sender_old, Kind::Data, 0, b"old");
+    server_old.id = server_new.id;
+    let mut rot = Rotating::new(server_old);
+    rot.rotate(server_new);
+    let mut got = Vec::new();
+    assert_eq!(rot.open(&d, &mut got), Ok((Kind::Data, 0)));
+    assert_eq!(got, b"old");
+}
+
+#[test]
+fn session_keys_zeroised_on_drop() {
+    let p = handshake(Instant::now());
+    let client = p.client;
+    let keys = [*client.send.key_for_test(), *client.recv.key_for_test()];
+    assert!(keys.iter().all(|k| k != &[0; 32]));
+    assert_ne!(keys[0], keys[1]);
+    let _ = take_dropped_keys();
+    drop(client);
+    let dropped = take_dropped_keys();
+    assert_eq!(dropped.len(), 2);
+    assert!(dropped.iter().all(|k| k == &[0; 32]), "{dropped:?}");
+}
+
+#[test]
+fn low_order_server_key_is_refused() {
+    let client = StaticKeypair::generate();
+    for bad in low_order_points() {
+        let err = Initiator::new(&client, &crate::keys::PublicKey(bad), Instant::now())
+            .map(|_| ())
+            .expect_err("refused");
+        assert_eq!(err, HandshakeError::Crypto);
+    }
+}
+
+#[test]
+fn low_order_ephemeral_in_init_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    let (_, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+    for bad in low_order_points() {
+        let mut m = msg.clone();
+        m[HEADER_LEN..HEADER_LEN + 32].copy_from_slice(&bad);
+        let r = Responder::new().respond(&server, &client.public, &m, Instant::now());
+        assert_eq!(r.map(|_| ()), Err(HandshakeError::Crypto));
+    }
+}
+
+#[test]
+fn low_order_ephemeral_in_response_is_refused() {
+    let client = StaticKeypair::generate();
+    let server = StaticKeypair::generate();
+    for bad in low_order_points() {
+        let (init, msg) = Initiator::new(&client, &server.public, Instant::now()).expect("init");
+        let (_, mut resp) = Responder::new()
+            .respond(&server, &client.public, &msg, Instant::now())
+            .expect("respond");
+        resp[HEADER_LEN..HEADER_LEN + 32].copy_from_slice(&bad);
+        assert_eq!(init.finish(&resp).map(|_| ()), Err(HandshakeError::Crypto));
+    }
+}
+
+/// Curve25519 points of small order (from the list used by libsodium and WireGuard).
+fn low_order_points() -> Vec<[u8; 32]> {
+    let hex = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+    hex.iter().map(|h| unhex32(h)).collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+fn unhex32(s: &str) -> [u8; 32] {
+    unhex(s).try_into().expect("32 bytes")
+}
+
+#[test]
+fn noise_ik_matches_cacophony_vectors() {
+    let text = include_str!("../testdata/cacophony-noise-ik-25519-chachapoly-blake2s.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("json");
+    let field = |name: &str| unhex(v[name].as_str().expect(name));
+    assert_eq!(v["protocol_name"], crate::NOISE_PARAMS);
+    let init_static = field("init_static");
+    let init_eph = field("init_ephemeral");
+    let resp_static = field("resp_static");
+    let resp_eph = field("resp_ephemeral");
+    let remote = field("init_remote_static");
+    let prologue = field("init_prologue");
+    assert_eq!(prologue, field("resp_prologue"));
+    // Our key derivation agrees with the vector's responder public key.
+    let derived = StaticKeypair::from_private(resp_static.clone().try_into().expect("32"));
+    assert_eq!(derived.public.0.to_vec(), remote);
+
+    let mut ini = builder(&prologue)
+        .local_private_key(&init_static)
+        .and_then(|b| b.remote_public_key(&remote))
+        .expect("builder")
+        .fixed_ephemeral_key_for_testing_only(&init_eph)
+        .build_initiator()
+        .expect("initiator");
+    let mut res = builder(&prologue)
+        .local_private_key(&resp_static)
+        .expect("builder")
+        .fixed_ephemeral_key_for_testing_only(&resp_eph)
+        .build_responder()
+        .expect("responder");
+
+    let messages = v["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 6);
+    let msg = |i: usize, name: &str| unhex(messages[i][name].as_str().expect(name));
+    let mut buf = [0u8; 1024];
+    let mut plain = [0u8; 1024];
+
+    // Handshake: message 0 (initiator), message 1 (responder).
+    let n = ini
+        .write_message(&msg(0, "payload"), &mut buf)
+        .expect("write 0");
+    assert_eq!(
+        buf[..n].to_vec(),
+        msg(0, "ciphertext"),
+        "handshake message 0"
+    );
+    let m = res.read_message(&buf[..n], &mut plain).expect("read 0");
+    assert_eq!(plain[..m].to_vec(), msg(0, "payload"));
+    let n = res
+        .write_message(&msg(1, "payload"), &mut buf)
+        .expect("write 1");
+    assert_eq!(
+        buf[..n].to_vec(),
+        msg(1, "ciphertext"),
+        "handshake message 1"
+    );
+    let m = ini.read_message(&buf[..n], &mut plain).expect("read 1");
+    assert_eq!(plain[..m].to_vec(), msg(1, "payload"));
+    assert!(ini.is_handshake_finished() && res.is_handshake_finished());
+    assert_eq!(ini.get_handshake_hash(), &field("handshake_hash")[..]);
+    assert_eq!(res.get_handshake_hash(), &field("handshake_hash")[..]);
+
+    // The transport keys, taken as the session code takes them.
+    let (i2r, r2i) = ini.dangerously_get_raw_split();
+    assert_eq!(res.dangerously_get_raw_split(), (i2r, r2i));
+    let i2r = AeadKey::new(&i2r);
+    let r2i = AeadKey::new(&r2i);
+
+    // Transport messages 2..6 alternate, starting with the initiator, with nonces 0, 0, 1, 1.
+    // The vectors use empty associated data.
+    for (i, message) in messages.iter().enumerate().skip(2) {
+        let key = if i % 2 == 0 { &i2r } else { &r2i };
+        let counter = ((i - 2) / 2) as u64;
+        let payload = unhex(message["payload"].as_str().expect("payload"));
+        let mut sealed = payload.clone();
+        let tag = key.seal_in_place(counter, &[], &mut sealed);
+        sealed.extend_from_slice(&tag);
+        assert_eq!(
+            sealed,
+            unhex(message["ciphertext"].as_str().expect("ciphertext")),
+            "transport message {i}"
+        );
+        let (body, tag) = sealed.split_at_mut(payload.len());
+        let tag: [u8; TAG_LEN] = (&*tag).try_into().expect("tag");
+        assert!(key.open_in_place(counter, &[], body, &tag));
+        assert_eq!(body, &payload[..]);
+    }
+}
+
+#[test]
+fn header_ad_known_answer() {
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    // Fixed keys and a fixed packet, checked against two independent computations.
+    let send_key = [0x42u8; 32];
+    let recv_key = [0x24u8; 32];
+    let mut session = Session::from_keys(0x0A0B_0C0D, &send_key, &recv_key, true, Instant::now());
+    session.next_send = 0x0102_0304_0506;
+    let payload = b"known answer payload";
+    let mut out = Vec::new();
+    session
+        .seal(Kind::Data, 9, payload, &mut out)
+        .expect("seal");
+
+    let mut header = Vec::new();
+    Header::new(Kind::Data, 0x0A0B_0C0D, 9, 0x0102_0304_0506).write(&mut header);
+    assert_eq!(&out[..HEADER_LEN], &header[..]);
+
+    // 1. chacha20poly1305 directly, with Noise's nonce: 4 zero bytes, then the counter LE.
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&0x0102_0304_0506u64.to_le_bytes());
+    let aead = chacha20poly1305::ChaCha20Poly1305::new((&send_key).into());
+    let mut expected = payload.to_vec();
+    let tag = aead
+        .encrypt_in_place_detached((&nonce).into(), &header, &mut expected)
+        .expect("encrypt");
+    expected.extend_from_slice(&tag);
+    assert_eq!(&out[HEADER_LEN..], &expected[..]);
+
+    // 2. clatter's own ChaCha20-Poly1305 cipher state (its own nonce layout code).
+    let mut cs =
+        clatter::cipherstate::CipherState::<clatter::crypto::cipher::ChaChaPoly>::new(&send_key, 0);
+    cs.set_nonce(0x0102_0304_0506);
+    let mut theirs = vec![0u8; payload.len() + TAG_LEN];
+    cs.encrypt_with_ad(&header, payload, &mut theirs)
+        .expect("clatter encrypt");
+    assert_eq!(&out[HEADER_LEN..], &theirs[..]);
+
+    // The peer (keys swapped) opens it.
+    let mut peer = Session::from_keys(0x0A0B_0C0D, &recv_key, &send_key, false, Instant::now());
+    let mut got = Vec::new();
+    assert_eq!(peer.open(&out, &mut got), Ok((Kind::Data, 9)));
+    assert_eq!(got, payload);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tester additions (task 3): security edges of the transport.
+// ---------------------------------------------------------------------------------------------
+
+/// Re-writes the header of `d` with `edit` applied, keeping the body and tag.
+fn with_header(d: &[u8], edit: impl FnOnce(&mut Header)) -> Vec<u8> {
+    let (mut h, body) = Header::parse(d).expect("header");
+    edit(&mut h);
+    let mut out = Vec::new();
+    h.write(&mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn each_altered_header_field_fails_and_leaves_the_window_alone() {
+    let mut p = handshake(Instant::now());
+    for _ in 0..5 {
+        let _ = seal(&mut p.client, Kind::Data, 0, b"skip");
+    }
+    let real = seal(&mut p.client, Kind::Data, 3, b"payload");
+    assert_eq!(Header::parse(&real).expect("header").0.counter, 5);
+    let altered = [
+        ("kind", with_header(&real, |h| h.kind = Kind::Keepalive)),
+        (
+            "kind to PathActive",
+            with_header(&real, |h| h.kind = Kind::PathActive),
+        ),
+        ("path", with_header(&real, |h| h.path = 4)),
+        ("counter + 1", with_header(&real, |h| h.counter += 1)),
+        ("counter - 1", with_header(&real, |h| h.counter -= 1)),
+        ("counter 0", with_header(&real, |h| h.counter = 0)),
+        ("counter large", with_header(&real, |h| h.counter = 1 << 40)),
+    ];
+    for (name, bad) in &altered {
+        assert_eq!(
+            open(&mut p.server, bad),
+            Err(SessionError::Decrypt),
+            "field {name}"
+        );
+    }
+    let wrong_session = with_header(&real, |h| h.session ^= 0xdead_beef);
+    assert_eq!(
+        open(&mut p.server, &wrong_session),
+        Err(SessionError::WrongSession)
+    );
+    // The altered copies marked nothing: the real packet opens, exactly once.
+    assert_eq!(
+        open(&mut p.server, &real),
+        Ok((Kind::Data, 3, b"payload".to_vec()))
+    );
+    assert_eq!(open(&mut p.server, &real), Err(SessionError::Replayed));
+}
+
+#[test]
+fn a_packet_cannot_be_opened_by_the_side_that_sealed_it() {
+    let mut p = handshake(Instant::now());
+    let from_client = seal(&mut p.client, Kind::Data, 0, b"c2s");
+    let from_server = seal(&mut p.server, Kind::Data, 0, b"s2c");
+    // Reflection: same session id, wrong direction key.
+    assert_eq!(
+        open(&mut p.client, &from_client),
+        Err(SessionError::Decrypt)
+    );
+    assert_eq!(
+        open(&mut p.server, &from_server),
+        Err(SessionError::Decrypt)
+    );
+    // The right direction still works afterwards.
+    assert_eq!(
+        open(&mut p.server, &from_client).map(|r| r.2),
+        Ok(b"c2s".to_vec())
+    );
+    assert_eq!(
+        open(&mut p.client, &from_server).map(|r| r.2),
+        Ok(b"s2c".to_vec())
+    );
+}
+
+#[test]
+fn a_packet_cannot_be_opened_by_another_session_with_the_same_id() {
+    let now = Instant::now();
+    let mut a = handshake(now);
+    let mut b = handshake(now);
+    b.server.id = a.client.id();
+    let d = seal(&mut a.client, Kind::Data, 0, b"x");
+    assert_eq!(open(&mut b.server, &d), Err(SessionError::Decrypt));
+    assert!(open(&mut a.server, &d).is_ok());
+}
+
+#[test]
+fn empty_and_boundary_payload_sizes_round_trip() {
+    let mut p = handshake(Instant::now());
+    for len in [0usize, 1, 15, 16, 17, 1419, MAX_INNER] {
+        let payload = vec![0xa5u8; len];
+        let mut out = Vec::new();
+        p.client
+            .seal(Kind::Data, 1, &payload, &mut out)
+            .expect("seal");
+        assert_eq!(out.len(), HEADER_LEN + len + TAG_LEN, "sealed size {len}");
+        assert_eq!(open(&mut p.server, &out), Ok((Kind::Data, 1, payload)));
+    }
+}
+
+#[test]
+fn open_refuses_a_datagram_over_max_inner_and_refused_seal_keeps_the_counter() {
+    let mut p = handshake(Instant::now());
+    let mut d = Vec::new();
+    Header::new(Kind::Data, p.server.id(), 0, 0).write(&mut d);
+    d.extend_from_slice(&vec![0u8; MAX_INNER + 1 + TAG_LEN]);
+    assert_eq!(open(&mut p.server, &d), Err(SessionError::TooLong));
+    let before = p.client.next_send;
+    let mut out = vec![1, 2, 3];
+    assert_eq!(
+        p.client.seal(Kind::Data, 0, &[0; MAX_INNER + 1], &mut out),
+        Err(SessionError::TooLong)
+    );
+    assert_eq!(p.client.next_send, before);
+    assert!(out.is_empty(), "out is cleared on error");
+}
+
+#[test]
+fn counter_limit_is_inclusive_below_and_stays_refused() {
+    let mut p = handshake(Instant::now());
+    p.client.next_send = REKEY_AFTER_MESSAGES - 1;
+    let last = seal(&mut p.client, Kind::Data, 0, b"last");
+    assert_eq!(
+        Header::parse(&last).expect("header").0.counter,
+        REKEY_AFTER_MESSAGES - 1
+    );
+    assert_eq!(
+        open(&mut p.server, &last).map(|r| r.2),
+        Ok(b"last".to_vec())
+    );
+    assert_eq!(open(&mut p.server, &last), Err(SessionError::Replayed));
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(
+            p.client.seal(Kind::Keepalive, 0, b"", &mut out),
+            Err(SessionError::Exhausted)
+        );
+        assert!(out.is_empty());
+    }
+    assert_eq!(p.client.next_send, REKEY_AFTER_MESSAGES);
+}
+
+#[test]
+fn session_replay_counter_zero_and_window_edges() {
+    let mut p = handshake(Instant::now());
+    let packets: Vec<Vec<u8>> = (0..2100u32)
+        .map(|_| seal(&mut p.client, Kind::Data, 0, b"x"))
+        .collect();
+    assert!(open(&mut p.server, &packets[0]).is_ok());
+    assert_eq!(
+        open(&mut p.server, &packets[0]),
+        Err(SessionError::Replayed)
+    );
+    // Head = 2099: counter 52 (= head - 2047) is the oldest accepted, once; 51 is refused.
+    assert!(open(&mut p.server, &packets[2099]).is_ok());
+    assert!(open(&mut p.server, &packets[52]).is_ok());
+    assert_eq!(
+        open(&mut p.server, &packets[52]),
+        Err(SessionError::Replayed)
+    );
+    assert_eq!(
+        open(&mut p.server, &packets[51]),
+        Err(SessionError::Replayed)
+    );
+    assert!(open(&mut p.server, &packets[53]).is_ok());
+    assert_eq!(
+        open(&mut p.server, &packets[1]),
+        Err(SessionError::Replayed)
+    );
+}
+
+#[test]
+fn far_jump_forward_refuses_everything_old() {
+    let mut p = handshake(Instant::now());
+    let early: Vec<Vec<u8>> = (0..10)
+        .map(|_| seal(&mut p.client, Kind::Data, 0, b"e"))
+        .collect();
+    p.client.next_send = (1 << 50) - 1;
+    let just_below = seal(&mut p.client, Kind::Data, 0, b"below");
+    let far = seal(&mut p.client, Kind::Data, 0, b"far");
+    assert!(open(&mut p.server, &early[3]).is_ok());
+    assert!(open(&mut p.server, &far).is_ok());
+    for (i, d) in early.iter().enumerate() {
+        assert_eq!(
+            open(&mut p.server, d),
+            Err(SessionError::Replayed),
+            "early {i}"
+        );
+    }
+    // One under the new head is inside the window.
+    assert!(open(&mut p.server, &just_below).is_ok());
+}
+
+#[test]
+fn a_forged_packet_with_the_current_id_does_not_confirm_or_drop_previous() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut client = Rotating::new(p.client);
+    let mut server = Rotating::new(p.server);
+    let mut out = Vec::new();
+    client.seal(Kind::Data, 0, b"old", &mut out).expect("seal");
+    let old = out.clone();
+
+    let later = now + Duration::from_secs(120);
+    let (init, msg) = Initiator::new(&p.client_key, &p.server_key.public, later).expect("init");
+    let mut responder = Responder::new();
+    let (s2, resp) = responder
+        .respond(&p.server_key, &p.client_key.public, &msg, later)
+        .expect("respond");
+    server.rotate(s2);
+    client.rotate(init.finish(&resp).expect("finish"));
+
+    let new_id = server.current().id();
+    let mut forged = Vec::new();
+    Header::new(Kind::Data, new_id, 0, 0).write(&mut forged);
+    forged.extend_from_slice(&[0u8; 8 + TAG_LEN]);
+    let mut got = Vec::new();
+    assert_eq!(server.open(&forged, &mut got), Err(SessionError::Decrypt));
+    assert!(server.previous().is_some(), "a forgery must not drop it");
+    let prev_id = server.previous().expect("previous").id();
+    server.seal(Kind::Data, 0, b"r", &mut out).expect("seal");
+    assert_eq!(Header::parse(&out).expect("header").0.session, prev_id);
+    assert!(server.open(&old, &mut got).is_ok());
+    client.seal(Kind::Data, 0, b"new", &mut out).expect("seal");
+    assert!(server.open(&out, &mut got).is_ok());
+    assert!(server.previous().is_none());
+    assert_eq!(server.open(&old, &mut got), Err(SessionError::WrongSession));
+}
+
+#[test]
+fn a_second_rotation_drops_the_oldest_session() {
+    let now = Instant::now();
+    let a = handshake(now);
+    let mut old_client = a.client;
+    let mut rot = Rotating::new(a.server);
+    let d = seal(&mut old_client, Kind::Data, 0, b"x");
+    rot.rotate(handshake(now).server);
+    rot.rotate(handshake(now).server);
+    let mut got = Vec::new();
+    assert_eq!(rot.open(&d, &mut got), Err(SessionError::WrongSession));
+}
+
+#[test]
+fn expiry_is_reported_but_not_enforced_by_seal_and_open() {
+    let now = Instant::now();
+    let mut p = handshake(now);
+    let after = now + Duration::from_secs(10_000);
+    assert!(p.client.needs_rekey(after) && p.client.is_expired(after));
+    // Documented: seal and open take no clock; the caller must check is_expired.
+    let d = seal(&mut p.client, Kind::Data, 0, b"late");
+    assert!(open(&mut p.server, &d).is_ok());
+    let tick = Duration::from_nanos(1);
+    assert!(!p.client.is_expired(now + Duration::from_secs(180) - tick));
+    assert!(p.client.is_expired(now + Duration::from_secs(180)));
+    assert!(!p.client.needs_rekey(now + Duration::from_secs(120) - tick));
+}

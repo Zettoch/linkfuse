@@ -63,6 +63,17 @@ pub struct Header {
 }
 
 impl Header {
+    /// A header of this protocol's `VERSION`.
+    pub fn new(kind: Kind, session: u32, path: u8, counter: u64) -> Header {
+        Header {
+            version: VERSION,
+            kind,
+            session,
+            path,
+            counter,
+        }
+    }
+
     /// Reads the header at the start of `buf`. Returns it and the bytes after it.
     /// It does not allocate.
     pub fn parse(buf: &[u8]) -> Result<(Header, &[u8]), FrameError> {
@@ -308,7 +319,41 @@ mod tests {
         assert_eq!(Header::parse(&out[2..]).map(|(h, _)| h), Ok(sample()));
     }
 
+    fn any_kind() -> impl Strategy<Value = Kind> {
+        prop_oneof![
+            Just(Kind::HandshakeInit),
+            Just(Kind::HandshakeResp),
+            Just(Kind::Data),
+            Just(Kind::Keepalive),
+            Just(Kind::PathActive),
+        ]
+    }
+
+    #[test]
+    fn new_sets_the_version() {
+        let h = Header::new(Kind::Data, 0x0102_0304, 7, 0x1122_3344_5566_7788);
+        assert_eq!(h, sample());
+        assert_eq!(h.version, VERSION);
+    }
+
     proptest! {
+        #[test]
+        fn valid_headers_round_trip_with_payload(
+            kind in any_kind(),
+            session in any::<u32>(),
+            path in any::<u8>(),
+            counter in any::<u64>(),
+            payload in proptest::collection::vec(any::<u8>(), 0..=MAX_DATAGRAM - HEADER_LEN),
+        ) {
+            let h = Header::new(kind, session, path, counter);
+            let mut out = Vec::new();
+            h.write(&mut out);
+            out.extend_from_slice(&payload);
+            let (parsed, rest) = Header::parse(&out).expect("a valid header parses");
+            prop_assert_eq!(parsed, h);
+            prop_assert_eq!(rest, &payload[..]);
+        }
+
         #[test]
         fn parse_never_panics_on_random_bytes(
             bytes in proptest::collection::vec(any::<u8>(), 0..2000)

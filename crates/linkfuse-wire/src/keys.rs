@@ -4,11 +4,8 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use snow::params::DHChoice;
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use zeroize::Zeroize;
-
-use crate::NOISE_PARAMS;
 
 /// Length of a key in bytes.
 pub const KEY_LEN: usize = 32;
@@ -67,24 +64,23 @@ fn is_base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
 
-/// A key pair. The private key is wiped from memory on drop.
+/// A key pair. This struct's copy of the private key is wiped from memory on drop.
+/// It cannot wipe copies that other code made (for example a moved-from stack value).
 pub struct StaticKeypair {
     pub public: PublicKey,
     private: [u8; KEY_LEN],
 }
 
 impl StaticKeypair {
-    /// A new random key pair, made by `snow` from the system's random source.
+    /// A new random key pair. The private key comes from the system's random source,
+    /// read through `snow`'s resolver.
     pub fn generate() -> StaticKeypair {
-        let params = NOISE_PARAMS
-            .parse()
-            .expect("the built-in Noise parameters are valid");
-        let mut pair = snow::Builder::new(params)
-            .generate_keypair()
-            .expect("the default resolver supports X25519 and has a random source");
+        let mut rng = DefaultResolver
+            .resolve_rng()
+            .expect("the default resolver has a random source");
         let mut private = [0u8; KEY_LEN];
-        private.copy_from_slice(&pair.private);
-        pair.private.zeroize();
+        rng.try_fill_bytes(&mut private)
+            .expect("the system's random source works");
         let keypair = StaticKeypair::from_private(private);
         private.zeroize();
         keypair
@@ -92,12 +88,10 @@ impl StaticKeypair {
 
     /// The key pair for a stored private key. The public key is derived from it.
     pub fn from_private(mut bytes: [u8; KEY_LEN]) -> StaticKeypair {
-        let mut dh = DefaultResolver
-            .resolve_dh(&DHChoice::Curve25519)
-            .expect("the default resolver supports X25519");
-        dh.set(&bytes);
-        let mut public = [0u8; KEY_LEN];
-        public.copy_from_slice(dh.pubkey());
+        // x25519-dalek wipes its copy of the private key when `secret` is dropped.
+        let secret = x25519_dalek::StaticSecret::from(bytes);
+        let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        drop(secret);
         let pair = StaticKeypair {
             public: PublicKey(public),
             private: bytes,
@@ -105,6 +99,11 @@ impl StaticKeypair {
         // Wipe this function's copy. The caller wipes its own.
         bytes.zeroize();
         pair
+    }
+
+    /// The private key, for the handshake in this crate.
+    pub(crate) fn private_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.private
     }
 }
 

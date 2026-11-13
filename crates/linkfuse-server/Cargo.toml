@@ -1,0 +1,20 @@
+[package]
+name = "linkfuse-server"
+description = "LinkFuse tunnel server core: answers the one client over UDP and moves its packets to a packet device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linkfuse-wire = { path = "../linkfuse-wire" }
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
+# Only to capture the server's log in one test.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

@@ -1,0 +1,449 @@
+//! The server loop: one UDP socket, the one allowed client, one packet device.
+//!
+//! Rules:
+//! - Nothing is ever sent in reply to a datagram that does not authenticate (bad header,
+//!   unknown key, failed decryption, replay). Such datagrams are logged at debug level only,
+//!   without their contents.
+//! - At most `HANDSHAKES_PER_SECOND` handshakes are answered per second; the rest get silence.
+//! - A path id maps to the source address of the last authenticated packet on that path. A
+//!   handshake does not set a path: only transport packets do.
+//! - Packets from the device go to the path named by the last authenticated `PathActive`, else
+//!   to the path of the last authenticated packet.
+//! - A session older than 180 s is never used again; the client must handshake again.
+//!
+//! Payloads: `Data` is one raw IPv4 packet. `Keepalive` is answered with a `Keepalive` on the
+//! same path, with the same payload, so the client can time each path. `PathActive` is one
+//! byte: the path id to send on.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
+use linkfuse_wire::keys::{PublicKey, StaticKeypair};
+use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, MAX_INNER, Responder, Rotating};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::debug;
+
+/// Handshakes answered per second at most.
+pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
+
+/// Packets read from the device that wait for the server loop.
+const DEVICE_QUEUE: usize = 256;
+
+/// The UDP receive buffer. It holds any UDP datagram, so a big one never gives a receive error
+/// (Windows reports an error instead of cutting it). The header check then refuses it.
+const RECV_BUF: usize = 65536;
+
+/// How often expired sessions are dropped when there is no traffic.
+const TICK: Duration = Duration::from_secs(1);
+
+/// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
+///
+/// Implementations may write `async fn` for both methods. The futures must be `Send`.
+pub trait PacketDevice: Send + Sync {
+    /// Reads one packet into `buf` and returns its length.
+    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Writes one packet.
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// What the server needs to know.
+#[derive(Debug)]
+pub struct ServerConfig {
+    /// Where the daemon binds the UDP socket. `run` uses the socket it is given.
+    pub listen: SocketAddr,
+    /// The server's own key pair.
+    pub keypair: StaticKeypair,
+    /// The one client key that is accepted.
+    pub client: PublicKey,
+}
+
+/// The time source. Tests move it forward.
+pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Runs the server until the socket or the device fails.
+pub async fn run<D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    socket: UdpSocket,
+    dev: Arc<D>,
+) -> io::Result<()> {
+    run_with_clock(cfg, socket, dev, Arc::new(Instant::now)).await
+}
+
+/// Aborts the task when dropped, so the device reader stops with the server.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn run_with_clock<D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    socket: UdpSocket,
+    dev: Arc<D>,
+    clock: Clock,
+) -> io::Result<()> {
+    // The device is read in its own task, so the loop below only waits on cancel-safe
+    // futures (socket receive, channel receive, timer).
+    let (tx, mut rx) = mpsc::channel(DEVICE_QUEUE);
+    let _reader = AbortOnDrop(tokio::spawn(read_device(dev.clone(), tx)));
+    let mut server = Server::new(cfg, clock);
+    let mut buf = vec![0u8; RECV_BUF];
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            received = socket.recv_from(&mut buf) => match received {
+                Ok((n, from)) => match server.on_datagram(&buf[..n], from) {
+                    Action::Nothing => {}
+                    Action::Send(to) => send_datagram(&socket, &server.out, to).await,
+                    Action::Device => {
+                        if let Err(e) = dev.send(&server.plain).await {
+                            debug!(error = %e, "could not write a packet to the device");
+                        }
+                    }
+                },
+                Err(e) if is_transient(&e) => {
+                    debug!(error = %e, "UDP receive error, ignored");
+                }
+                Err(e) => return Err(e),
+            },
+            packet = rx.recv() => match packet {
+                Some(Ok(packet)) => {
+                    if let Some(to) = server.on_device_packet(&packet) {
+                        send_datagram(&socket, &server.out, to).await;
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => return Err(io::Error::other("the device reader stopped")),
+            },
+            _ = tick.tick() => {
+                let now = (server.clock)();
+                server.drop_expired(now);
+            }
+        }
+    }
+}
+
+/// Errors that come from one peer or one moment, not from a broken socket. Windows reports an
+/// ICMP "port unreachable" for an earlier send as a reset on the next receive.
+fn is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+async fn send_datagram(socket: &UdpSocket, datagram: &[u8], to: SocketAddr) {
+    if let Err(e) = socket.send_to(datagram, to).await {
+        debug!(error = %e, "UDP send failed");
+    }
+}
+
+async fn read_device<D: PacketDevice>(dev: Arc<D>, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    loop {
+        match dev.recv(&mut buf).await {
+            Ok(n) => {
+                let Some(packet) = buf.get(..n) else {
+                    continue;
+                };
+                if tx.send(Ok(packet.to_vec())).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+        }
+    }
+}
+
+/// What the loop does after a datagram.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Nothing,
+    /// Send `Server::out` to this address.
+    Send(SocketAddr),
+    /// Write `Server::plain` to the device.
+    Device,
+}
+
+/// At most `HANDSHAKES_PER_SECOND` per one-second window.
+#[derive(Debug, Default)]
+pub(crate) struct RateLimit {
+    start: Option<Instant>,
+    count: u32,
+}
+
+impl RateLimit {
+    pub(crate) fn new() -> RateLimit {
+        RateLimit::default()
+    }
+
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        // A clock that goes back keeps the current window (the duration saturates to 0).
+        let fresh = match self.start {
+            Some(start) => now.saturating_duration_since(start) >= Duration::from_secs(1),
+            None => true,
+        };
+        if fresh {
+            self.start = Some(now);
+            self.count = 0;
+        }
+        if self.count >= HANDSHAKES_PER_SECOND {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+/// All server state. Its size is fixed: one client, 256 path slots.
+struct Server {
+    keypair: StaticKeypair,
+    client: PublicKey,
+    /// One responder for the server's lifetime: it remembers the newest handshake timestamp.
+    responder: Responder,
+    sessions: Option<Rotating>,
+    /// Path id to the source of the last authenticated packet on it.
+    paths: [Option<SocketAddr>; 256],
+    /// The path named by the last authenticated `PathActive`.
+    active: Option<u8>,
+    /// The path of the last authenticated packet.
+    last: Option<u8>,
+    limit: RateLimit,
+    clock: Clock,
+    /// The datagram to send.
+    out: Vec<u8>,
+    /// The opened payload.
+    plain: Vec<u8>,
+}
+
+impl Server {
+    fn new(cfg: ServerConfig, clock: Clock) -> Server {
+        Server {
+            keypair: cfg.keypair,
+            client: cfg.client,
+            responder: Responder::new(),
+            sessions: None,
+            paths: [None; 256],
+            active: None,
+            last: None,
+            limit: RateLimit::new(),
+            clock,
+            out: Vec::with_capacity(MAX_DATAGRAM),
+            plain: Vec::with_capacity(MAX_DATAGRAM),
+        }
+    }
+
+    /// Drops the sessions once the current one has expired. The previous one is older, so it
+    /// has expired too.
+    fn drop_expired(&mut self, now: Instant) {
+        if self
+            .sessions
+            .as_ref()
+            .is_some_and(|r| r.current().is_expired(now))
+        {
+            debug!("the session expired; the client must handshake again");
+            self.sessions = None;
+        }
+    }
+
+    fn on_datagram(&mut self, datagram: &[u8], from: SocketAddr) -> Action {
+        let now = (self.clock)();
+        let header = match Header::parse(datagram) {
+            Ok((header, _)) => header,
+            Err(e) => {
+                debug!(%from, error = %e, "dropped a datagram");
+                return Action::Nothing;
+            }
+        };
+        match header.kind {
+            Kind::HandshakeInit => self.on_handshake(datagram, from, now),
+            Kind::HandshakeResp => {
+                debug!(%from, "dropped a handshake response: the server never starts one");
+                Action::Nothing
+            }
+            Kind::Data | Kind::Keepalive | Kind::PathActive => {
+                self.on_transport(datagram, header.session, from, now)
+            }
+        }
+    }
+
+    fn on_handshake(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> Action {
+        // A cheap check first, so wrong-sized datagrams do not use up the rate limit.
+        if datagram.len() != HANDSHAKE_INIT_LEN {
+            debug!(%from, "dropped a handshake: wrong length");
+            return Action::Nothing;
+        }
+        if !self.limit.allow(now) {
+            debug!(%from, "dropped a handshake: rate limit reached");
+            return Action::Nothing;
+        }
+        match self
+            .responder
+            .respond(&self.keypair, &self.client, datagram, now)
+        {
+            Ok((session, resp)) => {
+                self.drop_expired(now);
+                match self.sessions.as_mut() {
+                    Some(sessions) => sessions.rotate(session),
+                    None => self.sessions = Some(Rotating::new(session)),
+                }
+                debug!(%from, "handshake done");
+                self.out.clear();
+                self.out.extend_from_slice(&resp);
+                Action::Send(from)
+            }
+            Err(e) => {
+                debug!(%from, error = %e, "dropped a handshake");
+                Action::Nothing
+            }
+        }
+    }
+
+    fn on_transport(
+        &mut self,
+        datagram: &[u8],
+        session: u32,
+        from: SocketAddr,
+        now: Instant,
+    ) -> Action {
+        self.drop_expired(now);
+        let Some(sessions) = self.sessions.as_mut() else {
+            debug!(%from, "dropped a datagram: no session");
+            return Action::Nothing;
+        };
+        // `Rotating` cannot drop an expired previous session by itself, so refuse it here.
+        if sessions
+            .previous()
+            .is_some_and(|p| p.id() == session && p.is_expired(now))
+        {
+            debug!(%from, "dropped a datagram: its session expired");
+            return Action::Nothing;
+        }
+        let (kind, path) = match sessions.open(datagram, &mut self.plain) {
+            Ok(opened) => opened,
+            Err(e) => {
+                debug!(%from, error = %e, "dropped a datagram");
+                return Action::Nothing;
+            }
+        };
+
+        // The packet authenticated: remember where this path is.
+        self.paths[usize::from(path)] = Some(from);
+        self.last = Some(path);
+
+        match kind {
+            Kind::Data => {
+                if is_ipv4(&self.plain) {
+                    Action::Device
+                } else {
+                    debug!("dropped a data packet: not IPv4");
+                    Action::Nothing
+                }
+            }
+            Kind::Keepalive => {
+                if seal(
+                    &mut self.sessions,
+                    now,
+                    Kind::Keepalive,
+                    path,
+                    &self.plain,
+                    &mut self.out,
+                ) {
+                    Action::Send(from)
+                } else {
+                    Action::Nothing
+                }
+            }
+            Kind::PathActive => {
+                match self.plain[..] {
+                    [p] => self.active = Some(p),
+                    _ => debug!("dropped a path change: the payload is not one byte"),
+                }
+                Action::Nothing
+            }
+            // `open` never returns handshake kinds.
+            Kind::HandshakeInit | Kind::HandshakeResp => Action::Nothing,
+        }
+    }
+
+    /// The path to send on and its address.
+    fn return_path(&self) -> Option<(u8, SocketAddr)> {
+        let known = |p: u8| self.paths[usize::from(p)].map(|addr| (p, addr));
+        self.active
+            .and_then(known)
+            .or_else(|| self.last.and_then(known))
+    }
+
+    /// Seals a packet from the device into `out`. Returns where to send it.
+    fn on_device_packet(&mut self, packet: &[u8]) -> Option<SocketAddr> {
+        let now = (self.clock)();
+        if packet.len() > MAX_INNER || !is_ipv4(packet) {
+            debug!(len = packet.len(), "dropped a device packet: too long or not IPv4");
+            return None;
+        }
+        self.drop_expired(now);
+        let (path, to) = self.return_path()?;
+        seal(
+            &mut self.sessions,
+            now,
+            Kind::Data,
+            path,
+            packet,
+            &mut self.out,
+        )
+        .then_some(to)
+    }
+}
+
+/// Seals `payload` into `out`. False when there is no usable session.
+fn seal(
+    sessions: &mut Option<Rotating>,
+    now: Instant,
+    kind: Kind,
+    path: u8,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(sessions) = sessions.as_mut() else {
+        return false;
+    };
+    if let Err(e) = sessions.seal(kind, path, payload, out) {
+        debug!(error = %e, "could not seal a packet");
+        return false;
+    }
+    // `Rotating` seals under the previous session until the client uses the current one.
+    // Never send under a previous session that has expired.
+    let used = Header::parse(out).map(|(h, _)| h.session).ok();
+    if let Some(previous) = sessions.previous()
+        && used == Some(previous.id())
+        && previous.is_expired(now)
+    {
+        out.clear();
+        return false;
+    }
+    true
+}
+
+/// True for a non-empty packet whose IP version is 4.
+fn is_ipv4(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|b| b >> 4 == 4)
+}
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

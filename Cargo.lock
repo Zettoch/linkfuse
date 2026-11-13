@@ -1962,6 +1962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkfuse-server"
+version = "0.5.0"
+dependencies = [
+ "linkfuse-wire",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "linkfuse-tun"
 version = "0.5.0"
 dependencies = [

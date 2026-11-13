@@ -10,8 +10,14 @@
 //! - any other standby path: every 1 s.
 //!
 //! A path is dead once 1 s passed since the first datagram sent on it that got no valid
-//! answer. Then the client moves to the best working path at once and tells the server with
-//! `PathActive`. With every path dead, it starts a new handshake (the server may have restarted).
+//! answer. A datagram the system refused (a full buffer) does not count: it never left. Then the
+//! client moves to the best working path at once and tells the server with `PathActive`. With
+//! every path dead, it starts a new handshake (the server may have restarted).
+//!
+//! The server sends to the path named by the last `PathActive` it got. So after a switch or a
+//! handshake the client repeats `PathActive` on the active path (every 250 ms for 2 s, then every
+//! second) until data from the server arrives on that path. Data on another path starts the
+//! repeats again. One lost `PathActive` can't leave the downstream on a dead path.
 //!
 //! The tunnel is `Unavailable` after 5 s without a valid packet on any path, or when a
 //! handshake round fails. The caller then sends new flows directly (fail-open). Handshakes are
@@ -26,7 +32,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use linkfuse_core::LinkTable;
@@ -89,13 +96,23 @@ pub struct TunnelDown;
 #[derive(Debug)]
 pub(crate) struct Shared {
     state: Mutex<TunnelState>,
+    /// Passes of the client loop, for the tests.
+    wakes: AtomicU64,
+    /// When `state` first saw the task ended.
+    ended: OnceLock<Instant>,
 }
 
 impl Shared {
     fn new() -> Shared {
         Shared {
             state: Mutex::new(TunnelState::Connecting),
+            wakes: AtomicU64::new(0),
+            ended: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn note_wake(&self) {
+        self.wakes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn get(&self) -> TunnelState {
@@ -173,10 +190,16 @@ impl TunnelClient {
         if self.task.is_finished() {
             // Only a bug ends the task early; say so instead of showing a stale state.
             return TunnelState::Unavailable {
-                since: Instant::now(),
+                since: *self.shared.ended.get_or_init(Instant::now),
             };
         }
         self.shared.get()
+    }
+
+    /// How often the client loop woke up so far (tests check it never spins).
+    #[cfg(test)]
+    pub(crate) fn wakes(&self) -> u64 {
+        self.shared.wakes.load(Ordering::Relaxed)
     }
 
     /// Stops the client and closes its sockets.

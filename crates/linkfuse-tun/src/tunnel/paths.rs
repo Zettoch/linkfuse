@@ -37,8 +37,8 @@ impl Role {
 /// The health of one path.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Health {
-    /// When the last valid (authenticated) packet arrived on this path.
-    last_valid: Option<Instant>,
+    /// When the last valid packet other than a keep-alive answer arrived on this path.
+    last_traffic: Option<Instant>,
     /// The first datagram sent since the last valid packet. `None`: everything sent was
     /// answered.
     unanswered_since: Option<Instant>,
@@ -56,16 +56,21 @@ impl Health {
         }
     }
 
-    /// A keep-alive was sent on this path.
-    pub(crate) fn on_keepalive(&mut self, now: Instant) {
+    /// A keep-alive was due and was tried. Whether it left is told by `on_send`: one refused
+    /// by a full buffer waits for no answer, so it never makes the path dead.
+    pub(crate) fn note_keepalive(&mut self, now: Instant) {
         self.last_keepalive = Some(now);
-        self.on_send(now);
     }
 
     /// A valid packet arrived on this path.
-    pub(crate) fn on_valid(&mut self, now: Instant) {
-        self.last_valid = Some(now);
+    pub(crate) fn on_valid(&mut self) {
         self.unanswered_since = None;
+    }
+
+    /// A valid packet that is not a keep-alive answer arrived (data from the server).
+    pub(crate) fn on_traffic(&mut self, now: Instant) {
+        self.on_valid();
+        self.last_traffic = Some(now);
     }
 
     /// A keep-alive answer measured this round-trip time.
@@ -93,13 +98,14 @@ impl Health {
 
     /// When the next keep-alive is due in this role. `None`: now.
     ///
-    /// On the active path a keep-alive is only needed while nothing arrives: a valid packet
-    /// received in the last 250 ms already shows that the path works.
+    /// On the active path a keep-alive is only needed while no traffic arrives: data received
+    /// in the last 250 ms already shows that the path works. Keep-alive answers do not count,
+    /// so an idle path gets one every 250 ms exactly, whatever the round-trip time.
     pub(crate) fn next_keepalive(&self, role: Role) -> Option<Instant> {
         let by_interval = self.last_keepalive.map(|t| t + role.interval());
         match role {
             Role::Active => {
-                let idle = self.last_valid.map(|t| t + KEEPALIVE_ACTIVE);
+                let idle = self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE);
                 by_interval.max(idle)
             }
             Role::Standby { .. } => by_interval,
@@ -141,7 +147,7 @@ mod tests {
         assert!(!h.is_dead(t0 + 999 * MS));
         assert!(h.is_dead(t0 + 1000 * MS));
         // An answer brings it back at once.
-        h.on_valid(t0 + 1200 * MS);
+        h.on_valid();
         assert!(!h.is_dead(t0 + 5000 * MS), "nothing sent since: not dead");
         h.on_send(t0 + 6000 * MS);
         assert_eq!(h.dead_at(), Some(t0 + 7000 * MS));
@@ -151,13 +157,15 @@ mod tests {
     fn active_keepalive_only_while_nothing_arrives() {
         let mut h = Health::default();
         let t0 = Instant::now();
-        h.on_keepalive(t0);
-        h.on_valid(t0 + 10 * MS);
+        h.note_keepalive(t0);
+        h.on_send(t0);
+        h.on_valid();
         assert!(!h.keepalive_due(Role::Active, t0 + 249 * MS));
-        assert!(h.keepalive_due(Role::Active, t0 + 260 * MS));
+        // The answer does not move the next keep-alive: one every 250 ms exactly.
+        assert!(h.keepalive_due(Role::Active, t0 + 250 * MS));
         // Traffic keeps arriving: no keep-alive needed.
         for i in 1..20 {
-            h.on_valid(t0 + i * 100 * MS);
+            h.on_traffic(t0 + i * 100 * MS);
             assert!(!h.keepalive_due(Role::Active, t0 + i * 100 * MS + 200 * MS));
         }
     }
@@ -166,14 +174,23 @@ mod tests {
     fn standby_intervals_follow_the_cap() {
         let mut h = Health::default();
         let t0 = Instant::now();
-        h.on_keepalive(t0);
-        h.on_valid(t0 + 20 * MS);
+        h.note_keepalive(t0);
+        h.on_valid();
         let capped = Role::Standby { capped: true };
         let free = Role::Standby { capped: false };
         assert_eq!(h.next_keepalive(capped), Some(t0 + KEEPALIVE_STANDBY_CAPPED));
         assert_eq!(h.next_keepalive(free), Some(t0 + KEEPALIVE_STANDBY));
         assert!(!h.keepalive_due(capped, t0 + 4999 * MS));
         assert!(h.keepalive_due(capped, t0 + 5000 * MS));
+    }
+
+    #[test]
+    fn a_keepalive_that_did_not_leave_waits_for_no_answer() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.note_keepalive(t0);
+        assert!(!h.is_dead(t0 + 10 * DEAD_AFTER), "nothing was sent");
+        assert!(!h.keepalive_due(Role::Active, t0 + 249 * MS), "the next one is still timed");
     }
 
     #[test]

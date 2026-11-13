@@ -59,6 +59,10 @@ struct ShimState {
     forge_resp: AtomicBool,
     /// Where to put datagrams that "arrive" on a link's current socket.
     injectors: Mutex<HashMap<Ipv4Addr, UnboundedSender<Vec<u8>>>>,
+    /// The next this many `PathActive` datagrams are lost (on any link).
+    lose_path_actives: AtomicUsize,
+    /// Links whose sends the system refuses with `WouldBlock` (a full socket buffer).
+    refused: Mutex<HashSet<Ipv4Addr>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +157,26 @@ impl ShimNet {
             .map(|s| s.session)
     }
 
+    /// Loses the next `n` `PathActive` datagrams.
+    fn lose_path_actives(&self, n: usize) {
+        self.state.lose_path_actives.store(n, Ordering::SeqCst);
+    }
+
+    /// Path actives still to be lost.
+    fn path_actives_to_lose(&self) -> usize {
+        self.state.lose_path_actives.load(Ordering::SeqCst)
+    }
+
+    /// Sends on `ip` are refused with `WouldBlock` while `on`.
+    fn refuse_sends(&self, ip: Ipv4Addr, on: bool) {
+        let mut r = self.state.refused.lock().expect("lock");
+        if on {
+            r.insert(ip);
+        } else {
+            r.remove(&ip);
+        }
+    }
+
     /// Every socket open now fails from now on, the way sockets do after the PC slept.
     fn break_all(&self) {
         let next = self.state.serial.load(Ordering::SeqCst);
@@ -221,8 +245,17 @@ impl PathSocket for ShimSocket {
             return Err(broken_pipe());
         }
         let kind = datagram.get(1).copied().unwrap_or(0);
+        if self.state.refused.lock().expect("lock").contains(&self.local) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let lose = kind == Kind::PathActive as u8
+            && self
+                .state
+                .lose_path_actives
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         // Only what really left the socket is counted (a refused send is a `WouldBlock`).
-        let result = if self.is_dropped() {
+        let result = if self.is_dropped() || lose {
             Ok(())
         } else {
             PathSocket::try_send(&self.inner, datagram)
@@ -1180,4 +1213,76 @@ async fn the_first_handshake_goes_out_at_once() {
     assert!(took < SEC / 2, "up after {took:?}");
     assert_eq!(r.net.sent(PHONE, Kind::HandshakeInit), 0, "no fallback attempt on the phone");
     assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_path_active_after_a_switch_is_sent_again() {
+    // The server sends to the path named by the last PathActive. If the one after a switch is
+    // lost, the downstream must still move to the new path soon.
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    r.net.lose_path_actives(1);
+    r.net.drop_link(HOME, true);
+    r.wait_up_on("phone", 3 * SEC).await;
+    assert_eq!(r.net.path_actives_to_lose(), 0, "the first PathActive on the phone was lost");
+
+    r.adapter_packets();
+    let start = Instant::now();
+    let mut seq = 0;
+    let arrived = loop {
+        r.server.dev.inject(&down_packet(seq)).await.expect("inject");
+        seq += 1;
+        r.step(Duration::from_millis(50)).await;
+        if !r.adapter_packets().is_empty() {
+            break Some(start.elapsed());
+        }
+        if start.elapsed() > 5 * SEC {
+            break None;
+        }
+    };
+    let took = arrived.expect("downstream never reached the phone");
+    assert!(took < 2 * SEC, "downstream on the phone after {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_does_not_spin_while_unavailable() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    r.wait_until(7 * SEC, |r| matches!(r.state(), TunnelState::Unavailable { .. }))
+        .await
+        .expect("unavailable");
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+
+    // 1 ms steps: a loop that wakes every millisecond would wake 10,000 times in 10 s.
+    let before = r.client().wakes();
+    for _ in 0..10_000 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    settle().await;
+    let wakes = r.client().wakes() - before;
+    // Keep-alives (4/s + 1/s), path choice (4/s), link sync (1/s) and handshake retries.
+    assert!(wakes < 200, "{wakes} wakes in 10 s while unavailable");
+    assert!(matches!(r.state(), TunnelState::Unavailable { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keepalive_refused_by_a_full_buffer_does_not_mark_the_path_dead() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let phone_switches = r.net.sent(PHONE, Kind::PathActive);
+
+    // Every send on home is refused for 3 s: nothing leaves, so nothing waits for an answer.
+    r.net.refuse_sends(HOME, true);
+    let start = Instant::now();
+    while start.elapsed() < 3 * SEC {
+        r.step(Duration::from_millis(10)).await;
+        assert_eq!(r.path().as_deref(), Some("home"), "after {:?}", start.elapsed());
+    }
+    assert_eq!(r.net.sent(PHONE, Kind::PathActive), phone_switches, "no switch to the phone");
+    r.net.refuse_sends(HOME, false);
+    assert!(r.both_ways(1, SEC).await);
 }

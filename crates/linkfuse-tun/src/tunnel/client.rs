@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::paths::{Health, Role};
+use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
     BACKOFF_FIRST, BACKOFF_MAX, HANDSHAKE_TIMEOUT, Net, PathSocket, Shared, TunnelParams,
     TunnelState, UNAVAILABLE_AFTER, is_transient,
@@ -32,6 +32,10 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the active path is chosen again (also at once when a path dies).
 const CHOOSE_EVERY: Duration = Duration::from_millis(250);
+
+/// An unconfirmed `PathActive` is sent again every 250 ms for this long, then every second.
+const PATH_ACTIVE_FAST_FOR: Duration = Duration::from_secs(2);
+const PATH_ACTIVE_SLOW: Duration = Duration::from_secs(1);
 
 /// The wait before a failed path socket is opened again.
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
@@ -105,6 +109,12 @@ struct Client<N: Net> {
     tried: Vec<usize>,
     /// The link of the active path.
     active: Option<usize>,
+    /// Data from the server arrived on the active path since the last `PathActive` was needed
+    /// (a switch or a handshake). Until then `PathActive` is sent again and again.
+    path_confirmed: bool,
+    /// When `PathActive` became needed, and when it is sent next while not confirmed.
+    path_active_since: Instant,
+    next_path_active: Instant,
     /// No handshake round starts before this.
     next_round: Instant,
     backoff: Duration,
@@ -141,6 +151,9 @@ pub(crate) async fn run<N: Net>(
         handshake: None,
         tried: Vec::new(),
         active: None,
+        path_confirmed: true,
+        path_active_since: now,
+        next_path_active: now,
         next_round: now,
         backoff: BACKOFF_FIRST,
         last_valid: None,
@@ -153,6 +166,7 @@ pub(crate) async fn run<N: Net>(
     };
     loop {
         let now = Instant::now();
+        c.shared.note_wake();
         c.on_timers(now);
         let wake = c.next_wake(now);
         // All three are cancel-safe: a lost race loses nothing.
@@ -258,6 +272,13 @@ impl<N: Net> Client<N> {
             self.choose_active(now);
         }
 
+        if self.unconfirmed_path_active()
+            && now >= self.next_path_active
+            && let Some(i) = self.active.and_then(|a| self.path_index(a))
+        {
+            self.send_path_active(i, now);
+        }
+
         if self.sessions.is_some() {
             for i in 0..self.paths.len() {
                 let role = self.role(i);
@@ -317,8 +338,15 @@ impl<N: Net> Client<N> {
                 None => at(p.reopen_at),
             }
         }
-        if let Some(t) = self.last_valid {
-            at(t + UNAVAILABLE_AFTER);
+        // Only while up, and only a deadline still to come: once passed (unavailable), it would
+        // wake the loop every millisecond.
+        if matches!(self.shared.get(), TunnelState::Up { .. })
+            && let Some(t) = self.last_valid.map(|t| t + UNAVAILABLE_AFTER).filter(|&t| t > now)
+        {
+            at(t);
+        }
+        if self.unconfirmed_path_active() {
+            at(self.next_path_active);
         }
         // Never spin: anything due now was handled above.
         wake.max(now + Duration::from_millis(1))
@@ -491,18 +519,40 @@ impl<N: Net> Client<N> {
             return;
         };
         info!(link = %self.paths[i].link.name, "the tunnel now uses this path");
+        self.need_path_active(now);
         self.send_path_active(i, now);
         if matches!(self.shared.get(), TunnelState::Up { .. }) {
             self.set_up();
         }
     }
 
-    /// Tells the server to send on path `i`.
+    /// Tells the server to send on path `i`, and keeps telling it until data from the server
+    /// arrives on that path: one lost `PathActive` would leave the downstream on the old path.
     fn send_path_active(&mut self, i: usize, now: Instant) {
         let id = self.paths[i].id;
         if self.seal(Kind::PathActive, id, &[id]) {
             self.send_out(i, now);
         }
+        // Every 250 ms for the first 2 s, then every second. An idle tunnel (no data from the
+        // server) never confirms, so it costs one small datagram a second.
+        let every = if now.saturating_duration_since(self.path_active_since) < PATH_ACTIVE_FAST_FOR {
+            KEEPALIVE_ACTIVE
+        } else {
+            PATH_ACTIVE_SLOW
+        };
+        self.next_path_active = now + every;
+    }
+
+    /// The server must learn of a new active path (a switch, a handshake, or its data on
+    /// another path): start the repeats.
+    fn need_path_active(&mut self, now: Instant) {
+        self.path_confirmed = false;
+        self.path_active_since = now;
+        self.next_path_active = now;
+    }
+
+    fn unconfirmed_path_active(&self) -> bool {
+        !self.path_confirmed && self.sessions.is_some() && self.active.is_some()
     }
 
     fn send_keepalive(&mut self, i: usize, now: Instant) {
@@ -510,7 +560,9 @@ impl<N: Net> Client<N> {
         let stamp = now.saturating_duration_since(self.epoch).as_nanos();
         let stamp = u64::try_from(stamp).unwrap_or(u64::MAX).to_be_bytes();
         let id = self.paths[i].id;
-        self.paths[i].health.on_keepalive(now);
+        // Only a keep-alive that left the socket waits for an answer (`send_out` tells
+        // `Health::on_send`); one refused by a full buffer never makes the path dead.
+        self.paths[i].health.note_keepalive(now);
         if self.seal(Kind::Keepalive, id, &stamp) {
             self.send_out(i, now);
         }
@@ -620,7 +672,7 @@ impl<N: Net> Client<N> {
             Some(sessions) => sessions.rotate(session),
             None => self.sessions = Some(Rotating::new(session)),
         }
-        self.paths[i].health.on_valid(now);
+        self.paths[i].health.on_valid();
         self.last_valid = Some(now);
         self.backoff = BACKOFF_FIRST;
         self.next_round = now;
@@ -630,6 +682,7 @@ impl<N: Net> Client<N> {
         self.active = Some(keep.unwrap_or(link));
         // A new client state on the server forgets all paths, so name the active one at once.
         if let Some(a) = self.active.and_then(|a| self.path_index(a)) {
+            self.need_path_active(now);
             self.send_path_active(a, now);
         }
         self.set_up();
@@ -684,10 +737,18 @@ impl<N: Net> Client<N> {
                 return;
             }
         };
-        self.paths[i].health.on_valid(now);
+        self.paths[i].health.on_valid();
         self.last_valid = Some(now);
         match kind {
             Kind::Data => {
+                self.paths[i].health.on_traffic(now);
+                // Data on the active path confirms the server uses it. Data on another path
+                // means it does not (a `PathActive` was lost): tell it again.
+                if Some(self.paths[i].link.id) == self.active {
+                    self.path_confirmed = true;
+                } else if self.path_confirmed {
+                    self.need_path_active(now);
+                }
                 // A full or closed adapter queue drops the packet, like a full link.
                 if self.to_adapter.try_send(self.plain.clone()).is_err() {
                     debug!("dropped a packet from the tunnel: the adapter queue is full");

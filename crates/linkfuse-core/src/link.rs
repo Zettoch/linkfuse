@@ -720,6 +720,32 @@ impl LinkTable {
         Some(link)
     }
 
+    /// The link that should carry the tunnel now. `current`: the link it uses now, if any.
+    ///
+    /// The current link stays while it is healthy, so the tunnel never switches to chase small
+    /// differences. Otherwise it is the healthy link without a cap with the highest weight, then
+    /// the lowest latency (unknown latency last). A link with a cap (the phone) is used only when
+    /// no link without one is healthy, in every data saver mode: one path can't be shared the
+    /// way new connections are. With nothing healthy, an up but unreliable link beats none. Down
+    /// and unchecked links, and links without an IPv4 address, are never used.
+    ///
+    /// The tunnel on a link with a cap counts like a new connection there: in "backup" mode it
+    /// starts a backup episode (see `note_pick`).
+    pub fn tunnel_path(&self, current: Option<usize>) -> Option<Arc<Link>> {
+        let links = rd(&self.links);
+        // The server is reached over IPv4 only: a link without an IPv4 address never counts.
+        let usable = || links.iter().filter(|l| l.is_up() && !l.is_pending() && l.addrs().v4.is_some());
+        let uncapped_healthy = usable().any(|l| l.data_cap().is_none() && l.is_healthy());
+        let keep = current
+            .and_then(|id| usable().find(|l| l.id == id))
+            .filter(|l| l.is_healthy() && (l.data_cap().is_none() || !uncapped_healthy));
+        let link = keep.or_else(|| usable().min_by(|a, b| tunnel_order(a, b))).cloned()?;
+        if link.data_cap().is_some() {
+            self.note_pick(&links, &link, false);
+        }
+        Some(link)
+    }
+
     /// Replace the destination policy (tests and embedding only; the CLI uses the config).
     pub fn with_dest_policy(mut self, dest: DestPolicy) -> Self {
         self.dest = dest;
@@ -986,6 +1012,18 @@ impl LinkTable {
             scheduler::choose(&cands, rr).and_then(|id| links.get(id).cloned()).map(|l| (l, pass.saver != Saver::Off))
         })
     }
+}
+
+/// The tunnel's order of preference (best first): healthy before unreliable, no cap before a
+/// cap, under the cap before over it, then the highest weight, then the lowest latency
+/// (unknown last).
+fn tunnel_order(a: &Link, b: &Link) -> std::cmp::Ordering {
+    let class = |l: &Link| (!l.is_healthy(), l.data_cap().is_some(), l.is_capped());
+    let rtt = |l: &Link| l.latency().map_or(f32::INFINITY, |x| x.srtt_ms);
+    class(a)
+        .cmp(&class(b))
+        .then_with(|| b.weight().cmp(&a.weight()))
+        .then_with(|| rtt(a).total_cmp(&rtt(b)))
 }
 
 /// Link selection is tried in passes, each a little less strict, until one finds a link:
@@ -1747,6 +1785,187 @@ data_saver = \"{m}\"")).expect("valid"))
         assert_eq!(t.pick(true, false, &[home.id]).map(|l| l.id), Some(phone.id));
         assert!(t.take_backup_events().is_empty());
         assert!(t.backup_episode().is_none());
+    }
+
+    fn ids(l: Option<Arc<Link>>) -> Option<usize> {
+        l.map(|l| l.id)
+    }
+
+    #[test]
+    fn tunnel_stays_on_the_current_healthy_link() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let wifi = t.add_static("wifi", LinkKind::Wifi, v4, 1);
+        let eth = t.add_static("eth", LinkKind::Ethernet, v4, 10);
+        // Ethernet is better, but the tunnel is on Wi-Fi and Wi-Fi is fine: no switch.
+        assert_eq!(ids(t.tunnel_path(Some(wifi.id))), Some(wifi.id));
+        // Wi-Fi turns unreliable: move to the best healthy link.
+        degrade(&wifi);
+        assert_eq!(ids(t.tunnel_path(Some(wifi.id))), Some(eth.id));
+        // Ethernet goes down: back to Wi-Fi, even degraded, rather than nothing.
+        eth.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(Some(eth.id))), Some(wifi.id));
+        // An unknown current id is ignored.
+        assert_eq!(ids(t.tunnel_path(Some(99))), Some(wifi.id));
+    }
+
+    #[test]
+    fn tunnel_picks_best_uncapped_link() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 100);
+        phone.set_data_cap(Some(1 << 30));
+        let slow = t.add_static("slow", LinkKind::Ethernet, v4, 1);
+        let unknown = t.add_static("unknown", LinkKind::Ethernet, v4, 5);
+        let far = t.add_static("far", LinkKind::Ethernet, v4, 5);
+        let near = t.add_static("near", LinkKind::Wifi, v4, 5);
+        let pending = t.add_static("pending", LinkKind::Ethernet, v4, 50);
+        pending.mark_pending();
+        let down = t.add_static("down", LinkKind::Ethernet, v4, 50);
+        down.record_probe(None, 1);
+        far.record_probe(Some(Duration::from_millis(80)), 2);
+        near.record_probe(Some(Duration::from_millis(20)), 2);
+        slow.record_probe(Some(Duration::from_millis(5)), 2);
+        // Highest weight wins; among equal weights the lower latency; unknown latency last.
+        assert_eq!(ids(t.tunnel_path(None)), Some(near.id));
+        near.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(None)), Some(far.id));
+        far.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(None)), Some(unknown.id));
+        unknown.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(None)), Some(slow.id));
+        assert_eq!(ids(t.tunnel_path(Some(down.id))), Some(slow.id), "a down current link is left");
+        assert_eq!(ids(t.tunnel_path(Some(pending.id))), Some(slow.id), "a pending current link is left");
+    }
+
+    #[test]
+    fn tunnel_uses_phone_only_when_no_uncapped_link_is_healthy() {
+        for m in ["backup", "when_full", "off"] {
+            let t = mode(m);
+            let (home, phone) = home_and_phone(&t);
+            // Home busy: direct traffic may spill onto the phone in some modes, the tunnel never.
+            for _ in 0..3 {
+                home.note_rate_sample(1_000_000.0, 1.0);
+            }
+            assert_eq!(ids(t.tunnel_path(None)), Some(home.id), "mode {m}");
+            assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(home.id), "mode {m}: back to home");
+            degrade(&home);
+            assert_eq!(ids(t.tunnel_path(Some(home.id))), Some(phone.id), "mode {m}: home degraded");
+            home.record_probe(None, 1);
+            assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(phone.id), "mode {m}: home down");
+            phone.record_probe(None, 1);
+            assert!(t.tunnel_path(Some(phone.id)).is_none(), "mode {m}: nothing up");
+            phone.mark_pending();
+            assert!(t.tunnel_path(None).is_none(), "mode {m}: pending is never used");
+        }
+    }
+
+    #[test]
+    fn tunnel_never_picks_a_link_without_ipv4() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let v6 = LinkAddrs { v4: None, v6: Some(Ipv6Addr::LOCALHOST) };
+        let six = t.add_static("six", LinkKind::Ethernet, v6, 100);
+        let phone6 = t.add_static("phone6", LinkKind::Usb, v6, 100);
+        phone6.set_data_cap(Some(1 << 30));
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 1);
+        phone.set_data_cap(Some(1 << 30));
+        // Healthy, no cap: the IPv6-only link has the higher weight but is skipped.
+        assert_eq!(ids(t.tunnel_path(None)), Some(home.id));
+        assert_eq!(ids(t.tunnel_path(Some(six.id))), Some(home.id), "an IPv6-only current link is left");
+        // With a cap: the same.
+        home.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(None)), Some(phone.id));
+        assert_eq!(ids(t.tunnel_path(Some(phone6.id))), Some(phone.id));
+        // Only unreliable links: still IPv4 only.
+        degrade(&phone);
+        degrade(&six);
+        assert_eq!(ids(t.tunnel_path(None)), Some(phone.id));
+        // Only IPv6 left: nothing.
+        phone.record_probe(None, 1);
+        assert!(t.tunnel_path(None).is_none());
+    }
+
+    #[test]
+    fn tunnel_fallback_starts_a_backup_episode() {
+        use crate::backup::{BackupEvent, BackupReason};
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        assert_eq!(ids(t.tunnel_path(None)), Some(home.id));
+        assert!(t.take_backup_events().is_empty(), "home in use: no episode");
+
+        home.record_probe(None, 1);
+        for _ in 0..3 {
+            assert_eq!(ids(t.tunnel_path(Some(home.id))), Some(phone.id));
+        }
+        let ev = t.take_backup_events();
+        assert!(
+            matches!(ev.as_slice(), [BackupEvent::Started(e)] if e.reason == BackupReason::Down && e.home == "home" && e.backup == "phone"),
+            "{ev:?}"
+        );
+
+        home.record_probe(Some(Duration::from_millis(10)), 1);
+        assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(home.id));
+        t.tick_backup(Instant::now() + Duration::from_secs(11));
+        assert!(matches!(t.take_backup_events().as_slice(), [BackupEvent::Ended { .. }]));
+    }
+
+    #[test]
+    fn tunnel_with_only_capped_links_takes_the_best_and_stays() {
+        let t = mode("backup");
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let a = t.add_static("phone-a", LinkKind::Usb, v4, 10);
+        a.set_data_cap(Some(1 << 30));
+        let b = t.add_static("phone-b", LinkKind::Usb, v4, 1);
+        b.set_data_cap(Some(1 << 30));
+        // The better (higher weight) capped link wins.
+        assert_eq!(ids(t.tunnel_path(None)), Some(a.id));
+        // A healthy capped current link is kept: no flapping between two capped links.
+        assert_eq!(ids(t.tunnel_path(Some(b.id))), Some(b.id));
+        assert_eq!(ids(t.tunnel_path(Some(a.id))), Some(a.id));
+        // Current goes down: the other one.
+        a.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(Some(a.id))), Some(b.id));
+        // Two capped links and no uncapped one: nothing to fall back from, so no episode.
+        assert!(t.take_backup_events().is_empty());
+        assert!(t.backup_episode().is_none());
+    }
+
+    #[test]
+    fn tunnel_degraded_last_resort_prefers_uncapped_but_healthy_phone_beats_it() {
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        degrade(&home);
+        // A healthy phone beats a degraded home line.
+        assert_eq!(ids(t.tunnel_path(None)), Some(phone.id));
+        // Both degraded: the uncapped one is the last resort, even with a lower weight.
+        degrade(&phone);
+        assert_eq!(ids(t.tunnel_path(None)), Some(home.id));
+        assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(home.id));
+        // A degraded current link is kept only if nothing better exists: a healthy one wins.
+        home.record_probe(None, 1);
+        assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(phone.id), "only the degraded phone is left");
+    }
+
+    #[test]
+    fn tunnel_starts_no_episode_outside_backup_mode_and_starts_one_only_once() {
+        for m in ["when_full", "off"] {
+            let t = mode(m);
+            let (home, phone) = home_and_phone(&t);
+            home.record_probe(None, 1);
+            assert_eq!(ids(t.tunnel_path(Some(home.id))), Some(phone.id), "mode {m}");
+            assert!(t.take_backup_events().is_empty(), "mode {m}");
+            assert!(t.backup_episode().is_none(), "mode {m}");
+        }
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        home.record_probe(None, 1);
+        for _ in 0..5 {
+            assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(phone.id));
+        }
+        assert_eq!(t.take_backup_events().len(), 1, "repeated calls start one episode");
+        assert!(t.backup_episode().is_some());
     }
 
     #[test]

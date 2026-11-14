@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,9 +33,12 @@ static NAMES: LazyLock<Mutex<NameCache>> = LazyLock::new(|| Mutex::new(NameCache
 /// `None` when no socket matches, when Windows itself owns it (PID 0 or 4), or when the
 /// program can't be asked (for example access denied).
 ///
-/// This makes blocking Win32 calls: it reads the whole TCP or UDP table (under 0.1 ms on a
-/// normal PC, more with many connections) and, when the PID isn't cached, opens the process. Don't call it
-/// on an async worker thread: use `tokio::task::spawn_blocking`, or better one dedicated thread
+/// When two programs share the port, the owner is unclear and this is `None` too; such a flow
+/// is matched by the domain rules only.
+///
+/// This makes blocking Win32 calls: it reads the whole TCP or UDP table (about 0.1 ms or less
+/// with a few hundred connections) and, when the PID isn't cached, opens the process. Don't
+/// call it on an async worker thread: use `tokio::task::spawn_blocking`, or better one dedicated thread
 /// that takes lookups from a queue, so a slow lookup never holds up packets.
 pub fn owner_exe(proto: Proto, local: SocketAddrV4) -> Option<String> {
     let pid = imp::owner_pid(proto, local)?;
@@ -73,23 +77,89 @@ fn decode_row(addr: u32, port: u32, pid: u32) -> Row {
     Row { addr: Ipv4Addr::from(addr.to_ne_bytes()), port: u16::from_be_bytes([p[0], p[1]]), pid }
 }
 
+/// The PIDs seen in one group of rows: none, one, or more than one.
+#[derive(Clone, Copy)]
+enum Owners {
+    None,
+    One(u32),
+    Many,
+}
+
+impl Owners {
+    fn add(self, pid: u32) -> Owners {
+        match self {
+            Owners::None => Owners::One(pid),
+            Owners::One(p) if p == pid => self,
+            _ => Owners::Many,
+        }
+    }
+}
+
 /// The PID that owns `local` among `rows`: a socket bound to exactly that address first, else
 /// one bound to `0.0.0.0` with the same port. Rows with PID 0 (TCP connections closing in
 /// TIME_WAIT) belong to nobody and are skipped.
+///
+/// When two programs share the port in the group that decides (possible with
+/// `SO_REUSEADDR`), the owner is unclear and this gives `None`. A flow without a known
+/// program is then matched by the domain rules only.
 fn find_pid(rows: impl IntoIterator<Item = Row>, local: SocketAddrV4) -> Option<u32> {
-    let mut wildcard = None;
+    let (mut exact, mut wildcard) = (Owners::None, Owners::None);
     for row in rows {
         if row.port != local.port() || row.pid == 0 {
             continue;
         }
         if row.addr == *local.ip() {
-            return Some(row.pid);
-        }
-        if row.addr.is_unspecified() && wildcard.is_none() {
-            wildcard = Some(row.pid);
+            exact = exact.add(row.pid);
+        } else if row.addr.is_unspecified() {
+            wildcard = wildcard.add(row.pid);
         }
     }
-    wildcard
+    match (exact, wildcard) {
+        (Owners::One(pid), _) | (Owners::None, Owners::One(pid)) => Some(pid),
+        _ => None,
+    }
+}
+
+/// `NO_ERROR` and `ERROR_INSUFFICIENT_BUFFER`, as `GetExtended*Table` return them.
+const STATUS_OK: u32 = 0;
+const STATUS_INSUFFICIENT_BUFFER: u32 = 122;
+/// A table never gets a bigger buffer than this (16 MiB, about 700,000 TCP rows).
+const MAX_TABLE_BYTES: u32 = 16 << 20;
+/// The table grows between the size call and the read; ask again at most this often.
+const TABLE_ATTEMPTS: usize = 4;
+
+/// Read a table with `call`, which gets our buffer (`None`: only ask the size) and returns
+/// Windows' status and the size it says the table needs, in bytes.
+///
+/// `hint` is the size the last read needed. With it, most reads skip the size query. A hint
+/// that is too small just costs one more call; one over the cap is forgotten.
+fn read_table_with(hint: &AtomicU32, mut call: impl FnMut(Option<&mut [u32]>) -> (u32, u32)) -> Option<Vec<u32>> {
+    let mut size = hint.load(Ordering::Relaxed);
+    if size == 0 {
+        let (status, needed) = call(None);
+        if status != STATUS_INSUFFICIENT_BUFFER && status != STATUS_OK {
+            return None;
+        }
+        size = needed;
+    }
+    for _ in 0..TABLE_ATTEMPTS {
+        // Some room for rows added before the next call.
+        let want = size.saturating_add(size / 8).saturating_add(1024);
+        if want > MAX_TABLE_BYTES {
+            hint.store(0, Ordering::Relaxed);
+            return None;
+        }
+        let mut buf = vec![0u32; (want as usize).div_ceil(4)];
+        match call(Some(&mut buf)) {
+            (STATUS_OK, _) => {
+                hint.store(size, Ordering::Relaxed);
+                return Some(buf);
+            }
+            (STATUS_INSUFFICIENT_BUFFER, needed) => size = needed.max(size),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The rows of a table that Windows wrote into `buf`: first the row count, then the rows, each
@@ -143,23 +213,28 @@ impl NameCache {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
-    use super::{Proto, find_pid, table_rows};
+    use super::{Proto, STATUS_INSUFFICIENT_BUFFER, STATUS_OK, find_pid, read_table_with, table_rows};
     use std::ffi::OsString;
     use std::net::SocketAddrV4;
     use std::os::windows::ffi::OsStringExt;
+    use std::sync::atomic::AtomicU32;
     use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
         UDP_TABLE_OWNER_PID,
     };
     use windows::Win32::Networking::WinSock::AF_INET;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     use windows::core::PWSTR;
 
-    /// A table never gets a bigger buffer than this (16 MiB, about 700,000 TCP rows).
-    const MAX_TABLE_BYTES: u32 = 16 << 20;
-    /// The table grows between the size call and the read; ask again at most this often.
-    const ATTEMPTS: usize = 4;
+    const _: () = assert!(STATUS_OK == NO_ERROR.0 && STATUS_INSUFFICIENT_BUFFER == ERROR_INSUFFICIENT_BUFFER.0);
+
+    /// The size the last TCP and UDP table read needed (see `read_table_with`).
+    static TCP_HINT: AtomicU32 = AtomicU32::new(0);
+    static UDP_HINT: AtomicU32 = AtomicU32::new(0);
+
     /// Longest program path read, in UTF-16 units (the longest path Windows allows).
     const MAX_PATH_UNITS: usize = 32 * 1024;
 
@@ -170,7 +245,11 @@ mod imp {
     const _: () = assert!(size_of::<MIB_UDPROW_OWNER_PID>() == UDP_ROW_WORDS * 4);
 
     pub fn owner_pid(proto: Proto, local: SocketAddrV4) -> Option<u32> {
-        let buf = read_table(proto)?;
+        let hint = match proto {
+            Proto::Tcp => &TCP_HINT,
+            Proto::Udp => &UDP_HINT,
+        };
+        let buf = read_table_with(hint, |buf| call(proto, buf))?;
         match proto {
             // dwState, dwLocalAddr, dwLocalPort, dwRemoteAddr, dwRemotePort, dwOwningPid.
             Proto::Tcp => find_pid(table_rows(&buf, TCP_ROW_WORDS, (1, 2, 5)), local),
@@ -179,43 +258,25 @@ mod imp {
         }
     }
 
-    /// One call to Windows: fill `buf` (or only report the size when `buf` is `None`).
-    fn call(proto: Proto, buf: Option<&mut [u32]>, size: &mut u32) -> u32 {
+    /// One call to Windows: fill `buf` (or only ask the size when `buf` is `None`). Returns
+    /// Windows' status and the size in bytes it says the table needs.
+    fn call(proto: Proto, buf: Option<&mut [u32]>) -> (u32, u32) {
+        // The length we tell Windows comes from the buffer itself, never from a caller. A
+        // buffer longer than `u32::MAX` bytes is announced as `u32::MAX`: less, never more.
+        let mut size = buf.as_ref().map_or(0, |b| u32::try_from(b.len().saturating_mul(4)).unwrap_or(u32::MAX));
         let ptr = buf.map(|b| b.as_mut_ptr().cast());
         let af = u32::from(AF_INET.0);
-        // SAFETY: `ptr` is `None` (size query) or points to our own buffer of at least `*size`
-        // bytes (the caller sets `*size` to the buffer's length), 4-byte aligned, which outlives
-        // the call. Windows writes at most `*size` bytes and doesn't keep the pointer.
-        unsafe {
+        // SAFETY: `ptr` is `None` (size query, `size` 0) or points to our own buffer of at
+        // least `size` bytes (computed just above from that buffer), 4-byte aligned and
+        // borrowed mutably for the whole call. Windows writes at most `size` bytes, sets `size`,
+        // and doesn't keep the pointer.
+        let status = unsafe {
             match proto {
-                Proto::Tcp => GetExtendedTcpTable(ptr, size, false, af, TCP_TABLE_OWNER_PID_ALL, 0),
-                Proto::Udp => GetExtendedUdpTable(ptr, size, false, af, UDP_TABLE_OWNER_PID, 0),
+                Proto::Tcp => GetExtendedTcpTable(ptr, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0),
+                Proto::Udp => GetExtendedUdpTable(ptr, &mut size, false, af, UDP_TABLE_OWNER_PID, 0),
             }
-        }
-    }
-
-    /// The table as 32-bit words, `None` on any error or if it would be too big.
-    fn read_table(proto: Proto) -> Option<Vec<u32>> {
-        let mut size = 0u32;
-        let first = call(proto, None, &mut size);
-        if first != ERROR_INSUFFICIENT_BUFFER.0 && first != NO_ERROR.0 {
-            return None;
-        }
-        for _ in 0..ATTEMPTS {
-            // Some room for rows added before the next call.
-            let want = size.saturating_add(size / 8).saturating_add(1024);
-            if want > MAX_TABLE_BYTES {
-                return None;
-            }
-            let mut buf = vec![0u32; (want as usize).div_ceil(4)];
-            let mut len = u32::try_from(buf.len() * 4).ok()?;
-            match call(proto, Some(&mut buf), &mut len) {
-                r if r == NO_ERROR.0 => return Some(buf),
-                r if r == ERROR_INSUFFICIENT_BUFFER.0 => size = len,
-                _ => return None,
-            }
-        }
-        None
+        };
+        (status, size)
     }
 
     /// Closes the process handle on every path.
@@ -303,14 +364,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unknown_port_is_none() {
-        let tcp = TcpListener::bind("127.0.0.1:0").expect("tcp bind");
-        let tcp_addr = v4(tcp.local_addr().expect("addr"));
-        drop(tcp);
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-        let udp_addr = v4(udp.local_addr().expect("addr"));
-        drop(udp);
-        assert_eq!(owner_exe(Proto::Tcp, tcp_addr), None);
-        assert_eq!(owner_exe(Proto::Udp, udp_addr), None);
+        // A parallel test may bind the freed port again, so try a few fresh ports.
+        let free_tcp = || {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("tcp bind");
+            v4(tcp.local_addr().expect("addr"))
+        };
+        let free_udp = || {
+            let udp = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+            v4(udp.local_addr().expect("addr"))
+        };
+        assert!((0..20).any(|_| owner_exe(Proto::Tcp, free_tcp()).is_none()), "TCP");
+        assert!((0..20).any(|_| owner_exe(Proto::Udp, free_udp()).is_none()), "UDP");
     }
 
     #[cfg(windows)]
@@ -380,7 +444,10 @@ mod tests {
         assert_eq!(row, Row { addr: Ipv4Addr::new(192, 168, 1, 20), port: 8080, pid: 1234 });
         // The same row as the numbers a little-endian PC reads from the table.
         #[cfg(target_endian = "little")]
-        assert_eq!(decode_row(0x1401_a8c0, 0x0000_901f, 7), Row { addr: Ipv4Addr::new(192, 168, 1, 20), port: 8080, pid: 7 });
+        assert_eq!(
+            decode_row(0x1401_a8c0, 0x0000_901f, 7),
+            Row { addr: Ipv4Addr::new(192, 168, 1, 20), port: 8080, pid: 7 }
+        );
         // The upper half of the port field is ignored.
         let [hi, lo] = 443u16.to_be_bytes();
         assert_eq!(decode_row(0, u32::from_ne_bytes([hi, lo, 0xab, 0xcd]), 1).port, 443);
@@ -398,6 +465,105 @@ mod tests {
         assert_eq!(find_pid([closing, wildcard, exact], local), Some(11));
         assert_eq!(find_pid([closing, other_ip, wildcard], local), Some(22));
         assert_eq!(find_pid([closing, other_ip, other_port], local), None);
+    }
+
+    #[test]
+    fn a_port_shared_by_two_programs_is_none() {
+        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 5000);
+        let at = |ip: Ipv4Addr, pid| Row { addr: ip, port: 5000, pid };
+        let wild = Ipv4Addr::UNSPECIFIED;
+        // Two programs on the exact address (SO_REUSEADDR): ambiguous, even with a wildcard.
+        assert_eq!(find_pid([at(*local.ip(), 1), at(*local.ip(), 2), at(wild, 3)], local), None);
+        // Two programs on the wildcard, none on the exact address: ambiguous.
+        assert_eq!(find_pid([at(wild, 1), at(wild, 2)], local), None);
+        // One program on the exact address wins over two on the wildcard.
+        assert_eq!(find_pid([at(wild, 1), at(wild, 2), at(*local.ip(), 3)], local), Some(3));
+        // The same program on several rows is not ambiguous.
+        assert_eq!(find_pid([at(*local.ip(), 7), at(*local.ip(), 7), at(*local.ip(), 0)], local), Some(7));
+    }
+
+    /// A fake `GetExtended*Table`: a table that needs `need()` bytes; fills the count word.
+    /// Records each call's buffer length (`None` for a size query).
+    struct FakeTable {
+        calls: Vec<Option<usize>>,
+    }
+
+    impl FakeTable {
+        fn call(&mut self, need: u32, buf: Option<&mut [u32]>) -> (u32, u32) {
+            self.calls.push(buf.as_ref().map(|b| b.len() * 4));
+            match buf {
+                Some(b) if b.len() * 4 >= need as usize => {
+                    b[0] = 0;
+                    (STATUS_OK, need)
+                }
+                _ => (STATUS_INSUFFICIENT_BUFFER, need),
+            }
+        }
+    }
+
+    #[test]
+    fn size_hint_skips_the_size_query() {
+        let hint = AtomicU32::new(0);
+        let mut fake = FakeTable { calls: Vec::new() };
+        assert!(read_table_with(&hint, |b| fake.call(4_000, b)).is_some());
+        // No hint yet: a size query first, then the read.
+        assert_eq!(fake.calls.len(), 2);
+        assert_eq!(fake.calls[0], None);
+        assert!(hint.load(Ordering::Relaxed) >= 4_000);
+        // With the hint: one call, straight into a big enough buffer.
+        fake.calls.clear();
+        assert!(read_table_with(&hint, |b| fake.call(4_000, b)).is_some());
+        assert_eq!(fake.calls.len(), 1);
+        assert!(fake.calls[0].is_some_and(|len| len >= 4_000));
+    }
+
+    #[test]
+    fn a_stale_small_hint_still_works() {
+        let hint = AtomicU32::new(16);
+        let mut fake = FakeTable { calls: Vec::new() };
+        assert!(read_table_with(&hint, |b| fake.call(200_000, b)).is_some());
+        assert!(!fake.calls.contains(&None), "no size query needed: {:?}", fake.calls);
+        assert!(fake.calls.len() <= 2, "{:?}", fake.calls);
+        assert!(hint.load(Ordering::Relaxed) >= 200_000);
+    }
+
+    #[test]
+    fn a_table_over_the_cap_is_refused_and_forgets_the_hint() {
+        let hint = AtomicU32::new(0);
+        let mut fake = FakeTable { calls: Vec::new() };
+        assert!(read_table_with(&hint, |b| fake.call(MAX_TABLE_BYTES + 1, b)).is_none());
+        // Only the size query: nothing that big is allocated.
+        assert_eq!(fake.calls, [None]);
+        assert_eq!(hint.load(Ordering::Relaxed), 0);
+        // A big hint left from before: refused too, and forgotten.
+        hint.store(MAX_TABLE_BYTES, Ordering::Relaxed);
+        fake.calls.clear();
+        assert!(read_table_with(&hint, |b| fake.call(1_000, b)).is_none());
+        assert!(fake.calls.is_empty());
+        assert_eq!(hint.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_table_that_keeps_growing_gives_up() {
+        let hint = AtomicU32::new(0);
+        let mut need = 1_000u32;
+        let mut calls = 0;
+        let got = read_table_with(&hint, |b| {
+            calls += 1;
+            let r = FakeTable { calls: Vec::new() }.call(need, b);
+            need *= 4;
+            r
+        });
+        assert!(got.is_none());
+        assert!(calls <= TABLE_ATTEMPTS + 1, "{calls} calls");
+    }
+
+    #[test]
+    fn other_errors_give_none() {
+        let hint = AtomicU32::new(0);
+        assert!(read_table_with(&hint, |_| (87, 0)).is_none());
+        hint.store(1_000, Ordering::Relaxed);
+        assert!(read_table_with(&hint, |_| (87, 0)).is_none());
     }
 
     #[test]
@@ -514,8 +680,9 @@ mod tests {
         assert_eq!(find_pid(rows, local), Some(5));
         // A wildcard listed first loses to an exact row listed later.
         assert_eq!(find_pid([r([0; 4], 7000, 1), r([127, 0, 0, 1], 7000, 2)], local), Some(2));
-        // The first live wildcard wins; PID 0 wildcards are skipped.
-        assert_eq!(find_pid([r([0; 4], 7000, 0), r([0; 4], 7000, 3), r([0; 4], 7000, 4)], local), Some(3));
+        // PID 0 wildcards are skipped; two live wildcards of different programs are ambiguous.
+        assert_eq!(find_pid([r([0; 4], 7000, 0), r([0; 4], 7000, 3), r([0; 4], 7000, 3)], local), Some(3));
+        assert_eq!(find_pid([r([0; 4], 7000, 0), r([0; 4], 7000, 3), r([0; 4], 7000, 4)], local), None);
         assert_eq!(find_pid([r([127, 0, 0, 1], 7000, 0), r([0; 4], 7000, 0)], local), None);
         assert_eq!(find_pid([r([127, 0, 0, 2], 7000, 9)], local), None);
         assert_eq!(find_pid([], local), None);
@@ -570,16 +737,20 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn closed_connection_is_none_afterwards() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let client = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
-        let (accepted, _) = listener.accept().expect("accept");
-        let client_addr = v4(client.local_addr().expect("addr"));
-        assert_eq!(owner_exe(Proto::Tcp, client_addr), Some(this_exe()));
-        drop(client);
-        drop(accepted);
-        drop(listener);
-        // The row may linger in TIME_WAIT with PID 0, or be gone: both give None.
-        assert_eq!(owner_exe(Proto::Tcp, client_addr), None);
+        // A parallel test may bind the freed port again, so try a few fresh connections.
+        let closed_is_none = || {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let client = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+            let (accepted, _) = listener.accept().expect("accept");
+            let client_addr = v4(client.local_addr().expect("addr"));
+            assert_eq!(owner_exe(Proto::Tcp, client_addr), Some(this_exe()));
+            drop(client);
+            drop(accepted);
+            drop(listener);
+            // The row may linger in TIME_WAIT with PID 0, or be gone: both give None.
+            owner_exe(Proto::Tcp, client_addr).is_none()
+        };
+        assert!((0..20).any(|_| closed_is_none()));
     }
 
     #[cfg(windows)]

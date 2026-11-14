@@ -431,11 +431,11 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   - two calls in `crates/linkfuse-core/src/hardening.rs`: `SetProcessMitigationPolicy`
     (Redirection Guard), which Windows reads a fixed-size struct from, and
     `GetSystemDirectoryW`, which writes into a fixed-size buffer;
-  - the app lookup for the tunnel (`crates/linkfuse-core/src/procinfo.rs`): Windows'
-    read-only TCP and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer
-    of at most 16 MiB, read only within the row count and the buffer, and the owning program's
-    path (`OpenProcess` with limited query rights, `QueryFullProcessImageNameW` into a
-    fixed-size buffer; the handle is always closed).
+  - the app lookup for the tunnel (`crates/linkfuse-core/src/procinfo.rs`): it reads Windows'
+    TCP and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer of at most
+    16 MiB, reads rows only within the row count and the buffer, and asks for the owning
+    program's path (`OpenProcess` with limited query rights, `QueryFullProcessImageNameW` into
+    a fixed-size buffer; the handle is always closed).
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):

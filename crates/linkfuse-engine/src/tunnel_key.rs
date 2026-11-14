@@ -52,16 +52,26 @@ pub fn load_key(path: &Path) -> io::Result<Option<StaticKeypair>> {
 
 /// The key pair in `path`; a new one is made and saved when there is no file. A file that
 /// can't be used is an error (see the module notes).
+///
+/// When another LinkFuse saves a key at the same moment, its key is kept and returned: a key
+/// file is never replaced here.
 pub fn load_or_create_key(path: &Path) -> io::Result<StaticKeypair> {
     match load_key(path)? {
         Some(pair) => Ok(pair),
-        None => create(path),
+        None => create_with(path, || {}),
     }
 }
 
 /// Makes a new key pair and saves it in `path`. An existing file is first renamed to
 /// `<name>.old` (an older `.old` is replaced).
 pub fn replace_key(path: &Path) -> io::Result<StaticKeypair> {
+    replace_key_with(path, seal)
+}
+
+/// [`replace_key`] with the step that makes the new key and its file bytes given.
+fn replace_key_with(path: &Path, seal: impl FnOnce() -> io::Result<(StaticKeypair, Vec<u8>)>) -> io::Result<StaticKeypair> {
+    // The new key first: if it can't be made, the old file stays where it is.
+    let (pair, file) = seal()?;
     if std::fs::symlink_metadata(path).is_ok() {
         // Renaming a fixed name is safe once the folder is known not to be a link.
         if let Some(dir) = path.parent() {
@@ -69,16 +79,58 @@ pub fn replace_key(path: &Path) -> io::Result<StaticKeypair> {
         }
         std::fs::rename(path, old_path(path))?;
     }
-    create(path)
-}
-
-/// A new key pair, saved in `path` (written atomically, without following a link).
-fn create(path: &Path) -> io::Result<StaticKeypair> {
-    let pair = StaticKeypair::try_generate().map_err(io::Error::other)?;
-    let blob = secret::protect(pair.private_to_bytes().as_slice())?;
-    let file = [HEADER.as_slice(), &blob].concat();
     safe_write::write_atomic(path, &file)?;
     Ok(pair)
+}
+
+/// A new key pair and the key file's bytes for it.
+fn seal() -> io::Result<(StaticKeypair, Vec<u8>)> {
+    let pair = StaticKeypair::try_generate().map_err(io::Error::other)?;
+    let blob = secret::protect(pair.private_to_bytes().as_slice())?;
+    Ok((pair, [HEADER.as_slice(), &blob].concat()))
+}
+
+/// A new key pair, saved in `path` only if nothing has that name; otherwise the key already
+/// there is loaded and returned. `before_save` runs just before the file is put in place (for
+/// the tests).
+///
+/// The file is written to a temp file of this process (`<name>.<pid>.tmp`), created new without
+/// following a link, then given its real name with a hard link, which fails if the name exists
+/// (also a link). So a key file that appeared in between is never replaced.
+fn create_with(path: &Path, before_save: impl FnOnce()) -> io::Result<StaticKeypair> {
+    let (pair, file) = seal()?;
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file path"));
+    };
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+        safe_write::check_folder(dir)?;
+    }
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    // Left over from a crash, or planted. A link is removed, not the file it points to.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let written = safe_write::create_new(&tmp).and_then(|mut f| {
+        io::Write::write_all(&mut f, &file)?;
+        f.sync_all()
+    });
+    before_save();
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(pair),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Another LinkFuse saved its key first: use that one.
+            drop(pair);
+            load_key(path)?.ok_or_else(|| io::Error::other("the tunnel key file appeared and vanished; try again"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `<name>.old` next to `path`.
@@ -171,6 +223,35 @@ mod tests {
         assert_eq!(std::fs::read(old_path(&path)).expect("old kept"), b"junk");
         assert_eq!(load_key(&path).expect("loads").expect("present").public, third.public);
         assert_eq!(old_path(&path), dir.join("tunnel-key.bin.old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_file_made_at_the_same_moment_is_kept() {
+        let dir = tmp_dir("race");
+        let path = dir.join("tunnel-key.bin");
+        // Another LinkFuse saves its key after this one found no file, before it saves its own.
+        let (other, other_file) = seal().expect("sealed");
+        let got = create_with(&path, || std::fs::write(&path, &other_file).expect("other key")).expect("created");
+        assert_eq!(got.public, other.public, "the key already saved is used");
+        assert_eq!(std::fs::read(&path).expect("file"), other_file, "the file is not replaced");
+        // No temp file is left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir).expect("dir").filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("tunnel-key.bin")], "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_keeps_the_old_file_when_the_new_key_cant_be_made() {
+        let dir = tmp_dir("replace-fail");
+        let path = dir.join("tunnel-key.bin");
+        let first = load_or_create_key(&path).expect("created");
+        let before = std::fs::read(&path).expect("file");
+        let err = replace_key_with(&path, || Err(io::Error::other("encryption failed"))).expect_err("fails");
+        assert!(err.to_string().contains("encryption failed"), "{err}");
+        assert_eq!(std::fs::read(&path).expect("still there"), before);
+        assert!(!old_path(&path).exists(), "nothing renamed");
+        assert_eq!(load_key(&path).expect("loads").expect("present").public, first.public);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

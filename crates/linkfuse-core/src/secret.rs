@@ -3,8 +3,8 @@
 //! One of the small places in LinkFuse that use `unsafe` (with `iface/windows.rs`, `clock`,
 //! `desktop`, `hardening` and `procinfo`), in the private `imp` module only. It calls Windows'
 //! DPAPI (`CryptProtectData`, `CryptUnprotectData`) for the current user, with no prompts and a
-//! fixed LinkFuse value mixed in. Only the same Windows user on the same PC can decrypt the
-//! result. Windows allocates the output; it is always freed with `LocalFree`, and the decrypted
+//! fixed LinkFuse value mixed in. Only your Windows user account can decrypt the result (with
+//! a roaming profile, that account may also do so on other PCs). Windows allocates the output; it is always freed with `LocalFree`, and the decrypted
 //! copy is wiped first.
 
 use std::io;
@@ -27,8 +27,8 @@ pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
     imp::protect(data, ENTROPY)
 }
 
-/// Decrypts what [`protect`] made, for the same Windows user on the same PC. Fails for data
-/// that was changed, made by another user or PC, or made by another program. The result is
+/// Decrypts what [`protect`] made, for the same Windows user account. Fails for data that was
+/// changed, made by another account, or made by another program. The result is
 /// wiped from memory when dropped.
 /// At most [`MAX_BLOB`] bytes.
 pub fn unprotect(blob: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {

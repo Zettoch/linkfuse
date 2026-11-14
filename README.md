@@ -190,11 +190,13 @@ key into the server (its install script asks for it). Then type the server's add
 `ip:port`; the port is 443 if left out) and paste the server's public key. LinkFuse checks both
 and saves them in the config file. The first pairing also sets the tunnel mode to
 `all_except`, with the suggested banking and government domains going direct. The tunnel
-starts with the next whole-system run. Ctrl+C stops pairing with nothing saved.
+starts with the next whole-system run. Ctrl+C stops pairing with nothing saved in the config
+file (the PC's key file may already be made).
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
-your user account (DPAPI). It is never in the config file. Only your Windows user on this PC can
-read it, so a copy on another PC or account doesn't work. If the file can't be read, LinkFuse
+your user account (DPAPI). It is never in the config file. Only your Windows user account can
+read it, so a copy in another account doesn't work. (With a roaming profile, your account may
+also read it on other PCs.) If the file can't be read, LinkFuse
 says so and doesn't replace it: `linkfuse server pair --new-key` makes a new key (the old file
 is kept as `tunnel-key.bin.old`), and the server then needs the new public key.
 

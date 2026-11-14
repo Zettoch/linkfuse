@@ -1,0 +1,456 @@
+//! This PC's key pair for the tunnel, kept in `%APPDATA%\LinkFuse\tunnel-key.bin`.
+//!
+//! The file holds a short header (`LFTK` and a version byte) and the 32-byte private key,
+//! encrypted with Windows DPAPI for the current user (see [`linkfuse_core::secret`]). It is
+//! never in `linkfuse.toml`. A file that can't be read (damaged, or copied from another
+//! Windows user or PC) is an error and is never replaced by itself: the user replaces it with
+//! `linkfuse server pair --new-key`, which keeps the old one as `tunnel-key.bin.old`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use linkfuse_core::{safe_write, secret};
+use linkfuse_wire::keys::{KEY_LEN, StaticKeypair};
+use zeroize::Zeroizing;
+
+/// The start of the file: `LFTK` and the format version.
+const HEADER: [u8; 5] = *b"LFTK\x01";
+
+/// The file is never larger than this.
+const MAX_FILE: u64 = 4096;
+
+/// Why the key file can't be used, with what to do about it.
+fn unreadable(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the tunnel key file {} can't be used: {why}. It may be damaged, or copied from another \
+             Windows user or PC. LinkFuse did not replace it. To make a new key, run \
+             `linkfuse server pair --new-key`, then give the server the new public key",
+            path.display()
+        ),
+    )
+}
+
+/// The key pair in `path`, or `None` when there is no file.
+pub fn load_key(path: &Path) -> io::Result<Option<StaticKeypair>> {
+    let bytes = match safe_write::read_bounded(path, MAX_FILE) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(unreadable(path, "it is too large")),
+        Err(e) => return Err(e),
+    };
+    let Some(blob) = bytes.strip_prefix(HEADER.as_slice()) else {
+        return Err(unreadable(path, "it is not a LinkFuse key file of this version"));
+    };
+    let plain = secret::unprotect(blob).map_err(|_| unreadable(path, "Windows could not decrypt it"))?;
+    let private = Zeroizing::new(
+        <[u8; KEY_LEN]>::try_from(plain.as_slice()).map_err(|_| unreadable(path, "the key inside has the wrong length"))?,
+    );
+    Ok(Some(StaticKeypair::from_private(*private)))
+}
+
+/// The key pair in `path`; a new one is made and saved when there is no file. A file that
+/// can't be used is an error (see the module notes).
+pub fn load_or_create_key(path: &Path) -> io::Result<StaticKeypair> {
+    match load_key(path)? {
+        Some(pair) => Ok(pair),
+        None => create(path),
+    }
+}
+
+/// Makes a new key pair and saves it in `path`. An existing file is first renamed to
+/// `<name>.old` (an older `.old` is replaced).
+pub fn replace_key(path: &Path) -> io::Result<StaticKeypair> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        // Renaming a fixed name is safe once the folder is known not to be a link.
+        if let Some(dir) = path.parent() {
+            safe_write::check_folder(dir)?;
+        }
+        std::fs::rename(path, old_path(path))?;
+    }
+    create(path)
+}
+
+/// A new key pair, saved in `path` (written atomically, without following a link).
+fn create(path: &Path) -> io::Result<StaticKeypair> {
+    let pair = StaticKeypair::try_generate().map_err(io::Error::other)?;
+    let blob = secret::protect(pair.private_to_bytes().as_slice())?;
+    let file = [HEADER.as_slice(), &blob].concat();
+    safe_write::write_atomic(path, &file)?;
+    Ok(pair)
+}
+
+/// `<name>.old` next to `path`.
+pub fn old_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-tunnel-key-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn key_file_round_trips_in_a_temp_dir() {
+        let dir = tmp_dir("round-trip");
+        let path = dir.join("tunnel-key.bin");
+        assert!(load_key(&path).expect("no file is fine").is_none());
+        let made = load_or_create_key(&path).expect("created");
+        let bytes = std::fs::read(&path).expect("file");
+        assert!(bytes.starts_with(&HEADER));
+        let private = made.private_to_bytes();
+        assert!(!bytes.windows(KEY_LEN).any(|w| w == private.as_slice()), "the private key is in the file");
+        let loaded = load_key(&path).expect("loads").expect("present");
+        assert_eq!(loaded.public, made.public);
+        assert_eq!(*loaded.private_to_bytes(), *private);
+        // A second call loads the same key instead of making a new one.
+        assert_eq!(load_or_create_key(&path).expect("loads").public, made.public);
+        assert!(!safe_write::temp_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_key_file_is_an_error_not_replaced() {
+        let dir = tmp_dir("damaged");
+        let path = dir.join("tunnel-key.bin");
+        let good = load_or_create_key(&path).expect("created");
+        let original = std::fs::read(&path).expect("file");
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        let short_secret = [&HEADER[..], &secret::protect(&[1u8; 31]).expect("protect")].concat();
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("empty", Vec::new()),
+            ("bad magic", [b"XXXX\x01".as_slice(), &original[5..]].concat()),
+            ("unknown version", [b"LFTK\x02".as_slice(), &original[5..]].concat()),
+            ("header only", HEADER.to_vec()),
+            ("changed byte", flipped),
+            ("wrong length inside", short_secret),
+            ("too large", vec![0u8; MAX_FILE as usize + 1]),
+        ];
+        for (what, bytes) in cases {
+            std::fs::write(&path, &bytes).expect("write");
+            let err = load_key(&path).expect_err(what);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}");
+            let text = err.to_string();
+            assert!(text.contains("--new-key") && text.contains("did not replace"), "{what}: {text}");
+            let err = load_or_create_key(&path).expect_err(what);
+            assert!(err.to_string().contains("--new-key"), "{what}");
+            // Not replaced.
+            assert_eq!(std::fs::read(&path).expect("file"), bytes, "{what}");
+        }
+        assert!(!old_path(&path).exists());
+        drop(good);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_key_replaces_and_keeps_old() {
+        let dir = tmp_dir("replace");
+        let path = dir.join("tunnel-key.bin");
+        // With no file there is nothing to keep.
+        let first = replace_key(&path).expect("new");
+        assert!(!old_path(&path).exists());
+        let first_file = std::fs::read(&path).expect("file");
+        let second = replace_key(&path).expect("replaced");
+        assert_ne!(first.public, second.public);
+        assert_eq!(std::fs::read(old_path(&path)).expect("old kept"), first_file);
+        assert_eq!(load_key(&path).expect("loads").expect("present").public, second.public);
+        // A damaged file is replaced on request and kept as .old.
+        std::fs::write(&path, b"junk").expect("write");
+        let third = replace_key(&path).expect("replaced");
+        assert_eq!(std::fs::read(old_path(&path)).expect("old kept"), b"junk");
+        assert_eq!(load_key(&path).expect("loads").expect("present").public, third.public);
+        assert_eq!(old_path(&path), dir.join("tunnel-key.bin.old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_of_the_loaded_key_hides_the_private_key() {
+        let dir = tmp_dir("debug");
+        let path = dir.join("tunnel-key.bin");
+        let made = load_or_create_key(&path).expect("created");
+        let loaded = load_key(&path).expect("loads");
+        let shown = format!("{loaded:?} {made:#?}");
+        let private = made.private_to_bytes();
+        let hex: String = private.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!shown.contains(&hex), "{shown}");
+        assert!(!shown.contains(&format!("{:?}", *private)), "{shown}");
+        assert!(shown.contains(&made.public.to_base64()), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod extra_tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-tunnel-key-x-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// A test that cannot make a link skips, but fails in CI (GitHub Actions).
+    fn skip_or_fail(why: &str) {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "in CI: {why}");
+        eprintln!("skipped: {why}");
+    }
+
+    #[test]
+    fn missing_file_and_missing_folder_are_none() {
+        let dir = tmp_dir("missing");
+        assert!(load_key(&dir.join("nope.bin")).expect("ok").is_none());
+        assert!(load_key(&dir.join("no-folder").join("k.bin")).expect("ok").is_none());
+        let p = dir.join("no-folder").join("k.bin");
+        let made = load_or_create_key(&p).expect("created");
+        assert_eq!(load_key(&p).expect("ok").expect("present").public, made.public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_and_boundary_sized_files_are_refused_unchanged() {
+        let dir = tmp_dir("huge");
+        let path = dir.join("tunnel-key.bin");
+        for len in [MAX_FILE as usize + 1, 1_000_000, 5_000_000] {
+            let bytes = vec![b'L'; len];
+            std::fs::write(&path, &bytes).expect("write");
+            let err = load_key(&path).expect_err("too large");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{len}: {err}");
+            assert!(err.to_string().contains("too large"), "{err}");
+            assert!(load_or_create_key(&path).is_err());
+            assert_eq!(std::fs::metadata(&path).expect("meta").len() as usize, len, "not replaced");
+        }
+        // Exactly 4096 bytes: read, then fails to decrypt (not "too large").
+        let mut exact = HEADER.to_vec();
+        exact.resize(MAX_FILE as usize, 7);
+        std::fs::write(&path, &exact).expect("write");
+        let err = load_key(&path).expect_err("garbage");
+        assert!(!err.to_string().contains("too large"), "{err}");
+        assert_eq!(std::fs::read(&path).expect("file"), exact);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_cut_at_every_length_are_errors_and_untouched() {
+        let dir = tmp_dir("short");
+        let path = dir.join("tunnel-key.bin");
+        let made = load_or_create_key(&path).expect("created");
+        let good = std::fs::read(&path).expect("file");
+        for n in 0..good.len() {
+            std::fs::write(&path, &good[..n]).expect("write");
+            let err = load_key(&path).expect_err("cut file");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "cut to {n}");
+            assert_eq!(std::fs::read(&path).expect("file").len(), n, "replaced at {n}");
+        }
+        std::fs::write(&path, &good).expect("write");
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, made.public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_junk_after_the_blob_does_not_give_another_key() {
+        let dir = tmp_dir("trail");
+        let path = dir.join("tunnel-key.bin");
+        let made = load_or_create_key(&path).expect("created");
+        let mut bytes = std::fs::read(&path).expect("file");
+        bytes.extend_from_slice(b"junk");
+        std::fs::write(&path, &bytes).expect("write");
+        match load_key(&path) {
+            Ok(Some(k)) => assert_eq!(k.public, made.public),
+            Ok(None) => panic!("file exists"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+        }
+        assert_eq!(std::fs::read(&path).expect("file"), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_at_the_key_path_is_an_error() {
+        let dir = tmp_dir("folder-at-path");
+        let path = dir.join("tunnel-key.bin");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        assert!(load_key(&path).is_err());
+        assert!(load_or_create_key(&path).is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_link_at_the_path_is_refused() {
+        let dir = tmp_dir("filelink");
+        let real = dir.join("real.bin");
+        let path = dir.join("tunnel-key.bin");
+        let made = load_or_create_key(&real).expect("created");
+        let real_bytes = std::fs::read(&real).expect("file");
+        if let Err(e) = std::os::windows::fs::symlink_file(&real, &path) {
+            skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(load_key(&path).is_err(), "a link was followed");
+        assert!(load_or_create_key(&path).is_err(), "a link was followed");
+        assert_eq!(std::fs::read(&real).expect("file"), real_bytes, "target changed");
+        // --new-key moves the link itself aside; the target is not written through.
+        let new = replace_key(&path).expect("replaced");
+        assert_ne!(new.public, made.public);
+        assert_eq!(std::fs::read(&real).expect("file"), real_bytes, "target changed");
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, new.public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_junction_as_the_folder_is_refused_for_writes() {
+        use std::os::windows::process::CommandExt;
+        let dir = tmp_dir("junction");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = dir.join("link");
+        let made = std::process::Command::new(linkfuse_core::hardening::system_dir().join("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+        if !matches!(made, Ok(s) if s.success()) {
+            skip_or_fail(&format!("can't make a junction here ({made:?})"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let path = link.join("tunnel-key.bin");
+        assert!(load_or_create_key(&path).is_err(), "created a key through a junction");
+        assert!(replace_key(&path).is_err(), "created a key through a junction");
+        assert!(!real.join("tunnel-key.bin").exists(), "a key was written in the target");
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_new_key_overwrites_old_and_keeps_the_previous_key() {
+        let dir = tmp_dir("two-new-keys");
+        let path = dir.join("tunnel-key.bin");
+        let first = load_or_create_key(&path).expect("first");
+        let second = replace_key(&path).expect("second");
+        assert_eq!(load_key(&old_path(&path)).expect("ok").expect("present").public, first.public);
+        let third = replace_key(&path).expect("third");
+        assert_eq!(load_key(&old_path(&path)).expect("ok").expect("present").public, second.public);
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, third.public);
+        assert!(!safe_write::temp_path(&path).exists());
+        let all: Vec<_> = std::fs::read_dir(&dir).expect("dir").map(|e| e.expect("e").file_name()).collect();
+        assert_eq!(all.len(), 2, "{all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blocked_old_name_fails_before_the_key_is_lost() {
+        let dir = tmp_dir("old-blocked");
+        let path = dir.join("tunnel-key.bin");
+        let first = load_or_create_key(&path).expect("first");
+        std::fs::create_dir_all(old_path(&path)).expect("a folder named .old");
+        assert!(replace_key(&path).is_err());
+        assert_eq!(load_key(&path).expect("ok").expect("still there").public, first.public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_planted_temp_link_does_not_write_its_target() {
+        let dir = tmp_dir("tmplink");
+        let path = dir.join("tunnel-key.bin");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim").expect("write");
+        if let Err(e) = std::os::windows::fs::symlink_file(&victim, safe_write::temp_path(&path)) {
+            skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let made = load_or_create_key(&path).expect("created");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"victim");
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, made.public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_differ_between_files_and_reload_the_same() {
+        let dir = tmp_dir("same");
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        let ka = load_or_create_key(&a).expect("a");
+        let kb = load_or_create_key(&b).expect("b");
+        assert_ne!(ka.public, kb.public);
+        assert_ne!(std::fs::read(&a).expect("a"), std::fs::read(&b).expect("b"));
+        for _ in 0..3 {
+            assert_eq!(load_key(&a).expect("ok").expect("present").public, ka.public);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_never_shows_the_private_key_in_any_form() {
+        let dir = tmp_dir("debug2");
+        let path = dir.join("tunnel-key.bin");
+        let made = load_or_create_key(&path).expect("created");
+        let loaded = load_key(&path).expect("ok").expect("present");
+        let shown = format!("{made:?}|{made:#?}|{loaded:?}|{loaded:#?}|{:?}", load_key(&path));
+        let private = loaded.private_to_bytes();
+        let hex: String = private.iter().map(|b| format!("{b:02x}")).collect();
+        for form in [
+            loaded.private_to_base64().to_string(),
+            hex.clone(),
+            hex.to_uppercase(),
+            format!("{:?}", *private),
+        ] {
+            assert!(!shown.contains(&form), "private key form {form} in {shown}");
+        }
+        assert!(shown.contains("<hidden>"), "{shown}");
+        std::fs::write(&path, b"LFTK\x01junk").expect("write");
+        let err = load_key(&path).expect_err("damaged").to_string();
+        assert!(!err.contains(&hex), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod junction_at_path_tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn a_junction_at_the_key_path_is_refused_not_followed() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-tunnel-key-jp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let path = dir.join("tunnel-key.bin");
+        let made = std::process::Command::new(linkfuse_core::hardening::system_dir().join("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&path)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+        if !matches!(made, Ok(s) if s.success()) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "in CI: no junction");
+            eprintln!("skipped: no junction");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(load_key(&path).is_err());
+        assert!(load_or_create_key(&path).is_err());
+        assert!(std::fs::read_dir(&real).expect("dir").next().is_none(), "something was written in the target");
+        let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

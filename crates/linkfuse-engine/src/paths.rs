@@ -28,6 +28,12 @@ pub fn usage_history_path() -> Option<PathBuf> {
     appdata("usage-history.toml")
 }
 
+/// `%APPDATA%\LinkFuse\tunnel-key.bin`: this PC's tunnel key, encrypted for the current Windows
+/// user (see `tunnel_key`).
+pub fn tunnel_key_path() -> Option<PathBuf> {
+    appdata("tunnel-key.bin")
+}
+
 /// `%LOCALAPPDATA%\LinkFuse\linkfuse.log`: the console app's log (`--log`), replaced on each
 /// start.
 pub fn log_path() -> Option<PathBuf> {

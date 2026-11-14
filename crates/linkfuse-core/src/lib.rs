@@ -21,6 +21,7 @@ pub mod names;
 pub mod rates;
 pub mod safe_write;
 pub mod scheduler;
+pub mod secret;
 pub mod tunnel_rules;
 pub mod usage;
 pub mod usage_history;

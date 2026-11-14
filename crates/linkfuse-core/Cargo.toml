@@ -16,9 +16,11 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
 toml = "1.2.0"
 tracing = "0.1.44"
+# Wipes the decrypted tunnel key (secret.rs). Already in the tree through linkfuse-wire.
+zeroize = "1.9.1"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62.2", features = ["Foundation_Collections", "Networking_Connectivity", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Foundation_Collections", "Networking_Connectivity", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util"] }

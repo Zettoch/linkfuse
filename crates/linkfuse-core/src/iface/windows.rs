@@ -1,7 +1,7 @@
 //! Windows adapter listing via `GetAdaptersAddresses` (iphlpapi).
 //!
-//! One of the five small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
-//! `hardening` and `procinfo`). Every unsafe block here only reads the linked list the OS wrote into our own,
+//! One of the six small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
+//! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads the linked list the OS wrote into our own,
 //! correctly sized and aligned buffer, and that buffer stays alive for the whole parse.
 #![allow(unsafe_code)]
 

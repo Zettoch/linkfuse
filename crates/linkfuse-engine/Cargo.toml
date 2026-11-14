@@ -14,9 +14,11 @@ anyhow = "1.0.104"
 linkfuse-core = { path = "../linkfuse-core" }
 linkfuse-proxy = { path = "../linkfuse-proxy" }
 linkfuse-tun = { path = "../linkfuse-tun" }
+linkfuse-wire = { path = "../linkfuse-wire" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 toml_edit = "0.25.18"
 tracing = "0.1.44"
+zeroize = "1.9.1"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }

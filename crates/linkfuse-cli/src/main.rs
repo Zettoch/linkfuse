@@ -4,11 +4,17 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use linkfuse_core::metered::{self, CapReason};
-use linkfuse_core::{Config, LinkTable, iface, publicip};
+use linkfuse_core::config::parse_tunnel_server;
+use linkfuse_core::{Config, LinkTable, TunnelConfig, TunnelMode, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
-use linkfuse_engine::{ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem};
+use linkfuse_engine::{
+    ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
+    tunnel_key,
+};
+use linkfuse_wire::keys::{KeyError, PublicKey};
+use std::io::{BufRead, Read as _, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -105,6 +111,34 @@ enum Cmd {
         #[arg(long)]
         system: bool,
     },
+    /// Your tunnel server (an encrypted tunnel to a server of your own; whole-system mode only)
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
+    /// The tunnel to your server
+    Tunnel {
+        #[command(subcommand)]
+        cmd: TunnelCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Pair this PC with your server: shows this PC's public key, then asks for the server's
+    /// address and public key and saves them in the config file
+    Pair {
+        /// Make a new key for this PC, also when the key file can't be read (the old file is
+        /// kept as tunnel-key.bin.old). Give the server the new public key afterwards.
+        #[arg(long)]
+        new_key: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TunnelCmd {
+    /// Show the tunnel's settings and this PC's public key
+    Status,
 }
 
 
@@ -152,6 +186,11 @@ async fn main() -> Result<()> {
             Cmd::List { all } => list(&cfg, all, &source),
             Cmd::Test { iface } => test(cfg, iface).await,
             Cmd::Run { socks, http, system } => run(cfg, &source, socks, http, system).await,
+            Cmd::Server { cmd: ServerCmd::Pair { new_key } } => pair(source.path.clone(), new_key),
+            Cmd::Tunnel { cmd: TunnelCmd::Status } => {
+                tunnel_status(&cfg);
+                Ok(())
+            }
         }
     }
     .await;
@@ -372,6 +411,183 @@ async fn run(
     Ok(())
 }
 
+/// The longest answer `server pair` reads from one line.
+const MAX_ANSWER: usize = 512;
+
+/// `linkfuse server pair`: makes this PC's key if needed, shows its public key, asks for the
+/// server's address and key, and saves them in the config file.
+fn pair(cfg_path: Option<PathBuf>, new_key: bool) -> Result<()> {
+    let key_path = paths::tunnel_key_path().context("APPDATA is not set, so there is no place for the key")?;
+    let cfg_path = cfg_path.or_else(paths::config_path).context("APPDATA is not set, so there is no config file")?;
+    let had_file = std::fs::symlink_metadata(&key_path).is_ok();
+    let pair = if new_key { tunnel_key::replace_key(&key_path) } else { tunnel_key::load_or_create_key(&key_path) }?;
+    if new_key && had_file {
+        println!(
+            "Made a new key for this PC. The old key file is kept as {}.",
+            tunnel_key::old_path(&key_path).display()
+        );
+    }
+    println!(
+        "This PC's public key:\n\n    {}\n\nPaste it into the server: its install script asks for it (or use its \
+         set-client command).\n",
+        pair.public.to_base64()
+    );
+    let own = pair.public;
+    drop(pair);
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut out = std::io::stdout();
+    let server = ask(&mut input, &mut out, "Server address (ip or ip:port, port 443 if left out): ", check_server_address)?;
+    let server_key =
+        ask(&mut input, &mut out, "Server's public key (from its install script): ", |t| check_server_key(t, &own))?;
+    let cfg = save_pair(&cfg_path, server, &server_key)?;
+    println!("\n{}", paired_text(&cfg, &cfg_path));
+    Ok(())
+}
+
+/// `linkfuse tunnel status`.
+fn tunnel_status(cfg: &Config) {
+    let key = match paths::tunnel_key_path() {
+        None => KeyState::Unusable("APPDATA is not set".into()),
+        Some(p) => match tunnel_key::load_key(&p) {
+            Ok(None) => KeyState::Missing,
+            Ok(Some(pair)) => KeyState::Loaded(pair.public),
+            Err(e) => KeyState::Unusable(e.to_string()),
+        },
+    };
+    println!("{}", status_text(&cfg.tunnel, &key));
+}
+
+/// A server address typed by the user: `ip` or `ip:port`, IPv4 only, port 443 by default.
+fn check_server_address(text: &str) -> Result<SocketAddr, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("no address given".into());
+    }
+    parse_tunnel_server(text)
+}
+
+/// The server's public key as pasted by the user (spaces around it are ignored).
+fn check_server_key(text: &str, own: &PublicKey) -> Result<PublicKey, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("no key given".into());
+    }
+    let key = PublicKey::from_base64(text).map_err(|e| match e {
+        KeyError::WrongLength => {
+            format!("that is not a public key: it must be 44 characters (32 bytes), this is {}", text.chars().count())
+        }
+        _ => "that is not a public key: it must be 44 characters of base64, as the server's install script prints it"
+            .into(),
+    })?;
+    if key == *own {
+        return Err("that is this PC's own public key. Paste the server's key (printed by its install script)".into());
+    }
+    Ok(key)
+}
+
+/// One answer from `input`, trimmed. `None` at the end of input. A line longer than
+/// [`MAX_ANSWER`] bytes is an error.
+fn read_answer(input: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    // Room for the answer, a CR LF line end, and one byte more to notice a longer line.
+    let n = input.by_ref().take(MAX_ANSWER as u64 + 3).read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.trim_end_matches(['\r', '\n']).len() > MAX_ANSWER {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("the answer is longer than {MAX_ANSWER} characters"),
+        ));
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+/// Shows `prompt` and reads answers until `check` takes one. The end of input (or Ctrl+C,
+/// which ends the program) stops with nothing saved.
+fn ask<T>(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    prompt: &str,
+    check: impl Fn(&str) -> Result<T, String>,
+) -> Result<T> {
+    loop {
+        write!(out, "{prompt}")?;
+        out.flush()?;
+        let Some(answer) = read_answer(input).context("reading the answer; nothing was saved")? else {
+            bail!("no answer: stopped, nothing was saved");
+        };
+        match check(&answer) {
+            Ok(v) => return Ok(v),
+            Err(why) => writeln!(out, "  {why}. Try again, or press Ctrl+C to stop.")?,
+        }
+    }
+}
+
+/// Saves the server's address and key in the config file at `path` (created if missing). The
+/// first pairing also sets mode `all_except` and the suggested direct domains.
+fn save_pair(path: &Path, server: SocketAddr, server_key: &PublicKey) -> Result<Config> {
+    settings::save_pairing(path, server, &server_key.to_base64()).with_context(|| format!("saving {}", path.display()))
+}
+
+/// What `server pair` tells the user after saving.
+fn paired_text(cfg: &Config, path: &Path) -> String {
+    let t = &cfg.tunnel;
+    let key = t.server_key.as_deref().and_then(|k| PublicKey::from_base64(k).ok());
+    format!(
+        "Saved in {}:\n  Server:      {}\n  Server key:  {}\n  Mode:        {}\nThe tunnel starts with the next \
+         whole-system run (linkfuse run --system, or the LinkFuse window). Proxy mode doesn't use it.",
+        path.display(),
+        opt(t.server),
+        key.map_or_else(|| "-".into(), |k| fingerprint(&k)),
+        t.mode.as_str(),
+    )
+}
+
+/// What `tunnel status` knows about this PC's key.
+enum KeyState {
+    /// No key file yet.
+    Missing,
+    /// The key file loads; its public key.
+    Loaded(PublicKey),
+    /// The key file can't be used; why.
+    Unusable(String),
+}
+
+/// The text of `linkfuse tunnel status`. Never contains the private key (it isn't given).
+fn status_text(t: &TunnelConfig, key: &KeyState) -> String {
+    let mode = if t.mode != TunnelMode::Off && !t.is_paired() {
+        format!("{} (off until a server and its key are set)", t.mode.as_str())
+    } else {
+        t.mode.as_str().to_string()
+    };
+    let server_key = match &t.server_key {
+        Some(k) => PublicKey::from_base64(k).map_or_else(|_| "not valid".into(), |k| fingerprint(&k)),
+        None => "not set".into(),
+    };
+    let (pc_key, pc_public) = match key {
+        KeyState::Missing => ("missing (`linkfuse server pair` makes it)".to_string(), "-".to_string()),
+        KeyState::Loaded(public) => ("found, loads".to_string(), public.to_base64()),
+        KeyState::Unusable(why) => (format!("can't be used: {why}"), "-".to_string()),
+    };
+    let server = t.server.map_or_else(|| "not set".into(), |a| a.to_string());
+    let mut text = format!(
+        "Mode:                  {mode}\nServer:                {server}\nServer key:            {server_key}\n\
+         This PC's key:         {pc_key}\nThis PC's public key:  {pc_public}\nThe tunnel runs only in whole-system mode."
+    );
+    if !t.is_paired() {
+        text.push_str("\nTo pair with your server, run `linkfuse server pair`.");
+    }
+    text
+}
+
+/// A short, recognisable part of a public key: its first 8 base64 characters.
+fn fingerprint(key: &PublicKey) -> String {
+    let text = key.to_base64();
+    format!("{}…", text.get(..8).unwrap_or(&text))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -397,5 +613,338 @@ mod tests {
         let name = truncate("A very long adapter name that goes on and on", MAX_NAME_CHARS);
         assert_eq!(name.chars().count(), MAX_NAME_CHARS);
         assert!(name.ends_with('…'));
+    }
+
+    use linkfuse_core::TunnelMode;
+    use linkfuse_wire::keys::StaticKeypair;
+    use std::io::Cursor;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn pair_validates_server_key_and_address() {
+        // Addresses: ip, ip:port, whitespace around; the port defaults to 443.
+        assert_eq!(check_server_address("203.0.113.7"), Ok("203.0.113.7:443".parse().expect("addr")));
+        assert_eq!(check_server_address("  203.0.113.7:51820 \r"), Ok("203.0.113.7:51820".parse().expect("addr")));
+        for bad in ["", "   ", "server.example.com", "2001:db8::1", "[2001:db8::1]:443", "203.0.113.7:0", "0.0.0.0",
+            "203.0.113.7:99999", "1.2.3"]
+        {
+            assert!(check_server_address(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(check_server_address("2001:db8::1").expect_err("v6").contains("IPv4"));
+
+        let own = StaticKeypair::from_private([3; 32]).public;
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let text = server.to_base64();
+        assert_eq!(check_server_key(&text, &own), Ok(server));
+        assert_eq!(check_server_key(&format!("  {text}\r\n"), &own), Ok(server));
+        let short = &text[..40];
+        assert!(check_server_key(short, &own).expect_err("short").contains("44 characters"));
+        assert!(check_server_key("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==", &own).is_err());
+        assert!(check_server_key(&format!("!{}", &text[1..]), &own).expect_err("not base64").contains("base64"));
+        assert!(check_server_key("", &own).expect_err("empty").contains("no key"));
+        assert!(check_server_key("not a key at all", &own).is_err());
+        let inner = format!("{} {}", &text[..20], &text[20..]);
+        assert!(check_server_key(&inner, &own).is_err());
+        // Pasting this PC's own key by mistake.
+        assert!(check_server_key(&own.to_base64(), &own).expect_err("own").contains("this PC's own"));
+    }
+
+    #[test]
+    fn answers_are_bounded_and_eof_aborts() {
+        let mut input = Cursor::new(b"  first \r\nsecond\n".to_vec());
+        assert_eq!(read_answer(&mut input).expect("read").as_deref(), Some("first"));
+        assert_eq!(read_answer(&mut input).expect("read").as_deref(), Some("second"));
+        assert_eq!(read_answer(&mut input).expect("read"), None);
+        let long = format!("{}\nnext\n", "x".repeat(MAX_ANSWER + 1));
+        let mut input = Cursor::new(long.into_bytes());
+        assert!(read_answer(&mut input).is_err());
+        let longest = format!("{}\r\nnext\n", "x".repeat(MAX_ANSWER));
+        let mut input = Cursor::new(longest.into_bytes());
+        assert_eq!(read_answer(&mut input).expect("fits").map(|a| a.len()), Some(MAX_ANSWER));
+        assert_eq!(read_answer(&mut input).expect("read").as_deref(), Some("next"));
+        // An answer without a final newline still counts.
+        assert_eq!(read_answer(&mut Cursor::new(b"last".to_vec())).expect("read").as_deref(), Some("last"));
+
+        // `ask` asks again after a bad answer, and EOF aborts.
+        let mut out = Vec::new();
+        let mut input = Cursor::new(b"nope\n203.0.113.7\n".to_vec());
+        let addr = ask(&mut input, &mut out, "Server address: ", check_server_address).expect("asked");
+        assert_eq!(addr, "203.0.113.7:443".parse().expect("addr"));
+        let shown = String::from_utf8(out).expect("utf-8");
+        assert_eq!(shown.matches("Server address: ").count(), 2, "{shown}");
+        let mut input = Cursor::new(b"nope\n".to_vec());
+        let err = ask(&mut input, &mut Vec::new(), "Server address: ", check_server_address).expect_err("eof");
+        assert!(err.to_string().contains("nothing was saved"), "{err}");
+    }
+
+    #[test]
+    fn pair_plan_writes_config() {
+        let dir = tmp_dir("pair");
+        let path = dir.join("linkfuse.toml");
+        let pc = StaticKeypair::generate();
+        let server_key = StaticKeypair::from_private([4; 32]).public;
+        let addr: SocketAddr = "203.0.113.7:443".parse().expect("addr");
+        let cfg = save_pair(&path, addr, &server_key).expect("saved");
+        assert_eq!(cfg.tunnel.server, Some(addr));
+        assert_eq!(cfg.tunnel.server_key.as_deref(), Some(server_key.to_base64().as_str()));
+        // First pairing: all_except and the suggested direct domains.
+        assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
+        assert!(cfg.tunnel.domains.iter().any(|d| d == "klikbca.com"));
+        let file = std::fs::read_to_string(&path).expect("file");
+        assert!(!file.contains(pc.private_to_base64().as_str()));
+        assert_eq!(Config::load(&path).expect("loads").tunnel, cfg.tunnel);
+
+        let text = paired_text(&cfg, &path);
+        assert!(text.contains("203.0.113.7:443"), "{text}");
+        assert!(text.contains("all_except"), "{text}");
+        assert!(text.contains("whole-system"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+
+        // Pairing again keeps the mode the user chose.
+        std::fs::write(&path, file.replace("mode = \"all_except\"", "mode = \"only_listed\"")).expect("write");
+        let other = StaticKeypair::from_private([5; 32]).public;
+        let cfg = save_pair(&path, "203.0.113.8:5000".parse().expect("addr"), &other).expect("saved");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
+        assert_eq!(cfg.tunnel.server_key.as_deref(), Some(other.to_base64().as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_text_lists_the_fields() {
+        let pc = StaticKeypair::from_private([0x42; 32]);
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let mut cfg = Config::default();
+        let unpaired = status_text(&cfg.tunnel, &KeyState::Missing);
+        assert!(unpaired.contains("Mode:") && unpaired.contains("off"), "{unpaired}");
+        assert!(unpaired.contains("Server:") && unpaired.contains("not set"), "{unpaired}");
+        assert!(unpaired.contains("linkfuse server pair"), "{unpaired}");
+
+        cfg.tunnel.mode = TunnelMode::AllExcept;
+        cfg.tunnel.server = Some("203.0.113.7:443".parse().expect("addr"));
+        cfg.tunnel.server_key = Some(server.to_base64());
+        let text = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        for want in ["Mode:", "all_except", "Server:", "203.0.113.7:443", "Server key:", &fingerprint(&server),
+            "This PC's key:", "This PC's public key:", &pc.public.to_base64()]
+        {
+            assert!(text.contains(want), "{want:?} missing in {text}");
+        }
+        // Only a short fingerprint of the server's key.
+        assert!(!text.contains(&server.to_base64()), "{text}");
+        // Never the private key, in any form.
+        let private = pc.private_to_bytes();
+        let hex: String = private.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!text.contains(pc.private_to_base64().as_str()), "{text}");
+        assert!(!text.contains(&hex), "{text}");
+
+        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("the file is damaged".into()));
+        assert!(bad.contains("the file is damaged"), "{bad}");
+        // Paired, but mode off.
+        cfg.tunnel.mode = TunnelMode::Off;
+        assert!(status_text(&cfg.tunnel, &KeyState::Loaded(pc.public)).contains("off"));
+        // A mode without a server: says it stays off.
+        cfg.tunnel.mode = TunnelMode::All;
+        cfg.tunnel.server = None;
+        let half = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        assert!(half.contains("off until"), "{half}");
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use linkfuse_wire::keys::StaticKeypair;
+    use std::io::Cursor;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-cli-x-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn server_address_forms() {
+        let ok = |t: &str| check_server_address(t).map(|a| a.to_string());
+        assert_eq!(ok("1.2.3.4").as_deref(), Ok("1.2.3.4:443"));
+        assert_eq!(ok("1.2.3.4:1").as_deref(), Ok("1.2.3.4:1"));
+        assert_eq!(ok("1.2.3.4:65535").as_deref(), Ok("1.2.3.4:65535"));
+        assert_eq!(ok("\t1.2.3.4:8443\n").as_deref(), Ok("1.2.3.4:8443"));
+        for bad in [
+            "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:", "1.2.3.4:-1", "1.2.3.4:+80", "1.2.3.4:80:80", ":443",
+            "1.2.3.4 junk", "1.2.3.4:80 junk", "1.2.3.4 80", "1.2.3.4 : 80", "1.2.3.4,", "1.2.3.4;", "1.2.3.4/32",
+            "http://1.2.3.4", "1.2.3.4\0", "::1", "[::1]:443", "::ffff:1.2.3.4", "[::ffff:1.2.3.4]:443",
+            "localhost", "localhost:443", "example.com:443", "1.2.3", "1.2.3.4.5", "256.1.1.1",
+            "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "\u{ff11}.2.3.4", "1.2.3.4\u{a0}x",
+        ] {
+            assert!(check_server_address(bad).is_err(), "accepted {bad:?}");
+        }
+        for odd in ["\u{feff}1.2.3.4", "1.2.3.4\u{200b}", &"9".repeat(10_000)] {
+            let _ = check_server_address(odd);
+        }
+    }
+
+    #[test]
+    fn server_key_forms() {
+        let own = StaticKeypair::from_private([3; 32]).public;
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let text = server.to_base64();
+        assert_eq!(text.len(), 44);
+        assert_eq!(check_server_key(&format!("\t{text}  "), &own), Ok(server));
+        for n in [1usize, 10, 43] {
+            let e = check_server_key(&text[..n], &own).expect_err("short");
+            assert!(e.contains("44"), "{e}");
+        }
+        let long = format!("{text}A");
+        assert!(check_server_key(&long, &own).expect_err("long").contains("44"));
+        assert!(check_server_key(&"A".repeat(100_000), &own).is_err());
+        for c in ['!', ' ', '\n', '-', '_', '*', '\u{e9}', '\0'] {
+            let mut chars: Vec<char> = text.chars().collect();
+            chars[5] = c;
+            let bad: String = chars.into_iter().collect();
+            assert!(check_server_key(&bad, &own).is_err(), "accepted {c:?}");
+        }
+        let wrapped = format!("{}\n{}", &text[..22], &text[22..]);
+        assert!(check_server_key(&wrapped, &own).is_err());
+        assert!(check_server_key(text.trim_end_matches('='), &own).is_err());
+        let wide = "\u{e9}".repeat(44);
+        assert!(check_server_key(&wide, &own).is_err());
+        let wide = "\u{e9}".repeat(30);
+        assert!(!check_server_key(&wide, &own).expect_err("wide").is_empty());
+        assert!(check_server_key(&format!(" {}\r\n", own.to_base64()), &own).expect_err("own").contains("own"));
+    }
+
+    #[test]
+    fn answer_longer_than_the_limit_is_an_error_at_each_prompt() {
+        for len in [MAX_ANSWER + 1, MAX_ANSWER + 2, MAX_ANSWER + 3, MAX_ANSWER + 4, 100_000] {
+            let mut out = Vec::new();
+            let mut input = Cursor::new(format!("{}\n", "a".repeat(len)).into_bytes());
+            let err = ask(&mut input, &mut out, "Q: ", |t| Ok::<_, String>(t.to_string())).expect_err("too long");
+            assert!(err.to_string().contains("nothing was saved"), "{len}: {err:#}");
+        }
+        let mut input = Cursor::new(format!("{}x\n", " ".repeat(MAX_ANSWER + 10)).into_bytes());
+        assert!(read_answer(&mut input).is_err());
+        let mut input = Cursor::new(format!("{}\r\n", "a".repeat(MAX_ANSWER)).into_bytes());
+        assert_eq!(read_answer(&mut input).expect("ok").map(|a| a.len()), Some(MAX_ANSWER));
+        let mut input = Cursor::new(vec![0xFF, 0xFE, b'\n']);
+        assert!(read_answer(&mut input).is_err());
+        let mut input = Cursor::new(format!("{}\n", "\u{e9}".repeat(MAX_ANSWER)).into_bytes());
+        assert!(read_answer(&mut input).is_err());
+    }
+
+    #[test]
+    fn eof_at_each_prompt_saves_nothing() {
+        let dir = tmp_dir("eof");
+        let path = dir.join("linkfuse.toml");
+        let own = StaticKeypair::from_private([3; 32]).public;
+        let server_key = StaticKeypair::from_private([4; 32]).public.to_base64();
+        for script in ["", "   ", "1.2.3.4", "bad\n", "1.2.3.4\n", "1.2.3.4\nbad\n", "1.2.3.4\n\n"] {
+            let mut input = Cursor::new(script.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let flow = (|| -> Result<()> {
+                let server = ask(&mut input, &mut out, "A: ", check_server_address)?;
+                let key = ask(&mut input, &mut out, "K: ", |t| check_server_key(t, &own))?;
+                save_pair(&path, server, &key)?;
+                Ok(())
+            })();
+            let err = flow.expect_err(script);
+            assert!(err.to_string().contains("nothing was saved"), "{script:?}: {err:#}");
+            assert!(!path.exists(), "{script:?}: wrote the config");
+        }
+        let mut input = Cursor::new(format!("1.2.3.4\n{server_key}\n").into_bytes());
+        let mut out = Vec::new();
+        let server = ask(&mut input, &mut out, "A: ", check_server_address).expect("a");
+        let key = ask(&mut input, &mut out, "K: ", |t| check_server_key(t, &own)).expect("k");
+        save_pair(&path, server, &key).expect("saved");
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_bad_answers_repeat_the_prompt() {
+        let mut input = Cursor::new(b"a\nb\nc\n1.2.3.4:80\n".to_vec());
+        let mut out = Vec::new();
+        let addr = ask(&mut input, &mut out, "A: ", check_server_address).expect("a");
+        assert_eq!(addr.port(), 80);
+        let shown = String::from_utf8(out).expect("utf-8");
+        assert_eq!(shown.matches("A: ").count(), 4);
+        assert_eq!(shown.matches("Try again").count(), 3);
+    }
+
+    #[test]
+    fn pairing_keeps_the_mode_list_and_comments() {
+        let dir = tmp_dir("keep");
+        let path = dir.join("linkfuse.toml");
+        let k1 = StaticKeypair::from_private([4; 32]).public;
+        let k2 = StaticKeypair::from_private([5; 32]).public;
+        std::fs::write(&path, "# my notes\n[tunnel]\nmode = \"only_listed\"\ndomains = [\"example.org\"]\n")
+            .expect("write");
+        let cfg = save_pair(&path, "1.2.3.4:443".parse().expect("a"), &k1).expect("saved");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
+        assert_eq!(cfg.tunnel.domains, vec!["example.org".to_string()]);
+        let text = std::fs::read_to_string(&path).expect("file");
+        assert!(text.contains("# my notes"), "{text}");
+        assert!(path.with_extension("toml.bak").exists());
+        let cfg = save_pair(&path, "5.6.7.8:9".parse().expect("a"), &k2).expect("saved");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
+        assert_eq!(cfg.tunnel.domains, vec!["example.org".to_string()]);
+        assert_eq!(cfg.tunnel.server, Some("5.6.7.8:9".parse().expect("a")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_into_an_unreadable_config_fails_and_keeps_the_file() {
+        let dir = tmp_dir("badcfg");
+        let path = dir.join("linkfuse.toml");
+        std::fs::write(&path, "this is [not toml").expect("write");
+        let k = StaticKeypair::from_private([4; 32]).public;
+        assert!(save_pair(&path, "1.2.3.4:443".parse().expect("a"), &k).is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), "this is [not toml");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_and_paired_text_show_only_a_short_fingerprint() {
+        let pc = StaticKeypair::from_private([0x42; 32]);
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let fp = fingerprint(&server);
+        assert_eq!(fp.chars().count(), 9, "{fp}");
+        assert!(server.to_base64().starts_with(fp.trim_end_matches('\u{2026}')));
+
+        let dir = tmp_dir("paired-text");
+        let path = dir.join("linkfuse.toml");
+        let cfg = save_pair(&path, "1.2.3.4:443".parse().expect("a"), &server).expect("saved");
+        let text = paired_text(&cfg, &path);
+        assert!(text.contains(&fp), "{text}");
+        assert!(!text.contains(&server.to_base64()), "{text}");
+        assert!(!text.contains(pc.private_to_base64().as_str()), "{text}");
+
+        let mut t = cfg.tunnel.clone();
+        t.server_key = Some("SECRET-NOT-A-KEY".into());
+        let s = status_text(&t, &KeyState::Missing);
+        assert!(s.contains("not valid") && !s.contains("SECRET-NOT-A-KEY"), "{s}");
+        assert!(s.contains("missing"), "{s}");
+        let paired = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        assert!(!paired.contains("linkfuse server pair"), "{paired}");
+        let hex: String = pc.private_to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("damaged".into()));
+        assert!(!bad.contains(&hex) && !bad.contains(pc.private_to_base64().as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_script_lists_the_key_files() {
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/uninstall.ps1"))
+            .expect("script");
+        for name in ["tunnel-key.bin", "tunnel-key.bin.tmp", "tunnel-key.bin.old"] {
+            assert!(script.contains(&format!("'{name}'")), "uninstall.ps1 does not list {name}");
+        }
+        let roaming = script.lines().find(|l| l.contains("$roaming 'LinkFuse'")).expect("roaming line");
+        assert!(roaming.contains("'tunnel-key.bin.old'"), "{roaming}");
     }
 }

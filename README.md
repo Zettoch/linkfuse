@@ -181,7 +181,22 @@ troubleshooting:
 linkfuse list            # usable adapters (add --all to see every adapter and why it's skipped)
 linkfuse test            # connect through each link and show its public IP
 linkfuse run             # start LinkFuse in the console (logs only; the window shows live speeds)
+linkfuse server pair     # pair this PC with your own tunnel server
+linkfuse tunnel status   # the tunnel's settings and this PC's public key
 ```
+
+`server pair` makes this PC's tunnel key the first time and prints its public key. Paste that
+key into the server (its install script asks for it). Then type the server's address (`ip` or
+`ip:port`; the port is 443 if left out) and paste the server's public key. LinkFuse checks both
+and saves them in the config file. The first pairing also sets the tunnel mode to
+`all_except`, with the suggested banking and government domains going direct. The tunnel
+starts with the next whole-system run. Ctrl+C stops pairing with nothing saved.
+
+The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
+your user account (DPAPI). It is never in the config file. Only your Windows user on this PC can
+read it, so a copy on another PC or account doesn't work. If the file can't be read, LinkFuse
+says so and doesn't replace it: `linkfuse server pair --new-key` makes a new key (the old file
+is kept as `tunnel-key.bin.old`), and the server then needs the new public key.
 
 `list` adds "metered" after the status of a usable link when Windows marks a connection as
 metered, or "phone" for phone USB tethering. Such links may need a daily data cap.
@@ -422,7 +437,7 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   written to a new temporary file that is opened without following links, then renamed into
   place; the logs also start as new files that way, and no file is read through a link. LinkFuse
   doesn't write there at all if its folder in `%APPDATA%` or `%LOCALAPPDATA%` is itself a link.
-- `unsafe` is denied across the workspace, with five small, documented exceptions:
+- `unsafe` is denied across the workspace, with six small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
     bounded, unaligned reads. It also reads each adapter's id (a GUID, at most 64 bytes);
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
@@ -435,7 +450,11 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
     TCP and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer of at most
     16 MiB, reads rows only within the row count and the buffer, and asks for the owning
     program's path (`OpenProcess` with limited query rights, `QueryFullProcessImageNameW` into
-    a fixed-size buffer; the handle is always closed).
+    a fixed-size buffer; the handle is always closed);
+  - the tunnel key's encryption (`crates/linkfuse-core/src/secret.rs`): `CryptProtectData` and
+    `CryptUnprotectData` (Windows DPAPI, current user, no prompts) on our own data: at most
+    1 KiB to encrypt, at most 4 KiB to decrypt. Windows' output is always freed with `LocalFree`, and the decrypted copy is wiped
+    first.
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):

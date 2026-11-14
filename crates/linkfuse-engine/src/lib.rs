@@ -11,6 +11,7 @@ pub mod format;
 pub mod logfile;
 pub mod paths;
 pub mod settings;
+pub mod tunnel_key;
 
 use anyhow::{Context, Result, bail};
 use linkfuse_core::backup::{BackupEpisode, BackupEvent};

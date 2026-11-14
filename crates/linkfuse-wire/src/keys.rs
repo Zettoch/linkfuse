@@ -118,6 +118,12 @@ impl StaticKeypair {
         text
     }
 
+    /// The private key's bytes, for the PC's encrypted key file. Wiped from memory when
+    /// dropped. Never log them.
+    pub fn private_to_bytes(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        Zeroizing::new(self.private)
+    }
+
     /// The key pair for a stored private key. The public key is derived from it.
     pub fn from_private(mut bytes: [u8; KEY_LEN]) -> StaticKeypair {
         // x25519-dalek wipes its copy of the private key when `secret` is dropped.
@@ -260,6 +266,14 @@ mod tests {
             StaticKeypair::from_private_base64("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==").err(),
             Some(KeyError::WrongLength)
         );
+    }
+
+    #[test]
+    fn private_bytes_round_trip_for_the_key_file() {
+        let a = StaticKeypair::generate();
+        let bytes = a.private_to_bytes();
+        assert_eq!(*bytes, a.private);
+        assert_eq!(StaticKeypair::from_private(*bytes).public, a.public);
     }
 
     #[test]

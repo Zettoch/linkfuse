@@ -1,7 +1,7 @@
 //! Which program owns a local socket (for the tunnel's app list).
 //!
 //! One of the small places in LinkFuse that use `unsafe` (with `iface/windows.rs`, `clock`,
-//! `desktop` and `hardening`), in the private `imp` module only. It asks Windows for its TCP and
+//! `desktop`, `hardening` and `secret`), in the private `imp` module only. It asks Windows for its TCP and
 //! UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer of our own, then for
 //! the owning program's path (`OpenProcess` + `QueryFullProcessImageNameW`). The tables are
 //! decoded with safe code.

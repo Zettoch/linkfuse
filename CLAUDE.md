@@ -50,18 +50,20 @@ and `icon` is also a build-dependency of `cli` and `gui`.
 
 | Crate | Role |
 |---|---|
-| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `degraded` (when an up link counts as unreliable), `backup` (backup episodes for "backup" data saver mode), `policy` (destination rules / DNS-rebinding protection), `publicip` (the periodic checker; `check_all` is one round, for the setup), daily `usage` caps (+ the midnight `Tracker`), `usage_history` (per-day history file, 13 months, strict limits), `metered` (cap suggestions: Windows metered connections, phones), `safe_write` (atomic writes and bounded reads that never follow a link), `names` (case-insensitive name keys), `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard), `procinfo` (which program owns a local socket). |
+| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `degraded` (when an up link counts as unreliable), `backup` (backup episodes for "backup" data saver mode), `policy` (destination rules / DNS-rebinding protection), `publicip` (the periodic checker; `check_all` is one round, for the setup), daily `usage` caps (+ the midnight `Tracker`), `usage_history` (per-day history file, 13 months, strict limits), `metered` (cap suggestions: Windows metered connections, phones), `safe_write` (atomic writes and bounded reads that never follow a link), `names` (case-insensitive name keys), `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard), `procinfo` (which program owns a local socket), `secret` (DPAPI encryption for the current user, for the tunnel key). |
 | `linkfuse-proxy` | SOCKS5 + HTTP proxy servers (`socks5.rs`, `http.rs`, `relay.rs`), loopback-only; `tests/e2e.rs`. |
 | `linkfuse-tun` | Whole-system mode: Wintun load + hash check (`dll.rs`), routes via netsh (`routes.rs`, `RouteGuard`), packet pipe, ipstack flows (`flows.rs`), IPv6 block (`v6block.rs`), `system.rs` start/stop. |
 | `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`) and renames their usage history (`Tracker::rename`), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
-| `linkfuse-cli` | `linkfuse list` / `test` / `run [--system] [--log] [--pause-on-error]`. |
+| `linkfuse-cli` | `linkfuse list` / `test` / `run [--system] [--log] [--pause-on-error]` / `server pair [--new-key]` / `tunnel status`. |
 | `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,data_use_page,settings_page,log_page,setup_page}.rs` (`data_use_page` is the History screen; `history.rs` is the speed graphs' samples), `setup.rs` (first-run setup model: choices → `Settings`, connection + public-IP check on its own thread, `finish` with an injected save; shown by `app/setup_page.rs` while there is no `linkfuse.toml`, and the engine isn't started until Finish), `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
 | `linkfuse-icon` | Icon geometry drawn as SVG and as pixels (SDF), ICO writer, `.res` writer incl. VERSIONINFO (`res::program`). |
 | `linkfuse-icongen` | Writes `assets/icons/*`. |
 
 Runtime files: config `%APPDATA%\LinkFuse\linkfuse.toml` (a `linkfuse.toml` in the current folder
 is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, usage history
-`%APPDATA%\LinkFuse\usage-history.toml` (`.tmp` while written, `.bad` when found damaged), logs
+`%APPDATA%\LinkFuse\usage-history.toml` (`.tmp` while written, `.bad` when found damaged), the
+PC's tunnel key `%APPDATA%\LinkFuse\tunnel-key.bin` (DPAPI-encrypted; `engine::tunnel_key`;
+`.old` after `server pair --new-key`), logs
 (and `*.prev.log`), `crash.log` and lock file in `%LOCALAPPDATA%\LinkFuse\`
 (`scripts\uninstall.ps1` deletes user files by name: add new ones to its list).
 
@@ -75,7 +77,7 @@ keys (and the `settings.rs` editor, Settings page and tray menu if user-facing).
 ## Rules and conventions
 
 - **`unsafe` is denied workspace-wide.** The only allowed spots are `core/src/iface/windows.rs`,
-  `clock.rs`, `desktop.rs`, `hardening.rs` and `procinfo.rs`, each listed in README's Security section and in the
+  `clock.rs`, `desktop.rs`, `hardening.rs`, `procinfo.rs` and `secret.rs`, each listed in README's Security section and in the
   comment in the root `Cargo.toml`. Adding another needs the same documentation in both places.
   Every other crate except `linkfuse-proxy` also has `#![forbid(unsafe_code)]` (proxy relies on
   the workspace `deny`).

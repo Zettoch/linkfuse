@@ -11,7 +11,8 @@ publish = false
 [workspace.lints.rust]
 # Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list),
 # clock.rs (local date), desktop.rs (taskbar theme), hardening.rs (Redirection Guard, the
-# system folder) and procinfo.rs (which program owns a local socket, for the tunnel's app list).
+# system folder), procinfo.rs (which program owns a local socket, for the tunnel's app list) and
+# secret.rs (DPAPI: the tunnel key, encrypted for the current Windows user).
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 

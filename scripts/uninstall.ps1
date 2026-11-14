@@ -90,7 +90,7 @@ try {
         $roaming = [Environment]::GetFolderPath('ApplicationData')
         $local = [Environment]::GetFolderPath('LocalApplicationData')
         if ($roaming) {
-            Remove-OwnFiles (Join-Path $roaming 'LinkFuse') @('linkfuse.toml', 'linkfuse.toml.bak', 'linkfuse.toml.tmp', 'usage.toml', 'usage.toml.tmp', 'usage-history.toml', 'usage-history.toml.tmp', 'usage-history.toml.bad', 'usage-history.toml.bad2', 'usage-history.toml.bad3', 'usage-history.toml.bad4', 'usage-history.toml.bad5', 'usage-history.toml.bad6', 'usage-history.toml.bad7', 'usage-history.toml.bad8', 'usage-history.toml.bad9', 'linkfuse.toml.bak.tmp')
+            Remove-OwnFiles (Join-Path $roaming 'LinkFuse') @('linkfuse.toml', 'linkfuse.toml.bak', 'linkfuse.toml.tmp', 'usage.toml', 'usage.toml.tmp', 'usage-history.toml', 'usage-history.toml.tmp', 'usage-history.toml.bad', 'usage-history.toml.bad2', 'usage-history.toml.bad3', 'usage-history.toml.bad4', 'usage-history.toml.bad5', 'usage-history.toml.bad6', 'usage-history.toml.bad7', 'usage-history.toml.bad8', 'usage-history.toml.bad9', 'linkfuse.toml.bak.tmp', 'tunnel-key.bin', 'tunnel-key.bin.tmp', 'tunnel-key.bin.old')
         }
         if ($local) {
             Remove-OwnFiles (Join-Path $local 'LinkFuse') @('linkfuse-gui.log', 'linkfuse-gui.prev.log', 'linkfuse.log', 'linkfuse.prev.log', 'crash.log', 'crash.log.tmp', 'linkfuse-gui.lock', 'show-window', 'show-window.tmp')

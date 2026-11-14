@@ -1892,6 +1892,7 @@ dependencies = [
  "linkfuse-core",
  "linkfuse-engine",
  "linkfuse-icon",
+ "linkfuse-wire",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1909,6 +1910,7 @@ dependencies = [
  "toml",
  "tracing",
  "windows 0.62.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1919,9 +1921,11 @@ dependencies = [
  "linkfuse-core",
  "linkfuse-proxy",
  "linkfuse-tun",
+ "linkfuse-wire",
  "tokio",
  "toml_edit",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

@@ -15,15 +15,22 @@
 //! (the counters reset, then the day goes to the history) in the 5 s background task and when
 //! LinkFuse stops, so a stop just after midnight doesn't save yesterday's use under today's date.
 //! If the history can't be written, the finished day is kept and tried again on every save.
+//!
+//! The tunnel's bytes (into and out of the tunnel) are counted by the [`Tracker`] itself
+//! ([`Tracker::tunnel_counter`]) and saved under the reserved name [`TUNNEL`], next to the links.
+//! They are never given to a link: those bytes are already counted on the link that carried
+//! them, so they can't count toward a cap twice.
 
 use crate::clock::{self, Date};
 use crate::link::LinkTable;
 use crate::safe_write;
+pub use crate::usage_history::TUNNEL;
 use crate::usage_history::{self, History};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -64,6 +71,11 @@ pub fn load(path: &Path) -> Option<UsageFile> {
     }
 }
 
+/// Whether `name` is the tunnel's reserved name (in any case).
+fn is_tunnel(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TUNNEL)
+}
+
 /// Usage to restore for `today` (empty if the file is from another day).
 pub fn usage_for(file: Option<UsageFile>, today: Date) -> HashMap<String, u64> {
     match file {
@@ -100,9 +112,14 @@ pub fn save(path: &Path, file: &UsageFile) -> io::Result<()> {
 ///
 /// Returns the earlier day if writing it to the history failed, so it can be tried again.
 pub fn restore(table: &LinkTable, usage_path: &Path, history_path: Option<&Path>, today: Date) -> Option<Day> {
+    restore_with_tunnel(table, usage_path, history_path, today).0
+}
+
+/// [`restore`], and today's tunnel bytes from the file (never given to a link).
+fn restore_with_tunnel(table: &LinkTable, usage_path: &Path, history_path: Option<&Path>, today: Date) -> (Option<Day>, u64) {
     let Some(file) = load(usage_path) else {
         table.restore_usage(HashMap::new());
-        return None;
+        return (None, 0);
     };
     let mut failed = None;
     match Date::parse(&file.date) {
@@ -118,12 +135,14 @@ pub fn restore(table: &LinkTable, usage_path: &Path, history_path: Option<&Path>
         }
         None => tracing::warn!("the usage file has no valid date; not using it"),
     }
-    let usage = usage_for(Some(file), today);
+    let mut usage = usage_for(Some(file), today);
+    let tunnel_names: Vec<String> = usage.keys().filter(|n| is_tunnel(n)).cloned().collect();
+    let tunnel = tunnel_names.iter().filter_map(|n| usage.remove(n)).fold(0, u64::saturating_add);
     if !usage.is_empty() {
         tracing::info!(links = usage.len(), "restored today's data usage");
     }
     table.restore_usage(usage);
-    failed
+    (failed, tunnel)
 }
 
 /// A finished day and its use per connection name.
@@ -166,6 +185,11 @@ pub struct Tracker {
     /// [`Tracker::month_saved_with`]). Locked after `state`, never before it. Held while a day is
     /// finished, from the counters' reset until it holds the finished day.
     month_saved: Mutex<BTreeMap<String, u64>>,
+    /// Today's tunnel bytes (see [`Tracker::tunnel_counter`]). Reset while `month_saved` is
+    /// locked, like the links' counters.
+    tunnel_today: Arc<AtomicU64>,
+    /// An adapter carries the reserved name [`TUNNEL`] and was warned about (once).
+    reserved_warned: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -184,14 +208,20 @@ impl Tracker {
             usage_path,
             history_path,
             month_saved: Mutex::default(),
+            tunnel_today: Arc::default(),
+            reserved_warned: AtomicBool::new(false),
         }
     }
 
     /// Start-up: [`restore`] today's use (an older day goes to the history), then track `today`.
     pub fn start(table: &LinkTable, today: Date, usage_path: Option<PathBuf>, history_path: Option<PathBuf>) -> Tracker {
-        let failed = usage_path.as_deref().and_then(|p| restore(table, p, history_path.as_deref(), today));
+        let (failed, tunnel) = match usage_path.as_deref() {
+            Some(p) => restore_with_tunnel(table, p, history_path.as_deref(), today),
+            None => (None, 0),
+        };
         let tracker = Tracker::new(today, usage_path, history_path);
         tracker.lock().pending = failed;
+        tracker.tunnel_today.store(tunnel, Ordering::Relaxed);
         tracker.refresh_month(today);
         tracker
     }
@@ -211,7 +241,46 @@ impl Tracker {
     /// The month's saved days alone (see [`Tracker::month_saved_with`]).
     #[cfg(test)]
     fn month_saved(&self) -> BTreeMap<String, u64> {
-        self.month().clone()
+        links_only(&self.month())
+    }
+
+    /// Today's tunnel bytes. The tunnel client adds to it (into and out of the tunnel); a new
+    /// day sets it back to zero. Saved under [`TUNNEL`], never on a link.
+    pub fn tunnel_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.tunnel_today)
+    }
+
+    /// The tunnel's bytes this month: the finished days in the history file plus today.
+    pub fn tunnel_month(&self) -> u64 {
+        let month = self.month();
+        let saved = month.iter().filter(|(n, _)| is_tunnel(n)).fold(0u64, |a, (_, b)| a.saturating_add(*b));
+        saved.saturating_add(self.tunnel_today.load(Ordering::Relaxed))
+    }
+
+    /// Today's use to save: the links', and the tunnel's under [`TUNNEL`] (when not zero).
+    fn today_used(&self, table: &LinkTable, day: Date) -> UsageFile {
+        let mut file = UsageFile { date: day.to_string(), used: self.links_used(table, day) };
+        let tunnel = self.tunnel_today.load(Ordering::Relaxed);
+        if tunnel > 0 {
+            file.used.insert(TUNNEL.to_string(), tunnel);
+        }
+        file
+    }
+
+    /// The links' use of `day`, without an adapter that happens to carry the reserved name
+    /// [`TUNNEL`]: its use would mix with the tunnel's, so it is not saved (its daily cap still
+    /// works while LinkFuse runs). Warned about once.
+    fn links_used(&self, table: &LinkTable, day: Date) -> BTreeMap<String, u64> {
+        let mut used = snapshot(table, day).used;
+        let before = used.len();
+        used.retain(|n, _| !is_tunnel(n));
+        if used.len() != before && !self.reserved_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "an adapter is named \"{TUNNEL}\", the name LinkFuse keeps for the tunnel's data use; \
+                 its data use is not saved. Rename the adapter in Windows to keep it"
+            );
+        }
+        used
     }
 
     /// Run `f` (which reads the links' counters) and take the data use of this month's finished
@@ -222,9 +291,10 @@ impl Tracker {
     ///
     /// No day can finish in between, so the two always fit together: "this month" (saved days
     /// plus today) never dips, and never counts the finished day twice, while a day is finished.
+    /// The tunnel's bytes ([`TUNNEL`]) are not in it: see [`Tracker::tunnel_month`].
     pub fn month_saved_with<R>(&self, f: impl FnOnce() -> R) -> (R, BTreeMap<String, u64>) {
         let month = self.month();
-        (f(), month.clone())
+        (f(), links_only(&month))
     }
 
     fn lock(&self) -> MutexGuard<'_, DayState> {
@@ -277,7 +347,7 @@ impl Tracker {
             state.day = today;
         }
         match &self.usage_path {
-            Some(p) => save(p, &snapshot(table, state.day)),
+            Some(p) => save(p, &self.today_used(table, state.day)),
             None => Ok(()),
         }
     }
@@ -305,7 +375,11 @@ impl Tracker {
         // The old day's numbers, taken just before the reset so almost no traffic falls between
         // the two (traffic during the slow history write below counts for the new day). Caps
         // are per day, so the old day's totals aren't needed after this.
-        let used = snapshot(table, old).used;
+        let mut used = self.links_used(table, old);
+        let tunnel = self.tunnel_today.swap(0, Ordering::Relaxed);
+        if tunnel > 0 {
+            used.insert(TUNNEL.to_string(), tunnel);
+        }
         table.start_new_day();
         tracing::info!(date = %today, "new day: data usage counters reset");
         // A crash from here on loses nothing: usage.toml still holds the old date and its last
@@ -337,6 +411,11 @@ impl Tracker {
         // A new month starts empty; the same month now includes the finished day.
         *month = self.read_month(today);
     }
+}
+
+/// `month` without the tunnel's bytes: connections only.
+fn links_only(month: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    month.iter().filter(|(n, _)| !is_tunnel(n)).map(|(n, b)| (n.clone(), *b)).collect()
 }
 
 /// Background task: every [`SAVE_INTERVAL`] (5 s), finish the day at local midnight and save
@@ -860,5 +939,206 @@ mod tests {
         });
         assert_eq!(tracker.month_saved_with(|| l.used_today()), (0, phone(1_100)));
         cleanup(&usage);
+    }
+
+    #[test]
+    fn an_adapter_with_the_reserved_name_stays_apart() {
+        let (usage, history) = tmp_files("tunnel-reserved");
+        let (t, l) = table_with(1_000);
+        let odd = t.add_static(TUNNEL, LinkKind::Ethernet, LinkAddrs::default(), 1);
+        odd.add_down(500);
+        let tracker = Tracker::new(D, Some(usage.clone()), Some(history.clone()));
+        tracker.tunnel_counter().fetch_add(70, Ordering::Relaxed);
+        tracker.tick(&t, D).expect("save");
+        tracker.tick(&t, D).expect("save");
+        assert!(tracker.reserved_warned.load(Ordering::Relaxed), "warned (once: a flag)");
+        assert_eq!(load(&usage).expect("usage.toml").used, with_tunnel(1_000, 70), "the adapter's use is not mixed in");
+        assert_eq!((odd.used_today(), l.used_today()), (500, 1_000), "live counters untouched");
+
+        // The strict history file takes the name as it is (spaces, parentheses).
+        tracker.tick(&t, D.add_days(1)).expect("save");
+        assert_eq!(history_day(&history, D), Some(with_tunnel(1_000, 70)));
+        assert_eq!(tracker.tunnel_month(), 70);
+        cleanup(&usage);
+    }
+
+    fn with_tunnel(link: u64, tunnel: u64) -> BTreeMap<String, u64> {
+        BTreeMap::from([("phone".to_string(), link), (TUNNEL.to_string(), tunnel)])
+    }
+
+    #[test]
+    fn tunnel_bytes_do_not_count_toward_links() {
+        let (usage, history) = tmp_files("tunnel-apart");
+        let (t, l) = table_with(1_000);
+        let tracker = Tracker::new(D, Some(usage.clone()), Some(history.clone()));
+        tracker.tunnel_counter().fetch_add(400, Ordering::Relaxed);
+        tracker.tick(&t, D).expect("save");
+        assert_eq!(l.used_today(), 1_000, "the link's counter is its own");
+        assert_eq!(load(&usage).expect("usage.toml").used, with_tunnel(1_000, 400), "saved under its own name");
+
+        // A start on the same day restores the tunnel's bytes to the tunnel, not to a link.
+        let t2 = LinkTable::new(Config::default());
+        let l2 = t2.add_static("phone", LinkKind::Usb, LinkAddrs::default(), 1);
+        let tracker2 = Tracker::start(&t2, D, Some(usage.clone()), Some(history.clone()));
+        assert_eq!(l2.used_today(), 1_000);
+        assert_eq!(tracker2.tunnel_counter().load(Ordering::Relaxed), 400);
+        // A link that appears later under the reserved name gets nothing of it.
+        let late = t2.add_static(TUNNEL, LinkKind::Ethernet, LinkAddrs::default(), 1);
+        assert_eq!(late.used_today(), 0);
+
+        // The finished day keeps it apart in the history; the links' month leaves it out.
+        tracker2.tick(&t2, D.add_days(1)).expect("save");
+        assert_eq!(history_day(&history, D), Some(with_tunnel(1_000, 400)));
+        let (_, month) = tracker2.month_saved_with(|| ());
+        assert_eq!(month, phone(1_000), "no connection called tunnel");
+        assert_eq!(tracker2.tunnel_month(), 400);
+        assert_eq!(tracker2.tunnel_counter().load(Ordering::Relaxed), 0, "today starts from zero");
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn month_total_accumulates() {
+        let (usage, history) = tmp_files("tunnel-month");
+        let last = Date { year: 2026, month: 11, day: 29 };
+        usage_history::append_day(&history, Date { year: 2026, month: 11, day: 2 }, &with_tunnel(5, 100)).expect("append");
+        let (t, _l) = table_with(0);
+        let tracker = Tracker::start(&t, last, Some(usage.clone()), Some(history.clone()));
+        assert_eq!(tracker.tunnel_month(), 100, "saved days");
+        let counter = tracker.tunnel_counter();
+        counter.fetch_add(30, Ordering::Relaxed);
+        assert_eq!(tracker.tunnel_month(), 130, "plus today");
+
+        // The day changes: the month keeps it, today starts again.
+        tracker.tick(&t, last.add_days(1)).expect("save");
+        assert_eq!(tracker.tunnel_month(), 130);
+        counter.fetch_add(7, Ordering::Relaxed);
+        assert_eq!(tracker.tunnel_month(), 137);
+
+        // A new month starts with today's bytes alone.
+        tracker.tick(&t, Date { year: 2026, month: 12, day: 1 }).expect("save");
+        assert_eq!(tracker.tunnel_month(), 0);
+        counter.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(tracker.tunnel_month(), 2);
+        assert_eq!(file_month(&history, last).get(TUNNEL), Some(&137), "November is complete in the file");
+        cleanup(&usage);
+    }
+
+    // ---- tester additions (Task 14) ----
+
+    #[test]
+    fn the_reserved_name_matches_in_any_case_and_never_reaches_a_link() {
+        let (usage, history) = tmp_files("tunnel-case");
+        save(
+            &usage,
+            &UsageFile {
+                date: D.to_string(),
+                used: BTreeMap::from([
+                    ("phone".to_string(), 50),
+                    ("(linkfuse TUNNEL)".to_string(), 300),
+                    (TUNNEL.to_string(), 5),
+                ]),
+            },
+        )
+        .expect("save");
+        let t = LinkTable::new(Config::default());
+        let phone_link = t.add_static("phone", LinkKind::Usb, LinkAddrs::default(), 1);
+        let odd = t.add_static("(LINKFUSE tunnel)", LinkKind::Ethernet, LinkAddrs::default(), 1);
+        let tracker = Tracker::start(&t, D, Some(usage.clone()), Some(history.clone()));
+        assert_eq!(phone_link.used_today(), 50);
+        assert_eq!(odd.used_today(), 0, "an adapter with that name gets none of the tunnel's bytes");
+        assert_eq!(tracker.tunnel_counter().load(Ordering::Relaxed), 305);
+        assert_eq!(tracker.tunnel_month(), 305);
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn yesterdays_tunnel_bytes_go_to_the_history_not_to_today() {
+        let (usage, history) = tmp_files("tunnel-old-day");
+        let yesterday = D.add_days(-1);
+        save(&usage, &UsageFile { date: yesterday.to_string(), used: with_tunnel(10, 99) }).expect("save");
+        let (t, _l) = table_with(0);
+        let tracker = Tracker::start(&t, D, Some(usage.clone()), Some(history.clone()));
+        assert_eq!(tracker.tunnel_counter().load(Ordering::Relaxed), 0, "a new day starts at zero");
+        assert_eq!(history_day(&history, yesterday), Some(with_tunnel(10, 99)));
+        assert_eq!(tracker.tunnel_month(), 99, "this month's finished days");
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn a_failed_history_write_does_not_make_the_tunnel_month_dip() {
+        let (usage, history) = tmp_files("tunnel-retry");
+        std::fs::create_dir_all(&history).expect("a folder where the history file should be");
+        let (t, _l) = table_with(10);
+        let tracker = Tracker::new(D, Some(usage.clone()), Some(history.clone()));
+        tracker.tunnel_counter().fetch_add(500, Ordering::Relaxed);
+        assert_eq!(tracker.tunnel_month(), 500);
+        tracker.tick(&t, D.add_days(1)).expect("usage.toml is still saved");
+        assert_eq!(tracker.pending(), Some((D, with_tunnel(10, 500))), "kept to try again");
+        // Like the links' month (see a_failed_history_write_is_tried_again), the waiting day is
+        // not in the month until it is written.
+        assert!(tracker.month_saved().is_empty());
+        assert_eq!(tracker.tunnel_month(), 0, "same as the links: nothing until it is written");
+        std::fs::remove_dir(&history).expect("fix the path");
+        tracker.tick(&t, D.add_days(1)).expect("save");
+        assert_eq!(tracker.tunnel_month(), 500, "and not twice once it is written");
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn tunnel_bytes_never_push_a_link_over_its_cap() {
+        let (usage, history) = tmp_files("tunnel-cap");
+        let (t, l) = table_with(900);
+        l.set_data_cap(Some(1_000));
+        let tracker = Tracker::new(D, Some(usage.clone()), Some(history.clone()));
+        tracker.tunnel_counter().fetch_add(50_000_000, Ordering::Relaxed);
+        tracker.tick(&t, D).expect("save");
+        assert!(!l.is_capped());
+        let t2 = LinkTable::new(Config::default());
+        let l2 = t2.add_static("phone", LinkKind::Usb, LinkAddrs::default(), 1);
+        l2.set_data_cap(Some(1_000));
+        let _tracker2 = Tracker::start(&t2, D, Some(usage.clone()), Some(history));
+        assert_eq!(l2.used_today(), 900);
+        assert!(!l2.is_capped(), "after a restart too");
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn an_adapter_called_just_tunnel_is_a_normal_connection() {
+        let (usage, history) = tmp_files("tunnel-plain");
+        let t = LinkTable::new(Config::default());
+        let a = t.add_static("tunnel", LinkKind::Ethernet, LinkAddrs::default(), 1);
+        a.add_down(700);
+        let tracker = Tracker::new(D, Some(usage.clone()), Some(history.clone()));
+        tracker.tunnel_counter().fetch_add(3, Ordering::Relaxed);
+        tracker.tick(&t, D).expect("save");
+        assert!(!tracker.reserved_warned.load(Ordering::Relaxed), "no warning");
+        assert_eq!(load(&usage).expect("usage").used, BTreeMap::from([("tunnel".to_string(), 700), (TUNNEL.to_string(), 3)]));
+        tracker.tick(&t, D.add_days(1)).expect("save");
+        let (_, month) = tracker.month_saved_with(|| ());
+        assert_eq!(month, BTreeMap::from([("tunnel".to_string(), 700)]), "in the links' month");
+        assert_eq!(tracker.tunnel_month(), 3);
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn tunnel_month_counts_the_reserved_name_in_any_case_and_saturates() {
+        let (usage, history) = tmp_files("tunnel-sat");
+        usage_history::append_day(&history, D.add_days(-1), &BTreeMap::from([("(LINKFUSE TUNNEL)".to_string(), i64::MAX as u64)]))
+            .expect("append");
+        let (t, _l) = table_with(0);
+        let tracker = Tracker::start(&t, D, Some(usage.clone()), Some(history));
+        tracker.tunnel_counter().fetch_add(u64::MAX, Ordering::Relaxed);
+        assert_eq!(tracker.tunnel_month(), u64::MAX, "no overflow panic");
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn the_tunnel_counter_resets_with_the_day_even_without_files() {
+        let (t, _l) = table_with(0);
+        let tracker = Tracker::new(D, None, None);
+        tracker.tunnel_counter().fetch_add(8, Ordering::Relaxed);
+        tracker.tick(&t, D.add_days(1)).expect("ok");
+        assert_eq!(tracker.tunnel_counter().load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.tunnel_month(), 0, "no history file: nothing is kept");
     }
 }

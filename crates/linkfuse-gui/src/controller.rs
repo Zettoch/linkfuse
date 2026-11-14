@@ -5,8 +5,11 @@
 
 use crate::history::History;
 use crate::notify::{Toasts, Watcher, episode_message};
+use linkfuse_core::config::TunnelConfig;
 use linkfuse_core::{CapMove, Config};
-use linkfuse_engine::{Engine, EngineOptions, EngineStatus, Problem, Verdict, Watchdog, load_config, problem};
+use linkfuse_engine::{
+    Engine, EngineOptions, EngineStatus, Problem, TunnelChange, Verdict, Watchdog, load_config, problem,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -72,6 +75,15 @@ pub enum Command {
     SetNotifications { on: bool, announce: bool },
     /// Stop and end the controller; `done` is signalled once everything is cleaned up.
     Quit { done: std::sync::mpsc::Sender<()> },
+    /// Tunnel mode or list edits (already saved): applied to new connections at once, without a
+    /// restart.
+    #[expect(dead_code, reason = "sent by the Settings page (Task 15)")]
+    SetTunnelRules(TunnelConfig),
+    /// Tunnel server or key edits (already saved): only the tunnel restarts. When whole-system
+    /// mode runs without the tunnel (it wasn't paired at start), LinkFuse restarts instead,
+    /// reading the saved settings.
+    #[expect(dead_code, reason = "sent by the Settings page (Task 15)")]
+    RestartTunnel(TunnelConfig),
 }
 
 /// The controller task. `repaint` asks the window to redraw.
@@ -128,6 +140,26 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         stop(&mut engine, &shared, "LinkFuse quit", &repaint);
                         let _ = done.send(());
                         return;
+                    }
+                    Command::SetTunnelRules(cfg) | Command::RestartTunnel(cfg) if engine.is_none() => {
+                        // Stopped: the next start reads the saved settings.
+                        tracing::debug!(server = ?cfg.server, "tunnel settings change while stopped");
+                    }
+                    Command::SetTunnelRules(cfg) => {
+                        if let Some(system) = change_tunnel(&mut engine, &shared, &cfg, false).await {
+                            stop(&mut engine, &shared, "restarting to start the tunnel", &repaint);
+                            engine = start(system, &shared, &repaint).await;
+                            watcher = Watcher::default();
+                            notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
+                        }
+                    }
+                    Command::RestartTunnel(cfg) => {
+                        if let Some(system) = change_tunnel(&mut engine, &shared, &cfg, true).await {
+                            stop(&mut engine, &shared, "restarting to start the tunnel", &repaint);
+                            engine = start(system, &shared, &repaint).await;
+                            watcher = Watcher::default();
+                            notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
+                        }
                     }
                 }
             }
@@ -249,6 +281,18 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
     engine
 }
 
+/// Applies tunnel settings to the running engine: the rules only, or (`restart`) a new tunnel
+/// client too. `Some(system)` when the whole engine must restart instead (see
+/// [`TunnelChange::RestartNeeded`]).
+async fn change_tunnel(engine: &mut Option<Engine>, shared: &SharedState, cfg: &TunnelConfig, restart: bool) -> Option<bool> {
+    let e = engine.as_mut()?;
+    let change = if restart { e.restart_tunnel(cfg).await } else { e.set_tunnel_rules(cfg).await };
+    if let Some(info) = &mut lock(shared).info {
+        info.config.tunnel = cfg.clone();
+    }
+    (change == TunnelChange::RestartNeeded).then(|| e.system())
+}
+
 fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint: &impl Fn()) {
     let Some(e) = engine.take() else { return };
     lock(shared).phase = Phase::Stopping;
@@ -295,5 +339,47 @@ mod tests {
         let port = anyhow::Error::new(linkfuse_engine::PortInUse("127.0.0.1:1080".parse().expect("addr")));
         assert!(explain(&port).contains("127.0.0.1:1080"));
         assert_eq!(explain(&anyhow::anyhow!("no usable internet connection found")), "no usable internet connection found");
+    }
+
+    // ---- tester additions (Task 14) ----
+
+    fn tunnel_cfg(mode: linkfuse_core::config::TunnelMode) -> TunnelConfig {
+        TunnelConfig {
+            mode,
+            server: Some("203.0.113.9:443".parse().expect("addr")),
+            server_key: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+            apps: Vec::new(),
+            domains: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn change_tunnel_without_an_engine_does_nothing() {
+        let shared: SharedState = Arc::default();
+        let mut engine = None;
+        for restart in [false, true] {
+            assert_eq!(change_tunnel(&mut engine, &shared, &tunnel_cfg(linkfuse_core::config::TunnelMode::All), restart).await, None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_tunnel_in_proxy_mode_applies_and_never_asks_for_a_restart() {
+        let t = linkfuse_core::LinkTable::new(Config::default());
+        if t.refresh().is_err() || t.links().is_empty() {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+            return;
+        }
+        let cfg = Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
+        let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
+        let shared: SharedState = Arc::default();
+        lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg });
+        let mut engine = Some(e);
+        let new = tunnel_cfg(linkfuse_core::config::TunnelMode::AllExcept);
+        for restart in [false, true] {
+            assert_eq!(change_tunnel(&mut engine, &shared, &new, restart).await, None, "restart={restart}");
+            assert_eq!(lock(&shared).info.as_ref().expect("info").config.tunnel, new, "the window's copy follows");
+        }
+        assert_eq!(engine.as_ref().expect("engine").config().tunnel, new);
+        engine.take().expect("engine").stop("test");
     }
 }

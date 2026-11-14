@@ -464,7 +464,7 @@ impl Rig {
             server_key: server_key.public,
             keypair: copy_key(&client_key),
         };
-        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter);
+        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter, Arc::default());
         Rig {
             client: Some(client),
             server,
@@ -1300,4 +1300,49 @@ async fn a_keepalive_refused_by_a_full_buffer_does_not_mark_the_path_dead() {
     assert_eq!(r.net.sent(PHONE, Kind::PathActive), phone_switches, "no switch to the phone");
     r.net.refuse_sends(HOME, false);
     assert!(r.both_ways(1, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_are_counted_both_ways() {
+    let day = Arc::new(AtomicU64::new(1_000));
+    let mut r = Rig::new().await;
+    // A second client on the same rig would fight over the session: count with the rig's own.
+    let counters = Arc::clone(r.client().counters());
+    r.wait_up_on("home", 2 * SEC).await;
+    assert_eq!((counters.up(), counters.down()), (0, 0), "keep-alives and handshakes are not IP bytes");
+    for seq in 0..3 {
+        r.client().send(&up_packet(seq)).expect("up");
+    }
+    for seq in 10..12 {
+        r.server.dev.inject(&down_packet(seq)).await.expect("inject");
+    }
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    assert_eq!(r.device_packets().await.len(), 3);
+    assert_eq!(r.adapter_packets().len(), 2);
+    assert_eq!(counters.up(), 3 * 24, "the IP packets sent into the tunnel");
+    assert_eq!(counters.down(), 2 * 24, "the IP packets that came out of it");
+
+    // The day's counter (the engine's usage tracker) gets both directions.
+    let c = TunnelCounters::new(Some(Arc::clone(&day)));
+    c.add_up(5);
+    c.add_down(7);
+    assert_eq!((c.up(), c.down()), (5, 7));
+    assert_eq!(day.load(Ordering::Relaxed), 1_012);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_the_task_and_closes_the_sockets() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    assert!(r.net.live() >= 2, "a socket per link");
+    let client = r.client.take().expect("client");
+    let shared = Arc::clone(&client.shared);
+    client.shutdown().await;
+    // The client task has ended when `shutdown` returns: it can't send or answer any more.
+    let wakes = shared.wakes.load(Ordering::Relaxed);
+    let sent = r.net.total_sent();
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(shared.wakes.load(Ordering::Relaxed), wakes, "the loop no longer runs");
+    assert_eq!(r.net.total_sent(), sent, "nothing more is sent");
+    assert_eq!(r.net.live(), 0, "every path socket is closed");
 }

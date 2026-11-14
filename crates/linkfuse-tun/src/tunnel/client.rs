@@ -749,6 +749,7 @@ impl<N: Net> Client<N> {
                 } else if self.path_confirmed {
                     self.need_path_active(now);
                 }
+                self.shared.bytes.add_down(self.plain.len() as u64);
                 // A full or closed adapter queue drops the packet, like a full link.
                 if self.to_adapter.try_send(self.plain.clone()).is_err() {
                     debug!("dropped a packet from the tunnel: the adapter queue is full");
@@ -780,8 +781,8 @@ impl<N: Net> Client<N> {
             return;
         };
         let id = self.paths[i].id;
-        if self.seal(Kind::Data, id, packet) {
-            self.send_out(i, now);
+        if self.seal(Kind::Data, id, packet) && self.send_out(i, now) == Sent::Yes {
+            self.shared.bytes.add_up(packet.len() as u64);
         }
     }
 

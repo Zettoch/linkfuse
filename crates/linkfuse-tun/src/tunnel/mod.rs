@@ -23,10 +23,16 @@
 //! handshake round fails. The caller then sends new flows directly (fail-open). Handshakes are
 //! retried after 1, 2, 4 … 30 s. Sessions are rekeyed when `Session::needs_rekey` says so.
 //!
-//! Every datagram sent or received, keep-alives included, counts as data use of its link.
+//! Every datagram sent or received, keep-alives included, counts as data use of its link. The
+//! IP packets carried (without the tunnel's headers and keep-alives) are counted apart in
+//! [`TunnelCounters`].
+//!
+//! In whole-system mode the client lives in a [`TunnelSlot`], so it can be stopped and started
+//! again without restarting whole-system mode.
 
 mod client;
 mod paths;
+mod slot;
 
 use std::fmt;
 use std::future::Future;
@@ -44,6 +50,7 @@ use tokio::task::JoinHandle;
 pub use self::paths::{
     DEAD_AFTER, KEEPALIVE_ACTIVE, KEEPALIVE_STANDBY, KEEPALIVE_STANDBY_CAPPED,
 };
+pub use self::slot::{STOP_WAIT, SlotClient, StartClient, TunnelCounters, TunnelSlot};
 
 /// No valid packet on any path for this long: the tunnel is unavailable.
 pub const UNAVAILABLE_AFTER: Duration = Duration::from_secs(5);
@@ -103,15 +110,23 @@ pub(crate) struct Shared {
     wakes: AtomicU64,
     /// When `state` first saw the task ended.
     ended: OnceLock<Instant>,
+    /// The IP bytes carried.
+    pub(crate) bytes: Arc<TunnelCounters>,
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new() -> Shared {
+        Shared::with_counters(Arc::default())
+    }
+
+    fn with_counters(bytes: Arc<TunnelCounters>) -> Shared {
         Shared {
             state: Mutex::new(TunnelState::Connecting),
             up: AtomicBool::new(false),
             wakes: AtomicU64::new(0),
             ended: OnceLock::new(),
+            bytes,
         }
     }
 
@@ -156,7 +171,17 @@ impl TunnelClient {
         table: Arc<LinkTable>,
         to_adapter: mpsc::Sender<Vec<u8>>,
     ) -> TunnelClient {
-        TunnelClient::start_with(UdpNet, params, table, to_adapter)
+        TunnelClient::start_counted(params, table, to_adapter, Arc::default())
+    }
+
+    /// [`TunnelClient::start`], counting the IP bytes it carries in `counters`.
+    pub fn start_counted(
+        params: TunnelParams,
+        table: Arc<LinkTable>,
+        to_adapter: mpsc::Sender<Vec<u8>>,
+        counters: Arc<TunnelCounters>,
+    ) -> TunnelClient {
+        TunnelClient::start_with(UdpNet, params, table, to_adapter, counters)
     }
 
     pub(crate) fn start_with<N: Net>(
@@ -164,9 +189,10 @@ impl TunnelClient {
         params: TunnelParams,
         table: Arc<LinkTable>,
         to_adapter: mpsc::Sender<Vec<u8>>,
+        counters: Arc<TunnelCounters>,
     ) -> TunnelClient {
         let (up_tx, up_rx) = mpsc::channel(UP_QUEUE);
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::with_counters(counters));
         let task = tokio::spawn(client::run(
             net,
             params,
@@ -222,9 +248,24 @@ impl TunnelClient {
         self.shared.wakes.load(Ordering::Relaxed)
     }
 
+    /// The IP bytes it carried.
+    pub fn counters(&self) -> &Arc<TunnelCounters> {
+        &self.shared.bytes
+    }
+
     /// Stops the client and closes its sockets.
     pub fn stop(self) {
         drop(self);
+    }
+
+    /// Stops the client and waits until its task has ended (at most [`STOP_WAIT`]). After it
+    /// returns, the client sends nothing more; its sockets close as their readers end (their
+    /// tasks are aborted with it, and only pass datagrams to the ended task).
+    pub async fn shutdown(mut self) {
+        self.task.abort();
+        if tokio::time::timeout(STOP_WAIT, &mut self.task).await.is_err() {
+            tracing::warn!("the old tunnel client took more than a second to stop");
+        }
     }
 }
 

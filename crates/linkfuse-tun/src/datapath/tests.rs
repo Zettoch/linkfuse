@@ -188,12 +188,13 @@ fn sys(address: [u8; 4], prefix_len: u8, mtu: u16) -> SystemConfig {
 
 fn setup() -> TunnelSetup {
     TunnelSetup {
-        params: TunnelParams {
+        params: Some(TunnelParams {
             server: SocketAddr::from((SERVER, 443)),
             server_key: linkfuse_wire::keys::PublicKey([7; 32]),
             keypair: linkfuse_wire::keys::StaticKeypair::generate(),
-        },
+        }),
         rules: Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))),
+        day_bytes: None,
     }
 }
 
@@ -549,6 +550,12 @@ fn an_unavailable_tunnel_forgets_its_flows_once() {
     // Back up on another path, then down again: forgotten again.
     assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
     assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+
+    // The client was replaced (no client for a moment): the new one's first state is logged,
+    // even on the same path as before.
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
+    watch.forget();
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
 }
 
 // ---- downstream ----
@@ -1665,7 +1672,7 @@ async fn run_splitter_decides_a_waiting_flow_after_the_wait() {
     let rig = Rig::new(rules(TunnelMode::OnlyListed, &["a.exe"], &[]), lookups, None);
     let Rig { dispatch, mut stack, .. } = rig;
     let dispatch = Arc::new(dispatch);
-    let task = tokio::spawn(run_splitter(dispatch.clone(), answers, || TunnelState::Connecting));
+    let task = tokio::spawn(run_splitter(dispatch.clone(), answers, || Some(TunnelState::Connecting)));
     let p = udp(44_000, SITE, 443);
     let started = std::time::Instant::now();
     assert!(dispatch.ipv4(&p, Instant::now()).await);
@@ -1687,7 +1694,7 @@ async fn run_splitter_forgets_tunnel_flows_when_the_state_turns_unavailable() {
     let unavailable = Arc::new(AtomicBool::new(false));
     let u2 = unavailable.clone();
     let task = tokio::spawn(run_splitter(dispatch.clone(), answers, move || {
-        if u2.load(Ordering::Relaxed) { TunnelState::Unavailable { since: Instant::now() } } else { TunnelState::Connecting }
+        Some(if u2.load(Ordering::Relaxed) { TunnelState::Unavailable { since: Instant::now() } } else { TunnelState::Connecting })
     }));
     assert!(dispatch.ipv4(&syn(44_001, SITE, 443), Instant::now()).await);
     assert_eq!(lock(&dispatch.splitter).flows().len(), 1);
@@ -1709,7 +1716,7 @@ async fn run_splitter_ends_when_the_lookup_thread_is_gone() {
     let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
     let Rig { dispatch, .. } = rig;
     let (answers_tx, answers) = mpsc::channel(1);
-    let task = tokio::spawn(run_splitter(Arc::new(dispatch), answers, || TunnelState::Connecting));
+    let task = tokio::spawn(run_splitter(Arc::new(dispatch), answers, || Some(TunnelState::Connecting)));
     drop(answers_tx);
     tokio::time::timeout(Duration::from_secs(3), task).await.expect("ends").expect("task");
 }

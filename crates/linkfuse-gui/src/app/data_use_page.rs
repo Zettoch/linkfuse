@@ -158,7 +158,8 @@ fn read_file(today: Date) -> Loaded {
     let (history, problem) = match paths::usage_history_path() {
         None => (History::default(), Some("%APPDATA% is not set, so there is no history file.".to_string())),
         Some(path) => match usage_history::load(&path) {
-            Ok(h) => (h, None),
+            // The tunnel's bytes are not a connection (they are counted on the links too).
+            Ok(h) => (h.without_tunnel(), None),
             Err(LoadError::Io(e)) => (History::default(), Some(format!("The history file can't be read: {e}"))),
             Err(_) => (
                 History::default(),

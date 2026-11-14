@@ -9,11 +9,15 @@
 //!   answers ([`TunnelDns`]), the rest go to the adapter.
 //! - [`run_splitter`] applies the lookup thread's answers, the splitter's timers
 //!   ([`Housekeeping`]) and the tunnel's state ([`StateWatch`]).
+//!
+//! All of them reach the tunnel client through the [`TunnelSlot`], which can be empty (tunnel
+//! mode Off) and gets a new client when the server or key change.
 
 mod dnsfront;
 mod lookup;
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,16 +28,23 @@ use tokio::sync::mpsc;
 use crate::dns::ADAPTER_DNS;
 use crate::flows::in_net;
 use crate::splitter::{FlowKey, Released, Route, Splitter, Verdict, ipv4_packet};
-use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelState};
+use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
 
 pub(crate) use self::dnsfront::{DNS_QUEUE, DNS_WORKERS, DnsFront, TunnelDns, dns_pool, link_dns};
 pub(crate) use self::lookup::{ANSWERS_QUEUE, LookupQueue, OwnerFn};
 
 /// What whole-system mode needs to use the tunnel: how to reach the server, and the live rules
 /// that pick the flows that go through it.
+///
+/// With a setup, the adapter's MTU is at most 1420 and LinkFuse is its DNS server for as long
+/// as whole-system mode runs, even while no client runs. So the tunnel can be switched on and
+/// off later without a restart (`SystemMode::tunnel`).
 pub struct TunnelSetup {
-    pub params: TunnelParams,
+    /// `None`: no client at first (tunnel mode Off); one can be started later.
+    pub params: Option<TunnelParams>,
     pub rules: Arc<LiveRules>,
+    /// Also gets the tunnel's IP bytes, both ways (the engine's count of today's bytes).
+    pub day_bytes: Option<Arc<AtomicU64>>,
 }
 
 impl std::fmt::Debug for TunnelSetup {
@@ -97,6 +108,12 @@ pub(crate) trait TunnelSend: Send + Sync {
 impl TunnelSend for TunnelClient {
     fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
         TunnelClient::send(self, pkt)
+    }
+}
+
+impl TunnelSend for TunnelSlot {
+    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
+        TunnelSlot::send(self, pkt)
     }
 }
 
@@ -287,14 +304,20 @@ impl StateWatch {
             }
         }
     }
+
+    /// No client runs (the slot is empty): start again from nothing, so the next client's
+    /// first state is logged. The slot made the splitter forget the tunnel's flows already.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+    }
 }
 
 /// Applies the lookup thread's answers, runs the splitter's timers and follows the tunnel's
-/// state. Ends when the lookup thread or the stack is gone.
+/// state (`None` while no client runs). Ends when the lookup thread or the stack is gone.
 pub(crate) async fn run_splitter(
     dispatch: Arc<Dispatch>,
     mut answers: mpsc::Receiver<(FlowKey, Option<String>)>,
-    state: impl Fn() -> TunnelState,
+    state: impl Fn() -> Option<TunnelState>,
 ) {
     let mut timers = Housekeeping::new(Instant::now());
     let mut watch = StateWatch::default();
@@ -309,7 +332,12 @@ pub(crate) async fn run_splitter(
                 }
             }
             _ = tick.tick() => {
-                watch.on_state(&state(), &dispatch.splitter);
+                match state() {
+                    Some(s) => {
+                        watch.on_state(&s, &dispatch.splitter);
+                    }
+                    None => watch.forget(),
+                }
                 let late = timers.tick(&dispatch.splitter, Instant::now());
                 for released in late {
                     if !dispatch.release(released).await {

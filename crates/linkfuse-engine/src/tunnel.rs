@@ -1,0 +1,684 @@
+//! The tunnel to the user's own server, as the engine runs it (whole-system mode only).
+//!
+//! At start ([`prepare`]): in whole-system mode with a server and server key set (paired),
+//! this PC's key is loaded (never created here). A missing or damaged key is a warning, and
+//! whole-system mode starts without the tunnel (fail-open). In proxy mode there is no tunnel.
+//!
+//! While running, the tunnel can change without restarting whole-system mode:
+//!
+//! - [`Engine::set_tunnel_rules`]: mode and list edits. The live rules are swapped; a change
+//!   between Off and another mode also stops or starts the client.
+//! - [`Engine::restart_tunnel`]: server or key edits. The key is read again and the client
+//!   replaced (only the client: the adapter, routes and connections stay).
+//!
+//! The adapter's MTU (1420) and its DNS server (LinkFuse) are set when whole-system mode
+//! starts, and only when the PC is paired then (also with the mode Off, so a later mode change
+//! needs no restart). When whole-system mode runs without the tunnel and a restart would start
+//! it (paired, this PC's key loads, mode not Off), both calls answer
+//! [`TunnelChange::RestartNeeded`]: the caller restarts the engine. When the key can't be used,
+//! they answer [`TunnelChange::Unavailable`] instead, so an edit doesn't restart for nothing.
+//!
+//! The tunnel's bytes go to the usage tracker's own counter (see `linkfuse_core::usage`),
+//! never to a link: they are already counted on the link that carried them.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use linkfuse_core::config::{TunnelConfig, TunnelMode};
+use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
+use linkfuse_core::usage::Tracker;
+use linkfuse_tun::TunnelSetup;
+use linkfuse_tun::tunnel::{TunnelParams, TunnelSlot, TunnelState};
+use linkfuse_wire::keys::PublicKey;
+
+use crate::{Engine, tunnel_key};
+
+/// The tunnel, for displays: present whenever whole-system mode runs with the tunnel set up
+/// (paired at start), also while the mode is Off. `bytes_up`/`bytes_down`: IP bytes into and out
+/// of the tunnel since whole-system mode started. `month_bytes`: both ways, this month
+/// (finished days and today).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelStatus {
+    /// The client's state; `None` while no client runs (the mode is Off, or the key can't be
+    /// used any more: see the log).
+    pub state: Option<TunnelState>,
+    /// The server the client uses, else the configured one.
+    pub server: SocketAddr,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub month_bytes: u64,
+}
+
+/// What a live tunnel change did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelChange {
+    /// Done (or nothing to do, as in proxy mode or with the mode Off).
+    Applied,
+    /// The PC is paired and its key loads, but whole-system mode was started without the tunnel
+    /// (the adapter's MTU and DNS server are set at start): restart the engine to use it.
+    RestartNeeded,
+    /// The tunnel stays off: this PC's key (or the server key) can't be used. Why, with what to
+    /// do (also logged as a warning). Connections go direct; no restart helps until it is fixed.
+    Unavailable(String),
+}
+
+/// The engine's part of the tunnel. Empty in proxy mode and without the tunnel.
+#[derive(Debug, Default)]
+pub(crate) struct TunnelPart {
+    /// The rules the splitter and the DNS service read.
+    pub(crate) rules: Option<Arc<LiveRules>>,
+    /// Where the client runs.
+    pub(crate) slot: Option<Arc<TunnelSlot>>,
+    /// This PC's key file, read again for each new client.
+    pub(crate) key_path: Option<PathBuf>,
+}
+
+impl TunnelPart {
+    /// `configured`: the server in the engine's config, shown while no client runs.
+    pub(crate) fn status(&self, tracker: &Tracker, configured: Option<SocketAddr>) -> Option<TunnelStatus> {
+        let slot = self.slot.as_ref()?;
+        let (state, server) = match slot.status() {
+            Some((state, server)) => (Some(state), server),
+            None => (None, configured?),
+        };
+        Some(TunnelStatus {
+            state,
+            server,
+            bytes_up: slot.counters().up(),
+            bytes_down: slot.counters().down(),
+            month_bytes: tracker.tunnel_month(),
+        })
+    }
+}
+
+/// `cfg` with the mode that applies (Off until paired).
+fn rules_for(cfg: &TunnelConfig) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig { mode: cfg.effective_mode(), ..cfg.clone() })
+}
+
+/// How to reach the server: its address and key from `cfg`, this PC's key from `key_path`.
+/// `Err` says why not, with what to do.
+fn load_params(cfg: &TunnelConfig, key_path: Option<&Path>) -> Result<TunnelParams, String> {
+    let (Some(server), Some(server_key)) = (cfg.server, cfg.server_key.as_deref()) else {
+        return Err("no tunnel server is set. Run `linkfuse server pair`".into());
+    };
+    let server_key = PublicKey::from_base64(server_key)
+        .map_err(|_| "tunnel.server_key is not a valid public key. Run `linkfuse server pair` again".to_string())?;
+    let Some(path) = key_path else {
+        return Err("APPDATA is not set, so this PC's tunnel key can't be found".into());
+    };
+    match tunnel_key::load_key(path) {
+        Ok(Some(keypair)) => Ok(TunnelParams { server, server_key, keypair }),
+        Ok(None) => Err(format!("this PC has no tunnel key ({} is missing). Run `linkfuse server pair`", path.display())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The tunnel for a start: `Some` in whole-system mode when paired and this PC's key can be
+/// loaded (with no client while the mode is Off). The second value is a warning to log when the
+/// tunnel was asked for but can't be used. Logs once in proxy mode when paired.
+pub(crate) fn prepare(
+    cfg: &TunnelConfig,
+    system: bool,
+    key_path: Option<&Path>,
+    day_bytes: Arc<AtomicU64>,
+) -> (Option<TunnelSetup>, Option<String>) {
+    if !cfg.is_paired() {
+        return (None, None);
+    }
+    if !system {
+        tracing::info!("the tunnel works in whole-system mode only; proxy mode doesn't use it");
+        return (None, None);
+    }
+    match load_params(cfg, key_path) {
+        Ok(params) => {
+            let params = (cfg.effective_mode() != TunnelMode::Off).then_some(params);
+            let rules = Arc::new(LiveRules::new(rules_for(cfg)));
+            (Some(TunnelSetup { params, rules, day_bytes: Some(day_bytes) }), None)
+        }
+        Err(why) => (None, Some(format!("the tunnel can't start: {why}. Running without the tunnel"))),
+    }
+}
+
+impl Engine {
+    /// Tunnel mode or list edits, applied to new connections at once (see the module notes).
+    /// Also keeps `cfg` as the engine's tunnel config.
+    pub async fn set_tunnel_rules(&mut self, cfg: &TunnelConfig) -> TunnelChange {
+        self.config.tunnel = cfg.clone();
+        let Some(slot) = self.live_slot(cfg) else {
+            return self.without_slot(cfg);
+        };
+        let want = cfg.effective_mode() != TunnelMode::Off;
+        if want && !slot.has_client() {
+            return self.start_client(&slot, cfg).await;
+        } else if !want && slot.has_client() {
+            slot.set(None).await;
+            tracing::info!("tunnel mode is off: the tunnel client stopped, new connections go direct");
+        }
+        TunnelChange::Applied
+    }
+
+    /// Server or key edits: the key file is read again and the tunnel client replaced (or
+    /// stopped, when the mode is Off or the key can't be used: fail-open). Whole-system mode
+    /// keeps running. Also swaps the rules.
+    pub async fn restart_tunnel(&mut self, cfg: &TunnelConfig) -> TunnelChange {
+        self.config.tunnel = cfg.clone();
+        let Some(slot) = self.live_slot(cfg) else {
+            return self.without_slot(cfg);
+        };
+        if cfg.effective_mode() == TunnelMode::Off {
+            slot.set(None).await;
+            TunnelChange::Applied
+        } else {
+            self.start_client(&slot, cfg).await
+        }
+    }
+
+    /// The slot, with the rules swapped to `cfg`; `None` without the tunnel.
+    fn live_slot(&self, cfg: &TunnelConfig) -> Option<Arc<TunnelSlot>> {
+        let slot = self.tunnel.slot.clone()?;
+        if let Some(rules) = &self.tunnel.rules {
+            rules.replace(rules_for(cfg));
+        }
+        Some(slot)
+    }
+
+    /// Whole-system mode runs without the tunnel, or proxy mode runs. A restart only when it
+    /// would start the tunnel: paired, mode not Off, and the key loads now.
+    fn without_slot(&self, cfg: &TunnelConfig) -> TunnelChange {
+        if !self.system || cfg.effective_mode() == TunnelMode::Off {
+            return TunnelChange::Applied;
+        }
+        match load_params(cfg, self.tunnel.key_path.as_deref()) {
+            Ok(_) => {
+                tracing::info!("the tunnel needs whole-system mode to start again");
+                TunnelChange::RestartNeeded
+            }
+            Err(why) => {
+                tracing::warn!("the tunnel can't start: {why}. New connections go direct");
+                TunnelChange::Unavailable(why)
+            }
+        }
+    }
+
+    /// A new client in `slot` (the old one stops first); none when the key can't be loaded.
+    async fn start_client(&self, slot: &TunnelSlot, cfg: &TunnelConfig) -> TunnelChange {
+        match load_params(cfg, self.tunnel.key_path.as_deref()) {
+            Ok(params) => {
+                slot.set(Some(params)).await;
+                TunnelChange::Applied
+            }
+            Err(why) => {
+                tracing::warn!("the tunnel can't start: {why}. New connections go direct");
+                slot.set(None).await;
+                TunnelChange::Unavailable(why)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use linkfuse_core::config::{Config, TunnelMode};
+    use linkfuse_core::clock::Date;
+    use linkfuse_core::{LinkTable, clock, usage};
+    use linkfuse_tun::tunnel::{SlotClient, StartClient, TunnelCounters, TunnelDown, TunnelSlot};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const SERVER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-engine-tunnel-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn paired(mode: TunnelMode, domains: &[&str]) -> TunnelConfig {
+        TunnelConfig {
+            mode,
+            server: Some("203.0.113.9:443".parse().expect("addr")),
+            server_key: Some(SERVER_KEY.into()),
+            apps: Vec::new(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    /// A key file in a temp folder (encrypted for the user running the tests, as the real one).
+    fn key_in(dir: &Path) -> PathBuf {
+        let path = dir.join("tunnel-key.bin");
+        crate::tunnel_key::load_or_create_key(&path).expect("key");
+        path
+    }
+
+    /// Fake clients: count starts and stops, and report "up" on "home".
+    #[derive(Default)]
+    struct Fakes {
+        started: AtomicUsize,
+        stopped: AtomicUsize,
+        down: AtomicBool,
+    }
+
+    struct Fake(Arc<Fakes>);
+
+    impl SlotClient for Fake {
+        fn send(&self, _: &[u8]) -> Result<(), TunnelDown> {
+            Ok(())
+        }
+        fn is_up(&self) -> bool {
+            !self.0.down.load(Ordering::SeqCst)
+        }
+        fn state(&self) -> TunnelState {
+            if self.is_up() {
+                TunnelState::Up { path: "home".into(), rtt_ms: 21 }
+            } else {
+                TunnelState::Unavailable { since: Instant::now() }
+            }
+        }
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                self.0.stopped.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    /// A whole-system engine (without the adapter) with a tunnel slot of fake clients, as
+    /// `Engine::start` would leave it for `cfg`.
+    async fn engine(cfg: &TunnelConfig, key_path: Option<PathBuf>, tracker: usage::Tracker) -> (Engine, Arc<Fakes>) {
+        let fakes = Arc::new(Fakes::default());
+        let f = Arc::clone(&fakes);
+        let start: StartClient = Box::new(move |_params, _counters| {
+            f.started.fetch_add(1, Ordering::SeqCst);
+            Box::new(Fake(Arc::clone(&f)))
+        });
+        let slot = Arc::new(TunnelSlot::new(start, Arc::new(TunnelCounters::new(Some(tracker.tunnel_counter())))));
+        let (setup, why) = prepare(cfg, true, key_path.as_deref(), tracker.tunnel_counter());
+        assert!(why.is_none(), "{why:?}");
+        let setup = setup.expect("a tunnel setup");
+        slot.set(setup.params).await;
+        let config = Config { tunnel: cfg.clone(), ..Config::default() };
+        let mut e = Engine::bare(Arc::new(LinkTable::new(config)), tracker);
+        e.system = true;
+        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path };
+        (e, fakes)
+    }
+
+    fn tracker() -> usage::Tracker {
+        usage::Tracker::new(clock::today(), None, None)
+    }
+
+    #[tokio::test]
+    async fn tunnel_rules_swap_without_restart() {
+        let dir = tmp_dir("swap");
+        let cfg = paired(TunnelMode::AllExcept, &["klikbca.com"]);
+        let (mut e, fakes) = engine(&cfg, Some(key_in(&dir)), tracker()).await;
+        let rules = Arc::clone(e.tunnel.rules.as_ref().expect("rules"));
+        assert!(!rules.get().wants_tunnel(None, Some("klikbca.com")));
+        assert!(rules.get().wants_tunnel(None, Some("example.com")));
+
+        // A list edit: the live rules change at once; the client keeps running.
+        let edited = paired(TunnelMode::AllExcept, &["example.com"]);
+        assert_eq!(e.set_tunnel_rules(&edited).await, TunnelChange::Applied);
+        assert!(rules.get().wants_tunnel(None, Some("klikbca.com")));
+        assert!(!rules.get().wants_tunnel(None, Some("example.com")));
+        // A mode edit between two "on" modes: the same.
+        let only = paired(TunnelMode::OnlyListed, &["example.com"]);
+        assert_eq!(e.set_tunnel_rules(&only).await, TunnelChange::Applied);
+        assert_eq!(rules.get().mode(), TunnelMode::OnlyListed);
+        assert!(!rules.get().wants_tunnel(None, Some("klikbca.com")));
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 1, "no new client");
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 0);
+        assert_eq!(e.config().tunnel, only, "the engine's config follows");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mode_off_stops_the_client_and_on_starts_it() {
+        let dir = tmp_dir("off-on");
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker()).await;
+        let rules = Arc::clone(e.tunnel.rules.as_ref().expect("rules"));
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(rules.get().mode(), TunnelMode::Off);
+        let off = e.status().tunnel.expect("still shown while Off");
+        assert_eq!(off.state, None, "no client runs");
+        assert_eq!(off.server, "203.0.113.9:443".parse().expect("addr"));
+
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::All, &[])).await, TunnelChange::Applied);
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 2, "a new client");
+        assert!(e.status().tunnel.expect("tunnel").state.is_some());
+
+        // Unpaired (server removed): the mode that applies is Off.
+        let mut unpaired = paired(TunnelMode::All, &[]);
+        unpaired.server = None;
+        assert_eq!(e.set_tunnel_rules(&unpaired).await, TunnelChange::Applied);
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 2);
+        assert_eq!(rules.get().mode(), TunnelMode::Off, "rules built from the mode that applies");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_tunnel_replaces_only_the_client() {
+        let dir = tmp_dir("restart");
+        let key = key_in(&dir);
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key.clone()), tracker()).await;
+        let mut moved = paired(TunnelMode::All, &[]);
+        moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
+        assert_eq!((fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst)), (2, 1));
+        assert_eq!(e.status().tunnel.map(|t| t.server), moved.server, "the new server");
+
+        // The key file is read again: without it, the tunnel stops (fail-open), nothing fails.
+        std::fs::remove_file(&key).expect("remove key");
+        let TunnelChange::Unavailable(why) = e.restart_tunnel(&moved).await else { panic!("the tunnel stays off") };
+        assert!(why.contains("linkfuse server pair"), "{why}");
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 2);
+        assert_eq!(e.status().tunnel.expect("still paired").state, None);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_while_running_without_the_tunnel_needs_a_restart() {
+        // Whole-system mode started unpaired: no slot (no MTU 1420, no DNS service).
+        let dir = tmp_dir("paired-later");
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(dir.join("tunnel-key.bin"));
+        let cfg = paired(TunnelMode::AllExcept, &[]);
+
+        // Paired, but the key is missing: a restart wouldn't start the tunnel, so none.
+        for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
+            let TunnelChange::Unavailable(why) = change else { panic!("no restart: {change:?}") };
+            assert!(why.contains("linkfuse server pair"), "{why}");
+        }
+        assert!(e.status().tunnel.is_none(), "running without the tunnel");
+
+        // The key is there now: a restart starts it.
+        key_in(&dir);
+        assert_eq!(e.restart_tunnel(&cfg).await, TunnelChange::RestartNeeded);
+        assert_eq!(e.set_tunnel_rules(&cfg).await, TunnelChange::RestartNeeded);
+        // Unpaired, or paired with the mode Off: nothing to do.
+        assert_eq!(e.set_tunnel_rules(&TunnelConfig::default()).await, TunnelChange::Applied);
+        assert_eq!(
+            e.set_tunnel_rules(&paired(TunnelMode::Off, &[])).await,
+            TunnelChange::Applied,
+            "Off: a restart would start no tunnel; the next change to another mode asks for it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_reports_tunnel_state() {
+        let dir = tmp_dir("status");
+        let (e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker()).await;
+        let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
+        slot.counters().add_up(1_000);
+        slot.counters().add_down(5_000);
+        let t = e.status().tunnel.expect("a tunnel");
+        assert_eq!(t.state, Some(TunnelState::Up { path: "home".into(), rtt_ms: 21 }));
+        assert_eq!(t.server, "203.0.113.9:443".parse().expect("addr"));
+        assert_eq!((t.bytes_up, t.bytes_down, t.month_bytes), (1_000, 5_000, 6_000));
+        fakes.down.store(true, Ordering::SeqCst);
+        assert!(matches!(e.status().tunnel.expect("a tunnel").state, Some(TunnelState::Unavailable { .. })));
+        drop(e);
+
+        // Proxy mode, or whole-system mode without the tunnel: none.
+        let e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        assert!(e.status().tunnel.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn month_total_accumulates() {
+        use linkfuse_core::usage_history;
+        let dir = tmp_dir("month");
+        let history = dir.join("usage-history.toml");
+        let today = clock::today();
+        // A finished day of this month (or today itself on the 1st: it is then in "today").
+        let earlier = if today.day > 1 { today.add_days(-1) } else { today };
+        usage_history::append_day(
+            &history,
+            earlier,
+            &[(usage_history::TUNNEL.to_string(), 700u64), ("phone".to_string(), 9u64)].into_iter().collect(),
+        )
+        .expect("append");
+        let table = LinkTable::new(Config::default());
+        let tracker = usage::Tracker::start(&table, today, None, Some(history));
+        let saved = if earlier < today { 700 } else { 0 };
+        let (e, _) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker).await;
+        let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
+        assert_eq!(e.status().tunnel.expect("tunnel").month_bytes, saved);
+        slot.counters().add_up(30);
+        slot.counters().add_down(12);
+        assert_eq!(e.status().tunnel.expect("tunnel").month_bytes, saved + 42);
+        assert!(!e.status().month_saved.contains_key(usage_history::TUNNEL), "not a connection");
+        // With the mode Off, the month total is still shown.
+        let mut e = e;
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
+        let off = e.status().tunnel.expect("shown while Off");
+        assert_eq!((off.state, off.month_bytes), (None, saved + 42));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_key_starts_without_tunnel() {
+        let dir = tmp_dir("missing");
+        let cfg = paired(TunnelMode::AllExcept, &[]);
+        let day = Arc::new(AtomicU64::new(0));
+        let (setup, why) = prepare(&cfg, true, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
+        assert!(setup.is_none(), "no tunnel");
+        let why = why.expect("a warning");
+        assert!(why.contains("linkfuse server pair"), "{why}");
+        assert!(!dir.join("tunnel-key.bin").exists(), "never created here");
+
+        // A damaged key file: the same, with the key module's hint.
+        std::fs::write(dir.join("tunnel-key.bin"), b"not a key").expect("write");
+        let (setup, why) = prepare(&cfg, true, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
+        assert!(setup.is_none());
+        assert!(why.expect("a warning").contains("linkfuse server pair"));
+        // No place for the key at all (APPDATA not set).
+        let (setup, why) = prepare(&cfg, true, None, Arc::clone(&day));
+        assert!(setup.is_none() && why.is_some());
+
+        // With the key: a setup, with a client unless the mode is Off.
+        let key = key_in(&dir.join("good"));
+        let (setup, why) = prepare(&cfg, true, Some(&key), Arc::clone(&day));
+        assert!(why.is_none());
+        assert!(setup.expect("setup").params.is_some());
+        let (setup, _) = prepare(&paired(TunnelMode::Off, &[]), true, Some(&key), day);
+        let setup = setup.expect("set up anyway: MTU and DNS stay ready for a later mode change");
+        assert!(setup.params.is_none(), "no client while Off");
+        assert_eq!(setup.rules.get().mode(), TunnelMode::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_never_starts_a_tunnel() {
+        let dir = tmp_dir("proxy");
+        let key = key_in(&dir);
+        let day = Arc::new(AtomicU64::new(0));
+        let (setup, why) = prepare(&paired(TunnelMode::All, &[]), false, Some(&key), Arc::clone(&day));
+        assert!(setup.is_none() && why.is_none());
+        let (setup, why) = prepare(&TunnelConfig::default(), true, Some(&key), day);
+        assert!(setup.is_none() && why.is_none(), "not paired: no tunnel, nothing to warn about");
+
+        // Live changes in proxy mode change the config only.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        let cfg = paired(TunnelMode::All, &[]);
+        assert_eq!(e.set_tunnel_rules(&cfg).await, TunnelChange::Applied);
+        assert_eq!(e.restart_tunnel(&cfg).await, TunnelChange::Applied);
+        assert!(e.status().tunnel.is_none());
+        assert_eq!(e.config().tunnel, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- tester additions (Task 14) ----
+
+    #[tokio::test]
+    async fn off_to_on_with_a_missing_key_stays_off_and_does_not_start() {
+        let dir = tmp_dir("off-on-nokey");
+        let key = key_in(&dir);
+        let (mut e, fakes) = engine(&paired(TunnelMode::Off, &[]), Some(key.clone()), tracker()).await;
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 0, "no client while Off");
+        assert!(e.status().tunnel.expect("shown").state.is_none());
+        std::fs::remove_file(&key).expect("rm");
+        let change = e.set_tunnel_rules(&paired(TunnelMode::All, &[])).await;
+        let TunnelChange::Unavailable(why) = change else { panic!("{change:?}") };
+        assert!(why.contains("linkfuse server pair"));
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 0);
+        assert!(!e.tunnel.slot.as_ref().expect("slot").has_client());
+        assert_eq!(e.tunnel.rules.as_ref().expect("rules").get().mode(), TunnelMode::All, "rules still follow");
+        // Key back: the same edit now starts the client.
+        crate::tunnel_key::load_or_create_key(&key).expect("key");
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::All, &[])).await, TunnelChange::Applied);
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 1);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_mode_change_between_two_on_modes_does_not_read_the_key() {
+        let dir = tmp_dir("no-key-read");
+        let key = key_in(&dir);
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key.clone()), tracker()).await;
+        std::fs::remove_file(&key).expect("rm");
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::AllExcept, &["a.com"])).await, TunnelChange::Applied);
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::OnlyListed, &["a.com"])).await, TunnelChange::Applied);
+        assert_eq!((fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst)), (1, 0));
+        // A server edit through set_tunnel_rules is not a restart: the client keeps its server.
+        let mut moved = paired(TunnelMode::OnlyListed, &["a.com"]);
+        moved.server = Some("203.0.113.77:1".parse().expect("addr"));
+        assert_eq!(e.set_tunnel_rules(&moved).await, TunnelChange::Applied);
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 1);
+        assert_eq!(e.status().tunnel.expect("t").server, "203.0.113.9:443".parse().expect("addr"));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_tunnel_with_mode_off_or_unpaired_stops_without_reading_the_key() {
+        let dir = tmp_dir("restart-off");
+        let key = key_in(&dir);
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key.clone()), tracker()).await;
+        std::fs::remove_file(&key).expect("rm");
+        assert_eq!(e.restart_tunnel(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(e.restart_tunnel(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
+        assert_eq!((fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst)), (1, 1));
+        // Unpaired with a mode set: the mode that applies is Off.
+        let mut unpaired = paired(TunnelMode::All, &[]);
+        unpaired.server = None;
+        assert_eq!(e.restart_tunnel(&unpaired).await, TunnelChange::Applied);
+        assert_eq!(e.tunnel.rules.as_ref().expect("rules").get().mode(), TunnelMode::Off);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_bad_server_key_is_unavailable_with_a_hint() {
+        let dir = tmp_dir("bad-server-key");
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker()).await;
+        let mut bad = paired(TunnelMode::All, &[]);
+        bad.server_key = Some("not base64!".into());
+        let change = e.restart_tunnel(&bad).await;
+        let TunnelChange::Unavailable(why) = change else { panic!("{change:?}") };
+        assert!(why.contains("server_key") && why.contains("pair"), "{why}");
+        assert_eq!(fakes.stopped.load(Ordering::SeqCst), 1, "fail-open: the old client is gone");
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 1);
+        // And at start: no setup, a warning.
+        let (setup, why) = prepare(&bad, true, Some(&key_in(&dir)), Arc::default());
+        assert!(setup.is_none() && why.is_some());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byte_counters_are_monotonic_across_restarts_and_days() {
+        use linkfuse_core::usage_history;
+        let dir = tmp_dir("bytes-days");
+        let history = dir.join("usage-history.toml");
+        let today = Date { year: 2026, month: 11, day: 29 };
+        let table = LinkTable::new(Config::default());
+        let tracker = usage::Tracker::start(&table, today, None, Some(history.clone()));
+        let (mut e, _fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker).await;
+        let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
+        slot.counters().add_up(100);
+        slot.counters().add_down(50);
+        let a = e.status().tunnel.expect("t");
+        assert_eq!((a.bytes_up, a.bytes_down, a.month_bytes), (100, 50, 150));
+
+        // A client restart keeps the totals since whole-system mode started.
+        assert_eq!(e.restart_tunnel(&paired(TunnelMode::All, &[])).await, TunnelChange::Applied);
+        slot.counters().add_down(1);
+        let b = e.status().tunnel.expect("t");
+        assert!(b.bytes_up >= a.bytes_up && b.bytes_down >= a.bytes_down && b.month_bytes >= a.month_bytes);
+        assert_eq!((b.bytes_up, b.bytes_down, b.month_bytes), (100, 51, 151));
+
+        // The day changes: the session counters stay, the month keeps the finished day.
+        let tr = Arc::clone(&e.tracker);
+        let t = Arc::clone(&e.table);
+        tr.tick(&t, today.add_days(1)).expect("tick");
+        slot.counters().add_up(9);
+        let c = e.status().tunnel.expect("t");
+        assert_eq!((c.bytes_up, c.bytes_down, c.month_bytes), (109, 51, 160));
+        assert_eq!(usage_history::load(&history).expect("h").days[&today][usage_history::TUNNEL], 151);
+
+        // A new month: only today's bytes; the session counters still run on.
+        tr.tick(&t, Date { year: 2026, month: 12, day: 1 }).expect("tick");
+        let d = e.status().tunnel.expect("t");
+        assert_eq!((d.bytes_up, d.bytes_down, d.month_bytes), (109, 51, 0));
+        assert!(e.status().month_saved.is_empty());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_proxy_mode_engine_has_no_tunnel_even_when_paired() {
+        let t = LinkTable::new(Config::default());
+        if t.refresh().is_err() || t.links().is_empty() {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+            return;
+        }
+        let dir = tmp_dir("proxy-real");
+        let mut cfg =
+            Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
+        cfg.tunnel = paired(TunnelMode::All, &[]);
+        let opts = crate::EngineOptions { tunnel_key_path: Some(key_in(&dir)), ..crate::EngineOptions::default() };
+        let mut e = Engine::start(cfg.clone(), "test".into(), opts).await.expect("start");
+        assert!(e.status().tunnel.is_none());
+        assert_eq!(e.set_tunnel_rules(&cfg.tunnel).await, TunnelChange::Applied, "never RestartNeeded in proxy mode");
+        assert_eq!(e.restart_tunnel(&cfg.tunnel).await, TunnelChange::Applied);
+        assert!(e.status().tunnel.is_none());
+        e.stop("test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_come_from_the_effective_mode_at_start() {
+        let dir = tmp_dir("effective");
+        let key = key_in(&dir);
+        let (setup, _) = prepare(&paired(TunnelMode::OnlyListed, &["a.com"]), true, Some(&key), Arc::default());
+        let setup = setup.expect("setup");
+        assert_eq!(setup.rules.get().mode(), TunnelMode::OnlyListed);
+        assert!(setup.rules.get().wants_tunnel(None, Some("a.com")));
+        assert!(!setup.rules.get().wants_tunnel(None, Some("b.com")));
+        let mut unpaired = paired(TunnelMode::All, &[]);
+        unpaired.server_key = None;
+        assert_eq!(rules_for(&unpaired).mode(), TunnelMode::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

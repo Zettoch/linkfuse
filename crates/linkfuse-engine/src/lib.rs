@@ -11,7 +11,10 @@ pub mod format;
 pub mod logfile;
 pub mod paths;
 pub mod settings;
+pub mod tunnel;
 pub mod tunnel_key;
+
+pub use tunnel::{TunnelChange, TunnelStatus};
 
 use anyhow::{Context, Result, bail};
 use linkfuse_core::backup::{BackupEpisode, BackupEvent};
@@ -43,6 +46,9 @@ pub struct EngineOptions {
     pub history_path: Option<PathBuf>,
     /// The config file that caps which followed a phone are saved in. `None`: not saved.
     pub config_path: Option<PathBuf>,
+    /// `tunnel-key.bin`: this PC's tunnel key, read (never created) when whole-system mode
+    /// starts paired. `None`: no tunnel.
+    pub tunnel_key_path: Option<PathBuf>,
 }
 
 impl EngineOptions {
@@ -54,6 +60,7 @@ impl EngineOptions {
             usage_path: paths::usage_path(),
             history_path: paths::usage_history_path(),
             config_path: source.path.clone(),
+            tunnel_key_path: paths::tunnel_key_path(),
         }
     }
 }
@@ -89,6 +96,8 @@ pub struct Engine {
     /// Background tasks and proxy listeners, by name; aborted on stop. Each runs as long as
     /// LinkFuse does, so one that has ended has failed (see [`Engine::stopped_task`]).
     tasks: Vec<(&'static str, JoinHandle<()>)>,
+    /// The tunnel's rules and client (whole-system mode, paired); see [`tunnel`].
+    tunnel: tunnel::TunnelPart,
     #[cfg(windows)]
     system_mode: Option<linkfuse_tun::SystemMode>,
 }
@@ -113,6 +122,10 @@ pub struct EngineStatus {
     pub month_saved: BTreeMap<String, u64>,
     /// "backup" mode: the backup (a link with a cap) is in use now, since when and why.
     pub backup: Option<BackupEpisode>,
+    /// The tunnel, whenever whole-system mode runs with it set up (paired with a usable key at
+    /// start), also while the mode is Off (then its `state` is `None`). `None` in proxy mode and
+    /// when whole-system mode runs without the tunnel.
+    pub tunnel: Option<TunnelStatus>,
 }
 
 /// Another LinkFuse already has the virtual adapter.
@@ -165,7 +178,7 @@ pub fn problem(err: &anyhow::Error) -> Problem {
 impl Engine {
     /// Start LinkFuse. Must be called inside a tokio runtime.
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
-        let EngineOptions { system, usage_path, history_path, config_path } = opts;
+        let EngineOptions { system, usage_path, history_path, config_path, tunnel_key_path } = opts;
         config.validate()?;
         #[cfg(windows)]
         if system && another_instance_running() {
@@ -190,6 +203,7 @@ impl Engine {
             tracker: Arc::clone(&tracker),
             cap_moves: Arc::default(),
             tasks: Vec::new(),
+            tunnel: tunnel::TunnelPart::default(),
             #[cfg(windows)]
             system_mode: None,
         };
@@ -225,10 +239,27 @@ impl Engine {
             }
         }
 
+        // The key and rules are read at every start, so a restart (by the watchdog or for new
+        // settings) picks up a new pairing.
+        let (setup, why) = tunnel::prepare(&config.tunnel, system, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
+        if let Some(why) = why {
+            tracing::warn!("{why}");
+        }
+        let rules = setup.as_ref().map(|s| Arc::clone(&s.rules));
+        #[cfg(not(windows))]
+        drop((setup, rules));
         if system {
             #[cfg(windows)]
-            match linkfuse_tun::start(Arc::clone(&table), None).await {
-                Ok(s) => engine.system_mode = Some(s),
+            match linkfuse_tun::start(Arc::clone(&table), setup).await {
+                Ok(s) => {
+                    // No slot when the adapter's address can't use the tunnel (warned).
+                    // The key path also without it: a live pairing checks the key before asking
+                    // for a restart.
+                    let slot = s.tunnel();
+                    let rules = if slot.is_some() { rules } else { None };
+                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path };
+                    engine.system_mode = Some(s);
+                }
                 Err(e) => {
                     engine.stop_inner(false);
                     return Err(anyhow::Error::new(e)).context("starting whole-system mode");
@@ -259,6 +290,7 @@ impl Engine {
             cap_unclear: self.table.cap_unclear(),
             month_saved,
             backup: self.table.backup_episode(),
+            tunnel: self.tunnel.status(&self.tracker, self.config.tunnel.server),
         }
     }
 
@@ -330,6 +362,8 @@ impl Engine {
         if save {
             self.save_usage();
         }
+        // The engine's copy of the tunnel slot first, so the client stops with whole-system mode.
+        self.tunnel = tunnel::TunnelPart::default();
         #[cfg(windows)]
         drop(self.system_mode.take()); // removes the routes, then the virtual adapter
         for (_, t) in self.tasks.drain(..) {
@@ -349,6 +383,24 @@ impl Engine {
             return Some(name);
         }
         None
+    }
+
+    /// An engine with nothing running and no files, for tests: proxy mode, the table's config.
+    #[cfg(test)]
+    fn bare(table: Arc<LinkTable>, tracker: usage::Tracker) -> Engine {
+        Engine {
+            config: table.config().clone(),
+            table,
+            source: "test".into(),
+            system: false,
+            listening: Vec::new(),
+            tracker: Arc::new(tracker),
+            cap_moves: Arc::default(),
+            tasks: Vec::new(),
+            tunnel: tunnel::TunnelPart::default(),
+            #[cfg(windows)]
+            system_mode: None,
+        }
     }
 
     /// Add a task that panics at once, as a stand-in for a failing part (tests only).
@@ -530,12 +582,15 @@ mod tests {
     fn the_default_options_use_no_files() {
         let o = EngineOptions::default();
         assert!(!o.system && o.usage_path.is_none() && o.history_path.is_none() && o.config_path.is_none());
+        assert!(o.tunnel_key_path.is_none(), "no tunnel key in tests");
         let dir = tmp_dir("options");
         let file = dir.join("linkfuse.toml");
         std::fs::write(&file, "").expect("write");
         let source = ConfigSource { path: Some(file.clone()) };
         assert_eq!(source.to_string(), file.display().to_string());
         assert_eq!(EngineOptions::with_user_files(true, &source).config_path, Some(file));
+        // The apps (CLI `run` and the window) read the user's tunnel key from its fixed place.
+        assert_eq!(EngineOptions::with_user_files(true, &source).tunnel_key_path, paths::tunnel_key_path());
         // A file named "built-in defaults" in the current folder is never taken for the config.
         let defaults = ConfigSource::default();
         assert_eq!(defaults.to_string(), "built-in defaults");
@@ -609,18 +664,8 @@ mod tests {
     async fn a_part_that_stops_is_noticed() {
         // An engine with one real background task and nothing else, so no network link is needed.
         let table = Arc::new(LinkTable::new(Config::default()));
-        let mut e = Engine {
-            table: Arc::clone(&table),
-            config: Config::default(),
-            source: "test".into(),
-            system: false,
-            listening: Vec::new(),
-            tracker: Arc::new(usage::Tracker::new(clock::today(), None, None)),
-            cap_moves: Arc::default(),
-            tasks: vec![("measuring speeds", rates::spawn(table))],
-            #[cfg(windows)]
-            system_mode: None,
-        };
+        let mut e = Engine::bare(Arc::clone(&table), usage::Tracker::new(clock::today(), None, None));
+        e.tasks.push(("measuring speeds", rates::spawn(table)));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(e.stopped_task(), None, "everything runs");
         e.add_failing_task();
@@ -648,18 +693,7 @@ mod tests {
         let link = table.add_static("phone", LinkKind::Usb, LinkAddrs::default(), 1);
         link.add_down(8_000);
         let tracker = usage::Tracker::new(yesterday, Some(usage_file.clone()), Some(history_file.clone()));
-        let e = Engine {
-            table,
-            config: Config::default(),
-            source: "test".into(),
-            system: false,
-            listening: Vec::new(),
-            tracker: Arc::new(tracker),
-            cap_moves: Arc::default(),
-            tasks: Vec::new(),
-            #[cfg(windows)]
-            system_mode: None,
-        };
+        let e = Engine::bare(table, tracker);
         e.stop("test");
 
         let history = usage_history::load(&history_file).expect("history");
@@ -721,18 +755,7 @@ mod tests {
         usage_history::append_day(&history, D.add_days(-30), &names(&[("phone", 9)])).expect("append");
         let table = Arc::new(LinkTable::new(Config::default()));
         let tracker = usage::Tracker::start(&table, D, None, Some(history));
-        let e = Engine {
-            table,
-            config: Config::default(),
-            source: "test".into(),
-            system: false,
-            listening: Vec::new(),
-            tracker: Arc::new(tracker),
-            cap_moves: Arc::default(),
-            tasks: Vec::new(),
-            #[cfg(windows)]
-            system_mode: None,
-        };
+        let e = Engine::bare(table, tracker);
         assert_eq!(e.status().month_saved, names(&[("phone", 300)]), "only this month");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);

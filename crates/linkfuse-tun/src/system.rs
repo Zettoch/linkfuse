@@ -8,7 +8,7 @@ use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
 use crate::routes::{DnsGuard, RouteGuard};
 use crate::splitter::{Splitter, SplitterConfig};
-use crate::tunnel::{TunnelClient, TunnelState};
+use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelParams, TunnelSlot, TunnelState};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
@@ -99,12 +99,13 @@ impl Drop for Tasks {
 /// then the adapter.
 pub struct SystemMode {
     // Field order is drop order: routes first, then the DNS setting, then the tasks (aborted),
-    // then the adapter last. The tunnel client is shared with tasks (as an `Arc`), so it stops
-    // when its last copy goes, which may be after this struct is gone: don't rely on when.
+    // then the adapter last. The tunnel slot (and the client in it) is shared with tasks and
+    // the engine (as an `Arc`), so the client stops when its last copy goes, which may be after
+    // this struct is gone: don't rely on when.
     _routes: RouteGuard,
     _dns: Option<DnsGuard>,
     tasks: Tasks,
-    tunnel: Option<Arc<TunnelClient>>,
+    tunnel: Option<Arc<TunnelSlot>>,
     _device: Arc<AsyncDevice>,
 }
 
@@ -112,29 +113,49 @@ impl SystemMode {
     /// A task that should run as long as whole-system mode does, but has ended (it panicked, or
     /// the virtual adapter stopped answering): its name.
     pub fn stopped_task(&self) -> Option<&'static str> {
-        if self.tunnel.as_ref().is_some_and(|t| !t.is_running()) {
+        if self.tunnel.as_ref().is_some_and(|t| t.client_stopped()) {
             return Some("the tunnel client");
         }
         self.tasks.0.iter().find(|(_, t)| t.is_finished()).map(|(name, _)| *name)
     }
 
-    /// The tunnel's state, or `None` when whole-system mode runs without the tunnel.
+    /// The tunnel's state, or `None` when no tunnel client runs.
     pub fn tunnel_state(&self) -> Option<TunnelState> {
-        self.tunnel.as_ref().map(|t| t.state())
+        self.tunnel.as_ref().and_then(|t| t.state())
+    }
+
+    /// The tunnel's slot, or `None` when whole-system mode was started without the tunnel
+    /// (then only a restart of whole-system mode can add it: the adapter's MTU and DNS server
+    /// are set at start).
+    pub fn tunnel(&self) -> Option<Arc<TunnelSlot>> {
+        self.tunnel.clone()
+    }
+
+    /// Stops the tunnel client (if one runs) and starts one for `params` (none for `None`),
+    /// without restarting whole-system mode. `false` when whole-system mode runs without the
+    /// tunnel (see [`SystemMode::tunnel`]).
+    pub async fn set_tunnel(&self, params: Option<TunnelParams>) -> bool {
+        match &self.tunnel {
+            Some(slot) => {
+                slot.set(params).await;
+                true
+            }
+            None => false,
+        }
     }
 }
 
 /// The running tunnel side of whole-system mode.
 struct TunnelPath {
-    client: Arc<TunnelClient>,
+    slot: Arc<TunnelSlot>,
     dispatch: Arc<Dispatch>,
     front: Arc<DnsFront>,
 }
 
-/// Starts the tunnel client, the splitter, the app lookup thread and the DNS service, and their
-/// tasks. Captured packets reach them through the returned `dispatch`; the stack's input is
-/// `stack`, the adapter writer's is `adapter`.
-fn start_tunnel(
+/// Starts the tunnel slot (with a client if `setup` has parameters), the splitter, the app
+/// lookup thread and the DNS service, and their tasks. Captured packets reach them through the
+/// returned `dispatch`; the stack's input is `stack`, the adapter writer's is `adapter`.
+async fn start_tunnel(
     setup: TunnelSetup,
     table: &Arc<LinkTable>,
     sys: &SystemConfig,
@@ -143,15 +164,20 @@ fn start_tunnel(
     adapter: &mpsc::Sender<Vec<u8>>,
     tasks: &mut Tasks,
 ) -> Result<TunnelPath, SystemError> {
-    let server = match setup.params.server {
-        SocketAddr::V4(a) => Some(*a.ip()),
-        SocketAddr::V6(_) => None,
+    let server = match setup.params.as_ref().map(|p| p.server) {
+        Some(SocketAddr::V4(a)) => Some(*a.ip()),
+        _ => None,
     };
+    // One channel for every client the slot runs, so the downstream task stays.
     let (down_tx, down_rx) = mpsc::channel(PIPE_DEPTH);
-    let client = Arc::new(TunnelClient::start(setup.params, Arc::clone(table), down_tx));
+    let start_table = Arc::clone(table);
+    let start: StartClient = Box::new(move |params, counters| {
+        Box::new(TunnelClient::start_counted(params, Arc::clone(&start_table), down_tx.clone(), counters))
+    });
+    let slot = Arc::new(TunnelSlot::new(start, Arc::new(TunnelCounters::new(setup.day_bytes))));
     let up = {
-        let client = Arc::clone(&client);
-        move || client.is_up()
+        let slot = Arc::clone(&slot);
+        move || slot.is_up()
     };
     let domains = Arc::new(DomainTable::new());
     let names = Arc::clone(&domains);
@@ -167,7 +193,7 @@ fn start_tunnel(
     let lookups = LookupQueue::start(owner, answers_tx)
         .map_err(|e| SystemError::Stack(format!("cannot start the program lookup: {e}")))?;
 
-    let tunnel_dns = Arc::new(TunnelDns::new(client.clone()));
+    let tunnel_dns = Arc::new(TunnelDns::new(slot.clone()));
     let service = DnsService::new(setup.rules, domains, Arc::new(UdpDirect::new()), tunnel_dns.clone(), Arc::new(up));
     let link_table = Arc::clone(table);
     let front = Arc::new(DnsFront {
@@ -178,9 +204,18 @@ fn start_tunnel(
     });
 
     let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE);
+    let splitter = Arc::new(Mutex::new(splitter));
+    {
+        // A stopped client's flows decide again (direct, or through the next client).
+        let splitter = Arc::clone(&splitter);
+        slot.set_on_stop(Box::new(move || {
+            let forgotten = datapath::lock(&splitter).forget_tunnel_flows();
+            tracing::debug!(forgotten, "tunnel client stopped: its flows decide again");
+        }));
+    }
     let dispatch = Arc::new(Dispatch {
-        splitter: Arc::new(Mutex::new(splitter)),
-        tunnel: client.clone(),
+        splitter,
+        tunnel: slot.clone(),
         stack: stack.clone(),
         replies: adapter.clone(),
         dns: dns_tx,
@@ -188,12 +223,16 @@ fn start_tunnel(
     });
     tasks.spawn("passing on the tunnel's packets", datapath::downstream(down_rx, tunnel_dns, adapter.clone()));
     let state = {
-        let client = Arc::clone(&client);
-        move || client.state()
+        let slot = Arc::clone(&slot);
+        move || slot.state()
     };
     tasks.spawn("the traffic splitter", datapath::run_splitter(Arc::clone(&dispatch), answers_rx, state));
     tasks.spawn("answering DNS questions", datapath::dns_pool(Arc::clone(&front), dns_rx, adapter.clone(), DNS_WORKERS));
-    Ok(TunnelPath { client, dispatch, front })
+    match setup.params {
+        Some(params) => slot.set(Some(params)).await,
+        None => tracing::info!("tunnel mode is off: no tunnel client runs"),
+    }
+    Ok(TunnelPath { slot, dispatch, front })
 }
 
 impl std::fmt::Debug for SystemMode {
@@ -212,9 +251,11 @@ fn adapter_error(e: std::io::Error) -> SystemError {
 /// Start whole-system mode. `table` must already be refreshed (links discovered).
 ///
 /// With `tunnel`, the splitter sends the flows its rules pick through the tunnel, the adapter's
-/// MTU is at most 1420, and the adapter's DNS server is LinkFuse itself (198.18.0.2). Without
-/// it (or when the adapter's address can't use it), everything is as before, except that a DNS
-/// server left on the adapter by a crash is always cleared.
+/// MTU is at most 1420, and the adapter's DNS server is LinkFuse itself (198.18.0.2), also
+/// while no client runs (tunnel mode Off), so the client can be started and stopped later
+/// ([`SystemMode::set_tunnel`]). Without it (or when the adapter's address can't use it),
+/// everything is as before, except that a DNS server left on the adapter by a crash is always
+/// cleared.
 pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result<SystemMode, SystemError> {
     let cfg = table.config().clone();
     let sys = &cfg.system;
@@ -269,7 +310,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     let mut tasks = Tasks::default();
 
     let path = match plan.tunnel {
-        Some(setup) => Some(start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks)?),
+        Some(setup) => Some(start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks).await?),
         None => None,
     };
 
@@ -359,7 +400,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
         tracing::info!(mtu, "tunnel set up: LinkFuse answers the adapter's DNS at {ADAPTER_DNS}");
     }
 
-    Ok(SystemMode { _routes: routes, _dns: dns, tasks, tunnel: path.map(|p| p.client), _device: device })
+    Ok(SystemMode { _routes: routes, _dns: dns, tasks, tunnel: path.map(|p| p.slot), _device: device })
 }
 
 /// Accept the stack's connections and flows. They belong to this task: when it is aborted

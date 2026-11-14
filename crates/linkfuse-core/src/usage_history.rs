@@ -16,6 +16,10 @@
 //! Writing a day keeps that day's month and the 12 before it (and any later days). This goes by
 //! the day written, not by the clock: a clock that jumps ahead for a moment can't wipe the
 //! history. A rename drops no days.
+//!
+//! The tunnel's own bytes are kept under the reserved name [`TUNNEL`]. It is not a connection:
+//! those bytes are already counted on the link that carried them. Readers that list
+//! connections leave it out ([`History::without_tunnel`]).
 
 use crate::clock::Date;
 use crate::iface::sanitize_label;
@@ -38,6 +42,11 @@ pub const MAX_NAMES_PER_DAY: usize = 32;
 pub const MAX_NAMES: usize = 64;
 /// Longest connection name (characters), as for adapter names.
 pub const MAX_NAME_CHARS: usize = 256;
+/// The reserved name of the tunnel's bytes (into and out of the tunnel, per day). Not a
+/// connection: these bytes are also counted on the link that carried them, so they never count
+/// toward a link's cap or totals. Chosen so no real adapter is likely to have it; it is a valid
+/// name in both files (a quoted TOML key).
+pub const TUNNEL: &str = "(LinkFuse tunnel)";
 /// Months kept before the current one.
 const KEEP_MONTHS_BEFORE: i32 = 12;
 
@@ -286,6 +295,16 @@ impl History {
         out
     }
 
+    /// The history without the tunnel's bytes ([`TUNNEL`]): connections only.
+    pub fn without_tunnel(mut self) -> History {
+        let k = key(TUNNEL);
+        self.days.retain(|_, names| {
+            names.retain(|n, _| key(n) != k);
+            !names.is_empty()
+        });
+        self
+    }
+
     /// The `n` days ending with `today`, oldest first. A day with no record has an empty map.
     /// `n` is capped at 400.
     pub fn last_days(&self, today: Date, n: usize) -> Vec<(Date, BTreeMap<String, u64>)> {
@@ -379,6 +398,27 @@ pub fn rename_in_file(path: &Path, from: &str, to: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tunnel_is_not_a_connection() {
+        let mut h = History::default();
+        assert!(valid_name(TUNNEL));
+        h.record(d(2026, 11, 5), &used(&[("phone", 10), ("tunnel", 2), ("(linkfuse TUNNEL)", 4)]));
+        h.record(d(2026, 11, 6), &used(&[(TUNNEL, 3)]));
+        let links = h.clone().without_tunnel();
+        assert_eq!(
+            links.days,
+            BTreeMap::from([(d(2026, 11, 5), used(&[("phone", 10), ("tunnel", 2)]))]),
+            "the tunnel-only day is gone; an adapter called just \"tunnel\" stays"
+        );
+        assert_eq!(h.month_totals(2026, 11).get(TUNNEL), Some(&3));
+
+        // The strict file format takes the name (spaces, parentheses) and gives it back.
+        let path = tmp_path("tunnel-name");
+        append_day(&path, d(2026, 11, 7), &used(&[(TUNNEL, 9)])).expect("append");
+        assert_eq!(load(&path).expect("strict load").days[&d(2026, 11, 7)], used(&[(TUNNEL, 9)]));
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
 
     fn d(year: u16, month: u8, day: u8) -> Date {
         Date { year, month, day }

@@ -131,9 +131,15 @@ const TABLE_ATTEMPTS: usize = 4;
 /// Read a table with `call`, which gets our buffer (`None`: only ask the size) and returns
 /// Windows' status and the size it says the table needs, in bytes.
 ///
-/// `hint` is the size the last read needed. With it, most reads skip the size query. A hint
-/// that is too small just costs one more call; one over the cap is forgotten.
-fn read_table_with(hint: &AtomicU32, mut call: impl FnMut(Option<&mut [u32]>) -> (u32, u32)) -> Option<Vec<u32>> {
+/// `hint` is the size the last read needed: 4 bytes of row count plus the rows read, each
+/// `row_bytes` long. With it, most reads skip the size query, and after a burst of connections
+/// the next buffers get small again. A hint that is too small just costs one more call; one
+/// over the cap is forgotten.
+fn read_table_with(
+    hint: &AtomicU32,
+    row_bytes: u32,
+    mut call: impl FnMut(Option<&mut [u32]>) -> (u32, u32),
+) -> Option<Vec<u32>> {
     let mut size = hint.load(Ordering::Relaxed);
     if size == 0 {
         let (status, needed) = call(None);
@@ -152,7 +158,10 @@ fn read_table_with(hint: &AtomicU32, mut call: impl FnMut(Option<&mut [u32]>) ->
         let mut buf = vec![0u32; (want as usize).div_ceil(4)];
         match call(Some(&mut buf)) {
             (STATUS_OK, _) => {
-                hint.store(size, Ordering::Relaxed);
+                // The size this table really has now, never more than the buffer we gave.
+                let rows = buf.first().copied().unwrap_or(0);
+                let real = rows.saturating_mul(row_bytes).saturating_add(4).min(want);
+                hint.store(real, Ordering::Relaxed);
                 return Some(buf);
             }
             (STATUS_INSUFFICIENT_BUFFER, needed) => size = needed.max(size),
@@ -249,7 +258,11 @@ mod imp {
             Proto::Tcp => &TCP_HINT,
             Proto::Udp => &UDP_HINT,
         };
-        let buf = read_table_with(hint, |buf| call(proto, buf))?;
+        let row_bytes = match proto {
+            Proto::Tcp => TCP_ROW_WORDS * 4,
+            Proto::Udp => UDP_ROW_WORDS * 4,
+        } as u32;
+        let buf = read_table_with(hint, row_bytes, |buf| call(proto, buf))?;
         match proto {
             // dwState, dwLocalAddr, dwLocalPort, dwRemoteAddr, dwRemotePort, dwOwningPid.
             Proto::Tcp => find_pid(table_rows(&buf, TCP_ROW_WORDS, (1, 2, 5)), local),
@@ -482,7 +495,11 @@ mod tests {
         assert_eq!(find_pid([at(*local.ip(), 7), at(*local.ip(), 7), at(*local.ip(), 0)], local), Some(7));
     }
 
-    /// A fake `GetExtended*Table`: a table that needs `need()` bytes; fills the count word.
+    /// The row size the fake tables use (a UDP row).
+    const ROW: u32 = 12;
+
+    /// A fake `GetExtended*Table`: a table that needs `need()` bytes; fills the count word with
+    /// the rows that fit in `need` (4 bytes of count, then [`ROW`]-byte rows).
     /// Records each call's buffer length (`None` for a size query).
     struct FakeTable {
         calls: Vec<Option<usize>>,
@@ -493,7 +510,7 @@ mod tests {
             self.calls.push(buf.as_ref().map(|b| b.len() * 4));
             match buf {
                 Some(b) if b.len() * 4 >= need as usize => {
-                    b[0] = 0;
+                    b[0] = need.saturating_sub(4) / ROW;
                     (STATUS_OK, need)
                 }
                 _ => (STATUS_INSUFFICIENT_BUFFER, need),
@@ -502,17 +519,76 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_table_leaves_a_small_nonzero_hint_and_the_next_read_works() {
+        let hint = AtomicU32::new(0);
+        let mut fake = FakeTable { calls: Vec::new() };
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4_000 * ROW + 4, b)).is_some());
+        // The table is empty now: the hint is the 4-byte count, not zero (zero means "ask").
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4, b)).is_some());
+        assert_eq!(hint.load(Ordering::Relaxed), 4);
+        // It grows again: one failed try with the small hint, then the right size.
+        fake.calls.clear();
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4 + 50 * ROW, b)).is_some());
+        assert!(fake.calls.len() <= 2, "{:?}", fake.calls);
+        assert_eq!(hint.load(Ordering::Relaxed), 4 + 50 * ROW);
+    }
+
+    #[test]
+    fn a_table_that_shrinks_by_one_row_each_read_never_needs_more_than_two_calls() {
+        let hint = AtomicU32::new(0);
+        let mut fake = FakeTable { calls: Vec::new() };
+        for rows in [3_000u32, 2_000, 1_000, 10, 11, 12, 5] {
+            fake.calls.clear();
+            assert!(read_table_with(&hint, ROW, |b| fake.call(4 + rows * ROW, b)).is_some());
+            assert!(fake.calls.len() <= 3, "rows {rows}: {:?}", fake.calls);
+            assert_eq!(hint.load(Ordering::Relaxed), 4 + rows * ROW, "rows {rows}");
+        }
+    }
+
+    #[test]
+    fn the_hint_follows_the_real_table_size_down() {
+        let hint = AtomicU32::new(0);
+        let mut fake = FakeTable { calls: Vec::new() };
+        // A burst: a big table.
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4 + 20_000 * ROW, b)).is_some());
+        assert_eq!(hint.load(Ordering::Relaxed), 4 + 20_000 * ROW);
+        // The burst is over: the next read is still sized by the old hint, but stores the real
+        // size, so the read after that gets a small buffer.
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4 + 10 * ROW, b)).is_some());
+        assert_eq!(hint.load(Ordering::Relaxed), 4 + 10 * ROW);
+        fake.calls.clear();
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4 + 10 * ROW, b)).is_some());
+        assert_eq!(fake.calls.len(), 1);
+        assert!(fake.calls[0].is_some_and(|len| len < 4_000), "{:?}", fake.calls);
+    }
+
+    #[test]
+    fn a_row_count_beyond_the_buffer_does_not_grow_the_hint() {
+        let hint = AtomicU32::new(0);
+        // Windows says OK but the count word is nonsense: the hint stays within the buffer.
+        let got = read_table_with(&hint, ROW, |b| match b {
+            Some(b) => {
+                b[0] = u32::MAX;
+                (STATUS_OK, 1_000)
+            }
+            None => (STATUS_INSUFFICIENT_BUFFER, 1_000),
+        });
+        let buf = got.expect("read");
+        assert!(hint.load(Ordering::Relaxed) as usize <= buf.len() * 4);
+    }
+
+    #[test]
     fn size_hint_skips_the_size_query() {
         let hint = AtomicU32::new(0);
         let mut fake = FakeTable { calls: Vec::new() };
-        assert!(read_table_with(&hint, |b| fake.call(4_000, b)).is_some());
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4_000, b)).is_some());
         // No hint yet: a size query first, then the read.
         assert_eq!(fake.calls.len(), 2);
         assert_eq!(fake.calls[0], None);
         assert!(hint.load(Ordering::Relaxed) >= 4_000);
         // With the hint: one call, straight into a big enough buffer.
         fake.calls.clear();
-        assert!(read_table_with(&hint, |b| fake.call(4_000, b)).is_some());
+        assert!(read_table_with(&hint, ROW, |b| fake.call(4_000, b)).is_some());
         assert_eq!(fake.calls.len(), 1);
         assert!(fake.calls[0].is_some_and(|len| len >= 4_000));
     }
@@ -521,7 +597,8 @@ mod tests {
     fn a_stale_small_hint_still_works() {
         let hint = AtomicU32::new(16);
         let mut fake = FakeTable { calls: Vec::new() };
-        assert!(read_table_with(&hint, |b| fake.call(200_000, b)).is_some());
+        // 4 + 16,667 rows of 12 bytes.
+        assert!(read_table_with(&hint, ROW, |b| fake.call(200_008, b)).is_some());
         assert!(!fake.calls.contains(&None), "no size query needed: {:?}", fake.calls);
         assert!(fake.calls.len() <= 2, "{:?}", fake.calls);
         assert!(hint.load(Ordering::Relaxed) >= 200_000);
@@ -531,14 +608,14 @@ mod tests {
     fn a_table_over_the_cap_is_refused_and_forgets_the_hint() {
         let hint = AtomicU32::new(0);
         let mut fake = FakeTable { calls: Vec::new() };
-        assert!(read_table_with(&hint, |b| fake.call(MAX_TABLE_BYTES + 1, b)).is_none());
+        assert!(read_table_with(&hint, ROW, |b| fake.call(MAX_TABLE_BYTES + 1, b)).is_none());
         // Only the size query: nothing that big is allocated.
         assert_eq!(fake.calls, [None]);
         assert_eq!(hint.load(Ordering::Relaxed), 0);
         // A big hint left from before: refused too, and forgotten.
         hint.store(MAX_TABLE_BYTES, Ordering::Relaxed);
         fake.calls.clear();
-        assert!(read_table_with(&hint, |b| fake.call(1_000, b)).is_none());
+        assert!(read_table_with(&hint, ROW, |b| fake.call(1_000, b)).is_none());
         assert!(fake.calls.is_empty());
         assert_eq!(hint.load(Ordering::Relaxed), 0);
     }
@@ -548,7 +625,7 @@ mod tests {
         let hint = AtomicU32::new(0);
         let mut need = 1_000u32;
         let mut calls = 0;
-        let got = read_table_with(&hint, |b| {
+        let got = read_table_with(&hint, ROW, |b| {
             calls += 1;
             let r = FakeTable { calls: Vec::new() }.call(need, b);
             need *= 4;
@@ -561,9 +638,9 @@ mod tests {
     #[test]
     fn other_errors_give_none() {
         let hint = AtomicU32::new(0);
-        assert!(read_table_with(&hint, |_| (87, 0)).is_none());
+        assert!(read_table_with(&hint, ROW, |_| (87, 0)).is_none());
         hint.store(1_000, Ordering::Relaxed);
-        assert!(read_table_with(&hint, |_| (87, 0)).is_none());
+        assert!(read_table_with(&hint, ROW, |_| (87, 0)).is_none());
     }
 
     #[test]

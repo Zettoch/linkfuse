@@ -62,18 +62,7 @@ pub fn reject(packet: &[u8]) -> Option<Vec<u8>> {
             // fails the attempt in ~1-2.5 s (Windows retries a reset SYN twice). Apps with
             // Happy Eyeballs (e.g. curl) still try IPv6 first and so pay ~200 ms before using
             // IPv4; apps using Windows' resolver order weren't offered IPv6 here at all.
-            let reply = if tcp.syn() && !tcp.ack() {
-                // RST+ACK acknowledging the SYN (and any SYN payload).
-                let seg_len = u32::try_from(tcp.payload().len()).unwrap_or(0).wrapping_add(1);
-                back()
-                    .tcp(tcp.destination_port(), tcp.source_port(), 0, 0)
-                    .rst()
-                    .ack(tcp.sequence_number().wrapping_add(seg_len))
-            } else {
-                // Anything else for a connection that can't exist: RST with seq = their ACK.
-                back().tcp(tcp.destination_port(), tcp.source_port(), tcp.acknowledgment_number(), 0).rst()
-            };
-            reply.write(&mut out, &[]).ok()?;
+            reset(back(), tcp).write(&mut out, &[]).ok()?;
         }
         Some(TransportSlice::Udp(_)) => icmp_unreachable(back, DestUnreachableCode::Prohibited, packet, &mut out)?,
         Some(TransportSlice::Icmpv6(icmp)) => {
@@ -86,6 +75,43 @@ pub fn reject(packet: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+/// A TCP reset for one captured IPv4 TCP packet (a connection the splitter refuses, such as one
+/// to an encrypted DNS service), or `None` if nothing should be sent: not IPv4 TCP, a reset
+/// itself, or to or from a broadcast, multicast or unspecified address. Same rules as for IPv6
+/// (see [`reset`]).
+pub fn reject_v4_tcp(packet: &[u8]) -> Option<Vec<u8>> {
+    let sliced = SlicedPacket::from_ip(packet).ok()?;
+    let Some(NetSlice::Ipv4(ip)) = &sliced.net else { return None };
+    let Some(TransportSlice::Tcp(tcp)) = &sliced.transport else { return None };
+    let (src, dst) = (ip.header().source_addr(), ip.header().destination_addr());
+    let no_reply = |a: std::net::Ipv4Addr| a.is_broadcast() || a.is_multicast() || a.is_unspecified();
+    if tcp.rst() || no_reply(src) || no_reply(dst) {
+        return None;
+    }
+    let mut out = Vec::new();
+    reset(PacketBuilder::ipv4(dst.octets(), src.octets(), HOP_LIMIT), tcp).write(&mut out, &[]).ok()?;
+    Some(out)
+}
+
+/// The reset for a TCP segment that can't belong to a connection (RFC 793, p. 36):
+/// - it carries an ACK: RST with that ACK as its sequence number;
+/// - it carries none (a SYN, or anything else): RST+ACK with sequence 0, acknowledging the
+///   segment's sequence number plus its length (its data, and 1 each for SYN and FIN).
+fn reset(
+    back: etherparse::PacketBuilderStep<etherparse::IpHeaders>,
+    tcp: &etherparse::TcpSlice<'_>,
+) -> etherparse::PacketBuilderStep<etherparse::TcpHeader> {
+    let (from, to) = (tcp.destination_port(), tcp.source_port());
+    if tcp.ack() {
+        return back.tcp(from, to, tcp.acknowledgment_number(), 0).rst();
+    }
+    let seg_len = u32::try_from(tcp.payload().len())
+        .unwrap_or(0)
+        .wrapping_add(u32::from(tcp.syn()))
+        .wrapping_add(u32::from(tcp.fin()));
+    back.tcp(from, to, 0, 0).rst().ack(tcp.sequence_number().wrapping_add(seg_len))
 }
 
 fn icmp_unreachable(
@@ -175,6 +201,100 @@ mod tests {
         assert!(reject(&[]).is_none());
     }
 
+    const APP4: [u8; 4] = [198, 18, 0, 1];
+    const DOH4: [u8; 4] = [1, 1, 1, 1];
+
+    fn v4_tcp(
+        src: [u8; 4],
+        dst: [u8; 4],
+        payload: &[u8],
+        flags: impl FnOnce(etherparse::PacketBuilderStep<etherparse::TcpHeader>) -> etherparse::PacketBuilderStep<etherparse::TcpHeader>,
+    ) -> Vec<u8> {
+        let mut v = Vec::new();
+        flags(PacketBuilder::ipv4(src, dst, 64).tcp(50_000, 443, 1_000, 64_240)).write(&mut v, payload).expect("build");
+        v
+    }
+
+    /// The IPv4 and TCP parts of a reply, with both checksums checked.
+    fn checked_v4(reply: &[u8]) -> (etherparse::Ipv4Header, etherparse::TcpHeader) {
+        let s = SlicedPacket::from_ip(reply).expect("parse");
+        let Some(NetSlice::Ipv4(ip)) = s.net else { panic!("ipv4") };
+        let ip_header = ip.header().to_header();
+        assert_eq!(ip_header.calc_header_checksum(), ip_header.header_checksum, "IPv4 header checksum");
+        let Some(TransportSlice::Tcp(tcp)) = s.transport else { panic!("tcp") };
+        let sum = tcp
+            .to_header()
+            .calc_checksum_ipv4_raw(ip_header.source, ip_header.destination, tcp.payload())
+            .expect("checksum");
+        assert_eq!(sum, tcp.checksum(), "TCP checksum: the app ignores a reset with a bad one");
+        (ip_header, tcp.to_header())
+    }
+
+    #[test]
+    fn v4_syn_gets_rst_ack_acknowledging_it() {
+        let reply = reject_v4_tcp(&v4_tcp(APP4, DOH4, &[], |b| b.syn())).expect("reply");
+        let (ip, tcp) = checked_v4(&reply);
+        assert_eq!((ip.source, ip.destination), (DOH4, APP4), "from the address the app tried");
+        assert!(tcp.rst && tcp.ack && !tcp.syn);
+        assert_eq!((tcp.source_port, tcp.destination_port), (443, 50_000));
+        assert_eq!(tcp.acknowledgment_number, 1_001);
+        assert_eq!(tcp.sequence_number, 0);
+
+        // A SYN with data: the data is acknowledged too.
+        let reply = reject_v4_tcp(&v4_tcp(APP4, DOH4, &[1, 2, 3], |b| b.syn())).expect("reply");
+        assert_eq!(checked_v4(&reply).1.acknowledgment_number, 1_004);
+    }
+
+    #[test]
+    fn v4_other_tcp_gets_plain_rst_with_their_ack_as_seq() {
+        let reply = reject_v4_tcp(&v4_tcp(APP4, DOH4, &[9], |b| b.ack(777))).expect("reply");
+        let (_, tcp) = checked_v4(&reply);
+        assert!(tcp.rst && !tcp.ack);
+        assert_eq!(tcp.sequence_number, 777);
+    }
+
+    #[test]
+    fn v4_never_replies_to_resets_broadcast_or_other_packets() {
+        assert!(reject_v4_tcp(&v4_tcp(APP4, DOH4, &[], |b| b.rst())).is_none());
+        assert!(reject_v4_tcp(&v4_tcp(APP4, [255, 255, 255, 255], &[], |b| b.syn())).is_none());
+        assert!(reject_v4_tcp(&v4_tcp(APP4, [224, 0, 0, 1], &[], |b| b.syn())).is_none());
+        assert!(reject_v4_tcp(&v4_tcp([0, 0, 0, 0], DOH4, &[], |b| b.syn())).is_none());
+        let mut udp = Vec::new();
+        PacketBuilder::ipv4(APP4, DOH4, 64).udp(1, 443).write(&mut udp, &[1]).expect("build");
+        assert!(reject_v4_tcp(&udp).is_none());
+        assert!(reject_v4_tcp(&syn(APP, SITE)).is_none(), "IPv6 has its own reject");
+        assert!(reject_v4_tcp(&[0x45, 0, 0]).is_none());
+        assert!(reject_v4_tcp(&[]).is_none());
+    }
+
+    #[test]
+    fn v6_segment_without_ack_gets_rst_ack_for_its_length() {
+        // RFC 793 p. 36: no ACK in the segment -> <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
+        let check = |pkt: Vec<u8>, want_ack: u32| {
+            let reply = reject(&pkt).expect("reply");
+            let s = SlicedPacket::from_ip(&reply).expect("parse");
+            let Some(TransportSlice::Tcp(tcp)) = s.transport else { panic!("tcp") };
+            assert!(tcp.rst() && tcp.ack() && !tcp.syn());
+            assert_eq!(tcp.sequence_number(), 0);
+            assert_eq!(tcp.acknowledgment_number(), want_ack);
+            assert_eq!(
+                tcp.to_header().calc_checksum_ipv6_raw(SITE, APP, tcp.payload()).expect("checksum"),
+                tcp.checksum()
+            );
+        };
+        let mut data = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).tcp(50_000, 80, 2_000, 1_000).write(&mut data, &[1, 2, 3, 4]).expect("build");
+        check(data, 2_004);
+        // FIN counts one, like SYN.
+        let mut fin = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).tcp(50_000, 80, 2_000, 1_000).fin().write(&mut fin, &[1, 2]).expect("build");
+        check(fin, 2_003);
+        // Sequence numbers wrap.
+        let mut wrap = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).tcp(50_000, 80, u32::MAX, 1_000).syn().write(&mut wrap, &[]).expect("build");
+        check(wrap, 0);
+    }
+
     #[test]
     fn non_syn_tcp_gets_plain_rst_with_their_ack_as_seq() {
         let mut v = Vec::new();
@@ -184,5 +304,143 @@ mod tests {
         let Some(TransportSlice::Tcp(tcp)) = s.transport else { panic!("tcp") };
         assert!(tcp.rst() && !tcp.ack());
         assert_eq!(tcp.sequence_number(), 777);
+    }
+
+    // ---- Tester additions: IPv4 reset builder ----
+
+    /// RFC 1071 checksum, written separately from etherparse's: 0 when `parts` already hold a
+    /// correct checksum.
+    fn ones_complement(parts: &[&[u8]]) -> u16 {
+        let mut bytes: Vec<u8> = parts.concat();
+        if bytes.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        let mut sum: u32 = bytes.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    /// Both checksums of an IPv4/TCP packet, by the independent routine above.
+    fn assert_v4_tcp_checksums(pkt: &[u8]) {
+        assert!(pkt.len() >= 40, "a reset is at least 40 bytes");
+        assert_eq!(usize::from(pkt[0] & 0x0f) * 4, 20);
+        assert_eq!(usize::from(u16::from_be_bytes([pkt[2], pkt[3]])), pkt.len(), "total length");
+        assert_eq!(ones_complement(&[&pkt[..20]]), 0, "IPv4 header checksum");
+        let seg = &pkt[20..];
+        let pseudo = [&pkt[12..16], &pkt[16..20], &[0, 6], &(seg.len() as u16).to_be_bytes()].concat();
+        assert_eq!(ones_complement(&[&pseudo, seg]), 0, "TCP checksum");
+    }
+
+    fn tcp_seg(seq: u32, ack: Option<u32>, payload: &[u8], flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+        let mut v = Vec::new();
+        let b = flags(PacketBuilder::ipv4(APP4, DOH4, 64).tcp(50_000, 443, seq, 64_240));
+        match ack {
+            Some(a) => b.ack(a).write(&mut v, payload),
+            None => b.write(&mut v, payload),
+        }
+        .expect("build");
+        v
+    }
+
+    use etherparse::{PacketBuilderStep, TcpHeader};
+
+    #[test]
+    fn v4_reset_checksums_hold_by_an_independent_calculation() {
+        let cases = [
+            tcp_seg(1_000, None, &[], |b| b.syn()),
+            tcp_seg(1_000, None, &[1, 2, 3], |b| b.syn()),
+            tcp_seg(u32::MAX, None, &[], |b| b.syn()),
+            tcp_seg(5, Some(0xdead_beef), &[9; 1001], |b| b.psh()),
+            tcp_seg(5, Some(0xffff_ffff), &[], |b| b.fin()),
+            tcp_seg(5, Some(77), &[0; 1], |b| b.syn()),
+        ];
+        for c in &cases {
+            let r = reject_v4_tcp(c).expect("reply");
+            assert_v4_tcp_checksums(&r);
+            assert_eq!(r.len(), 40, "no payload, no options");
+            assert_eq!(&r[12..16], &DOH4, "from the address the app tried");
+            assert_eq!(&r[16..20], &APP4);
+            assert_eq!(r[9], 6);
+            assert!(r[8] > 0, "TTL");
+        }
+    }
+
+    #[test]
+    fn v4_reset_flags_and_window_are_plain() {
+        let r = reject_v4_tcp(&tcp_seg(1_000, None, &[], |b| b.syn())).expect("reply");
+        let (_, tcp) = checked_v4(&r);
+        assert!(tcp.rst && tcp.ack && !tcp.syn && !tcp.fin && !tcp.psh && !tcp.urg);
+        assert_eq!(tcp.window_size, 0);
+        assert_eq!(tcp.data_offset(), 5);
+        let r = reject_v4_tcp(&tcp_seg(1_000, Some(55), &[1], |b| b)).expect("reply");
+        let (_, tcp) = checked_v4(&r);
+        assert!(tcp.rst && !tcp.ack && !tcp.syn && !tcp.fin);
+        assert_eq!((tcp.sequence_number, tcp.acknowledgment_number), (55, 0));
+    }
+
+    #[test]
+    fn v4_syn_ack_sequence_wraps_and_syn_ack_gets_their_ack_as_seq() {
+        // SYN at the top of the sequence space: SEG.SEQ + 1 wraps to 0.
+        let r = reject_v4_tcp(&tcp_seg(u32::MAX, None, &[], |b| b.syn())).expect("reply");
+        assert_eq!(checked_v4(&r).1.acknowledgment_number, 0);
+        // SYN with data at the top: wraps too.
+        let r = reject_v4_tcp(&tcp_seg(u32::MAX - 1, None, &[1, 2, 3], |b| b.syn())).expect("reply");
+        assert_eq!(checked_v4(&r).1.acknowledgment_number, 2);
+        // SYN+ACK carries an ACK: the reset's sequence is that ACK, no ACK flag (RFC 793 p. 36).
+        let r = reject_v4_tcp(&tcp_seg(1_000, Some(4_242), &[], |b| b.syn())).expect("reply");
+        let (_, tcp) = checked_v4(&r);
+        assert!(tcp.rst && !tcp.ack);
+        assert_eq!(tcp.sequence_number, 4_242);
+    }
+
+    #[test]
+    fn v4_segment_without_ack_gets_rst_ack_for_its_length() {
+        // RFC 793 p. 36: a segment that carries no ACK (and is not a SYN) is answered with
+        // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>. Without it the sender's stack may not
+        // accept the reset.
+        let r = reject_v4_tcp(&tcp_seg(2_000, None, &[1, 2, 3, 4], |b| b)).expect("reply");
+        let (_, tcp) = checked_v4(&r);
+        assert!(tcp.rst && tcp.ack, "RST+ACK");
+        assert_eq!(tcp.sequence_number, 0);
+        assert_eq!(tcp.acknowledgment_number, 2_004);
+    }
+
+    #[test]
+    fn v4_reset_builder_survives_every_truncation_and_odd_headers() {
+        let good = tcp_seg(1_000, None, &[1, 2, 3], |b| b.syn());
+        for n in 0..=good.len() {
+            if let Some(r) = reject_v4_tcp(&good[..n]) {
+                assert_v4_tcp_checksums(&r);
+            }
+        }
+        // Trailing bytes after the packet are ignored.
+        let mut padded = good.clone();
+        padded.extend_from_slice(&[0; 5]);
+        if let Some(r) = reject_v4_tcp(&padded) {
+            assert_v4_tcp_checksums(&r);
+        }
+        // Every single-byte corruption of the headers: no panic.
+        for i in 0..40 {
+            for v in [0u8, 0xff, 0x0f, 0xf0] {
+                let mut bad = good.clone();
+                bad[i] = v;
+                if let Some(r) = reject_v4_tcp(&bad) {
+                    assert_v4_tcp_checksums(&r);
+                }
+            }
+        }
+        // A later fragment has no TCP header: no reply.
+        let mut frag = good.clone();
+        frag[6] = 0x00;
+        frag[7] = 0x10; // offset 16 bytes
+        assert!(reject_v4_tcp(&frag).is_none());
+    }
+
+    #[test]
+    fn v4_no_reply_to_a_reset_even_with_other_flags() {
+        assert!(reject_v4_tcp(&tcp_seg(1, Some(2), &[], |b| b.rst())).is_none());
+        assert!(reject_v4_tcp(&tcp_seg(1, None, &[], |b| b.rst().syn())).is_none());
     }
 }

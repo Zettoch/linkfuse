@@ -196,6 +196,11 @@ impl TunnelClient {
         self.shared.get()
     }
 
+    /// Whether the client still runs (only a bug ends it early).
+    pub fn is_running(&self) -> bool {
+        !self.task.is_finished()
+    }
+
     /// How often the client loop woke up so far (tests check it never spins).
     #[cfg(test)]
     pub(crate) fn wakes(&self) -> u64 {

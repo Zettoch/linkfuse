@@ -226,7 +226,7 @@ impl Engine {
 
         if system {
             #[cfg(windows)]
-            match linkfuse_tun::start(Arc::clone(&table)).await {
+            match linkfuse_tun::start(Arc::clone(&table), None).await {
                 Ok(s) => engine.system_mode = Some(s),
                 Err(e) => {
                     engine.stop_inner(false);

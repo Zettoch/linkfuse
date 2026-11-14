@@ -749,6 +749,14 @@ impl Splitter {
         self.flows.forget_tunnel_flows()
     }
 
+    /// Forgets the flow of this packet (the tunnel refused a packet the splitter had sent
+    /// there): its next packet is decided again.
+    pub fn forget_flow(&mut self, pkt: &[u8]) {
+        if let Some((key, _)) = FlowKey::from_ipv4(pkt) {
+            self.flows.remove(&key);
+        }
+    }
+
     /// Forgets expired flows and fragments (looks at all of them). Call it every 5 to 10
     /// seconds so idle flows don't hold memory until the table is full.
     pub fn sweep(&mut self, now: Instant) {

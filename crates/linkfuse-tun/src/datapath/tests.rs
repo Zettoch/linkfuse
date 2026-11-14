@@ -1,0 +1,1706 @@
+use super::dnsfront::*;
+use super::lookup::*;
+use super::*;
+use crate::dns::wire::{self, FLAG_QR, FLAG_TC, rcode};
+use crate::dns::{DirectUpstream, DnsService, DomainTable, LinkDns, TunnelUpstream, UpstreamFuture};
+use crate::splitter::{FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE};
+use etherparse::{NetSlice, PacketBuilder, PacketBuilderStep, SlicedPacket, TcpHeader, TransportSlice};
+use linkfuse_core::config::{SystemConfig, TunnelConfig, TunnelMode};
+use linkfuse_core::procinfo::Proto;
+use linkfuse_core::{LinkKind, LinkTable, TunnelRules};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+const APP_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const SITE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+const OWN_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 30);
+
+// ---- packets ----
+
+fn tcp(sport: u16, dst: Ipv4Addr, dport: u16, flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+    let mut v = Vec::new();
+    flags(PacketBuilder::ipv4(APP_IP.octets(), dst.octets(), 64).tcp(sport, dport, 1_000, 64_240)).write(&mut v, &[1, 2]).expect("build");
+    v
+}
+
+fn syn(sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+    tcp(sport, dst, dport, |b| b.syn())
+}
+
+fn udp_from(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    PacketBuilder::ipv4(src.ip().octets(), dst.ip().octets(), 64).udp(src.port(), dst.port()).write(&mut v, payload).expect("build");
+    v
+}
+
+fn udp(sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+    udp_from(SocketAddrV4::new(APP_IP, sport), SocketAddrV4::new(dst, dport), &[7; 20])
+}
+
+/// The same flow sent back by the remote side, with `flags`.
+fn reply_to(pkt: &[u8], flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+    let (key, _) = FlowKey::from_ipv4(pkt).expect("flow");
+    let mut v = Vec::new();
+    flags(PacketBuilder::ipv4(key.dst.ip().octets(), key.src.ip().octets(), 64).tcp(key.dst.port(), key.src.port(), 5, 100))
+        .write(&mut v, &[])
+        .expect("build");
+    v
+}
+
+fn key_of(pkt: &[u8]) -> FlowKey {
+    FlowKey::from_ipv4(pkt).expect("flow").0
+}
+
+// ---- DNS messages ----
+
+fn dns_query(id: u16, name: &str, edns: Option<u16>) -> Vec<u8> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q.extend_from_slice(&[0, 0, 0, 0]);
+    q.extend_from_slice(&u16::from(edns.is_some()).to_be_bytes());
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+    if let Some(size) = edns {
+        q.push(0); // root name
+        q.extend_from_slice(&41u16.to_be_bytes()); // OPT
+        q.extend_from_slice(&size.to_be_bytes());
+        q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    }
+    q
+}
+
+/// An answer to `query` (without its OPT) with `count` A records.
+fn dns_answer(query: &[u8], count: usize) -> Vec<u8> {
+    let q = wire::question(query).expect("question");
+    let mut a = query[..q.end].to_vec();
+    a[2] |= 0x80; // QR
+    a[3] |= 0x80; // RA
+    a[6..8].copy_from_slice(&(count as u16).to_be_bytes());
+    a[10..12].copy_from_slice(&[0, 0]);
+    for i in 0..count {
+        a.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        a.extend_from_slice(&[93, 184, (i / 256) as u8, (i % 256) as u8]);
+    }
+    a
+}
+
+// ---- fakes ----
+
+/// A tunnel that records what it is sent, and can be down.
+#[derive(Default)]
+struct FakeTunnel {
+    down: AtomicBool,
+    sent: Mutex<Vec<Vec<u8>>>,
+    tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+}
+
+impl FakeTunnel {
+    fn sent(&self) -> Vec<Vec<u8>> {
+        self.sent.lock().expect("lock").clone()
+    }
+}
+
+impl TunnelSend for FakeTunnel {
+    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(TunnelDown);
+        }
+        self.sent.lock().expect("lock").push(pkt.to_vec());
+        if let Some(tx) = &*self.tx.lock().expect("lock") {
+            let _ = tx.send(pkt.to_vec());
+        }
+        Ok(())
+    }
+}
+
+fn rules(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig {
+        mode,
+        apps: apps.iter().map(|a| a.to_string()).collect(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+        ..TunnelConfig::default()
+    })
+}
+
+fn splitter(rules: Arc<LiveRules>, up: Arc<AtomicBool>) -> Splitter {
+    Splitter::new(
+        rules,
+        Box::new(|_| Vec::new()),
+        Box::new(move || up.load(Ordering::Relaxed)),
+        SplitterConfig { server: Some(SERVER), own_net: OWN_NET, udp_idle: Duration::from_secs(60) },
+    )
+}
+
+/// A dispatcher with fake ends.
+struct Rig {
+    dispatch: Dispatch,
+    tunnel: Arc<FakeTunnel>,
+    up: Arc<AtomicBool>,
+    stack: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Receiver<Vec<u8>>,
+    dns: mpsc::Receiver<Vec<u8>>,
+    /// Kept so an unanswered lookup queue stays full rather than closed.
+    _lookup_rx: Option<std::sync::mpsc::Receiver<Ask>>,
+}
+
+impl Rig {
+    fn new(r: TunnelRules, lookups: LookupQueue, lookup_rx: Option<std::sync::mpsc::Receiver<Ask>>) -> Rig {
+        let up = Arc::new(AtomicBool::new(true));
+        let tunnel = Arc::new(FakeTunnel::default());
+        let (stack_tx, stack) = mpsc::channel(64);
+        let (replies_tx, replies) = mpsc::channel(64);
+        let (dns_tx, dns) = mpsc::channel(64);
+        let dispatch = Dispatch {
+            splitter: Arc::new(Mutex::new(splitter(Arc::new(LiveRules::new(r)), up.clone()))),
+            tunnel: tunnel.clone(),
+            stack: stack_tx,
+            replies: replies_tx,
+            dns: dns_tx,
+            lookups,
+        };
+        Rig { dispatch, tunnel, up, stack, replies, dns, _lookup_rx: lookup_rx }
+    }
+
+    /// With a lookup queue that is always full.
+    fn full_lookups(r: TunnelRules) -> Rig {
+        let (lookups, rx) = LookupQueue::unanswered();
+        Rig::new(r, lookups, Some(rx))
+    }
+}
+
+// ---- plan ----
+
+fn sys(address: [u8; 4], prefix_len: u8, mtu: u16) -> SystemConfig {
+    SystemConfig { address: Ipv4Addr::from(address), prefix_len, mtu, ..SystemConfig::default() }
+}
+
+fn setup() -> TunnelSetup {
+    TunnelSetup {
+        params: TunnelParams {
+            server: SocketAddr::from((SERVER, 443)),
+            server_key: linkfuse_wire::keys::PublicKey([7; 32]),
+            keypair: linkfuse_wire::keys::StaticKeypair::generate(),
+        },
+        rules: Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))),
+    }
+}
+
+#[test]
+fn the_tunnel_needs_the_adapter_inside_198_18_0_0_30() {
+    assert!(check_tunnel_address(Ipv4Addr::new(198, 18, 0, 1), 30).is_ok());
+    for (addr, prefix) in [
+        ([198, 18, 0, 5], 30), // another /30
+        ([198, 18, 1, 1], 30),
+        ([10, 9, 0, 1], 30),
+        ([198, 18, 0, 1], 24), // a wider subnet than the server accepts
+        ([198, 18, 0, 2], 30), // the adapter's DNS server address
+        ([198, 18, 0, 0], 30), // the /30's own address
+        ([198, 18, 0, 3], 30), // its broadcast
+    ] {
+        let why = check_tunnel_address(Ipv4Addr::from(addr), prefix).expect_err("refused");
+        assert!(why.contains("198.18.0.0/30"), "{why}");
+    }
+}
+
+#[test]
+fn without_a_tunnel_the_plan_is_as_before() {
+    let p = plan(&sys([198, 18, 0, 1], 30, 1500), None);
+    assert_eq!(p.mtu, 1500, "same MTU as before");
+    assert!(p.tunnel.is_none() && p.warning.is_none());
+    let p = plan(&sys([10, 77, 0, 1], 24, 9000), None);
+    assert_eq!(p.mtu, 9000);
+    assert!(p.tunnel.is_none() && p.warning.is_none());
+}
+
+#[test]
+fn with_a_tunnel_the_mtu_is_at_most_1420() {
+    let p = plan(&sys([198, 18, 0, 1], 30, 1500), Some(setup()));
+    assert_eq!(p.mtu, TUNNEL_MTU);
+    assert_eq!(TUNNEL_MTU, 1420);
+    assert!(p.tunnel.is_some() && p.warning.is_none());
+    let p = plan(&sys([198, 18, 0, 1], 30, 1300), Some(setup()));
+    assert_eq!(p.mtu, 1300, "a smaller MTU is kept");
+}
+
+#[test]
+fn an_adapter_outside_the_tunnel_range_runs_without_the_tunnel() {
+    let p = plan(&sys([10, 77, 0, 1], 30, 1500), Some(setup()));
+    assert!(p.tunnel.is_none());
+    assert_eq!(p.mtu, 1500, "as without a tunnel");
+    assert!(p.warning.expect("a warning to log").contains("198.18.0.0/30"));
+}
+
+// ---- reader ----
+
+#[tokio::test]
+async fn direct_flows_go_to_the_stack_without_trailing_bytes() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    let mut pkt = syn(40_000, SITE, 443);
+    let clean = pkt.clone();
+    pkt.extend_from_slice(&[0; 6]); // driver padding
+    assert!(rig.dispatch.ipv4(&pkt, Instant::now()).await);
+    assert_eq!(rig.stack.try_recv().expect("to the stack"), clean);
+    assert!(rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn tunnel_flows_go_to_the_tunnel_without_trailing_bytes() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let mut pkt = syn(40_001, SITE, 443);
+    let clean = pkt.clone();
+    pkt.extend_from_slice(&[0; 3]);
+    assert!(rig.dispatch.ipv4(&pkt, Instant::now()).await);
+    assert_eq!(rig.tunnel.sent(), vec![clean]);
+    assert!(rig.stack.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_packet_that_meets_a_tunnel_gone_down_goes_to_the_stack_and_its_flow_is_forgotten() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    let first = udp(40_002, SITE, 443);
+    assert!(rig.dispatch.ipv4(&first, now).await);
+    assert_eq!(rig.tunnel.sent().len(), 1, "decided: tunnel");
+
+    // The tunnel went down between the decision and this packet (the splitter still says Tunnel).
+    rig.tunnel.down.store(true, Ordering::Relaxed);
+    assert!(rig.dispatch.ipv4(&first, now).await);
+    assert_eq!(rig.stack.try_recv().expect("fail-open"), first);
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty(), "the flow's route is forgotten");
+
+    // The next packet is a new flow: decided again, direct while the tunnel is down.
+    rig.up.store(false, Ordering::Relaxed);
+    assert!(rig.dispatch.ipv4(&first, now).await);
+    assert_eq!(rig.stack.try_recv().expect("direct"), first);
+    assert_eq!(rig.tunnel.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn questions_to_the_adapters_dns_go_to_the_dns_queue() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let q = udp_from(SocketAddrV4::new(APP_IP, 5353), SocketAddrV4::new(ADAPTER_DNS, 53), &dns_query(1, "example.com", None));
+    assert!(rig.dispatch.ipv4(&q, Instant::now()).await);
+    assert_eq!(rig.dns.try_recv().expect("queued"), q);
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_full_dns_queue_drops_the_question() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let (dns_tx, mut dns_rx) = mpsc::channel(1);
+    rig.dispatch.dns = dns_tx;
+    let q = udp_from(SocketAddrV4::new(APP_IP, 5353), SocketAddrV4::new(ADAPTER_DNS, 53), &dns_query(1, "example.com", None));
+    assert!(rig.dispatch.ipv4(&q, Instant::now()).await);
+    assert!(rig.dispatch.ipv4(&q, Instant::now()).await, "never waits");
+    assert!(dns_rx.try_recv().is_ok());
+    assert!(dns_rx.try_recv().is_err(), "the second was dropped (Windows asks again)");
+}
+
+#[tokio::test]
+async fn encrypted_dns_connections_get_a_reset() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::AllExcept, &[], &["klikbca.com"]));
+    let pkt = syn(40_003, Ipv4Addr::new(1, 1, 1, 1), 443);
+    assert!(rig.dispatch.ipv4(&pkt, Instant::now()).await);
+    let reset = rig.replies.try_recv().expect("a reset back to the app");
+    let s = SlicedPacket::from_ip(&reset).expect("parse");
+    let Some(TransportSlice::Tcp(t)) = s.transport else { panic!("tcp") };
+    assert!(t.rst());
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty());
+
+    // QUIC to the same service is dropped.
+    assert!(rig.dispatch.ipv4(&udp(40_004, Ipv4Addr::new(1, 1, 1, 1), 443), Instant::now()).await);
+    assert!(rig.replies.try_recv().is_err() && rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_packets_go_nowhere() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    assert!(rig.dispatch.ipv4(&[0x45, 0, 0, 99, 1, 2], Instant::now()).await);
+    assert!(rig.stack.try_recv().is_err() && rig.replies.try_recv().is_err() && rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn the_reader_stops_once_the_stack_is_gone() {
+    let rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    let Rig { dispatch, stack, .. } = rig;
+    drop(stack);
+    assert!(!dispatch.ipv4(&syn(40_005, SITE, 443), Instant::now()).await);
+}
+
+#[tokio::test]
+async fn a_full_lookup_queue_decides_the_flow_at_once_without_its_program() {
+    // All except with an app list: an unknown program goes direct (ruling M2).
+    let mut rig = Rig::full_lookups(rules(TunnelMode::AllExcept, &["bank.exe"], &[]));
+    let pkt = syn(40_006, SITE, 443);
+    assert!(rig.dispatch.ipv4(&pkt, Instant::now()).await);
+    assert_eq!(rig.stack.try_recv().expect("released at once"), pkt);
+    assert_eq!(lock(&rig.dispatch.splitter).pending_len(), 0, "nothing left waiting");
+    assert!(rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn the_programs_answer_releases_the_held_packets_by_its_route() {
+    let gate = Gate::open();
+    let (answers_tx, mut answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("game.exe"), answers_tx).expect("thread");
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]), lookups, None);
+    let first = udp(40_007, SITE, 3478);
+    let now = Instant::now();
+    assert!(rig.dispatch.ipv4(&first, now).await);
+    assert!(rig.dispatch.ipv4(&first, now).await, "a second packet is held too");
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty(), "held");
+
+    let (key, app) = answers.recv().await.expect("an answer");
+    assert_eq!((key, app.as_deref()), (key_of(&first), Some("game.exe")));
+    assert!(rig.dispatch.apply_answer(key, app.as_deref(), now).await);
+    assert_eq!(rig.tunnel.sent(), vec![first.clone(), first.clone()], "both, in order, into the tunnel");
+    assert!(rig.stack.try_recv().is_err());
+}
+
+// ---- lookup thread ----
+
+/// A fake `owner_exe` that can be held shut, and counts its calls.
+struct Gate {
+    open: Mutex<bool>,
+    changed: std::sync::Condvar,
+    calls: AtomicUsize,
+    entered: AtomicUsize,
+}
+
+impl Gate {
+    fn open() -> Arc<Gate> {
+        Arc::new(Gate { open: Mutex::new(true), changed: std::sync::Condvar::new(), calls: AtomicUsize::new(0), entered: AtomicUsize::new(0) })
+    }
+
+    fn shut() -> Arc<Gate> {
+        let g = Gate::open();
+        *g.open.lock().expect("lock") = false;
+        g
+    }
+
+    fn release(&self) {
+        *self.open.lock().expect("lock") = true;
+        self.changed.notify_all();
+    }
+
+    fn owner(self: &Arc<Self>, name: &'static str) -> OwnerFn {
+        let g = self.clone();
+        Arc::new(move |_proto: Proto, _local: SocketAddrV4| {
+            g.entered.fetch_add(1, Ordering::SeqCst);
+            let mut open = g.open.lock().expect("lock");
+            while !*open {
+                open = g.changed.wait(open).expect("wait");
+            }
+            g.calls.fetch_add(1, Ordering::SeqCst);
+            Some(name.to_string())
+        })
+    }
+
+    async fn wait_entered(&self, n: usize) {
+        for _ in 0..500 {
+            if self.entered.load(Ordering::SeqCst) >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("the lookup thread never asked");
+    }
+}
+
+fn flow(sport: u16) -> FlowKey {
+    key_of(&udp(sport, SITE, 443))
+}
+
+#[tokio::test]
+async fn the_lookup_thread_answers_each_flow_once_per_batch() {
+    let gate = Gate::shut();
+    let (answers_tx, mut answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    assert!(lookups.ask_flow(flow(1)));
+    gate.wait_entered(1).await; // the thread holds flow 1
+    for _ in 0..3 {
+        assert!(lookups.ask_flow(flow(2)));
+    }
+    gate.release();
+    assert_eq!(answers.recv().await.expect("answer").0, flow(1));
+    assert_eq!(answers.recv().await.expect("answer"), (flow(2), Some("a.exe".to_string())));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(answers.try_recv().is_err(), "flow 2 was answered once");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2, "one table read per flow");
+}
+
+#[tokio::test]
+async fn a_full_lookup_queue_refuses_more() {
+    let gate = Gate::shut();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start_with(gate.owner("a.exe"), answers_tx, 2).expect("thread");
+    assert!(lookups.ask_flow(flow(1)));
+    gate.wait_entered(1).await;
+    assert!(lookups.ask_flow(flow(2)));
+    assert!(lookups.ask_flow(flow(3)));
+    assert!(!lookups.ask_flow(flow(4)), "full: the caller decides without the program");
+    gate.release();
+}
+
+#[tokio::test]
+async fn a_dns_questions_program_is_asked_but_not_waited_for_long() {
+    let gate = Gate::open();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("browser.exe"), answers_tx).expect("thread");
+    let local = SocketAddrV4::new(APP_IP, 5353);
+    assert_eq!(lookups.app_of(Proto::Udp, local, APP_WAIT).await.as_deref(), Some("browser.exe"));
+
+    let shut = Gate::shut();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let slow = LookupQueue::start(shut.owner("browser.exe"), answers_tx).expect("thread");
+    let started = std::time::Instant::now();
+    assert_eq!(slow.app_of(Proto::Udp, local, APP_WAIT).await, None, "too slow: unknown");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    shut.release();
+
+    let (full, _rx) = LookupQueue::unanswered();
+    assert_eq!(full.app_of(Proto::Udp, local, APP_WAIT).await, None, "queue full: unknown at once");
+}
+
+#[tokio::test]
+async fn the_lookup_thread_ends_when_its_queue_is_dropped() {
+    let gate = Gate::open();
+    let (answers_tx, mut answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    drop(lookups);
+    // The thread held the only other sender of `answers`.
+    assert!(tokio::time::timeout(Duration::from_secs(5), answers.recv()).await.expect("ended").is_none());
+}
+
+// ---- writer, timers, tunnel state ----
+
+#[test]
+fn writing_to_the_adapter_lets_the_splitter_see_both_ends_close() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up));
+    let t0 = Instant::now();
+    let open = syn(40_010, SITE, 443);
+    assert_eq!(lock(&s).route(&open, t0), crate::splitter::Verdict::Tunnel);
+    // The program's FIN, then the site's FIN coming back through the adapter writer.
+    let fin = tcp(40_010, SITE, 443, |b| b.fin().ack(1));
+    assert_eq!(lock(&s).route(&fin, t0), crate::splitter::Verdict::Tunnel);
+    note_written(&s, &reply_to(&open, |b| b.fin().ack(2)), t0);
+    note_written(&s, &[0x60, 0, 0], t0); // IPv6 or junk: ignored
+    lock(&s).sweep(t0 + TCP_CLOSED_IDLE);
+    assert!(lock(&s).flows().is_empty(), "closed both ways: gone after 10 s");
+}
+
+#[test]
+fn timers_release_late_flows_and_sweep_every_few_seconds() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::OnlyListed, &["a.exe"], &[]))), up));
+    let t0 = Instant::now();
+    let waiting = udp(40_011, SITE, 443);
+    assert!(matches!(lock(&s).route(&waiting, t0), crate::splitter::Verdict::NeedApp(_)));
+    let mut timers = Housekeeping::new(t0);
+    assert!(timers.tick(&s, t0 + Duration::from_millis(100)).is_empty());
+    let released = timers.tick(&s, t0 + PENDING_WAIT);
+    assert_eq!(released.len(), 1, "decided without its program after the wait");
+    assert_eq!(released[0].packets, vec![waiting]);
+
+    // A short-lived flow expires; only the periodic sweep finds it without new packets.
+    lock(&s).route(&udp(40_012, Ipv4Addr::new(10, 0, 0, 9), 53), t0);
+    let later = t0 + Duration::from_secs(61);
+    assert!(!lock(&s).flows().is_empty());
+    timers.tick(&s, later);
+    assert!(lock(&s).flows().is_empty(), "swept");
+    assert!(SWEEP_EVERY >= Duration::from_secs(5) && SWEEP_EVERY <= Duration::from_secs(10));
+}
+
+#[test]
+fn an_unavailable_tunnel_forgets_its_flows_once() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up));
+    let t0 = Instant::now();
+    let mut watch = StateWatch::default();
+    let tunnel_up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 20 };
+    assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
+    assert_eq!(watch.on_state(&tunnel_up, &s), Some(Change::Up("Ethernet".into())));
+    assert_eq!(watch.on_state(&tunnel_up, &s), None, "logged once");
+
+    lock(&s).route(&syn(40_013, SITE, 443), t0);
+    assert_eq!(lock(&s).flows().len(), 1);
+    let down = TunnelState::Unavailable { since: t0 };
+    assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+    assert!(lock(&s).flows().is_empty(), "tunnel flows forgotten");
+
+    // Still unavailable: nothing more is forgotten.
+    lock(&s).route(&syn(40_014, SITE, 443), t0);
+    assert_eq!(watch.on_state(&down, &s), None);
+    assert_eq!(lock(&s).flows().len(), 1);
+
+    // Back up on another path, then down again: forgotten again.
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+}
+
+// ---- downstream ----
+
+#[tokio::test]
+async fn downstream_sends_own_dns_replies_to_the_waiters_and_the_rest_to_the_adapter() {
+    let fake = Arc::new(FakeTunnel::default());
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    *fake.tx.lock().expect("lock") = Some(sent_tx);
+    let dns = Arc::new(TunnelDns::new(fake.clone()));
+    let (down_tx, down_rx) = mpsc::channel(8);
+    let (adapter_tx, mut adapter) = mpsc::channel(8);
+    let task = tokio::spawn(downstream(down_rx, dns.clone(), adapter_tx));
+
+    let q = dns_query(9, "example.com", None);
+    let asking = {
+        let dns = dns.clone();
+        let q = q.clone();
+        tokio::spawn(async move { dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5)).await })
+    };
+    let out = sent.recv().await.expect("question sent");
+    let (to, _) = udp_question_to(&out, Ipv4Addr::new(1, 1, 1, 1)).expect("a question from 198.18.0.2");
+    let answer = dns_answer(&q, 1);
+    down_tx.send(udp_from(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53), to, &answer)).await.expect("send");
+    let site = reply_to(&syn(40_020, SITE, 443), |b| b.syn().ack(1));
+    down_tx.send(site.clone()).await.expect("send");
+
+    assert_eq!(asking.await.expect("task").expect("answer"), answer);
+    assert_eq!(adapter.recv().await.expect("to the adapter"), site);
+    assert!(adapter.try_recv().is_err(), "the DNS reply did not go to the adapter");
+    drop(down_tx);
+    task.await.expect("ends with its input");
+}
+
+/// The source of a question the tunnel DNS sent to `server`, and its payload.
+fn udp_question_to(pkt: &[u8], server: Ipv4Addr) -> Option<(SocketAddrV4, Vec<u8>)> {
+    let s = SlicedPacket::from_ip(pkt).ok()?;
+    let Some(NetSlice::Ipv4(ip)) = &s.net else { return None };
+    let Some(TransportSlice::Udp(u)) = &s.transport else { return None };
+    let h = ip.header();
+    (h.destination_addr() == server && u.destination_port() == 53 && h.source_addr() == ADAPTER_DNS)
+        .then(|| (SocketAddrV4::new(h.source_addr(), u.source_port()), u.payload().to_vec()))
+}
+
+// ---- tunnel DNS upstream ----
+
+struct TunnelDnsRig {
+    dns: Arc<TunnelDns>,
+    fake: Arc<FakeTunnel>,
+    sent: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+fn tunnel_dns() -> TunnelDnsRig {
+    let fake = Arc::new(FakeTunnel::default());
+    let (tx, sent) = mpsc::unbounded_channel();
+    *fake.tx.lock().expect("lock") = Some(tx);
+    TunnelDnsRig { dns: Arc::new(TunnelDns::new(fake.clone())), fake, sent }
+}
+
+#[tokio::test]
+async fn tunnel_dns_accepts_only_the_servers_reply_to_its_port() {
+    let mut rig = tunnel_dns();
+    let server = Ipv4Addr::new(1, 1, 1, 1);
+    let q = dns_query(3, "example.com", None);
+    let asking = {
+        let dns = rig.dns.clone();
+        let q = q.clone();
+        tokio::spawn(async move { dns.query(server, &q, Duration::from_secs(5)).await })
+    };
+    let out = rig.sent.recv().await.expect("sent");
+    let (me, payload) = udp_question_to(&out, server).expect("from 198.18.0.2 to the server port 53");
+    assert_eq!(payload, q);
+    assert!(me.port() >= 49_152, "a random high port");
+    assert_eq!(rig.dns.waiting(), 1);
+
+    let answer = dns_answer(&q, 1);
+    let from = |ip: Ipv4Addr, port: u16| SocketAddrV4::new(ip, port);
+    // Wrong source address, wrong source port, wrong destination port or address: ignored.
+    assert!(!rig.dns.deliver(&udp_from(from(Ipv4Addr::new(8, 8, 8, 8), 53), me, &answer)));
+    assert!(!rig.dns.deliver(&udp_from(from(server, 5353), me, &answer)));
+    assert!(!rig.dns.deliver(&udp_from(from(server, 53), SocketAddrV4::new(ADAPTER_DNS, me.port().wrapping_add(1)), &answer)));
+    assert!(!rig.dns.deliver(&udp_from(from(server, 53), SocketAddrV4::new(APP_IP, me.port()), &answer)));
+    assert!(!rig.dns.deliver(&tcp(1, SITE, 2, |b| b.syn())));
+    assert_eq!(rig.dns.waiting(), 1, "still waiting");
+    // The right one.
+    assert!(rig.dns.deliver(&udp_from(from(server, 53), me, &answer)));
+    assert_eq!(asking.await.expect("task").expect("answer"), answer);
+    assert_eq!(rig.dns.waiting(), 0);
+    assert!(!rig.dns.deliver(&udp_from(from(server, 53), me, &answer)), "a repeat finds nobody");
+}
+
+#[tokio::test]
+async fn tunnel_dns_uses_a_new_port_per_question() {
+    let mut rig = tunnel_dns();
+    let q = dns_query(4, "example.com", None);
+    let mut ports = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let _ = rig.dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_millis(1)).await;
+        let out = rig.sent.recv().await.expect("sent");
+        ports.insert(udp_question_to(&out, Ipv4Addr::new(1, 1, 1, 1)).expect("question").0.port());
+    }
+    assert!(ports.len() >= 6, "ports: {ports:?}");
+}
+
+#[tokio::test]
+async fn a_tunnel_dns_timeout_or_a_down_tunnel_leaves_no_waiter() {
+    let rig = tunnel_dns();
+    let q = dns_query(5, "example.com", None);
+    let e = rig.dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_millis(30)).await.expect_err("no answer");
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(rig.dns.waiting(), 0, "removed on timeout");
+
+    rig.fake.down.store(true, Ordering::Relaxed);
+    assert!(rig.dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5)).await.is_err());
+    assert_eq!(rig.dns.waiting(), 0, "removed when the tunnel refused it");
+
+    // A dropped question (the service gave up) leaves no waiter either.
+    rig.fake.down.store(false, Ordering::Relaxed);
+    let asked = rig.dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5));
+    let _ = tokio::time::timeout(Duration::from_millis(10), asked).await;
+    assert_eq!(rig.dns.waiting(), 0);
+}
+
+#[tokio::test]
+async fn tunnel_dns_waiters_are_bounded() {
+    let rig = tunnel_dns();
+    let q = Arc::new(dns_query(6, "example.com", None));
+    let mut asking = Vec::new();
+    for _ in 0..TUNNEL_DNS_WAITERS_MAX {
+        let (dns, q) = (rig.dns.clone(), q.clone());
+        asking.push(tokio::spawn(async move { dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5)).await }));
+    }
+    for _ in 0..200 {
+        if rig.dns.waiting() == TUNNEL_DNS_WAITERS_MAX {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.dns.waiting(), TUNNEL_DNS_WAITERS_MAX);
+    assert!(rig.dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5)).await.is_err(), "one more is refused");
+    for a in asking {
+        a.abort();
+    }
+}
+
+// ---- DNS replies over UDP ----
+
+#[test]
+fn a_dns_reply_goes_back_from_198_18_0_2_port_53() {
+    let to = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(7, "example.com", None);
+    let answer = dns_answer(&q, 1);
+    let pkt = dns_reply_packet(to, &q, &answer, 1420).expect("packet");
+    let s = SlicedPacket::from_ip(&pkt).expect("parse");
+    let Some(NetSlice::Ipv4(ip)) = &s.net else { panic!("ipv4") };
+    let h = ip.header().to_header();
+    assert_eq!(h.calc_header_checksum(), h.header_checksum);
+    assert_eq!((Ipv4Addr::from(h.source), Ipv4Addr::from(h.destination)), (ADAPTER_DNS, APP_IP));
+    let Some(TransportSlice::Udp(u)) = &s.transport else { panic!("udp") };
+    assert_eq!((u.source_port(), u.destination_port()), (53, 5353));
+    assert_eq!(u.to_header().calc_checksum_ipv4_raw(h.source, h.destination, u.payload()).expect("sum"), u.checksum());
+    assert_eq!(u.payload(), &answer[..]);
+}
+
+fn reply_payload(pkt: &[u8]) -> Vec<u8> {
+    let s = SlicedPacket::from_ip(pkt).expect("parse");
+    let Some(TransportSlice::Udp(u)) = &s.transport else { panic!("udp") };
+    u.payload().to_vec()
+}
+
+#[test]
+fn a_reply_too_big_for_the_mtu_is_cut_to_the_question_with_tc_set() {
+    let to = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(8, "example.com", Some(4096));
+    let big = dns_answer(&q, 100); // 100 A records: > 1,392 bytes
+    assert!(big.len() + 28 > 1420);
+    let pkt = dns_reply_packet(to, &q, &big, 1420).expect("packet");
+    assert!(pkt.len() <= 1420);
+    let cut = reply_payload(&pkt);
+    let h = wire::header(&cut).expect("header");
+    assert_eq!(h.id, 8);
+    assert!(h.flags & FLAG_TC != 0 && h.flags & FLAG_QR != 0, "truncated reply");
+    assert_eq!(h.rcode(), rcode::NOERROR);
+    assert_eq!((h.qd, h.an, h.ns, h.ar), (1, 0, 0, 0));
+    let wq = wire::question(&cut).expect("question kept");
+    assert_eq!(wq.end, cut.len(), "header and question only");
+    assert_eq!(&cut[12..], &q[12..wq.end]);
+
+    // Just fits: kept whole.
+    let fits = dns_answer(&q, 10);
+    assert_eq!(reply_payload(&dns_reply_packet(to, &q, &fits, 1420).expect("packet")), fits);
+}
+
+#[test]
+fn a_reply_bigger_than_the_asker_can_take_is_cut_too() {
+    let to = SocketAddrV4::new(APP_IP, 5353);
+    // No EDNS: at most 512 bytes over UDP.
+    let plain = dns_query(9, "example.com", None);
+    assert_eq!(client_udp_limit(&plain), 512);
+    let medium = dns_answer(&plain, 40); // ~670 bytes
+    assert!(medium.len() > 512);
+    let cut = reply_payload(&dns_reply_packet(to, &plain, &medium, 1420).expect("packet"));
+    assert!(wire::header(&cut).expect("header").flags & FLAG_TC != 0);
+    // With EDNS 1232 it fits.
+    let edns = dns_query(9, "example.com", Some(1232));
+    assert_eq!(client_udp_limit(&edns), 1232);
+    assert_eq!(reply_payload(&dns_reply_packet(to, &edns, &medium, 1420).expect("packet")), medium);
+    // An EDNS size below 512 counts as 512.
+    assert_eq!(client_udp_limit(&dns_query(9, "example.com", Some(100))), 512);
+}
+
+#[test]
+fn a_question_packet_to_the_adapter_dns_is_read() {
+    let src = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(10, "example.com", None);
+    let pkt = udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 53), &q);
+    assert_eq!(udp_question(&pkt), Some((src, &q[..])));
+    assert_eq!(udp_question(&udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 54), &q)), None);
+    assert_eq!(udp_question(&udp_from(src, SocketAddrV4::new(SITE, 53), &q)), None);
+    assert_eq!(udp_question(&syn(1, ADAPTER_DNS, 53)), None);
+    assert_eq!(udp_question(&[0x45]), None);
+}
+
+// ---- the DNS front ----
+
+/// Answers every question with one A record; records the local address it was asked from.
+#[derive(Default)]
+struct FakeDirect {
+    asked: Mutex<Vec<(Ipv4Addr, Ipv4Addr)>>,
+}
+
+impl DirectUpstream for FakeDirect {
+    fn query<'a>(&'a self, local: Ipv4Addr, server: Ipv4Addr, query: &'a [u8], _timeout: Duration) -> UpstreamFuture<'a> {
+        self.asked.lock().expect("lock").push((local, server));
+        let reply = dns_answer(query, 1);
+        Box::pin(async move { Ok(reply) })
+    }
+}
+
+struct NoTunnel;
+
+impl TunnelUpstream for NoTunnel {
+    fn query<'a>(&'a self, _server: Ipv4Addr, _query: &'a [u8], _timeout: Duration) -> UpstreamFuture<'a> {
+        Box::pin(async { Err(io::Error::from(io::ErrorKind::NotConnected)) })
+    }
+}
+
+fn front(link: Option<LinkDns>, direct: Arc<FakeDirect>) -> DnsFront {
+    let service = DnsService::new(
+        Arc::new(LiveRules::new(rules(TunnelMode::Off, &[], &[]))),
+        Arc::new(DomainTable::new()),
+        direct,
+        Arc::new(NoTunnel),
+        Arc::new(|| false),
+    );
+    let (lookups, _rx) = LookupQueue::unanswered();
+    DnsFront { service, link: Box::new(move || link.clone()), lookups, mtu: 1420 }
+}
+
+#[tokio::test]
+async fn the_dns_front_answers_a_udp_question_over_the_chosen_link() {
+    let direct = Arc::new(FakeDirect::default());
+    let link = LinkDns { local: Ipv4Addr::new(192, 168, 1, 20), servers: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))] };
+    let f = front(Some(link), direct.clone());
+    let src = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(11, "example.com", None);
+    let reply = f.udp(&udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 53), &q)).await.expect("a reply packet");
+    let payload = reply_payload(&reply);
+    assert_eq!(wire::header(&payload).expect("header").id, 11);
+    assert_eq!(wire::header(&payload).expect("header").an, 1);
+    assert_eq!(*direct.asked.lock().expect("lock"), vec![(Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(192, 168, 1, 1))]);
+}
+
+#[tokio::test]
+async fn without_a_link_the_dns_front_says_servfail() {
+    let f = front(None, Arc::new(FakeDirect::default()));
+    let q = dns_query(12, "example.com", None);
+    let reply = f.answer(&q, None).await;
+    let h = wire::header(&reply).expect("header");
+    assert_eq!((h.id, h.rcode()), (12, rcode::SERVFAIL));
+    assert!(h.flags & FLAG_QR != 0);
+    // Not a question at all: nothing.
+    assert!(f.answer(&[1, 2, 3], None).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_dns_pool_answers_queued_questions() {
+    let direct = Arc::new(FakeDirect::default());
+    let link = LinkDns { local: Ipv4Addr::new(192, 168, 1, 20), servers: Vec::new() };
+    let f = Arc::new(front(Some(link), direct));
+    let (q_tx, q_rx) = mpsc::channel(DNS_QUEUE);
+    let (r_tx, mut r_rx) = mpsc::channel(DNS_QUEUE);
+    let pool = tokio::spawn(dns_pool(f, q_rx, r_tx, 4));
+    for id in 0..10u16 {
+        let src = SocketAddrV4::new(APP_IP, 6000 + id);
+        q_tx.send(udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 53), &dns_query(id, "example.com", None))).await.expect("send");
+    }
+    let mut ids = Vec::new();
+    for _ in 0..10 {
+        let pkt = r_rx.recv().await.expect("reply");
+        ids.push(wire::header(&reply_payload(&pkt)).expect("header").id);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (0..10).collect::<Vec<_>>());
+    drop(q_tx);
+    tokio::time::timeout(Duration::from_secs(5), pool).await.expect("ends").expect("task");
+}
+
+#[test]
+fn the_link_for_a_direct_question_is_the_one_the_scheduler_picks() {
+    let table = LinkTable::new(linkfuse_core::Config::default());
+    assert_eq!(link_dns(&table), None, "no link");
+    table.add_static("Wi-Fi", LinkKind::Wifi, linkfuse_core::link::LinkAddrs { v4: Some(Ipv4Addr::new(192, 168, 1, 20)), v6: None }, 1);
+    let l = link_dns(&table).expect("a link");
+    assert_eq!(l.local, Ipv4Addr::new(192, 168, 1, 20));
+    assert!(l.servers.is_empty(), "a link added by hand has no DNS servers: 1.1.1.1 is used");
+}
+
+// ---- DNS over TCP ----
+
+fn framed(msg: &[u8]) -> Vec<u8> {
+    let mut v = (msg.len() as u16).to_be_bytes().to_vec();
+    v.extend_from_slice(msg);
+    v
+}
+
+async fn read_framed(s: &mut tokio::io::DuplexStream) -> Option<Vec<u8>> {
+    let n = s.read_u16().await.ok()?;
+    let mut buf = vec![0; usize::from(n)];
+    s.read_exact(&mut buf).await.ok()?;
+    Some(buf)
+}
+
+fn echo_answer(q: Vec<u8>) -> std::future::Ready<Vec<u8>> {
+    std::future::ready(dns_answer(&q, 1))
+}
+
+#[tokio::test]
+async fn dns_over_tcp_answers_framed_questions_in_turn() {
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+    let (q1, q2) = (dns_query(21, "a.example", None), dns_query(22, "b.example", None));
+    // Two questions in one write, the second split over two writes.
+    let mut both = framed(&q1);
+    both.extend_from_slice(&framed(&q2)[..5]);
+    app.write_all(&both).await.expect("write");
+    app.write_all(&framed(&q2)[5..]).await.expect("write");
+    assert_eq!(read_framed(&mut app).await.expect("reply 1"), dns_answer(&q1, 1));
+    assert_eq!(read_framed(&mut app).await.expect("reply 2"), dns_answer(&q2, 1));
+    drop(app);
+    task.await.expect("ends when the app closes");
+}
+
+#[tokio::test]
+async fn dns_over_tcp_answers_a_big_reply_whole() {
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, |q: Vec<u8>| std::future::ready(dns_answer(&q, 150))));
+    let q = dns_query(23, "big.example", None);
+    app.write_all(&framed(&q)).await.expect("write");
+    let reply = read_framed(&mut app).await.expect("reply");
+    assert!(reply.len() > 1420, "more than one UDP reply could carry");
+    assert_eq!(wire::header(&reply).expect("header").flags & FLAG_TC, 0);
+    drop(app);
+    task.await.expect("task");
+}
+
+#[tokio::test]
+async fn dns_over_tcp_closes_on_a_bad_length() {
+    for len in [0u16, (TCP_DNS_MESSAGE_MAX + 1) as u16] {
+        let (mut app, ours) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+        app.write_all(&len.to_be_bytes()).await.expect("write");
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("closed at once").expect("task");
+        let mut rest = Vec::new();
+        assert_eq!(app.read_to_end(&mut rest).await.expect("eof"), 0, "nothing answered");
+    }
+}
+
+#[tokio::test]
+async fn dns_over_tcp_takes_at_most_16_questions() {
+    let (mut app, ours) = tokio::io::duplex(256 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+    let q = dns_query(24, "a.example", None);
+    for _ in 0..TCP_DNS_QUERIES_MAX + 1 {
+        app.write_all(&framed(&q)).await.expect("write");
+    }
+    let mut answered = 0;
+    while read_framed(&mut app).await.is_some() {
+        answered += 1;
+    }
+    assert_eq!(answered, TCP_DNS_QUERIES_MAX);
+    assert_eq!(TCP_DNS_QUERIES_MAX, 16);
+    task.await.expect("task");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dns_over_tcp_closes_after_10_idle_seconds() {
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+    let q = dns_query(25, "a.example", None);
+    app.write_all(&framed(&q)).await.expect("write");
+    assert!(read_framed(&mut app).await.is_some());
+    // Half a question, then silence.
+    app.write_all(&framed(&q)[..3]).await.expect("write");
+    tokio::time::sleep(TCP_DNS_IDLE - Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(1), task).await.expect("closed").expect("task");
+    assert_eq!(TCP_DNS_IDLE, Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn dns_over_tcp_skips_messages_with_nothing_to_answer() {
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, |q: Vec<u8>| std::future::ready(if q.len() < 12 { Vec::new() } else { dns_answer(&q, 1) })));
+    let q = dns_query(26, "a.example", None);
+    app.write_all(&framed(&[1, 2, 3])).await.expect("write");
+    app.write_all(&framed(&q)).await.expect("write");
+    assert_eq!(read_framed(&mut app).await.expect("reply"), dns_answer(&q, 1), "the junk got no reply");
+    drop(app);
+    task.await.expect("task");
+}
+
+// ================= Tester additions =================
+
+/// RFC 1071 checksum written separately from etherparse's: 0 when `parts` hold a right one.
+fn ones_complement(parts: &[&[u8]]) -> u16 {
+    let mut bytes: Vec<u8> = parts.concat();
+    if bytes.len() % 2 == 1 {
+        bytes.push(0);
+    }
+    let mut sum: u32 = bytes.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn assert_v4_udp_checksums(pkt: &[u8]) {
+    assert_eq!(pkt[0], 0x45);
+    assert_eq!(usize::from(u16::from_be_bytes([pkt[2], pkt[3]])), pkt.len(), "IPv4 total length");
+    assert_eq!(ones_complement(&[&pkt[..20]]), 0, "IPv4 header checksum");
+    let seg = &pkt[20..];
+    assert_eq!(usize::from(u16::from_be_bytes([seg[4], seg[5]])), seg.len(), "UDP length");
+    let pseudo = [&pkt[12..16], &pkt[16..20], &[0, 17], &(seg.len() as u16).to_be_bytes()].concat();
+    assert_eq!(ones_complement(&[&pseudo, seg]), 0, "UDP checksum");
+}
+
+/// A reply of exactly `len` bytes: the answer to `q`, padded with junk after its records.
+fn reply_of_len(q: &[u8], len: usize) -> Vec<u8> {
+    let mut a = dns_answer(q, 1);
+    assert!(a.len() <= len);
+    a.resize(len, 0xAA);
+    a
+}
+
+fn has_tc(pkt: &[u8]) -> bool {
+    wire::header(&reply_payload(pkt)).expect("header").flags & FLAG_TC != 0
+}
+
+// ---- dispatch per verdict ----
+
+#[tokio::test]
+async fn every_verdict_goes_where_it_should_and_forwarded_packets_are_cut() {
+    let gate = Gate::shut();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("x.exe"), answers_tx).expect("thread");
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["x.exe"], &["bank.example"]), lookups, None);
+    let now = Instant::now();
+    let pad = |mut p: Vec<u8>| {
+        p.extend_from_slice(&[0xEE; 4]);
+        p
+    };
+
+    // NeedApp (AllExcept with a program list): nothing forwarded, one flow waits. Held: the next
+    // packet of that flow.
+    let waiting = udp(41_000, SITE, 443);
+    assert!(rig.dispatch.ipv4(&pad(waiting.clone()), now).await);
+    assert!(rig.dispatch.ipv4(&pad(waiting.clone()), now).await);
+    assert_eq!(lock(&rig.dispatch.splitter).pending_len(), 1);
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty() && rig.replies.try_recv().is_err());
+
+    // Dns: cut, to the DNS queue only.
+    let q = udp_from(SocketAddrV4::new(APP_IP, 5000), SocketAddrV4::new(ADAPTER_DNS, 53), &dns_query(1, "a.example", None));
+    assert!(rig.dispatch.ipv4(&pad(q.clone()), now).await);
+    assert_eq!(rig.dns.try_recv().expect("dns queue"), q);
+
+    // RefuseTcp: a reset to the replies, nothing else.
+    assert!(rig.dispatch.ipv4(&pad(syn(41_001, Ipv4Addr::new(1, 1, 1, 1), 443)), now).await);
+    assert!(rig.replies.try_recv().is_ok());
+    // Drop: QUIC to the same service.
+    assert!(rig.dispatch.ipv4(&pad(udp(41_002, Ipv4Addr::new(1, 1, 1, 1), 443)), now).await);
+    assert!(rig.replies.try_recv().is_err());
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty() && rig.dns.try_recv().is_err());
+
+    // The program answers: the held packets are released, cut, by the route.
+    assert!(rig.dispatch.apply_answer(key_of(&waiting), Some("x.exe"), now).await);
+    assert_eq!(rig.stack.try_recv().expect("direct (listed as an exception)"), waiting);
+    assert_eq!(rig.stack.try_recv().expect("second"), waiting);
+    assert!(rig.stack.try_recv().is_err());
+
+    // Another program (unknown): the tunnel, cut.
+    assert!(rig.dispatch.apply_answer(key_of(&udp(41_003, SITE, 443)), None, now).await);
+    gate.release();
+}
+
+#[tokio::test]
+async fn a_tcp_packet_meeting_a_down_tunnel_goes_to_the_stack_and_the_flow_is_decided_again() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    let open = syn(41_010, SITE, 443);
+    assert!(rig.dispatch.ipv4(&open, now).await);
+    assert_eq!(rig.tunnel.sent().len(), 1);
+    rig.tunnel.down.store(true, Ordering::Relaxed);
+    let data = tcp(41_010, SITE, 443, |b| b.ack(1));
+    assert!(rig.dispatch.ipv4(&data, now).await);
+    assert_eq!(rig.stack.try_recv().expect("fail-open"), data);
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty());
+    // Tunnel back: a mid-connection packet of a forgotten TCP flow is not tunnelled again (only
+    // a SYN starts a tunnel flow); a new SYN is decided afresh.
+    rig.tunnel.down.store(false, Ordering::Relaxed);
+    assert!(rig.dispatch.ipv4(&data, now).await);
+    assert_eq!(rig.tunnel.sent().len(), 1);
+    assert!(rig.dispatch.ipv4(&syn(41_011, SITE, 443), now).await);
+    assert_eq!(rig.tunnel.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn held_packets_released_into_a_down_tunnel_all_go_to_the_stack_in_order() {
+    let gate = Gate::open();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("game.exe"), answers_tx).expect("thread");
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]), lookups, None);
+    let now = Instant::now();
+    let a = udp_from(SocketAddrV4::new(APP_IP, 41_011), SocketAddrV4::new(SITE, 3478), &[1]);
+    let b = udp_from(SocketAddrV4::new(APP_IP, 41_011), SocketAddrV4::new(SITE, 3478), &[2]);
+    assert!(rig.dispatch.ipv4(&a, now).await);
+    assert!(rig.dispatch.ipv4(&b, now).await);
+    rig.tunnel.down.store(true, Ordering::Relaxed);
+    assert!(rig.dispatch.apply_answer(key_of(&a), Some("game.exe"), now).await);
+    assert_eq!(rig.stack.try_recv().expect("first"), a);
+    assert_eq!(rig.stack.try_recv().expect("second"), b);
+    assert!(rig.tunnel.sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_for_a_flow_nobody_waits_for_does_nothing() {
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    assert!(rig.dispatch.apply_answer(flow(41_020), Some("x.exe"), Instant::now()).await);
+    assert!(rig.stack.try_recv().is_err() && rig.tunnel.sent().is_empty());
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty());
+}
+
+#[tokio::test]
+async fn releasing_stops_when_the_stack_is_gone() {
+    let gate = Gate::open();
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("x.exe"), answers_tx).expect("thread");
+    let rig = Rig::new(rules(TunnelMode::AllExcept, &["x.exe"], &[]), lookups, None);
+    let now = Instant::now();
+    let p = udp(41_021, SITE, 443);
+    assert!(rig.dispatch.ipv4(&p, now).await);
+    let Rig { dispatch, stack, .. } = rig;
+    drop(stack);
+    assert!(!dispatch.apply_answer(key_of(&p), Some("x.exe"), now).await, "the task must stop");
+}
+
+// ---- plan ----
+
+#[test]
+fn the_plan_mtu_boundaries() {
+    assert_eq!(plan(&sys([198, 18, 0, 1], 30, 1420), Some(setup())).mtu, 1420);
+    assert_eq!(plan(&sys([198, 18, 0, 1], 30, 1421), Some(setup())).mtu, 1420);
+    assert_eq!(plan(&sys([198, 18, 0, 1], 30, 576), Some(setup())).mtu, 576);
+    assert_eq!(plan(&sys([198, 18, 0, 1], 30, 1500), None).mtu, 1500);
+    // A wider prefix than /30 with the right address is refused (the server takes a /30).
+    let p = plan(&sys([198, 18, 0, 1], 16, 1500), Some(setup()));
+    assert!(p.tunnel.is_none() && p.warning.is_some() && p.mtu == 1500);
+}
+
+// ---- IPv4/UDP reply builder ----
+
+#[test]
+fn udp_reply_checksums_hold_by_an_independent_calculation() {
+    let to = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(30, "example.com", Some(4096));
+    for count in [0usize, 1, 2, 7, 50] {
+        let a = dns_answer(&q, count);
+        let pkt = dns_reply_packet(to, &q, &a, 1420).expect("packet");
+        assert_v4_udp_checksums(&pkt);
+        assert_eq!(&pkt[12..16], &ADAPTER_DNS.octets());
+        assert_eq!(&pkt[16..20], &APP_IP.octets());
+        assert_eq!(&pkt[20..22], &53u16.to_be_bytes());
+        assert_eq!(&pkt[22..24], &5353u16.to_be_bytes());
+    }
+    // Odd and even payload lengths (the checksum pads a zero byte).
+    let base = dns_answer(&q, 1).len();
+    for len in [base, base + 1] {
+        assert_v4_udp_checksums(&dns_reply_packet(to, &q, &reply_of_len(&q, len), 1420).expect("packet"));
+    }
+    let big = dns_answer(&q, 100);
+    assert_v4_udp_checksums(&dns_reply_packet(to, &q, &big, 1420).expect("packet"));
+}
+
+#[test]
+fn the_reply_size_limit_is_min_of_the_askers_size_and_the_mtu() {
+    let to = SocketAddrV4::new(APP_IP, 5353);
+    let plain = dns_query(31, "example.com", None);
+    let pk = |q: &[u8], len: usize, mtu: u16| dns_reply_packet(to, q, &reply_of_len(q, len), mtu).expect("packet");
+    // No EDNS: 512 kept, 513 cut.
+    assert!(!has_tc(&pk(&plain, 512, 1420)));
+    assert!(has_tc(&pk(&plain, 513, 1420)));
+    // EDNS 4096, MTU 1420: 1392 kept, 1393 cut.
+    let edns = dns_query(31, "example.com", Some(4096));
+    assert_eq!(reply_payload(&pk(&edns, 1392, 1420)).len(), 1392);
+    let cut = pk(&edns, 1393, 1420);
+    assert!(has_tc(&cut) && reply_payload(&cut).len() < 100);
+    // EDNS 700 with a big MTU: 700 kept, 701 cut (the asker's size wins).
+    let e700 = dns_query(31, "example.com", Some(700));
+    assert_eq!(reply_payload(&pk(&e700, 700, 9000)).len(), 700);
+    assert!(has_tc(&pk(&e700, 701, 9000)));
+    // A small MTU wins over a big EDNS size: 600 - 28 = 572.
+    assert_eq!(reply_payload(&pk(&edns, 572, 600)).len(), 572);
+    assert!(has_tc(&pk(&edns, 573, 600)));
+    // The reply packet never exceeds the MTU, whatever the sizes.
+    for mtu in [576u16, 1280, 1420] {
+        let pkt = dns_reply_packet(to, &edns, &dns_answer(&edns, 200), mtu).expect("packet");
+        assert!(pkt.len() <= usize::from(mtu));
+    }
+    assert_eq!(client_udp_limit(&dns_query(1, "a.example", Some(65_535))), 65_535);
+    assert_eq!(client_udp_limit(&dns_query(1, "a.example", Some(0))), 512);
+}
+
+#[test]
+fn truncation_keeps_the_id_rcode_and_question_and_handles_junk() {
+    let q = dns_query(32, "example.com", Some(512));
+    let mut nx = dns_answer(&q, 80);
+    nx[3] = (nx[3] & 0xf0) | rcode::NXDOMAIN;
+    let cut = truncated(&nx);
+    let h = wire::header(&cut).expect("header");
+    assert_eq!((h.id, h.rcode()), (32, rcode::NXDOMAIN));
+    assert!(h.flags & FLAG_TC != 0 && h.flags & FLAG_QR != 0);
+    assert_eq!((h.qd, h.an, h.ns, h.ar), (1, 0, 0, 0));
+    // A header-only reply (no question): kept as a header with TC.
+    let mut head = vec![0u8; 12];
+    head[2] = 0x80;
+    let c = truncated(&head);
+    assert_eq!(c.len(), 12);
+    assert!(wire::header(&c).expect("header").flags & FLAG_TC != 0);
+    // Junk: no panic, nothing to send.
+    assert!(truncated(&[]).is_empty());
+    assert!(truncated(&[1, 2, 3]).is_empty());
+    let mut broken = vec![0u8; 20];
+    broken[5] = 1; // qd = 1 but a garbage question
+    broken[12] = 63;
+    let _ = truncated(&broken);
+}
+
+#[test]
+fn malformed_queries_count_as_512_and_a_huge_payload_makes_no_packet() {
+    for junk in [&[][..], &[1][..], &[0; 11][..], &[0xff; 40][..]] {
+        assert_eq!(client_udp_limit(junk), 512);
+    }
+    let mut q = dns_query(33, "example.com", Some(4096));
+    q.truncate(q.len() - 5); // an OPT record cut short
+    assert_eq!(client_udp_limit(&q), 512);
+    let to = SocketAddrV4::new(APP_IP, 1);
+    assert!(udp_packet(SocketAddrV4::new(ADAPTER_DNS, 53), to, &vec![0; 70_000]).is_none());
+    assert!(udp_packet(SocketAddrV4::new(ADAPTER_DNS, 53), to, &[]).is_some());
+}
+
+#[test]
+fn a_fragmented_question_packet_is_refused() {
+    let src = SocketAddrV4::new(APP_IP, 5353);
+    let q = dns_query(34, "example.com", None);
+    let mut pkt = udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 53), &q);
+    pkt[6] |= 0x20; // more fragments
+    assert_eq!(udp_question(&pkt), None);
+}
+
+#[tokio::test]
+async fn the_front_gives_nothing_for_non_questions_over_udp() {
+    let f = front(Some(LinkDns { local: Ipv4Addr::new(192, 168, 1, 20), servers: Vec::new() }), Arc::new(FakeDirect::default()));
+    let src = SocketAddrV4::new(APP_IP, 5353);
+    let to_dns = |payload: &[u8]| udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 53), payload);
+    assert!(f.udp(&to_dns(&[1, 2, 3])).await.is_none(), "junk");
+    assert!(f.udp(&to_dns(&[])).await.is_none(), "empty");
+    let mut response = dns_query(35, "a.example", None);
+    response[2] |= 0x80; // QR: an answer, not a question
+    assert!(f.udp(&to_dns(&response)).await.is_none(), "a response is not answered");
+    // A header claiming a question that is not there: no panic, and at most an error reply.
+    let mut broken = vec![0u8; 12];
+    broken[5] = 1;
+    if let Some(r) = f.udp(&to_dns(&broken)).await {
+        assert_v4_udp_checksums(&r);
+    }
+}
+
+// ---- DNS over TCP ----
+
+#[tokio::test]
+async fn dns_over_tcp_message_sizes_one_and_4096_are_taken_4097_is_not() {
+    for (len, taken) in [(1usize, true), (4096, true), (4097, false)] {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (mut app, ours) = tokio::io::duplex(64 * 1024);
+        let s2 = seen.clone();
+        let task = tokio::spawn(serve_dns_tcp(ours, move |q: Vec<u8>| {
+            s2.store(q.len(), Ordering::SeqCst);
+            std::future::ready(vec![9; 3])
+        }));
+        app.write_all(&(len as u16).to_be_bytes()).await.expect("write");
+        if taken {
+            app.write_all(&vec![1u8; len]).await.expect("write");
+            assert_eq!(read_framed(&mut app).await.expect("reply"), vec![9; 3]);
+            assert_eq!(seen.load(Ordering::SeqCst), len);
+            drop(app);
+        } else {
+            let _ = app.write_all(&vec![1u8; len]).await;
+            let mut rest = Vec::new();
+            let _ = app.read_to_end(&mut rest).await;
+            assert!(rest.is_empty());
+            assert_eq!(seen.load(Ordering::SeqCst), 0, "never answered");
+        }
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("task");
+    }
+}
+
+#[tokio::test]
+async fn dns_over_tcp_client_closing_mid_frame_ends_without_an_answer() {
+    for cut in [1usize, 2, 12] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mut app, ours) = tokio::io::duplex(64 * 1024);
+        let c2 = calls.clone();
+        let task = tokio::spawn(serve_dns_tcp(ours, move |_q: Vec<u8>| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(vec![1; 2])
+        }));
+        // 1 byte of the length; the length only; the length and part of the message.
+        let frame = framed(&[7u8; 100]);
+        app.write_all(&frame[..cut]).await.expect("write");
+        drop(app);
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("task");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn dns_over_tcp_a_reply_too_long_for_the_frame_closes_without_writing() {
+    let (mut app, ours) = tokio::io::duplex(256 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, |_q: Vec<u8>| std::future::ready(vec![0u8; 70_000])));
+    app.write_all(&framed(&[1; 12])).await.expect("write");
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("task");
+    let mut rest = Vec::new();
+    app.read_to_end(&mut rest).await.expect("eof");
+    assert!(rest.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dns_over_tcp_idle_closes_after_10_s_and_each_question_restarts_the_clock() {
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+    let q = dns_query(40, "a.example", None);
+    // Questions 9 s apart keep it open far beyond 10 s in all.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        app.write_all(&framed(&q)).await.expect("write");
+        assert!(read_framed(&mut app).await.is_some());
+    }
+    assert!(!task.is_finished());
+    tokio::time::sleep(TCP_DNS_IDLE + Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(1), task).await.expect("closed").expect("task");
+
+    // Nothing at all: closed at 10 s, not before.
+    let (_app, ours) = tokio::io::duplex(1024);
+    let task = tokio::spawn(serve_dns_tcp(ours, echo_answer));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(!task.is_finished());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(1), task).await.expect("closed").expect("task");
+}
+
+#[tokio::test]
+async fn the_front_serves_a_tcp_connection_over_its_link() {
+    let link = LinkDns { local: Ipv4Addr::new(192, 168, 1, 20), servers: Vec::new() };
+    let f = Arc::new(front(Some(link), Arc::new(FakeDirect::default())));
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(f.clone().serve_tcp(ours, Some(SocketAddrV4::new(APP_IP, 6000))));
+    let q = dns_query(41, "example.com", None);
+    app.write_all(&framed(&q)).await.expect("write");
+    let reply = read_framed(&mut app).await.expect("reply");
+    assert_eq!(wire::header(&reply).expect("header").id, 41);
+    drop(app);
+    task.await.expect("task");
+    // Without a link: SERVFAIL over TCP too.
+    let f = Arc::new(front(None, Arc::new(FakeDirect::default())));
+    let (mut app, ours) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(f.serve_tcp(ours, None));
+    app.write_all(&framed(&q)).await.expect("write");
+    assert_eq!(wire::header(&read_framed(&mut app).await.expect("reply")).expect("header").rcode(), rcode::SERVFAIL);
+    drop(app);
+    task.await.expect("task");
+}
+
+// ---- TunnelDns ----
+
+#[tokio::test]
+async fn tunnel_dns_concurrent_questions_each_get_their_own_answer() {
+    let mut rig = tunnel_dns();
+    let servers = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+    let mut asking = Vec::new();
+    for (i, server) in servers.into_iter().enumerate() {
+        let (dns, q) = (rig.dns.clone(), dns_query(50 + i as u16, "example.com", None));
+        asking.push((q.clone(), tokio::spawn(async move { dns.query(server, &q, Duration::from_secs(5)).await })));
+    }
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        out.push(rig.sent.recv().await.expect("sent"));
+    }
+    assert_eq!(rig.dns.waiting(), 3);
+    // Answer in reverse order of arrival; each answer carries its question's id.
+    for pkt in out.iter().rev() {
+        let s = SlicedPacket::from_ip(pkt).expect("parse");
+        let Some(NetSlice::Ipv4(ip)) = &s.net else { panic!("ipv4") };
+        let Some(TransportSlice::Udp(u)) = &s.transport else { panic!("udp") };
+        let (server, me) = (ip.header().destination_addr(), SocketAddrV4::new(ADAPTER_DNS, u.source_port()));
+        let answer = dns_answer(u.payload(), 1);
+        assert!(rig.dns.deliver(&udp_from(SocketAddrV4::new(server, 53), me, &answer)));
+    }
+    for (q, task) in asking {
+        let got = task.await.expect("task").expect("answer");
+        assert_eq!(wire::header(&got).expect("header").id, wire::header(&q).expect("header").id);
+    }
+    assert_eq!(rig.dns.waiting(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_dns_question_times_out_exactly_at_its_timeout_and_frees_its_waiter() {
+    let rig = tunnel_dns();
+    let q = dns_query(51, "example.com", None);
+    let dns = rig.dns.clone();
+    let task = tokio::spawn(async move { dns.query(Ipv4Addr::new(1, 1, 1, 1), &q, Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(4_900)).await;
+    assert_eq!(rig.dns.waiting(), 1);
+    assert!(!task.is_finished());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = task.await.expect("task").expect_err("timed out");
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(rig.dns.waiting(), 0);
+}
+
+#[tokio::test]
+async fn tunnel_dns_ignores_fragments_ipv6_and_junk_and_an_aborted_question_frees_its_waiter() {
+    let mut rig = tunnel_dns();
+    let server = Ipv4Addr::new(1, 1, 1, 1);
+    let q = dns_query(52, "example.com", None);
+    let dns = rig.dns.clone();
+    let q2 = q.clone();
+    let task = tokio::spawn(async move { dns.query(server, &q2, Duration::from_secs(5)).await });
+    let out = rig.sent.recv().await.expect("sent");
+    let (me, _) = udp_question_to(&out, server).expect("question");
+    let mut frag = udp_from(SocketAddrV4::new(server, 53), me, &dns_answer(&q, 1));
+    frag[6] |= 0x20;
+    assert!(!rig.dns.deliver(&frag));
+    let mut v6 = Vec::new();
+    PacketBuilder::ipv6([1; 16], [2; 16], 64).udp(53, me.port()).write(&mut v6, &[1, 2]).expect("build");
+    assert!(!rig.dns.deliver(&v6));
+    for junk in [&[][..], &[0x45][..], &[0x45; 30][..], &[0x60; 50][..]] {
+        assert!(!rig.dns.deliver(junk));
+    }
+    assert_eq!(rig.dns.waiting(), 1);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(rig.dns.waiting(), 0, "an aborted question frees its waiter");
+}
+
+// ---- downstream ----
+
+#[tokio::test]
+async fn downstream_only_diverts_udp_for_198_18_0_2_that_a_waiter_wants() {
+    let dns = Arc::new(TunnelDns::new(Arc::new(FakeTunnel::default())));
+    let (down_tx, down_rx) = mpsc::channel(16);
+    let (adapter_tx, mut adapter) = mpsc::channel(16);
+    let task = tokio::spawn(downstream(down_rx, dns, adapter_tx));
+    let src = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
+    let to_adapter = [
+        udp_from(src, SocketAddrV4::new(APP_IP, 4000), &[1, 2]),
+        udp_from(src, SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 3), 4000), &[1]),
+        reply_to(&syn(4001, SITE, 443), |b| b.syn().ack(1)),
+        vec![0x45, 0, 0],
+        vec![0x45; 19],
+        vec![0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    for p in &to_adapter {
+        down_tx.send(p.clone()).await.expect("send");
+    }
+    // For 198.18.0.2 with nobody waiting (UDP, TCP, junk with that address): not the adapter's.
+    down_tx.send(udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 4000), &[1, 2])).await.expect("send");
+    let mut tcp_to_dns = tcp(1, ADAPTER_DNS, 2, |b| b.syn());
+    tcp_to_dns[12..16].copy_from_slice(&[1, 1, 1, 1]);
+    down_tx.send(tcp_to_dns).await.expect("send");
+    let mut short = vec![0x45u8; 20];
+    short[16..20].copy_from_slice(&ADAPTER_DNS.octets());
+    down_tx.send(short).await.expect("send");
+    drop(down_tx);
+    task.await.expect("ends with its input");
+    let mut got = Vec::new();
+    while let Ok(p) = adapter.try_recv() {
+        got.push(p);
+    }
+    assert_eq!(got, to_adapter, "in order, nothing else");
+}
+
+#[tokio::test]
+async fn downstream_ends_when_the_adapter_writer_is_gone() {
+    let dns = Arc::new(TunnelDns::new(Arc::new(FakeTunnel::default())));
+    let (down_tx, down_rx) = mpsc::channel(16);
+    let (adapter_tx, adapter) = mpsc::channel(16);
+    let task = tokio::spawn(downstream(down_rx, dns, adapter_tx));
+    drop(adapter);
+    down_tx.send(udp(4002, SITE, 443)).await.expect("send");
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("task");
+}
+
+// ---- writer note ----
+
+#[test]
+fn a_written_reply_keeps_a_udp_flow_alive_and_junk_is_ignored() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up));
+    let t0 = Instant::now();
+    let out = udp(42_000, SITE, 443);
+    assert_eq!(lock(&s).route(&out, t0), crate::splitter::Verdict::Tunnel);
+    let back = udp_from(SocketAddrV4::new(SITE, 443), SocketAddrV4::new(APP_IP, 42_000), &[1]);
+    note_written(&s, &back, t0 + Duration::from_secs(50));
+    lock(&s).sweep(t0 + Duration::from_secs(61));
+    assert_eq!(lock(&s).flows().len(), 1, "idle counts from the reply (60 s limit)");
+    lock(&s).sweep(t0 + Duration::from_secs(111));
+    assert!(lock(&s).flows().is_empty());
+    note_written(&s, &[], t0);
+    note_written(&s, &[0x45], t0);
+    note_written(&s, &udp_from(SocketAddrV4::new(SITE, 1), SocketAddrV4::new(APP_IP, 2), &[1]), t0);
+    assert!(lock(&s).flows().is_empty());
+}
+
+// ---- housekeeping ----
+
+#[test]
+fn housekeeping_sweeps_only_when_due_and_expires_pending_every_tick() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up));
+    let t0 = Instant::now();
+    assert_eq!(lock(&s).route(&udp(42_001, SITE, 443), t0), crate::splitter::Verdict::Tunnel);
+    // The first sweep is due 5 s after creation; the flow expires after 60 s.
+    let mut timers = Housekeeping::new(t0 + Duration::from_secs(58));
+    timers.tick(&s, t0 + Duration::from_secs(62));
+    assert_eq!(lock(&s).flows().len(), 1, "expired but no sweep due yet");
+    timers.tick(&s, t0 + Duration::from_secs(63));
+    assert!(lock(&s).flows().is_empty(), "swept at 5 s");
+    // The next sweep is 5 s after the last one, not sooner.
+    assert_eq!(lock(&s).route(&udp(42_002, SITE, 443), t0 + Duration::from_secs(63)), crate::splitter::Verdict::Tunnel);
+    timers.tick(&s, t0 + Duration::from_secs(67));
+    timers.tick(&s, t0 + Duration::from_secs(100)); // sweep due, flow not expired
+    assert_eq!(lock(&s).flows().len(), 1);
+    timers.tick(&s, t0 + Duration::from_secs(124));
+    assert!(lock(&s).flows().is_empty());
+
+    // A waiting flow is released once, at the first tick after PENDING_WAIT.
+    let rules2 = Arc::new(LiveRules::new(rules(TunnelMode::OnlyListed, &["a.exe"], &[])));
+    let s2 = Mutex::new(splitter(rules2, Arc::new(AtomicBool::new(true))));
+    assert!(matches!(lock(&s2).route(&udp(42_003, SITE, 443), t0), crate::splitter::Verdict::NeedApp(_)));
+    let mut timers = Housekeeping::new(t0);
+    assert!(timers.tick(&s2, t0 + PENDING_WAIT - Duration::from_millis(1)).is_empty());
+    assert_eq!(timers.tick(&s2, t0 + PENDING_WAIT).len(), 1);
+    assert!(timers.tick(&s2, t0 + PENDING_WAIT + Duration::from_millis(100)).is_empty(), "not twice");
+}
+
+// ---- state watch ----
+
+/// A tracing subscriber that records each event's message.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+struct Msg<'a>(&'a mut String);
+
+impl tracing::field::Visit for Msg<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut m = String::new();
+        e.record(&mut Msg(&mut m));
+        self.0.lock().expect("lock").push(m);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn the_state_watch_logs_each_change_once_and_forgets_once_per_unavailable_transition() {
+    let cap = Capture::default();
+    tracing::subscriber::with_default(cap.clone(), || {
+        let rules1 = Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[])));
+        let s = Mutex::new(splitter(rules1, Arc::new(AtomicBool::new(true))));
+        let t0 = Instant::now();
+        let mut watch = StateWatch::default();
+        let up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 };
+        let down = TunnelState::Unavailable { since: t0 };
+        // Unavailable straight away (never up): forgets once.
+        lock(&s).route(&syn(43_000, SITE, 443), t0);
+        assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+        assert_eq!(watch.on_state(&down, &s), None);
+        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
+        assert_eq!(watch.on_state(&down, &s), None);
+        // Up logs once; the same path again is silent; Connecting then Up on the same path too.
+        assert_eq!(watch.on_state(&up, &s), Some(Change::Up("Ethernet".into())));
+        let slower = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 90 };
+        assert_eq!(watch.on_state(&slower, &s), None, "rtt alone is not a change");
+        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
+        assert_eq!(watch.on_state(&up, &s), None);
+        // Up -> Connecting -> Unavailable forgets (tunnel flows existed).
+        lock(&s).route(&syn(43_001, SITE, 443), t0);
+        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
+        assert_eq!(lock(&s).flows().len(), 1, "Connecting forgets nothing");
+        assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+    });
+    let log = cap.0.lock().expect("lock").clone();
+    assert_eq!(log.iter().filter(|m| m.contains("tunnel up")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|m| m.contains("tunnel unavailable")).count(), 2, "{log:?}");
+}
+
+// ---- run_splitter (real time: the splitter's clock is std::time::Instant) ----
+
+#[tokio::test]
+async fn run_splitter_decides_a_waiting_flow_after_the_wait() {
+    let gate = Gate::shut();
+    let (answers_tx, answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    let rig = Rig::new(rules(TunnelMode::OnlyListed, &["a.exe"], &[]), lookups, None);
+    let Rig { dispatch, mut stack, .. } = rig;
+    let dispatch = Arc::new(dispatch);
+    let task = tokio::spawn(run_splitter(dispatch.clone(), answers, || TunnelState::Connecting));
+    let p = udp(44_000, SITE, 443);
+    let started = std::time::Instant::now();
+    assert!(dispatch.ipv4(&p, Instant::now()).await);
+    // The program never answers: released after PENDING_WAIT (direct: not listed).
+    let got = tokio::time::timeout(Duration::from_secs(4), stack.recv()).await.expect("released").expect("packet");
+    assert_eq!(got, p);
+    assert!(started.elapsed() >= PENDING_WAIT - Duration::from_millis(50), "{:?}", started.elapsed());
+    assert!(started.elapsed() < PENDING_WAIT + Duration::from_millis(600), "{:?}", started.elapsed());
+    gate.release();
+    task.abort();
+}
+
+#[tokio::test]
+async fn run_splitter_forgets_tunnel_flows_when_the_state_turns_unavailable() {
+    let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let Rig { dispatch, .. } = rig;
+    let dispatch = Arc::new(dispatch);
+    let (_answers_tx, answers) = mpsc::channel(1);
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let u2 = unavailable.clone();
+    let task = tokio::spawn(run_splitter(dispatch.clone(), answers, move || {
+        if u2.load(Ordering::Relaxed) { TunnelState::Unavailable { since: Instant::now() } } else { TunnelState::Connecting }
+    }));
+    assert!(dispatch.ipv4(&syn(44_001, SITE, 443), Instant::now()).await);
+    assert_eq!(lock(&dispatch.splitter).flows().len(), 1);
+    unavailable.store(true, Ordering::Relaxed);
+    let mut gone = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if lock(&dispatch.splitter).flows().is_empty() {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "forgotten within a few ticks");
+    task.abort();
+}
+
+#[tokio::test]
+async fn run_splitter_ends_when_the_lookup_thread_is_gone() {
+    let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let Rig { dispatch, .. } = rig;
+    let (answers_tx, answers) = mpsc::channel(1);
+    let task = tokio::spawn(run_splitter(Arc::new(dispatch), answers, || TunnelState::Connecting));
+    drop(answers_tx);
+    tokio::time::timeout(Duration::from_secs(3), task).await.expect("ends").expect("task");
+}
+
+// ---- lookup thread ----
+
+#[tokio::test]
+async fn the_lookup_thread_stops_when_nobody_takes_its_answers() {
+    let gate = Gate::open();
+    let (answers_tx, answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    drop(answers);
+    let _ = lookups.ask_flow(flow(1));
+    let mut refused = false;
+    for _ in 0..200 {
+        if !lookups.ask_flow(flow(2)) {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(refused, "the thread should have ended and the queue refuse");
+    assert_eq!(lookups.app_of(Proto::Udp, SocketAddrV4::new(APP_IP, 1), APP_WAIT).await, None);
+}
+
+#[tokio::test]
+async fn a_socket_question_nobody_waits_for_any_more_is_not_looked_up() {
+    let gate = Gate::shut();
+    let (answers_tx, mut answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    assert!(lookups.ask_flow(flow(1)));
+    gate.wait_entered(1).await;
+    // The asker gives up while the thread is busy.
+    assert_eq!(lookups.app_of(Proto::Udp, SocketAddrV4::new(APP_IP, 2), Duration::from_millis(5)).await, None);
+    gate.release();
+    assert_eq!(answers.recv().await.expect("answer").0, flow(1));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(gate.entered.load(Ordering::SeqCst), 1, "no table read for the abandoned question");
+}
+
+#[tokio::test]
+async fn a_flow_and_a_socket_question_for_the_same_socket_share_one_table_read() {
+    let gate = Gate::shut();
+    let (answers_tx, mut answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner("a.exe"), answers_tx).expect("thread");
+    assert!(lookups.ask_flow(flow(1)));
+    gate.wait_entered(1).await;
+    assert!(lookups.ask_flow(flow(2)));
+    let l2 = lookups.clone();
+    let sock = tokio::spawn(async move { l2.app_of(Proto::Udp, SocketAddrV4::new(APP_IP, 2), Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate.release();
+    assert_eq!(sock.await.expect("task").as_deref(), Some("a.exe"));
+    let _ = answers.recv().await;
+    let _ = answers.recv().await;
+    assert_eq!(gate.entered.load(Ordering::SeqCst), 2, "flow 1 once, socket 2 once for both questions");
+}

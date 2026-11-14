@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+mod datapath;
 pub mod dll;
 pub mod dns;
 pub mod flows;
@@ -26,6 +27,7 @@ pub mod v6block;
 #[cfg(windows)]
 mod system;
 
+pub use datapath::{TUNNEL_MTU, TunnelSetup};
 #[cfg(windows)]
 pub use system::{SystemMode, start};
 
@@ -55,7 +57,10 @@ pub enum SystemError {
 }
 
 #[cfg(not(windows))]
-pub async fn start(_table: std::sync::Arc<linkfuse_core::LinkTable>) -> Result<(), SystemError> {
+pub async fn start(
+    _table: std::sync::Arc<linkfuse_core::LinkTable>,
+    _tunnel: Option<TunnelSetup>,
+) -> Result<(), SystemError> {
     Err(SystemError::Unsupported)
 }
 

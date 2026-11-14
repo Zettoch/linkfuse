@@ -1,14 +1,21 @@
 //! Starting and stopping whole-system mode (Windows).
 
+use crate::datapath::{
+    self, ANSWERS_QUEUE, DNS_QUEUE, DNS_WORKERS, Dispatch, DnsFront, LookupQueue, OwnerFn, TunnelDns, TunnelSetup,
+};
+use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
-use crate::routes::RouteGuard;
+use crate::routes::{DnsGuard, RouteGuard};
+use crate::splitter::{Splitter, SplitterConfig};
+use crate::tunnel::{TunnelClient, TunnelState};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
-use linkfuse_core::config::Ipv6Mode;
-use std::net::Ipv6Addr;
-use std::sync::Arc;
+use linkfuse_core::config::{Ipv6Mode, SystemConfig};
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tun_rs::{AsyncDevice, DeviceBuilder};
@@ -45,9 +52,40 @@ fn classify(mode: Ipv6Mode, pkt: &[u8], v6_usable: impl FnOnce() -> bool) -> Inb
     }
 }
 
+/// Where a captured packet goes when the splitter doesn't take it: IPv6 always, IPv4 without
+/// the tunnel. Refused packets get their answer on `replies`. `false` once the stack is gone.
+async fn captured(
+    pkt: &[u8],
+    v6_mode: Ipv6Mode,
+    table: &LinkTable,
+    dispatch: Option<&Dispatch>,
+    stack: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    if let Some(dispatch) = dispatch
+        && !v6block::is_ipv6(pkt)
+    {
+        return dispatch.ipv4(pkt, Instant::now()).await;
+    }
+    if classify(v6_mode, pkt, || table.has_usable_v6()) == Inbound::Refuse {
+        // Refused here; this packet never reaches the stack or a real link.
+        if let Some(reply) = v6block::reject(pkt) {
+            let _ = replies.try_send(reply);
+        }
+        return true;
+    }
+    stack.send(pkt.to_vec()).await.is_ok()
+}
+
 /// Named tasks, aborted when dropped (a dropped `JoinHandle` alone would leave them running).
 #[derive(Debug, Default)]
 struct Tasks(Vec<(&'static str, JoinHandle<()>)>);
+
+impl Tasks {
+    fn spawn(&mut self, name: &'static str, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.0.push((name, tokio::spawn(task)));
+    }
+}
 
 impl Drop for Tasks {
     fn drop(&mut self) {
@@ -57,11 +95,15 @@ impl Drop for Tasks {
     }
 }
 
-/// Running whole-system mode. Dropping it removes the routes, then the adapter.
+/// Running whole-system mode. Dropping it removes the routes, then the adapter's DNS server,
+/// then the adapter.
 pub struct SystemMode {
-    // Field order is drop order: routes first, then tasks, then the adapter.
+    // Field order is drop order: routes first, then the DNS setting, then tasks, then the
+    // tunnel, then the adapter.
     _routes: RouteGuard,
+    _dns: Option<DnsGuard>,
     tasks: Tasks,
+    tunnel: Option<Arc<TunnelClient>>,
     _device: Arc<AsyncDevice>,
 }
 
@@ -69,8 +111,88 @@ impl SystemMode {
     /// A task that should run as long as whole-system mode does, but has ended (it panicked, or
     /// the virtual adapter stopped answering): its name.
     pub fn stopped_task(&self) -> Option<&'static str> {
+        if self.tunnel.as_ref().is_some_and(|t| !t.is_running()) {
+            return Some("the tunnel client");
+        }
         self.tasks.0.iter().find(|(_, t)| t.is_finished()).map(|(name, _)| *name)
     }
+
+    /// The tunnel's state, or `None` when whole-system mode runs without the tunnel.
+    pub fn tunnel_state(&self) -> Option<TunnelState> {
+        self.tunnel.as_ref().map(|t| t.state())
+    }
+}
+
+/// The running tunnel side of whole-system mode.
+struct TunnelPath {
+    client: Arc<TunnelClient>,
+    dispatch: Arc<Dispatch>,
+    front: Arc<DnsFront>,
+}
+
+/// Starts the tunnel client, the splitter, the app lookup thread and the DNS service, and their
+/// tasks. Captured packets reach them through the returned `dispatch`; the stack's input is
+/// `stack`, the adapter writer's is `adapter`.
+fn start_tunnel(
+    setup: TunnelSetup,
+    table: &Arc<LinkTable>,
+    sys: &SystemConfig,
+    mtu: u16,
+    stack: &mpsc::Sender<Vec<u8>>,
+    adapter: &mpsc::Sender<Vec<u8>>,
+    tasks: &mut Tasks,
+) -> Result<TunnelPath, SystemError> {
+    let server = match setup.params.server {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        SocketAddr::V6(_) => None,
+    };
+    let (down_tx, down_rx) = mpsc::channel(PIPE_DEPTH);
+    let client = Arc::new(TunnelClient::start(setup.params, Arc::clone(table), down_tx));
+    let up = {
+        let client = Arc::clone(&client);
+        move || matches!(client.state(), TunnelState::Up { .. })
+    };
+    let domains = Arc::new(DomainTable::new());
+    let names = Arc::clone(&domains);
+    let splitter = Splitter::new(
+        Arc::clone(&setup.rules),
+        Box::new(move |ip| names.lookup(ip)),
+        Box::new(up.clone()),
+        SplitterConfig { server, own_net: (sys.address, sys.prefix_len), udp_idle: sys.udp_idle_timeout() },
+    );
+
+    let (answers_tx, answers_rx) = mpsc::channel(ANSWERS_QUEUE);
+    let owner: OwnerFn = Arc::new(linkfuse_core::procinfo::owner_exe);
+    let lookups = LookupQueue::start(owner, answers_tx)
+        .map_err(|e| SystemError::Stack(format!("cannot start the program lookup: {e}")))?;
+
+    let tunnel_dns = Arc::new(TunnelDns::new(client.clone()));
+    let service = DnsService::new(setup.rules, domains, Arc::new(UdpDirect::new()), tunnel_dns.clone(), Arc::new(up));
+    let link_table = Arc::clone(table);
+    let front = Arc::new(DnsFront {
+        service,
+        link: Box::new(move || datapath::link_dns(&link_table)),
+        lookups: lookups.clone(),
+        mtu,
+    });
+
+    let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE);
+    let dispatch = Arc::new(Dispatch {
+        splitter: Arc::new(Mutex::new(splitter)),
+        tunnel: client.clone(),
+        stack: stack.clone(),
+        replies: adapter.clone(),
+        dns: dns_tx,
+        lookups,
+    });
+    tasks.spawn("passing on the tunnel's packets", datapath::downstream(down_rx, tunnel_dns, adapter.clone()));
+    let state = {
+        let client = Arc::clone(&client);
+        move || client.state()
+    };
+    tasks.spawn("the traffic splitter", datapath::run_splitter(Arc::clone(&dispatch), answers_rx, state));
+    tasks.spawn("answering DNS questions", datapath::dns_pool(Arc::clone(&front), dns_rx, adapter.clone(), DNS_WORKERS));
+    Ok(TunnelPath { client, dispatch, front })
 }
 
 impl std::fmt::Debug for SystemMode {
@@ -87,7 +209,12 @@ fn adapter_error(e: std::io::Error) -> SystemError {
 }
 
 /// Start whole-system mode. `table` must already be refreshed (links discovered).
-pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
+///
+/// With `tunnel`, the splitter sends the flows its rules pick through the tunnel, the adapter's
+/// MTU is at most 1420, and the adapter's DNS server is LinkFuse itself (198.18.0.2). Without
+/// it (or when the adapter's address can't use it), everything is as before, except that a DNS
+/// server left on the adapter by a crash is always cleared.
+pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result<SystemMode, SystemError> {
     let cfg = table.config().clone();
     let sys = &cfg.system;
 
@@ -99,6 +226,12 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
             return Err(SystemError::AddressClash(format!("{}/{}", sys.address, sys.prefix_len), format!("{} ({v4})", l.name)));
         }
     }
+
+    let plan = datapath::plan(sys, tunnel);
+    if let Some(why) = &plan.warning {
+        tracing::warn!("{why}");
+    }
+    let mtu = plan.mtu;
 
     let dll_path = dll::locate_verified()?;
     let dll_str = dll_path
@@ -112,7 +245,7 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         .name(ADAPTER_NAME)
         .description(ADAPTER_DESCRIPTION)
         .ipv4(sys.address, sys.prefix_len, None)
-        .mtu(sys.mtu)
+        .mtu(mtu)
         .wintun_file(dll_str);
     if capture_v6 {
         // A private (ULA) address so Windows can route IPv6 to the adapter (where it's refused
@@ -122,31 +255,35 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
     let device = Arc::new(builder.build_async().map_err(adapter_error)?);
     let if_index = device.if_index().map_err(SystemError::Adapter)?;
     tracing::info!(if_index, address = %sys.address, "LinkFuse adapter created");
+    // Always, with or without the tunnel: a crash while the tunnel was on can leave LinkFuse's
+    // DNS server set on the adapter (Windows keeps it).
+    if let Err(e) = DnsGuard::clear_leftover(if_index) {
+        // Usually just "nothing to remove".
+        tracing::debug!(error = %e, "clearing a leftover DNS server on the LinkFuse adapter failed");
+    }
 
     // Adapter <-> stack packet pipe.
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let mut tasks = Tasks::default();
 
+    let path = match plan.tunnel {
+        Some(setup) => Some(start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks)?),
+        None => None,
+    };
+
     let reader = Arc::clone(&device);
     let reply_tx = out_tx.clone();
     let reader_table = Arc::clone(&table);
+    let dispatch = path.as_ref().map(|p| Arc::clone(&p.dispatch));
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
-    tasks.0.push(("reading from the virtual adapter", tokio::spawn(async move {
+    tasks.spawn("reading from the virtual adapter", async move {
         let mut buf = vec![0u8; buf_len];
         loop {
             match reader.recv(&mut buf).await {
                 Ok(0) => continue,
                 Ok(n) => {
-                    let pkt = &buf[..n];
-                    if classify(v6_mode, pkt, || reader_table.has_usable_v6()) == Inbound::Refuse {
-                        // Refused here; this packet never reaches the stack or a real link.
-                        if let Some(reply) = v6block::reject(pkt) {
-                            let _ = reply_tx.try_send(reply);
-                        }
-                        continue;
-                    }
-                    if in_tx.send(pkt.to_vec()).await.is_err() {
+                    if !captured(&buf[..n], v6_mode, &reader_table, dispatch.as_deref(), &in_tx, &reply_tx).await {
                         return;
                     }
                 }
@@ -156,19 +293,23 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
                 }
             }
         }
-    })));
+    });
     let writer = Arc::clone(&device);
-    tasks.0.push(("writing to the virtual adapter", tokio::spawn(async move {
+    let splitter = path.as_ref().map(|p| Arc::clone(&p.dispatch.splitter));
+    tasks.spawn("writing to the virtual adapter", async move {
         while let Some(pkt) = out_rx.recv().await {
+            if let Some(splitter) = &splitter {
+                datapath::note_written(splitter, &pkt, Instant::now());
+            }
             if let Err(e) = writer.send(&pkt).await {
                 tracing::debug!(error = %e, "writing to the LinkFuse adapter failed");
             }
         }
-    })));
+    });
 
     // Userspace TCP/IP stack.
     let mut ip_cfg = IpStackConfig::default();
-    ip_cfg.mtu(sys.mtu).map_err(|e| SystemError::Stack(e.to_string()))?;
+    ip_cfg.mtu(mtu).map_err(|e| SystemError::Stack(e.to_string()))?;
     ip_cfg.udp_timeout(sys.udp_idle_timeout());
     let mut tcp_cfg = TcpConfig::default();
     tcp_cfg.timeout = cfg.proxy.idle_timeout(); // default 60 s would drop quiet SSH/chat sessions
@@ -184,7 +325,20 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         own_net: (sys.address, sys.prefix_len),
         move_back_hold: crate::flows::MOVE_BACK_HOLD,
     });
-    tasks.0.push(("the TCP/IP stack", tokio::spawn(serve(stack, ctx))));
+    let dns_front = path.as_ref().map(|p| Arc::clone(&p.front));
+    tasks.spawn("the TCP/IP stack", serve(stack, ctx, dns_front));
+
+    // LinkFuse answers the adapter's DNS server, so domain rules can see the names.
+    let dns = match &path {
+        Some(_) => match DnsGuard::set(if_index, ADAPTER_DNS) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot make LinkFuse the adapter's DNS server; domain rules won't see names");
+                None
+            }
+        },
+        None => None,
+    };
 
     // Routes last, once everything above is ready to carry traffic.
     let routes = RouteGuard::add_split_default(if_index, capture_v6).map_err(SystemError::Routes)?;
@@ -200,13 +354,18 @@ pub async fn start(table: Arc<LinkTable>) -> Result<SystemMode, SystemError> {
         ),
     }
 
-    Ok(SystemMode { _routes: routes, tasks, _device: device })
+    if path.is_some() {
+        tracing::info!(mtu, "tunnel set up: LinkFuse answers the adapter's DNS at {ADAPTER_DNS}");
+    }
+
+    Ok(SystemMode { _routes: routes, _dns: dns, tasks, tunnel: path.map(|p| p.client), _device: device })
 }
 
 /// Accept the stack's connections and flows. They belong to this task: when it is aborted
 /// (LinkFuse stops or restarts), every one of them is closed too, instead of living on until it
-/// times out.
-async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
+/// times out. With `dns`, TCP connections to 198.18.0.2 port 53 are DNS questions it answers.
+async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>) {
+    let dns_server = SocketAddr::from((ADAPTER_DNS, 53));
     let mut running = JoinSet::new();
     loop {
         while running.try_join_next().is_some() {} // forget flows that have finished
@@ -220,13 +379,25 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>) {
         match stream {
             IpStackStream::Tcp(tcp) => {
                 let dst = tcp.peer_addr();
-                if ctx.is_own(dst.ip()) {
+                let to_dns = dns.as_ref().filter(|_| dst == dns_server).map(Arc::clone);
+                if to_dns.is_none() && ctx.is_own(dst.ip()) {
                     continue;
                 }
                 let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
                     tracing::warn!("system mode connection limit reached; dropping a TCP connection");
                     continue;
                 };
+                if let Some(front) = to_dns {
+                    let from = match tcp.local_addr() {
+                        SocketAddr::V4(a) => Some(a),
+                        SocketAddr::V6(_) => None,
+                    };
+                    running.spawn(async move {
+                        let _permit = permit;
+                        front.serve_tcp(tcp, from).await;
+                    });
+                    continue;
+                }
                 let ctx = Arc::clone(&ctx);
                 running.spawn(async move {
                     let _permit = permit;

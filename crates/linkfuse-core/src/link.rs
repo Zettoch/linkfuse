@@ -49,6 +49,8 @@ pub struct Link {
     /// when Windows gives it a new name (see `LinkTable::follow_phone`).
     pub phone: bool,
     addrs: RwLock<LinkAddrs>,
+    /// The adapter's DNS servers (`Interface::dns`), for the tunnel's DNS resolver.
+    dns: RwLock<Vec<IpAddr>>,
     /// Weight the scheduler uses: the manual weight if set, otherwise the automatic one.
     weight: AtomicU32,
     /// Weight from the config file; when set, automatic weighting leaves this link alone.
@@ -108,6 +110,7 @@ impl Link {
             kind,
             phone: false,
             addrs: RwLock::new(addrs),
+            dns: RwLock::new(Vec::new()),
             weight: AtomicU32::new(manual_weight.unwrap_or(1)),
             manual_weight,
             present: AtomicBool::new(true),
@@ -268,6 +271,11 @@ impl Link {
 
     pub fn addrs(&self) -> LinkAddrs {
         *rd(&self.addrs)
+    }
+
+    /// The adapter's DNS servers, as Windows last reported them (empty for links added by hand).
+    pub fn dns_servers(&self) -> Vec<IpAddr> {
+        rd(&self.dns).clone()
     }
 
     /// Local address on this link of the same family as `remote`.
@@ -898,6 +906,7 @@ impl LinkTable {
         for i in usable {
             let addrs = LinkAddrs::of(&i);
             if let Some(l) = links.iter().find(|l| l.name == i.name) {
+                *wr(&l.dns) = i.dns.clone();
                 let old = std::mem::replace(&mut *wr(&l.addrs), addrs);
                 let came_back = !l.present.swap(true, Relaxed);
                 let new_network = came_back || old.v4 != addrs.v4;
@@ -928,8 +937,10 @@ impl LinkTable {
                 tracing::info!(link = %i.name, kind = %i.kind, "new connection found");
                 let manual = self.config.links.manual_weight(&i.name);
                 let phone = i.is_phone_tethering();
+                let dns = i.dns.clone();
                 let mut link = Link::new(id, i.name, i.kind, addrs, manual);
                 link.phone = phone;
+                *wr(&link.dns) = dns;
                 link.set_data_cap(self.cap_bytes(&link.name));
                 if let Some(used) = rd(&self.restored_usage).get(&link.name.to_lowercase()) {
                     link.restore_usage(*used);
@@ -1105,6 +1116,23 @@ mod tests {
 
     fn probe_ok(l: &Link) {
         l.record_probe(Some(Duration::from_millis(10)), 2);
+    }
+
+    #[test]
+    fn a_links_dns_servers_follow_its_adapter() {
+        let mut wifi = adapter("Wi-Fi", "10.0.0.2");
+        wifi.dns = vec!["10.0.0.1".parse().expect("ip")];
+        let t = LinkTable::new(Config::default());
+        t.apply(vec![wifi.clone()]);
+        let l = Arc::clone(&t.links()[0]);
+        assert_eq!(l.dns_servers(), wifi.dns);
+
+        wifi.dns = vec!["1.1.1.1".parse().expect("ip"), "2606:4700:4700::1111".parse().expect("ip")];
+        t.apply(vec![wifi.clone()]);
+        assert_eq!(l.dns_servers(), wifi.dns, "a rescan brings the new list");
+
+        let manual = t.add_static("Manual", LinkKind::Ethernet, LinkAddrs::default(), 1);
+        assert!(manual.dns_servers().is_empty());
     }
 
     #[test]

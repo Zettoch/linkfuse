@@ -73,6 +73,9 @@ pub(crate) struct TunnelPart {
     pub(crate) slot: Option<Arc<TunnelSlot>>,
     /// This PC's key file, read again for each new client.
     pub(crate) key_path: Option<PathBuf>,
+    /// Why whole-system mode refused the tunnel at start (see `SystemMode::tunnel_refused`).
+    /// The `[system]` settings only change with a restart, which would refuse it again.
+    pub(crate) refused: Option<String>,
 }
 
 impl TunnelPart {
@@ -186,10 +189,15 @@ impl Engine {
     }
 
     /// Whole-system mode runs without the tunnel, or proxy mode runs. A restart only when it
-    /// would start the tunnel: paired, mode not Off, and the key loads now.
+    /// would start the tunnel: paired, mode not Off, not refused by whole-system mode at start,
+    /// and the key loads now.
     fn without_slot(&self, cfg: &TunnelConfig) -> TunnelChange {
         if !self.system || cfg.effective_mode() == TunnelMode::Off {
             return TunnelChange::Applied;
+        }
+        if let Some(why) = &self.tunnel.refused {
+            tracing::warn!("{why}");
+            return TunnelChange::Unavailable(why.clone());
         }
         match load_params(cfg, self.tunnel.key_path.as_deref()) {
             Ok(_) => {
@@ -309,7 +317,7 @@ mod tests {
         let config = Config { tunnel: cfg.clone(), ..Config::default() };
         let mut e = Engine::bare(Arc::new(LinkTable::new(config)), tracker);
         e.system = true;
-        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path };
+        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, refused: None };
         (e, fakes)
     }
 
@@ -417,6 +425,23 @@ mod tests {
             TunnelChange::Applied,
             "Off: a restart would start no tunnel; the next change to another mode asks for it"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_refused_at_start_asks_for_no_restart() {
+        // Paired with a good key, but whole-system mode refused the tunnel at start (here: the
+        // adapter's address is outside 198.18.0.0/30). A restart would refuse it again.
+        let dir = tmp_dir("refused");
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key_in(&dir));
+        e.tunnel.refused = Some("the tunnel needs [system] address = \"198.18.0.1\" ... (inside 198.18.0.0/30)".into());
+        let cfg = paired(TunnelMode::AllExcept, &[]);
+        for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
+            let TunnelChange::Unavailable(why) = change else { panic!("no restart: {change:?}") };
+            assert!(why.contains("198.18.0.0/30"), "{why}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

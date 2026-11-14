@@ -252,12 +252,13 @@ impl Engine {
             #[cfg(windows)]
             match linkfuse_tun::start(Arc::clone(&table), setup).await {
                 Ok(s) => {
-                    // No slot when the adapter's address can't use the tunnel (warned).
-                    // The key path also without it: a live pairing checks the key before asking
-                    // for a restart.
+                    // No slot when whole-system mode refused the tunnel (warned; kept, so a live
+                    // edit doesn't restart for nothing). The key path also without it: a live
+                    // pairing checks the key before asking for a restart.
                     let slot = s.tunnel();
                     let rules = if slot.is_some() { rules } else { None };
-                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path };
+                    let refused = s.tunnel_refused().map(str::to_string);
+                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, refused };
                     engine.system_mode = Some(s);
                 }
                 Err(e) => {
@@ -362,7 +363,11 @@ impl Engine {
         if save {
             self.save_usage();
         }
-        // The engine's copy of the tunnel slot first, so the client stops with whole-system mode.
+        // The tunnel client first, at once: dropping it aborts its task (the slot itself may
+        // live on for a moment in tasks that are being aborted).
+        if let Some(slot) = &self.tunnel.slot {
+            slot.clear();
+        }
         self.tunnel = tunnel::TunnelPart::default();
         #[cfg(windows)]
         drop(self.system_mode.take()); // removes the routes, then the virtual adapter

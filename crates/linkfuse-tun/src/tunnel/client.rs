@@ -749,6 +749,7 @@ impl<N: Net> Client<N> {
                 } else if self.path_confirmed {
                     self.need_path_active(now);
                 }
+                // Counted here: these bytes crossed the wire, even if the queue below drops them.
                 self.shared.bytes.add_down(self.plain.len() as u64);
                 // A full or closed adapter queue drops the packet, like a full link.
                 if self.to_adapter.try_send(self.plain.clone()).is_err() {

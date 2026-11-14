@@ -24,7 +24,7 @@
 use crate::clock::{self, Date};
 use crate::link::LinkTable;
 use crate::safe_write;
-pub use crate::usage_history::TUNNEL;
+pub use crate::usage_history::{TUNNEL, is_tunnel};
 use crate::usage_history::{self, History};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -69,11 +69,6 @@ pub fn load(path: &Path) -> Option<UsageFile> {
             None
         }
     }
-}
-
-/// Whether `name` is the tunnel's reserved name (in any case).
-fn is_tunnel(name: &str) -> bool {
-    name.eq_ignore_ascii_case(TUNNEL)
 }
 
 /// Usage to restore for `today` (empty if the file is from another day).
@@ -323,7 +318,11 @@ impl Tracker {
     /// A cap followed a phone to a new adapter name: move the use of `from` to `to` on every day
     /// in the history (see [`usage_history::rename_in_file`]; it drops no days) and in a day still
     /// waiting to be written, then read this month again.
+    /// The tunnel's reserved name is never renamed, nor renamed to (nothing happens).
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if is_tunnel(from) || is_tunnel(to) {
+            return Ok(());
+        }
         let mut state = self.lock();
         if let Some((date, used)) = state.pending.take() {
             let mut h = History { days: BTreeMap::from([(date, used)]) };
@@ -938,6 +937,19 @@ mod tests {
             }
         });
         assert_eq!(tracker.month_saved_with(|| l.used_today()), (0, phone(1_100)));
+        cleanup(&usage);
+    }
+
+    #[test]
+    fn a_rename_never_touches_the_tunnel() {
+        let (usage, history) = tmp_files("tunnel-rename");
+        usage_history::append_day(&history, D.add_days(-1), &with_tunnel(100, 40)).expect("append");
+        let (t, _l) = table_with(0);
+        let tracker = Tracker::start(&t, D, Some(usage.clone()), Some(history.clone()));
+        tracker.rename(TUNNEL, "phone").expect("nothing to do");
+        tracker.rename("phone", TUNNEL).expect("nothing to do");
+        assert_eq!(history_day(&history, D.add_days(-1)), Some(with_tunnel(100, 40)));
+        assert_eq!((tracker.month_saved(), tracker.tunnel_month()), (phone(100), 40));
         cleanup(&usage);
     }
 

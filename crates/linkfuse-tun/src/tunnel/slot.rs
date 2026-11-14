@@ -43,7 +43,8 @@ impl TunnelCounters {
         self.add_day(n);
     }
 
-    /// An IP packet of `n` bytes came out of the tunnel.
+    /// An IP packet of `n` bytes came out of the tunnel. Counted once it crossed the wire and
+    /// was opened, even if the adapter queue then drops it (it was still data use).
     pub fn add_down(&self, n: u64) {
         self.down.fetch_add(n, Ordering::Relaxed);
         self.add_day(n);
@@ -162,6 +163,14 @@ impl TunnelSlot {
         }
     }
 
+    /// Takes the client out and drops it at once, without waiting (dropping a
+    /// [`TunnelClient`] aborts its task). For stopping everything (the engine's stop is not
+    /// async); live changes use [`TunnelSlot::set`], which waits for the task to end.
+    pub fn clear(&self) {
+        let old = self.current.write().unwrap_or_else(PoisonError::into_inner).take();
+        drop(old);
+    }
+
     /// Whether a client runs in the slot.
     pub fn has_client(&self) -> bool {
         self.read().is_some()
@@ -222,6 +231,14 @@ mod tests {
         /// One flag per client: its task has ended.
         ended: Mutex<Vec<Arc<AtomicBool>>>,
         forgotten: AtomicUsize,
+        /// Clients dropped (a real client's drop aborts its task).
+        dropped: AtomicUsize,
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.log.dropped.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct Fake {
@@ -328,6 +345,19 @@ mod tests {
         assert_eq!(log.started.load(Ordering::SeqCst), 4);
         assert_eq!(log.stopped.load(Ordering::SeqCst), 3);
         assert!(!s.client_stopped());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_drops_the_client_at_once() {
+        let log = Arc::new(Log::default());
+        let s = slot(&log, true, Duration::from_millis(10));
+        s.set(Some(params(443))).await;
+        // No await: the engine's stop is not async.
+        s.clear();
+        assert_eq!(log.dropped.load(Ordering::SeqCst), 1, "dropped at once");
+        assert!(!s.has_client() && !s.is_up());
+        s.clear();
+        assert_eq!(log.dropped.load(Ordering::SeqCst), 1, "nothing left to drop");
     }
 
     #[test]

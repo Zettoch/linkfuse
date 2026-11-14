@@ -7,7 +7,7 @@ use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
 use crate::routes::{DnsGuard, RouteGuard};
-use crate::splitter::{Splitter, SplitterConfig};
+use crate::splitter::{FlowKey, Splitter, SplitterConfig};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelParams, TunnelSlot, TunnelState};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
@@ -99,14 +99,25 @@ impl Drop for Tasks {
 /// then the adapter.
 pub struct SystemMode {
     // Field order is drop order: routes first, then the DNS setting, then the tasks (aborted),
-    // then the adapter last. The tunnel slot (and the client in it) is shared with tasks and
-    // the engine (as an `Arc`), so the client stops when its last copy goes, which may be after
-    // this struct is gone: don't rely on when.
+    // then the adapter last. The tunnel slot is shared with tasks and the engine (as an `Arc`);
+    // the client in it is dropped (its task aborted) at once on drop, see `Drop` below.
     _routes: RouteGuard,
     _dns: Option<DnsGuard>,
     tasks: Tasks,
     tunnel: Option<Arc<TunnelSlot>>,
+    /// Why a tunnel asked for at start is not used (see [`SystemMode::tunnel_refused`]).
+    tunnel_refused: Option<String>,
     _device: Arc<AsyncDevice>,
+}
+
+impl Drop for SystemMode {
+    fn drop(&mut self) {
+        // The slot may outlive this struct for a moment (aborted tasks let go of it later): the
+        // client must not.
+        if let Some(slot) = &self.tunnel {
+            slot.clear();
+        }
+    }
 }
 
 impl SystemMode {
@@ -131,6 +142,13 @@ impl SystemMode {
         self.tunnel.clone()
     }
 
+    /// Why a tunnel asked for at start was not set up (the adapter's address can't use it, or
+    /// the program lookup couldn't start), with what to do. A restart with the same `[system]`
+    /// settings would refuse it again.
+    pub fn tunnel_refused(&self) -> Option<&str> {
+        self.tunnel_refused.as_deref()
+    }
+
     /// Stops the tunnel client (if one runs) and starts one for `params` (none for `None`),
     /// without restarting whole-system mode. `false` when whole-system mode runs without the
     /// tunnel (see [`SystemMode::tunnel`]).
@@ -152,9 +170,16 @@ struct TunnelPath {
     front: Arc<DnsFront>,
 }
 
+/// Starts the program lookup thread (the real one is `LookupQueue::start`).
+type StartLookups = fn(OwnerFn, mpsc::Sender<(FlowKey, Option<String>)>) -> std::io::Result<LookupQueue>;
+
 /// Starts the tunnel slot (with a client if `setup` has parameters), the splitter, the app
 /// lookup thread and the DNS service, and their tasks. Captured packets reach them through the
 /// returned `dispatch`; the stack's input is `stack`, the adapter writer's is `adapter`.
+///
+/// `Err` (why, for a warning) when the lookup thread can't start. Nothing is left running then,
+/// and whole-system mode goes on without the tunnel (fail-open).
+#[allow(clippy::too_many_arguments)]
 async fn start_tunnel(
     setup: TunnelSetup,
     table: &Arc<LinkTable>,
@@ -163,7 +188,8 @@ async fn start_tunnel(
     stack: &mpsc::Sender<Vec<u8>>,
     adapter: &mpsc::Sender<Vec<u8>>,
     tasks: &mut Tasks,
-) -> Result<TunnelPath, SystemError> {
+    start_lookups: StartLookups,
+) -> Result<TunnelPath, String> {
     let server = match setup.params.as_ref().map(|p| p.server) {
         Some(SocketAddr::V4(a)) => Some(*a.ip()),
         _ => None,
@@ -190,8 +216,9 @@ async fn start_tunnel(
 
     let (answers_tx, answers_rx) = mpsc::channel(ANSWERS_QUEUE);
     let owner: OwnerFn = Arc::new(linkfuse_core::procinfo::owner_exe);
-    let lookups = LookupQueue::start(owner, answers_tx)
-        .map_err(|e| SystemError::Stack(format!("cannot start the program lookup: {e}")))?;
+    // First of everything that runs, so a failure leaves nothing behind.
+    let lookups = start_lookups(owner, answers_tx)
+        .map_err(|e| format!("cannot start the program lookup ({e}); running without the tunnel"))?;
 
     let tunnel_dns = Arc::new(TunnelDns::new(slot.clone()));
     let service = DnsService::new(setup.rules, domains, Arc::new(UdpDirect::new()), tunnel_dns.clone(), Arc::new(up));
@@ -309,8 +336,17 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let mut tasks = Tasks::default();
 
+    let mut tunnel_refused = plan.warning;
     let path = match plan.tunnel {
-        Some(setup) => Some(start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks).await?),
+        Some(setup) => match start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks, LookupQueue::start).await {
+            Ok(path) => Some(path),
+            Err(why) => {
+                // The adapter keeps MTU 1420: harmless without the tunnel.
+                tracing::warn!("{why}");
+                tunnel_refused = Some(why);
+                None
+            }
+        },
         None => None,
     };
 
@@ -400,7 +436,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
         tracing::info!(mtu, "tunnel set up: LinkFuse answers the adapter's DNS at {ADAPTER_DNS}");
     }
 
-    Ok(SystemMode { _routes: routes, _dns: dns, tasks, tunnel: path.map(|p| p.slot), _device: device })
+    Ok(SystemMode { _routes: routes, _dns: dns, tasks, tunnel: path.map(|p| p.slot), tunnel_refused, _device: device })
 }
 
 /// Accept the stack's connections and flows. They belong to this task: when it is aborted
@@ -481,6 +517,34 @@ mod tests {
         let mut v = Vec::new();
         flags(PacketBuilder::ipv6(APP, SITE, 64).tcp(50_000, 443, 1_000, 64_240)).write(&mut v, &[1]).expect("build");
         v
+    }
+
+    fn off_setup() -> TunnelSetup {
+        let rules = linkfuse_core::tunnel_rules::TunnelRules::default();
+        TunnelSetup { params: None, rules: Arc::new(linkfuse_core::tunnel_rules::LiveRules::new(rules)), day_bytes: None }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_thread_that_cannot_start_leaves_the_tunnel_out() {
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let sys = SystemConfig::default();
+        let (stack, _stack_rx) = mpsc::channel(1);
+        let (adapter, _adapter_rx) = mpsc::channel(1);
+        let mut tasks = Tasks::default();
+        let failing: StartLookups = |_, _| Err(std::io::Error::other("no more threads"));
+        let why = match start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, &mut tasks, failing).await {
+            Ok(_) => panic!("refused"),
+            Err(why) => why,
+        };
+        assert!(why.contains("program lookup") && why.contains("without the tunnel"), "{why}");
+        assert!(tasks.0.is_empty(), "nothing left running");
+
+        // A thread that starts: the tunnel side runs (no client while the mode is Off).
+        let path = start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+            .await
+            .expect("starts");
+        assert!(!path.slot.has_client());
+        assert_eq!(tasks.0.len(), 3);
     }
 
     #[test]

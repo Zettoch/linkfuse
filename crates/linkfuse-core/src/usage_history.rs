@@ -47,6 +47,11 @@ pub const MAX_NAME_CHARS: usize = 256;
 /// toward a link's cap or totals. Chosen so no real adapter is likely to have it; it is a valid
 /// name in both files (a quoted TOML key).
 pub const TUNNEL: &str = "(LinkFuse tunnel)";
+
+/// Whether `name` is [`TUNNEL`], with the same case rule as every name in the history.
+pub fn is_tunnel(name: &str) -> bool {
+    crate::names::same(name, TUNNEL)
+}
 /// Months kept before the current one.
 const KEEP_MONTHS_BEFORE: i32 = 12;
 
@@ -264,8 +269,9 @@ impl History {
 
     /// Move `from`'s use to `to` on every day (added to what `to` already has), then remove
     /// `from`. Names are matched without regard to case; `to`'s spelling is kept.
+    /// The tunnel's reserved name is never renamed, nor renamed to.
     pub fn rename(&mut self, from: &str, to: &str) {
-        if !valid_name(to) {
+        if !valid_name(to) || is_tunnel(from) || is_tunnel(to) {
             return;
         }
         let (from_key, to_key) = (key(from), key(to));
@@ -297,9 +303,8 @@ impl History {
 
     /// The history without the tunnel's bytes ([`TUNNEL`]): connections only.
     pub fn without_tunnel(mut self) -> History {
-        let k = key(TUNNEL);
         self.days.retain(|_, names| {
-            names.retain(|n, _| key(n) != k);
+            names.retain(|n, _| !is_tunnel(n));
             !names.is_empty()
         });
         self
@@ -398,6 +403,21 @@ pub fn rename_in_file(path: &Path, from: &str, to: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reserved_name_matches_like_other_names_and_is_never_renamed() {
+        // The same case rule as every history name (full Unicode lower case): the Kelvin sign
+        // lower-cases to "k".
+        assert!(is_tunnel("(Lin\u{212A}Fuse TUNNEL)"));
+        assert!(is_tunnel("(linkfuse tunnel)") && !is_tunnel("tunnel"));
+        let mut h = History::default();
+        h.record(d(2026, 11, 5), &used(&[("phone", 10), (TUNNEL, 4)]));
+        let before = h.clone();
+        h.rename(TUNNEL, "phone");
+        h.rename("phone", TUNNEL);
+        h.rename("phone", "(LINKFUSE TUNNEL)");
+        assert_eq!(h, before, "the tunnel's bytes never move to a connection, nor the other way");
+    }
 
     #[test]
     fn the_tunnel_is_not_a_connection() {

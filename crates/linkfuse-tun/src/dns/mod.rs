@@ -13,6 +13,10 @@
 //!   server's location. If both fail, the link's DNS servers are asked, so DNS keeps working
 //!   when the tunnel breaks (fail-open). The whole answer takes at most [`ANSWER_BUDGET`].
 //!
+//! The asking program is often unknown: programs that use the Windows resolver ask through the
+//! DNS Client service, which counts as unknown, and an unknown asker is not listed. So per-app
+//! rules decide connections, while DNS for those programs follows the domain list.
+//!
 //! Answers are cached for their TTL (at most an hour, at most [`CACHE_MAX`] answers); failed
 //! answers are not cached, negative ones for at most [`NEGATIVE_TTL_MAX`].
 //!
@@ -489,6 +493,13 @@ impl DnsService {
             cache: Mutex::new(HashMap::new()),
             in_flight: Semaphore::new(MAX_IN_FLIGHT),
         }
+    }
+
+    /// Whether the asking program can change an answer's way now: the mode isn't off and the
+    /// rules list apps. If not, the caller need not look the asker up.
+    pub fn uses_apps(&self) -> bool {
+        let rules = self.rules.get();
+        rules.mode() != TunnelMode::Off && rules.has_apps()
     }
 
     /// The reply to one DNS message sent to the adapter's DNS server by a program, carried by

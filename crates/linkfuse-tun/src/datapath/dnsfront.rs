@@ -7,6 +7,12 @@
 //!   again over TCP.
 //! - TCP questions reach the TCP/IP stack like any connection; [`serve_dns_tcp`] answers them.
 //! - [`TunnelDns`] asks 1.1.1.1 and 8.8.8.8 through the tunnel, from 198.18.0.2.
+//!
+//! The asking program is looked up only while the rules list apps. Most programs use the
+//! Windows resolver, so their questions come from the DNS Client service (`svchost.exe`); that
+//! asker counts as unknown, and an unknown asker is not listed. So per-app rules decide a
+//! program's connections, while DNS for programs that use the Windows resolver follows the
+//! domain list. To have a listed program's lookups go through the tunnel too, list its domains.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -36,6 +42,8 @@ pub(crate) const DNS_QUEUE: usize = 512;
 pub(crate) const DNS_WORKERS: usize = 32;
 /// The longest a DNS question waits for its program's name. Then it is answered without it.
 pub(crate) const APP_WAIT: Duration = Duration::from_millis(50);
+/// The Windows DNS Client service's program: it asks on behalf of almost every program.
+const WINDOWS_DNS_CLIENT: &str = "svchost.exe";
 /// The largest DNS message taken over TCP.
 pub(crate) const TCP_DNS_MESSAGE_MAX: usize = 4096;
 /// Most questions answered on one TCP connection.
@@ -85,10 +93,20 @@ impl DnsFront {
         }
     }
 
+    /// The program that asks from `from`, when it can matter: only while the rules list apps
+    /// (else no table read and no wait), and never the Windows DNS Client service
+    /// (`svchost.exe`), which asks for almost every program: it counts as unknown.
+    pub(crate) async fn asker(&self, proto: Proto, from: SocketAddrV4) -> Option<String> {
+        if !self.service.uses_apps() {
+            return None;
+        }
+        self.lookups.app_of(proto, from, APP_WAIT).await.filter(|app| app != WINDOWS_DNS_CLIENT)
+    }
+
     /// Serves one DNS-over-TCP connection from `from` (the asker's address, for its program).
     pub(crate) async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(self: Arc<Self>, stream: S, from: Option<SocketAddrV4>) {
         let app = match from {
-            Some(from) => self.lookups.app_of(Proto::Tcp, from, APP_WAIT).await,
+            Some(from) => self.asker(Proto::Tcp, from).await,
             None => None,
         };
         serve_dns_tcp(stream, |query| {
@@ -101,7 +119,7 @@ impl DnsFront {
     /// The reply packet for one captured UDP question to 198.18.0.2 port 53, or `None`.
     pub(crate) async fn udp(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         let (from, query) = udp_question(pkt)?;
-        let app = self.lookups.app_of(Proto::Udp, from, APP_WAIT).await;
+        let app = self.asker(Proto::Udp, from).await;
         let reply = self.answer(query, app.as_deref()).await;
         if reply.is_empty() {
             return None;
@@ -204,7 +222,13 @@ pub(crate) async fn dns_pool(
             }
         });
     }
-    while running.join_next().await.is_some() {}
+    while let Some(ended) = running.join_next().await {
+        if let Err(e) = ended
+            && e.is_panic()
+        {
+            tracing::warn!("a DNS worker stopped after a panic; the others go on");
+        }
+    }
 }
 
 /// Serves one DNS-over-TCP connection: each message is a 2-byte length and the message (at
@@ -246,6 +270,9 @@ where
 /// One question waiting for its answer from the tunnel.
 struct Waiter {
     server: Ipv4Addr,
+    /// The question's DNS id: a reply with another id (a late answer to an older question
+    /// that used the same port) is ignored.
+    id: [u8; 2],
     reply: oneshot::Sender<Vec<u8>>,
 }
 
@@ -311,15 +338,19 @@ impl TunnelDns {
         if ip.is_payload_fragmented() || h.destination_addr() != ADAPTER_DNS || udp.source_port() != 53 {
             return false;
         }
+        let payload = udp.payload();
+        let Some(id) = payload.get(..2) else { return false };
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         match waiters.entry(udp.destination_port()) {
-            Entry::Occupied(w) if w.get().server == h.source_addr() => w.remove().reply.send(udp.payload().to_vec()).is_ok(),
+            Entry::Occupied(w) if w.get().server == h.source_addr() && w.get().id == id => {
+                w.remove().reply.send(payload.to_vec()).is_ok()
+            }
             _ => false,
         }
     }
 
-    /// Registers a question to `server` on a free random port.
-    fn register(&self, server: Ipv4Addr) -> io::Result<(WaiterGuard, oneshot::Receiver<Vec<u8>>)> {
+    /// Registers a question with DNS id `id` to `server` on a free random port.
+    fn register(&self, server: Ipv4Addr, id: [u8; 2]) -> io::Result<(WaiterGuard, oneshot::Receiver<Vec<u8>>)> {
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         if waiters.len() >= TUNNEL_DNS_WAITERS_MAX {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many DNS questions in the tunnel"));
@@ -328,7 +359,7 @@ impl TunnelDns {
             let port = random_port();
             if let Entry::Vacant(v) = waiters.entry(port) {
                 let (tx, rx) = oneshot::channel();
-                v.insert(Waiter { server, reply: tx });
+                v.insert(Waiter { server, id, reply: tx });
                 return Ok((WaiterGuard { waiters: self.waiters.clone(), port }, rx));
             }
         }
@@ -339,7 +370,11 @@ impl TunnelDns {
 impl TunnelUpstream for TunnelDns {
     fn query<'a>(&'a self, server: Ipv4Addr, query: &'a [u8], timeout: Duration) -> UpstreamFuture<'a> {
         Box::pin(async move {
-            let (guard, answer) = self.register(server)?;
+            let id = query
+                .get(..2)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DNS question too short"))?;
+            let (guard, answer) = self.register(server, id)?;
             let from = SocketAddrV4::new(ADAPTER_DNS, guard.port);
             let pkt = udp_packet(from, SocketAddrV4::new(server, 53), query)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DNS question too big"))?;

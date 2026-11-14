@@ -621,6 +621,21 @@ async fn packets_flow_through_the_tunnel() {
     assert!(matches!(r.state(), TunnelState::Up { .. }));
 }
 
+#[test]
+fn the_up_flag_follows_every_state_change() {
+    // `send` reads only this flag, not the whole state.
+    let s = Shared::new();
+    assert!(!s.is_up(), "connecting");
+    s.set(TunnelState::Up { path: "home".into(), rtt_ms: 1 });
+    assert!(s.is_up());
+    s.set(TunnelState::Unavailable { since: std::time::Instant::now() });
+    assert!(!s.is_up());
+    s.set(TunnelState::Up { path: "phone".into(), rtt_ms: 9 });
+    assert!(s.is_up());
+    s.set(TunnelState::Connecting);
+    assert!(!s.is_up());
+}
+
 #[tokio::test(start_paused = true)]
 async fn too_long_and_unavailable_sends() {
     let mut r = Rig::new().await;

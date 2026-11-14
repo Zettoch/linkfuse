@@ -641,6 +641,27 @@ async fn tunnel_dns_accepts_only_the_servers_reply_to_its_port() {
 }
 
 #[tokio::test]
+async fn a_late_reply_with_another_id_on_a_reused_port_is_ignored() {
+    let mut rig = tunnel_dns();
+    let server = Ipv4Addr::new(1, 1, 1, 1);
+    let q = dns_query(31, "example.com", None);
+    let asking = {
+        let (dns, q) = (rig.dns.clone(), q.clone());
+        tokio::spawn(async move { dns.query(server, &q, Duration::from_secs(5)).await })
+    };
+    let out = rig.sent.recv().await.expect("sent");
+    let (me, _) = udp_question_to(&out, server).expect("question");
+    // The answer to an older question that used the same port (another id) arrives late.
+    let old = dns_answer(&dns_query(30, "example.com", None), 1);
+    assert!(!rig.dns.deliver(&udp_from(SocketAddrV4::new(server, 53), me, &old)));
+    assert!(!rig.dns.deliver(&udp_from(SocketAddrV4::new(server, 53), me, &[0x00])), "too short for an id");
+    assert_eq!(rig.dns.waiting(), 1, "the question still waits");
+    let answer = dns_answer(&q, 1);
+    assert!(rig.dns.deliver(&udp_from(SocketAddrV4::new(server, 53), me, &answer)));
+    assert_eq!(asking.await.expect("task").expect("answer"), answer);
+}
+
+#[tokio::test]
 async fn tunnel_dns_uses_a_new_port_per_question() {
     let mut rig = tunnel_dns();
     let q = dns_query(4, "example.com", None);
@@ -806,6 +827,48 @@ fn front(link: Option<LinkDns>, direct: Arc<FakeDirect>) -> DnsFront {
     );
     let (lookups, _rx) = LookupQueue::unanswered();
     DnsFront { service, link: Box::new(move || link.clone()), lookups, mtu: 1420 }
+}
+
+/// A DNS front with `r` and a lookup thread whose fake owner answers `owner`.
+fn front_asking(r: TunnelRules, gate: &Arc<Gate>, owner: &'static str) -> DnsFront {
+    let service = DnsService::new(
+        Arc::new(LiveRules::new(r)),
+        Arc::new(DomainTable::new()),
+        Arc::new(FakeDirect::default()),
+        Arc::new(NoTunnel),
+        Arc::new(|| true),
+    );
+    let (answers_tx, _answers) = mpsc::channel(8);
+    let lookups = LookupQueue::start(gate.owner(owner), answers_tx).expect("thread");
+    DnsFront { service, link: Box::new(|| None), lookups, mtu: 1420 }
+}
+
+#[tokio::test]
+async fn the_asker_is_not_looked_up_without_an_app_list() {
+    let from = SocketAddrV4::new(APP_IP, 5353);
+    for r in [rules(TunnelMode::All, &[], &["bank.example"]), rules(TunnelMode::Off, &["game.exe"], &[])] {
+        let gate = Gate::open();
+        let f = front_asking(r, &gate, "browser.exe");
+        assert_eq!(f.asker(Proto::Udp, from).await, None);
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 0, "no table read, no wait");
+    }
+    // With an app list it is asked.
+    let gate = Gate::open();
+    let f = front_asking(rules(TunnelMode::OnlyListed, &["game.exe"], &[]), &gate, "browser.exe");
+    assert_eq!(f.asker(Proto::Udp, from).await.as_deref(), Some("browser.exe"));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_windows_dns_client_counts_as_an_unknown_asker() {
+    // Almost every lookup comes from svchost.exe (the DNS Client service), not the program
+    // that wants the name: listing it must not send everyone's lookups through the tunnel.
+    let gate = Gate::open();
+    let f = front_asking(rules(TunnelMode::OnlyListed, &["svchost.exe"], &[]), &gate, "svchost.exe");
+    let from = SocketAddrV4::new(APP_IP, 5353);
+    assert_eq!(f.asker(Proto::Udp, from).await, None);
+    assert_eq!(f.asker(Proto::Tcp, from).await, None);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2, "asked, then treated as unknown");
 }
 
 #[tokio::test]

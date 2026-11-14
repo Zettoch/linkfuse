@@ -451,9 +451,12 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
     destination rules for it).
 - **DNS while the tunnel is set up** (whole-system mode): LinkFuse makes 198.18.0.2 the DNS
   server of its own adapter and answers DNS itself, so the tunnel's domain rules can see which
-  name a program looked up. The setting is removed when LinkFuse stops (and goes with the
-  adapter); one left behind by a crash is cleared at the next start of whole-system mode. While the tunnel's mode isn't off and its rules list domains, LinkFuse also refuses connections to well-known
-  encrypted DNS services (DNS over HTTPS and TLS), so browsers fall back to the system's DNS.
+  name a program looked up. It also gives its adapter the lowest interface metric, so Windows
+  asks that DNS server first. The DNS setting is removed when LinkFuse stops (and goes with the
+  adapter); one left behind by a crash is cleared at the next start of whole-system mode. The
+  metric goes with the adapter. While the tunnel's mode isn't off and its rules list domains,
+  LinkFuse also refuses connections to well-known encrypted DNS services (DNS over HTTPS and
+  TLS), so browsers fall back to the system's DNS.
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,

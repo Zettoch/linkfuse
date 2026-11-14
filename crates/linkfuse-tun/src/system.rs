@@ -98,8 +98,9 @@ impl Drop for Tasks {
 /// Running whole-system mode. Dropping it removes the routes, then the adapter's DNS server,
 /// then the adapter.
 pub struct SystemMode {
-    // Field order is drop order: routes first, then the DNS setting, then tasks, then the
-    // tunnel, then the adapter.
+    // Field order is drop order: routes first, then the DNS setting, then the tasks (aborted),
+    // then the adapter last. The tunnel client is shared with tasks (as an `Arc`), so it stops
+    // when its last copy goes, which may be after this struct is gone: don't rely on when.
     _routes: RouteGuard,
     _dns: Option<DnsGuard>,
     tasks: Tasks,
@@ -150,7 +151,7 @@ fn start_tunnel(
     let client = Arc::new(TunnelClient::start(setup.params, Arc::clone(table), down_tx));
     let up = {
         let client = Arc::clone(&client);
-        move || matches!(client.state(), TunnelState::Up { .. })
+        move || client.is_up()
     };
     let domains = Arc::new(DomainTable::new());
     let names = Arc::clone(&domains);

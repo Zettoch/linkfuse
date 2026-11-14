@@ -32,8 +32,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use linkfuse_core::LinkTable;
@@ -96,6 +96,9 @@ pub struct TunnelDown;
 #[derive(Debug)]
 pub(crate) struct Shared {
     state: Mutex<TunnelState>,
+    /// Whether `state` is `Up`: read for every packet by `send`, without the lock and the
+    /// copy of the state.
+    up: AtomicBool,
     /// Passes of the client loop, for the tests.
     wakes: AtomicU64,
     /// When `state` first saw the task ended.
@@ -106,6 +109,7 @@ impl Shared {
     fn new() -> Shared {
         Shared {
             state: Mutex::new(TunnelState::Connecting),
+            up: AtomicBool::new(false),
             wakes: AtomicU64::new(0),
             ended: OnceLock::new(),
         }
@@ -123,10 +127,16 @@ impl Shared {
     }
 
     pub(crate) fn set(&self, state: TunnelState) {
-        match self.state.lock() {
-            Ok(mut s) => *s = state,
-            Err(poisoned) => *poisoned.into_inner() = state,
-        }
+        let up = matches!(state, TunnelState::Up { .. });
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *s = state;
+        // Under the lock, so the flag and the state never disagree for long.
+        self.up.store(up, Ordering::Release);
+    }
+
+    /// Whether the state is `Up`.
+    pub(crate) fn is_up(&self) -> bool {
+        self.up.load(Ordering::Acquire)
     }
 }
 
@@ -176,7 +186,7 @@ impl TunnelClient {
     /// up: the caller then sends the flow directly. A packet that does not fit the queue or
     /// the tunnel is dropped.
     pub fn send(&self, ip_packet: &[u8]) -> Result<(), TunnelDown> {
-        if !matches!(self.shared.get(), TunnelState::Up { .. }) {
+        if !self.shared.is_up() {
             return Err(TunnelDown);
         }
         match self.up.try_send(ip_packet.to_vec()) {
@@ -194,6 +204,11 @@ impl TunnelClient {
             };
         }
         self.shared.get()
+    }
+
+    /// Whether the tunnel is up now (`state()` is `Up`), without copying the state.
+    pub fn is_up(&self) -> bool {
+        self.shared.is_up() && self.is_running()
     }
 
     /// Whether the client still runs (only a bug ends it early).

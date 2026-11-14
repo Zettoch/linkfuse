@@ -152,17 +152,18 @@ fn decision_per_mode() {
     let listed: Vec<Arc<str>> = vec![Arc::from("www.klikbca.com")];
     let mixed: Vec<Arc<str>> = vec![Arc::from("example.com"), Arc::from("www.klikbca.com")];
     let sets: [&[Arc<str>]; 4] = [none, &unlisted, &listed, &mixed];
-    // Per mode: an unlisted app, then a listed app; per name set above.
+    // Per mode: an unlisted app, a listed app, an unknown app; per name set above. An unknown
+    // app in All except (with an app list) goes direct, to be safe.
     let table = [
-        (Off, [false; 4], [false; 4]),
-        (All, [true; 4], [true; 4]),
-        (OnlyListed, [false, false, true, true], [true; 4]),
-        (AllExcept, [true, true, false, false], [false; 4]),
+        (Off, [false; 4], [false; 4], [false; 4]),
+        (All, [true; 4], [true; 4], [true; 4]),
+        (OnlyListed, [false, false, true, true], [true; 4], [false, false, true, true]),
+        (AllExcept, [true, true, false, false], [false; 4], [false; 4]),
     ];
-    for (mode, other_app, listed_app) in table {
+    for (mode, other_app, listed_app, unknown_app) in table {
         let r = rules(mode, &["discord.exe"], &["*.klikbca.com"]);
         for (i, names) in sets.iter().enumerate() {
-            for (app, want) in [(Some("chrome.exe"), other_app[i]), (Some("discord.exe"), listed_app[i]), (None, other_app[i])] {
+            for (app, want) in [(Some("chrome.exe"), other_app[i]), (Some("discord.exe"), listed_app[i]), (None, unknown_app[i])] {
                 let got = decide(&r, SITE, app, names, true, Some(SERVER), OWN_NET);
                 assert_eq!(got == Route::Tunnel, want, "{mode:?} app={app:?} names={names:?}");
             }
@@ -351,13 +352,13 @@ fn closed_tcp_flows_expire_after_10_seconds() {
     assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE - Duration::from_secs(1)), Verdict::Tunnel);
     assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE * 2), Verdict::Stack, "forgotten, decided again");
 
-    // An RST either way: the same.
+    // An RST from the remote side only: forgotten after TCP_RESET_IDLE.
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     let open = syn(44_001, SITE, 443);
     assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
     rig.splitter.note_reply(&reply_to(&open, |b| b.rst()), t0);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    assert_eq!(rig.route(&ack(44_001, SITE, 443), t0 + TCP_CLOSED_IDLE * 2), Verdict::Stack);
+    assert_eq!(rig.route(&ack(44_001, SITE, 443), t0 + TCP_RESET_IDLE + Duration::from_secs(1)), Verdict::Stack);
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     assert_eq!(rig.route(&syn(44_002, SITE, 443), t0), Verdict::Tunnel);
     assert_eq!(rig.route(&tcp_with(44_002, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
@@ -500,14 +501,14 @@ fn the_apps_answer_releases_the_held_packets_with_its_route() {
     assert_eq!(released.route, Route::Direct);
     assert_eq!(rig.route(&pkt, now), Verdict::Stack);
 
-    // All except: a listed app goes direct, an unknown one through the tunnel.
+    // All except: a listed app goes direct, and an unknown one too (to be safe).
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
     let a = syn(48_002, SITE, 443);
     let b = syn(48_003, SITE, 443);
     assert_eq!(rig.route(&a, now), Verdict::NeedApp(key_of(&a)));
     assert_eq!(rig.route(&b, now), Verdict::NeedApp(key_of(&b)));
     assert_eq!(rig.splitter.resolve_app(key_of(&a), Some("game.exe"), now).expect("a").route, Route::Direct);
-    assert_eq!(rig.splitter.resolve_app(key_of(&b), None, now).expect("b").route, Route::Tunnel);
+    assert_eq!(rig.splitter.resolve_app(key_of(&b), None, now).expect("b").route, Route::Direct, "unknown: direct");
     // Unknown keys are ignored.
     assert!(rig.splitter.resolve_app(key_of(&syn(1, SITE, 1)), Some("x.exe"), now).is_none());
 }
@@ -550,9 +551,9 @@ fn pending_flows_are_bounded_in_number_and_bytes() {
         assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
     }
     assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
-    // One more: decided at once, without the app (domain rules only).
+    // One more: decided at once, without the app (direct in All except).
     let pkt = syn(60_000, SITE, 443);
-    assert_eq!(rig.route(&pkt, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&pkt, now), Verdict::Stack);
     assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
     assert!(rig.splitter.pending_bytes() <= PENDING_BYTES_MAX);
 
@@ -566,7 +567,7 @@ fn pending_flows_are_bounded_in_number_and_bytes() {
         pkt[20..22].copy_from_slice(&(1000 + i).to_be_bytes());
         match rig.route(&pkt, now) {
             Verdict::NeedApp(_) => held += pkt.len(),
-            Verdict::Tunnel => {}
+            Verdict::Stack => {}
             v => panic!("{v:?}"),
         }
         assert!(rig.splitter.pending_bytes() <= PENDING_BYTES_MAX);
@@ -586,7 +587,7 @@ fn flows_without_an_answer_are_decided_without_the_app_after_the_wait() {
     let released = rig.splitter.expire_pending(t0 + PENDING_WAIT);
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].key, key_of(&a));
-    assert_eq!(released[0].route, Route::Tunnel);
+    assert_eq!(released[0].route, Route::Direct, "unknown app in All except: direct");
     assert_eq!(released[0].packets, vec![a]);
     assert_eq!(rig.splitter.pending_len(), 1);
     // A late answer for it is ignored.
@@ -892,7 +893,7 @@ fn app_listed_and_name_listed_conflicts() {
     assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("chrome.exe"), now).expect("pending").route, Route::Tunnel);
     let p = syn(43_003, SITE, 443);
     assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
-    assert_eq!(rig.splitter.resolve_app(key_of(&p), None, now).expect("pending").route, Route::Tunnel);
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), None, now).expect("pending").route, Route::Direct);
 
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &["*.klikbca.com"]));
     rig.name(BANK, &["www.klikbca.com"]);
@@ -1070,7 +1071,7 @@ fn an_overflow_flow_is_decided_by_domain_rules_at_once_not_dropped() {
         assert!(matches!(rig.route(&syn(10_000 + port, SITE, 443), now), Verdict::NeedApp(_)));
     }
     assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
-    assert_eq!(rig.route(&syn(30_000, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(30_000, SITE, 443), now), Verdict::Stack, "unknown app in All except: direct");
     rig.name(BANK, &["www.klikbca.com"]);
     assert_eq!(rig.route(&syn(30_001, BANK, 443), now), Verdict::Stack);
     assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
@@ -1113,14 +1114,16 @@ fn the_byte_bound_holds_for_big_packets() {
 #[test]
 fn flow_table_evicts_the_least_recently_seen_and_touching_saves_a_flow() {
     let now = Instant::now();
+    // The order is refreshed at most once a second per flow, so the touch comes 2 s later.
+    let later = now + Duration::from_secs(2);
     let mut t = FlowTable::with_max(3, UDP_IDLE);
     let k = |n: u16| key_of(&udp(n, SITE, 9));
     let f = TcpFlags::default();
     t.insert(k(1), Route::Tunnel, f, now);
     t.insert(k(2), Route::Tunnel, f, now);
     t.insert(k(3), Route::Tunnel, f, now);
-    assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
-    t.insert(k(4), Route::Direct, f, now);
+    assert_eq!(t.outbound(k(1), f, later), Some(Route::Tunnel));
+    t.insert(k(4), Route::Direct, f, later);
     assert_eq!(t.len(), 3);
     assert_eq!(t.outbound(k(2), f, now), None, "2 was the least recently seen");
     assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
@@ -1129,8 +1132,8 @@ fn flow_table_evicts_the_least_recently_seen_and_touching_saves_a_flow() {
     let mut t = FlowTable::with_max(2, UDP_IDLE);
     t.insert(k(1), Route::Tunnel, f, now);
     t.insert(k(2), Route::Tunnel, f, now);
-    t.note_reply(k(1).reversed(), f, now);
-    t.insert(k(3), Route::Tunnel, f, now);
+    t.note_reply(k(1).reversed(), f, later);
+    t.insert(k(3), Route::Tunnel, f, later);
     assert_eq!(t.outbound(k(2), f, now), None);
     assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
     let mut t = FlowTable::with_max(2, UDP_IDLE);
@@ -1220,7 +1223,7 @@ fn tcp_closing_rules() {
     assert_eq!(t.outbound(k, f, now + ten), None, "RST from the program");
     let mut t = new();
     t.note_reply(k.reversed(), rst, now);
-    assert_eq!(t.outbound(k, f, now + ten), None, "RST from the remote");
+    assert_eq!(t.outbound(k, f, now + TCP_RESET_IDLE), None, "RST from the remote: 2 min");
 
     // SYN on a closed flow is decided again, on an open one it is not.
     let mut t = new();
@@ -1446,4 +1449,171 @@ proptest! {
             prop_assert_eq!(rig.splitter.flows().len() + rig.splitter.pending_len(), 0);
         }
     }
+}
+
+// ---- fix round 1 ----
+
+#[test]
+fn every_range_the_server_blocks_is_direct_on_the_client() {
+    for (net, prefix) in linkfuse_wire::NEVER_TUNNELLED {
+        let first = u32::from(net);
+        let last = first | u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+        for addr in [first, last, first + (last - first) / 2] {
+            let addr = Ipv4Addr::from(addr);
+            assert!(builtin_direct(addr, None, (Ipv4Addr::new(10, 99, 0, 0), 30)), "{addr} of {net}/{prefix}");
+        }
+    }
+    // The IETF protocol range: the server blocks it, so flows there would be lost in the tunnel.
+    let all = rules(TunnelMode::All, &[], &[]);
+    let names: &[Arc<str>] = &[];
+    assert_eq!(decide(&all, ip("192.0.0.9"), None, names, true, None, OWN_NET), Route::Direct);
+    let mut rig = Rig::new(all);
+    assert_eq!(rig.route(&syn(58_000, ip("192.0.0.170"), 443), Instant::now()), Verdict::Stack);
+}
+
+#[test]
+fn an_idle_tunnel_tcp_flow_survives_the_first_keepalive() {
+    // Windows sends the first TCP keepalive after 2 h idle.
+    assert!(TCP_IDLE >= Duration::from_secs(24 * 3600));
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let t0 = Instant::now();
+    let two_hours = Duration::from_secs(2 * 3600);
+    for (port, idle) in [(58_100, two_hours), (58_101, two_hours + Duration::from_secs(1))] {
+        assert_eq!(rig.route(&syn(port, SITE, 443), t0), Verdict::Tunnel);
+        assert_eq!(rig.route(&ack(port, SITE, 443), t0 + idle), Verdict::Tunnel, "idle {idle:?}");
+    }
+}
+
+#[test]
+fn an_unknown_program_in_all_except_with_apps_goes_direct() {
+    let now = Instant::now();
+    let r = rules(TunnelMode::AllExcept, &["game.exe"], &["*.klikbca.com"]);
+    let none: &[Arc<str>] = &[];
+    let other: Vec<Arc<str>> = vec![Arc::from("example.com")];
+    // decide(): an unknown program goes direct; a known other program goes through the tunnel.
+    assert_eq!(decide(&r, SITE, None, none, true, None, OWN_NET), Route::Direct);
+    assert_eq!(decide(&r, SITE, None, &other, true, None, OWN_NET), Route::Direct);
+    assert_eq!(decide(&r, SITE, Some("chrome.exe"), &other, true, None, OWN_NET), Route::Tunnel);
+    // Without an app list, an unknown program changes nothing.
+    let no_apps = rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]);
+    assert_eq!(decide(&no_apps, SITE, None, &other, true, None, OWN_NET), Route::Tunnel);
+    // Only listed: unknown means not listed.
+    let only = rules(TunnelMode::OnlyListed, &["game.exe"], &["*.klikbca.com"]);
+    assert_eq!(decide(&only, SITE, None, &other, true, None, OWN_NET), Route::Direct);
+    let listed: Vec<Arc<str>> = vec![Arc::from("www.klikbca.com")];
+    assert_eq!(decide(&only, SITE, None, &listed, true, None, OWN_NET), Route::Tunnel, "a listed name decides");
+
+    // The lookup found nothing (or the lookup channel was full and 12b passed None).
+    let mut rig = Rig::new(r.clone());
+    let p = syn(58_200, SITE, 443);
+    assert_eq!(rig.route(&p, now), Verdict::NeedApp(key_of(&p)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), None, now).expect("pending").route, Route::Direct);
+    // No answer within the wait.
+    let p = syn(58_201, SITE, 443);
+    assert_eq!(rig.route(&p, now), Verdict::NeedApp(key_of(&p)));
+    let late = rig.splitter.expire_pending(now + PENDING_WAIT);
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].route, Route::Direct);
+    // Too many waiting flows: decided at once, direct.
+    for port in 0..PENDING_FLOWS_MAX as u16 {
+        assert!(matches!(rig.route(&syn(1 + port, SITE, 443), now), Verdict::NeedApp(_)));
+    }
+    assert_eq!(rig.route(&syn(58_202, SITE, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(58_203, SITE, 443), now), Verdict::Stack);
+}
+
+#[test]
+fn only_a_reset_from_the_program_closes_a_flow_in_10_seconds() {
+    let now = Instant::now();
+    let f = TcpFlags::default();
+    let rst = TcpFlags { rst: true, ..f };
+    let k = key_of(&syn(9, SITE, 443));
+    let fresh = || {
+        let mut t = FlowTable::new(UDP_IDLE);
+        t.insert(k, Route::Tunnel, TcpFlags { syn: true, ..f }, now);
+        t
+    };
+    // A reset seen only from the remote side (it may be forged): two minutes.
+    assert_eq!(TCP_RESET_IDLE, Duration::from_secs(120));
+    let mut t = fresh();
+    t.note_reply(k.reversed(), rst, now);
+    assert_eq!(t.outbound(k, f, now + TCP_CLOSED_IDLE), Some(Route::Tunnel));
+    let last = now + TCP_CLOSED_IDLE;
+    assert_eq!(t.outbound(k, f, last + TCP_RESET_IDLE - Duration::from_millis(1)), Some(Route::Tunnel));
+    let mut t = fresh();
+    t.note_reply(k.reversed(), rst, now);
+    assert_eq!(t.outbound(k, f, now + TCP_RESET_IDLE), None);
+    // From the program: ten seconds.
+    let mut t = fresh();
+    t.outbound(k, rst, now);
+    assert_eq!(t.outbound(k, f, now + TCP_CLOSED_IDLE), None);
+    // Through the splitter.
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let s = syn(58_300, SITE, 443);
+    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
+    assert_eq!(rig.route(&ack(58_300, SITE, 443), now + Duration::from_secs(30)), Verdict::Tunnel);
+}
+
+#[test]
+fn the_lru_order_is_refreshed_at_most_once_a_second() {
+    let t0 = Instant::now();
+    let f = TcpFlags::default();
+    let k = |n: u16| key_of(&udp(n, SITE, 9));
+    let mut t = FlowTable::with_max(2, UDP_IDLE);
+    t.insert(k(1), Route::Tunnel, f, t0);
+    t.insert(k(2), Route::Tunnel, f, t0 + Duration::from_millis(10));
+    // A packet of flow 1 within a second of its last re-sequence: the order stays.
+    assert_eq!(t.outbound(k(1), f, t0 + Duration::from_millis(500)), Some(Route::Tunnel));
+    t.insert(k(3), Route::Tunnel, f, t0 + Duration::from_millis(600));
+    assert_eq!(t.outbound(k(1), f, t0 + Duration::from_millis(700)), None, "approximate by up to 1 s");
+    // After more than a second it moves to the back.
+    let mut t = FlowTable::with_max(2, UDP_IDLE);
+    t.insert(k(1), Route::Tunnel, f, t0);
+    t.insert(k(2), Route::Tunnel, f, t0 + Duration::from_millis(10));
+    assert_eq!(t.outbound(k(1), f, t0 + Duration::from_millis(1500)), Some(Route::Tunnel));
+    t.insert(k(3), Route::Tunnel, f, t0 + Duration::from_millis(1600));
+    assert_eq!(t.outbound(k(1), f, t0 + Duration::from_millis(1700)), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k(2), f, t0 + Duration::from_millis(1700)), None);
+    // last_seen stays exact: idle expiry counts from the last packet.
+    let mut t = FlowTable::with_max(4, UDP_IDLE);
+    t.insert(k(1), Route::Tunnel, f, t0);
+    let touched = t0 + Duration::from_millis(900);
+    assert_eq!(t.outbound(k(1), f, touched), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k(1), f, touched + UDP_IDLE - Duration::from_millis(1)), Some(Route::Tunnel));
+}
+
+#[test]
+fn only_the_adapters_own_source_addresses_can_use_the_tunnel() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let mut p = Vec::new();
+    PacketBuilder::ipv4([10, 0, 0, 5], SITE.octets(), 64).tcp(5, 443, 1, 100).syn().write(&mut p, &[]).expect("build");
+    assert_eq!(rig.route(&p, now), Verdict::Stack);
+    let mut u = Vec::new();
+    PacketBuilder::ipv4([198, 18, 0, 9], SITE.octets(), 64).udp(5, 443).write(&mut u, &[1]).expect("build");
+    assert_eq!(rig.route(&u, now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(58_400, SITE, 443), now), Verdict::Tunnel, "198.18.0.1 is inside");
+    // No app lookup for them either.
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    assert_eq!(rig.route(&p, now), Verdict::Stack);
+    assert_eq!(rig.splitter.pending_len(), 0);
+}
+
+#[test]
+fn trailing_bytes_are_cut_from_what_is_forwarded() {
+    let now = Instant::now();
+    let pkt = syn(58_500, SITE, 443);
+    let mut padded = pkt.clone();
+    padded.extend_from_slice(&[0xee; 9]);
+    assert_eq!(ipv4_packet(&padded), Some(&pkt[..]));
+    assert_eq!(ipv4_packet(&pkt), Some(&pkt[..]));
+    assert_eq!(ipv4_packet(&pkt[..pkt.len() - 1]), None);
+    assert_eq!(ipv4_packet(&[0x60; 40]), None);
+    // Held packets are kept without them.
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    assert_eq!(rig.route(&padded, now), Verdict::NeedApp(key_of(&pkt)));
+    assert_eq!(rig.splitter.pending_bytes(), pkt.len());
+    let released = rig.splitter.resolve_app(key_of(&pkt), Some("game.exe"), now).expect("pending");
+    assert_eq!(released.packets, vec![pkt]);
 }

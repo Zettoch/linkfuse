@@ -1662,3 +1662,12 @@ async fn old_init_from_the_paired_pc_is_warned_once_a_minute() {
     let line = text.lines().find(|l| l.contains(WARNING)).expect("line");
     assert!(line.contains("WARN"), "{line}");
 }
+
+#[test]
+fn blocked_destinations_are_the_shared_never_tunnelled_list() {
+    // One list for both sides: what the server refuses, the PC always sends directly.
+    assert_eq!(BLOCKED_DESTINATIONS.len(), linkfuse_wire::NEVER_TUNNELLED.len());
+    for (net, (addr, prefix)) in BLOCKED_DESTINATIONS.iter().zip(linkfuse_wire::NEVER_TUNNELLED) {
+        assert_eq!((net.addr(), net.prefix()), (addr, prefix));
+    }
+}

@@ -9,7 +9,7 @@
 //! - mode off, the tunnel not up, or a name or asking program that the rules keep direct: the
 //!   DNS servers of the link that carries the question (as Windows would ask them), sent from
 //!   that link's address. A link without DNS servers asks 1.1.1.1 over that link.
-//! - every other question:1.1.1.1, then 8.8.8.8, through the tunnel, so the answers fit the
+//! - every other question: 1.1.1.1, then 8.8.8.8, through the tunnel, so the answers fit the
 //!   server's location. If both fail, the link's DNS servers are asked, so DNS keeps working
 //!   when the tunnel breaks (fail-open). The whole answer takes at most [`ANSWER_BUDGET`].
 //!
@@ -493,11 +493,13 @@ impl DnsService {
 
     /// The reply to one DNS message sent to the adapter's DNS server by a program, carried by
     /// `link`. `app` is the asking program's file name (from the question's source port), if
-    /// known: the rules decide the way by the app and the name together. Always a reply with the query's id: the answer, SERVFAIL when no server
-    /// answered, FORMERR for a bad question, NOTIMP for what is not supported (other opcodes,
-    /// other classes than IN), REFUSED at once while [`MAX_IN_FLIGHT`] answers are being worked
-    /// on. Empty only when there is nothing to answer: fewer bytes than a header, or a message
-    /// that is itself a reply.
+    /// known: the rules decide the way by the app and the name together.
+    ///
+    /// Always a reply with the query's id: the answer, SERVFAIL when no server answered,
+    /// FORMERR for a bad question, NOTIMP for what is not supported (other opcodes, other
+    /// classes than IN), REFUSED at once while [`MAX_IN_FLIGHT`] answers are being worked on.
+    /// Empty only when there is nothing to answer: fewer bytes than a header, or a message that
+    /// is itself a reply.
     pub async fn answer(&self, query: &[u8], link: &LinkDns, app: Option<&str>) -> Vec<u8> {
         let Some(h) = wire::header(query) else { return Vec::new() };
         if h.flags & FLAG_QR != 0 {

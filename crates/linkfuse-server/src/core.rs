@@ -26,6 +26,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use linkfuse_wire::NEVER_TUNNELLED;
 use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::{
@@ -626,27 +627,18 @@ fn seal(
 /// Destinations the server never forwards to. The PC sends these ranges directly, never
 /// through the tunnel, so only a misused key or a bug could ask for them. On a cloud VM they
 /// reach the metadata service (169.254.169.254, with the VM's credentials) and the cloud's
-/// private networks. The install script's nftables rules drop the same list.
-const BLOCKED_DESTINATIONS: [Ipv4Net; 10] = [
-    // "This network".
-    Ipv4Net::from_parts([0, 0, 0, 0], 8),
-    // Private networks (RFC 1918).
-    Ipv4Net::from_parts([10, 0, 0, 0], 8),
-    // Carrier-grade NAT (RFC 6598).
-    Ipv4Net::from_parts([100, 64, 0, 0], 10),
-    // Loopback.
-    Ipv4Net::from_parts([127, 0, 0, 0], 8),
-    // Link-local, including the cloud metadata service.
-    Ipv4Net::from_parts([169, 254, 0, 0], 16),
-    Ipv4Net::from_parts([172, 16, 0, 0], 12),
-    // IETF protocol assignments.
-    Ipv4Net::from_parts([192, 0, 0, 0], 24),
-    Ipv4Net::from_parts([192, 168, 0, 0], 16),
-    // Benchmarking; the tunnel's own addresses are in it.
-    Ipv4Net::from_parts([198, 18, 0, 0], 15),
-    // Multicast, reserved and the broadcast address.
-    Ipv4Net::from_parts([224, 0, 0, 0], 3),
-];
+/// private networks. The install script's nftables rules drop the same list. The list is
+/// [`linkfuse_wire::NEVER_TUNNELLED`], shared with the PC's splitter.
+const BLOCKED_DESTINATIONS: [Ipv4Net; NEVER_TUNNELLED.len()] = {
+    let mut out = [Ipv4Net::from_parts([0, 0, 0, 0], 0); NEVER_TUNNELLED.len()];
+    let mut i = 0;
+    while i < NEVER_TUNNELLED.len() {
+        let (addr, prefix) = NEVER_TUNNELLED[i];
+        out[i] = Ipv4Net::from_parts(addr.octets(), prefix);
+        i += 1;
+    }
+    out
+};
 
 /// True when the server must not forward a packet to `dst`.
 fn is_blocked_destination(dst: Ipv4Addr) -> bool {

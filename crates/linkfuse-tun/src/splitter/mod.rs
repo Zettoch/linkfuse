@@ -3,11 +3,15 @@
 //!
 //! The adapter reader hands every captured IPv4 packet to [`Splitter::route`]. The first packet
 //! of a flow (protocol + source + destination) decides its route, with [`decide`]:
-//! 1. the built-in direct list (private and LAN ranges, loopback, link-local, multicast and
-//!    broadcast, the adapter's own range, the tunnel server) always goes direct;
+//! 1. the built-in direct list ([`linkfuse_wire::NEVER_TUNNELLED`], the list the server
+//!    refuses, plus the adapter's own range and the tunnel server) always goes direct;
 //! 2. while the tunnel is not up, new flows go direct (fail-open);
 //! 3. otherwise the rules decide, by the program and every name its address was looked up as
-//!    (a listed name wins).
+//!    (a listed name wins). In All except with an app list, a flow whose program is unknown
+//!    goes direct: an app the user listed as direct must not slip into the tunnel.
+//!
+//! Only packets from the adapter's own addresses can use the tunnel (the server accepts only
+//! those as the inner source); any other source goes direct.
 //!
 //! Later packets follow the stored route ([`FlowTable`]), so a flow never moves between the
 //! tunnel and the stack. A rule change applies to new flows only. When the tunnel becomes
@@ -23,7 +27,8 @@
 //! hands back the held packets with their route. The wait is bounded: a few packets per flow,
 //! a cap on waiting flows and bytes, and [`PENDING_WAIT`] at most ([`Splitter::expire_pending`]).
 //!
-//! IPv6 is not handled here.
+//! The caller forwards [`ipv4_packet`] (the packet without trailing bytes) and calls
+//! [`Splitter::sweep`] every 5 to 10 seconds. IPv6 is not handled here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -36,6 +41,7 @@ use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
 
 use crate::dns::{ADAPTER_DNS, is_doh_endpoint};
 use crate::flows::in_net;
+use linkfuse_wire::NEVER_TUNNELLED;
 
 /// The IP protocol number of TCP.
 pub const TCP: u8 = 6;
@@ -44,10 +50,18 @@ pub const UDP: u8 = 17;
 
 /// Most flows remembered. The least recently seen one makes room.
 pub const FLOW_TABLE_MAX: usize = 65_536;
-/// A TCP flow is forgotten this long after its last packet.
-pub const TCP_IDLE: Duration = Duration::from_secs(2 * 3600);
-/// A TCP flow closed both ways, or reset, is forgotten this long after its last packet.
+/// A TCP flow is forgotten this long after its last packet. Far longer than Windows' first
+/// keepalive (after 2 h idle), so an idle connection is still known when it arrives. The table
+/// is bounded, so this costs no memory.
+pub const TCP_IDLE: Duration = Duration::from_secs(24 * 3600);
+/// A TCP flow closed both ways, or reset by the program, is forgotten this long after its last
+/// packet.
 pub const TCP_CLOSED_IDLE: Duration = Duration::from_secs(10);
+/// A TCP flow that only the remote side reset (such a reset may be forged) is forgotten this
+/// long after its last packet.
+pub const TCP_RESET_IDLE: Duration = Duration::from_secs(120);
+/// A flow's place in the least-recently-seen order is refreshed at most this often.
+const RESEQUENCE_EVERY: Duration = Duration::from_secs(1);
 /// How often at most a full flow table looks at every flow for expired ones.
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
@@ -65,22 +79,6 @@ pub const PENDING_WAIT: Duration = Duration::from_secs(1);
 pub const FRAGMENT_TTL: Duration = Duration::from_secs(5);
 /// Most fragmented datagrams remembered.
 pub const FRAGMENTS_MAX: usize = 1024;
-
-/// Always direct, whatever the rules: this network, private ranges, carrier-grade NAT,
-/// loopback, link-local, LinkFuse's own and the benchmark range (198.18.0.0/15, which holds the
-/// adapter's /30), multicast, and reserved and broadcast.
-const BUILTIN_DIRECT: [(Ipv4Addr, u8); 10] = [
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(10, 0, 0, 0), 8),
-    (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(172, 16, 0, 0), 12),
-    (Ipv4Addr::new(192, 168, 0, 0), 16),
-    (Ipv4Addr::new(198, 18, 0, 0), 15),
-    (Ipv4Addr::new(224, 0, 0, 0), 4),
-    (Ipv4Addr::new(240, 0, 0, 0), 4),
-];
 
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,6 +110,8 @@ pub struct TcpFlags {
 
 /// The parts of an IPv4 header that are used here.
 struct V4<'a> {
+    /// The header's total length: the packet without trailing bytes.
+    len: usize,
     proto: u8,
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -139,6 +139,7 @@ fn parse_v4(pkt: &[u8]) -> Option<V4<'_>> {
     }
     let frag = be(6)?;
     Some(V4 {
+        len: total,
         proto: *header.get(9)?,
         src: addr(12)?,
         dst: addr(16)?,
@@ -147,6 +148,12 @@ fn parse_v4(pkt: &[u8]) -> Option<V4<'_>> {
         offset: frag & 0x1fff,
         payload: pkt.get(ihl..total)?,
     })
+}
+
+/// A well-formed IPv4 packet without any bytes after its total length (some drivers pad short
+/// packets). Forward this, not the captured buffer. `None`: not IPv4 or malformed.
+pub fn ipv4_packet(pkt: &[u8]) -> Option<&[u8]> {
+    pkt.get(..parse_v4(pkt)?.len)
 }
 
 /// What a well-formed IPv4 packet is to the splitter.
@@ -159,12 +166,13 @@ enum Parsed {
     Other,
 }
 
-/// Reads an IPv4 packet. `None`: not IPv4 or malformed.
-fn parse(pkt: &[u8]) -> Option<(Parsed, Option<FragKey>)> {
+/// Reads an IPv4 packet: what it is, its datagram if it is a first fragment, and its total
+/// length. `None`: not IPv4 or malformed.
+fn parse(pkt: &[u8]) -> Option<(Parsed, Option<FragKey>, usize)> {
     let v4 = parse_v4(pkt)?;
     let frag = FragKey { proto: v4.proto, src: v4.src, dst: v4.dst, id: v4.id };
     if v4.offset != 0 {
-        return Some((Parsed::Fragment(frag), None));
+        return Some((Parsed::Fragment(frag), None, v4.len));
     }
     let first_fragment = v4.more_fragments.then_some(frag);
     let ports = |p: &[u8]| {
@@ -192,7 +200,7 @@ fn parse(pkt: &[u8]) -> Option<(Parsed, Option<FragKey>)> {
         }
         _ => Parsed::Other,
     };
-    Some((parsed, first_fragment))
+    Some((parsed, first_fragment, v4.len))
 }
 
 impl FlowKey {
@@ -200,7 +208,7 @@ impl FlowKey {
     /// IPv4, malformed, another protocol, or a fragment other than the first (no ports).
     pub fn from_ipv4(pkt: &[u8]) -> Option<(FlowKey, TcpFlags)> {
         match parse(pkt)? {
-            (Parsed::Flow(key, flags), _) => Some((key, flags)),
+            (Parsed::Flow(key, flags), _, _) => Some((key, flags)),
             _ => None,
         }
     }
@@ -220,17 +228,21 @@ impl FlowKey {
     }
 }
 
-/// Whether `dst` always goes direct: the built-in ranges, the adapter's own subnet `own_net`,
-/// or the tunnel server.
+/// Whether `dst` always goes direct: the ranges the server never forwards to
+/// ([`linkfuse_wire::NEVER_TUNNELLED`]: this network, private and carrier-grade NAT ranges,
+/// loopback, link-local, IETF protocol assignments, 198.18.0.0/15 with the adapter's /30,
+/// multicast, reserved and broadcast), the adapter's own subnet `own_net`, or the tunnel server.
 pub fn builtin_direct(dst: Ipv4Addr, server: Option<Ipv4Addr>, own_net: (Ipv4Addr, u8)) -> bool {
-    BUILTIN_DIRECT.iter().any(|(net, prefix)| in_net(dst, *net, *prefix))
+    NEVER_TUNNELLED.iter().any(|(net, prefix)| in_net(dst, *net, *prefix))
         || in_net(dst, own_net.0, own_net.1)
         || server == Some(dst)
 }
 
-/// The route of a new flow to `dst`, sent by `app` (its file name, if known), whose address
-/// was looked up as `names`. In this order: the built-in direct list, fail-open while the
-/// tunnel is not up, then the rules (a listed name wins).
+/// The route of a new flow to `dst`, sent by `app` (its file name, `None` if unknown), whose
+/// address was looked up as `names`. In this order: the built-in direct list, fail-open while
+/// the tunnel is not up, then the rules (a listed name wins). An unknown program counts as not
+/// listed, except in All except with an app list: there it goes direct, the safe side (the
+/// program may be one the user keeps direct).
 pub fn decide(
     rules: &TunnelRules,
     dst: Ipv4Addr,
@@ -241,6 +253,9 @@ pub fn decide(
     own_net: (Ipv4Addr, u8),
 ) -> Route {
     if builtin_direct(dst, server, own_net) || !tunnel_up {
+        return Route::Direct;
+    }
+    if app.is_none() && rules.mode() == TunnelMode::AllExcept && rules.has_apps() {
         return Route::Direct;
     }
     if rules.wants_tunnel_for(app, names) { Route::Tunnel } else { Route::Direct }
@@ -268,12 +283,21 @@ fn needs_app(rules: &TunnelRules, names: &[Arc<str>]) -> bool {
 struct TcpEnd {
     fin_out: bool,
     fin_in: bool,
-    rst: bool,
+    /// The program sent a reset.
+    rst_out: bool,
+    /// The remote side sent a reset (it may be forged).
+    rst_in: bool,
 }
 
 impl TcpEnd {
+    /// Closed for sure: FIN both ways, or a reset from the program.
     fn closed(&self) -> bool {
-        self.rst || (self.fin_out && self.fin_in)
+        self.rst_out || (self.fin_out && self.fin_in)
+    }
+
+    /// Closed, or reset by the remote side: a new SYN on these ports is a new connection.
+    fn ended(&self) -> bool {
+        self.closed() || self.rst_in
     }
 }
 
@@ -283,21 +307,56 @@ struct Flow {
     last_seen: Instant,
     /// Its key in `FlowTable::lru`.
     seq: u64,
+    /// When `seq` was last given.
+    sequenced: Instant,
     end: TcpEnd,
+}
+
+impl Flow {
+    fn idle_limit(&self, proto: u8, udp_idle: Duration) -> Duration {
+        match proto {
+            TCP if self.end.closed() => TCP_CLOSED_IDLE,
+            TCP if self.end.rst_in => TCP_RESET_IDLE,
+            TCP => TCP_IDLE,
+            _ => udp_idle,
+        }
+    }
+
+    fn expired(&self, proto: u8, udp_idle: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_seen) >= self.idle_limit(proto, udp_idle)
+    }
 }
 
 /// The route of each known flow. Bounded ([`FLOW_TABLE_MAX`]: the least recently seen flow
 /// makes room); idle flows expire: TCP [`TCP_IDLE`] after the last packet ([`TCP_CLOSED_IDLE`]
-/// once closed both ways or reset), UDP after `udp_idle`.
+/// once closed both ways or reset by the program, [`TCP_RESET_IDLE`] when only the remote side
+/// reset it), UDP after `udp_idle`.
+///
+/// A flow's place in the least-recently-seen order is refreshed at most once a second, so a
+/// busy flow costs one map update per second, not one per packet. Eviction may therefore be off
+/// by up to a second; idle expiry is exact (it uses the last packet's time).
 #[derive(Debug)]
 pub struct FlowTable {
     flows: HashMap<FlowKey, Flow>,
-    /// Every flow by when it was last seen: least recent first.
+    /// Every flow by when it was last re-sequenced: least recent first.
     lru: BTreeMap<u64, FlowKey>,
     next: u64,
     max: usize,
     udp_idle: Duration,
     last_sweep: Option<Instant>,
+}
+
+/// Marks `flow` as seen now, and moves it to the back of `lru` if its place there is more than
+/// [`RESEQUENCE_EVERY`] old.
+fn seen(lru: &mut BTreeMap<u64, FlowKey>, next: &mut u64, key: FlowKey, flow: &mut Flow, now: Instant) {
+    flow.last_seen = now;
+    if now.saturating_duration_since(flow.sequenced) > RESEQUENCE_EVERY {
+        lru.remove(&flow.seq);
+        flow.seq = *next;
+        *next += 1;
+        flow.sequenced = now;
+        lru.insert(flow.seq, key);
+    }
 }
 
 impl FlowTable {
@@ -317,54 +376,31 @@ impl FlowTable {
         self.flows.is_empty()
     }
 
-    fn idle_limit(&self, key: &FlowKey, flow: &Flow) -> Duration {
-        match key.proto {
-            TCP if flow.end.closed() => TCP_CLOSED_IDLE,
-            TCP => TCP_IDLE,
-            _ => self.udp_idle,
-        }
-    }
-
-    fn expired(&self, key: &FlowKey, flow: &Flow, now: Instant) -> bool {
-        now.saturating_duration_since(flow.last_seen) >= self.idle_limit(key, flow)
-    }
-
     fn remove(&mut self, key: &FlowKey) {
         if let Some(flow) = self.flows.remove(key) {
             self.lru.remove(&flow.seq);
         }
     }
 
-    /// Marks `key` as seen now and applies `apply` to its TCP end. `false` if unknown.
-    fn touch(&mut self, key: &FlowKey, now: Instant, apply: impl FnOnce(&mut TcpEnd)) -> bool {
-        let seq = self.next;
-        let Some(flow) = self.flows.get_mut(key) else { return false };
-        self.next += 1;
-        self.lru.remove(&flow.seq);
-        self.lru.insert(seq, *key);
-        flow.seq = seq;
-        flow.last_seen = now;
-        if key.proto == TCP {
-            apply(&mut flow.end);
-        }
-        true
-    }
-
     /// The route of a known, live flow for a packet the program sent, noting the packet.
     /// `None` when the flow is unknown or has expired (it is then forgotten), and for a new
-    /// connection (SYN without ACK) on the ports of a closed one: the caller decides again.
+    /// connection (SYN without ACK) on the ports of an ended one: the caller decides again.
     pub fn outbound(&mut self, key: FlowKey, flags: TcpFlags, now: Instant) -> Option<Route> {
-        let flow = self.flows.get(&key)?;
-        let reused = key.proto == TCP && flow.end.closed() && flags.syn && !flags.ack;
-        if reused || self.expired(&key, flow, now) {
-            self.remove(&key);
+        let udp_idle = self.udp_idle;
+        let flow = self.flows.get_mut(&key)?;
+        let reused = key.proto == TCP && flow.end.ended() && flags.syn && !flags.ack;
+        if reused || flow.expired(key.proto, udp_idle, now) {
+            let seq = flow.seq;
+            self.flows.remove(&key);
+            self.lru.remove(&seq);
             return None;
         }
+        if key.proto == TCP {
+            flow.end.fin_out |= flags.fin;
+            flow.end.rst_out |= flags.rst;
+        }
         let route = flow.route;
-        self.touch(&key, now, |end| {
-            end.fin_out |= flags.fin;
-            end.rst |= flags.rst;
-        });
+        seen(&mut self.lru, &mut self.next, key, flow, now);
         Some(route)
     }
 
@@ -382,22 +418,25 @@ impl FlowTable {
         }
         let seq = self.next;
         self.next += 1;
-        let end = TcpEnd { fin_out: flags.fin, fin_in: false, rst: flags.rst };
-        self.flows.insert(key, Flow { route, last_seen: now, seq, end });
+        let end = TcpEnd { fin_out: flags.fin, rst_out: flags.rst, ..TcpEnd::default() };
+        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end });
         self.lru.insert(seq, key);
     }
 
     /// Notes a packet that the remote side sent back to the program (its addresses swapped):
-    /// keeps the flow alive and sees its FIN or RST. Unknown flows are ignored.
+    /// keeps the flow alive and sees its FIN or RST. Unknown or expired flows are ignored.
     pub fn note_reply(&mut self, key: FlowKey, flags: TcpFlags, now: Instant) {
         let key = key.reversed();
-        if self.flows.get(&key).is_none_or(|flow| self.expired(&key, flow, now)) {
+        let udp_idle = self.udp_idle;
+        let Some(flow) = self.flows.get_mut(&key) else { return };
+        if flow.expired(key.proto, udp_idle, now) {
             return;
         }
-        self.touch(&key, now, |end| {
-            end.fin_in |= flags.fin;
-            end.rst |= flags.rst;
-        });
+        if key.proto == TCP {
+            flow.end.fin_in |= flags.fin;
+            flow.end.rst_in |= flags.rst;
+        }
+        seen(&mut self.lru, &mut self.next, key, flow, now);
     }
 
     /// Forgets every flow that goes through the tunnel; returns how many.
@@ -416,11 +455,15 @@ impl FlowTable {
 
     /// Forgets every expired flow (looks at all of them).
     pub fn sweep(&mut self, now: Instant) {
-        let expired: Vec<FlowKey> =
-            self.flows.iter().filter(|(key, flow)| self.expired(key, flow, now)).map(|(key, _)| *key).collect();
-        for key in &expired {
-            self.remove(key);
-        }
+        let udp_idle = self.udp_idle;
+        let lru = &mut self.lru;
+        self.flows.retain(|key, flow| {
+            let keep = !flow.expired(key.proto, udp_idle, now);
+            if !keep {
+                lru.remove(&flow.seq);
+            }
+            keep
+        });
         self.last_sweep = Some(now);
     }
 }
@@ -488,8 +531,9 @@ pub struct SplitterConfig {
     pub udp_idle: Duration,
 }
 
-/// Decides each captured IPv4 packet's way. Owned by the adapter reader; every call takes the
-/// current time, so tests can drive it.
+/// Decides each captured IPv4 packet's way. Every call is short and synchronous and takes the
+/// current time (so tests can drive it); the caller may share it behind a `std::sync::Mutex`,
+/// never held across an `.await`.
 pub struct Splitter {
     rules: Arc<LiveRules>,
     names_of: NamesOf,
@@ -498,8 +542,12 @@ pub struct Splitter {
     flows: FlowTable,
     pending: HashMap<FlowKey, Pending>,
     pending_bytes: usize,
-    /// Fragmented datagrams: their flow and when the first fragment was seen.
-    fragments: HashMap<FragKey, (FlowKey, Instant)>,
+    /// Fragmented datagrams: their flow, when the first fragment was seen, and its key in
+    /// `fragment_order`.
+    fragments: HashMap<FragKey, (FlowKey, Instant, u64)>,
+    /// The remembered datagrams, oldest first.
+    fragment_order: BTreeMap<u64, FragKey>,
+    fragment_next: u64,
 }
 
 impl std::fmt::Debug for Splitter {
@@ -522,6 +570,8 @@ impl Splitter {
             pending: HashMap::new(),
             pending_bytes: 0,
             fragments: HashMap::new(),
+            fragment_order: BTreeMap::new(),
+            fragment_next: 0,
         }
     }
 
@@ -530,7 +580,9 @@ impl Splitter {
         if pkt.first().is_some_and(|b| b >> 4 == 6) {
             return Verdict::Stack;
         }
-        let Some((parsed, first_fragment)) = parse(pkt) else { return Verdict::Drop };
+        let Some((parsed, first_fragment, len)) = parse(pkt) else { return Verdict::Drop };
+        // Held packets are kept without trailing bytes.
+        let pkt = pkt.get(..len).unwrap_or(pkt);
         let (key, flags) = match parsed {
             Parsed::Flow(key, flags) => (key, flags),
             Parsed::Fragment(frag) => return self.route_fragment(frag, pkt, now),
@@ -551,15 +603,26 @@ impl Splitter {
         self.new_flow(key, flags, pkt, now)
     }
 
+    /// The route for `key` by the current state: direct for a source outside the adapter's
+    /// own subnet, else [`decide`].
+    fn choose(&self, rules: &TunnelRules, key: FlowKey, app: Option<&str>, names: &[Arc<str>], up: bool) -> Route {
+        let SplitterConfig { server, own_net, .. } = self.config;
+        if !in_net(*key.src.ip(), own_net.0, own_net.1) {
+            return Route::Direct;
+        }
+        decide(rules, *key.dst.ip(), app, names, up, server, own_net)
+    }
+
     fn new_flow(&mut self, key: FlowKey, flags: TcpFlags, pkt: &[u8], now: Instant) -> Verdict {
         let rules = self.rules.get();
         if refuse_doh(&rules, key.dst, key.proto) {
             return if key.proto == TCP { Verdict::RefuseTcp } else { Verdict::Drop };
         }
-        // A TCP packet that doesn't open a connection (no SYN, or SYN+ACK) belongs to one we
-        // don't know: an expired or forgotten flow. It goes to the stack and stays direct, so a
-        // running connection never moves into the tunnel mid-stream. A lone reset is not stored.
-        if key.proto == TCP && !(flags.syn && !flags.ack) {
+        // Only a bare SYN opens a TCP connection. Any other TCP packet without a flow belongs
+        // to one we don't know (expired or forgotten): it goes to the stack and stays direct,
+        // so a running connection never moves into the tunnel mid-stream. A reset is passed on
+        // but not stored.
+        if key.proto == TCP && (flags.rst || !flags.syn || flags.ack) {
             if !flags.rst {
                 self.flows.insert(key, Route::Direct, flags, now);
             }
@@ -568,22 +631,18 @@ impl Splitter {
         let SplitterConfig { server, own_net, .. } = self.config;
         let dst = *key.dst.ip();
         let up = (self.tunnel_up)();
-        // Already decided without names or program: no slow lookups.
-        let settled = builtin_direct(dst, server, own_net) || !up;
+        // Already direct without names or program: no slow lookups.
+        let settled = builtin_direct(dst, server, own_net) || !up || !in_net(*key.src.ip(), own_net.0, own_net.1);
         let names = if settled { Vec::new() } else { (self.names_of)(dst) };
-        // A lone reset of an unknown flow is passed on, not remembered and not held.
-        let lone_rst = key.proto == TCP && flags.rst;
         let can_wait = self.pending.len() < PENDING_FLOWS_MAX
             && self.pending_bytes.saturating_add(pkt.len()) <= PENDING_BYTES_MAX;
-        if !settled && !lone_rst && can_wait && needs_app(&rules, &names) {
+        if !settled && can_wait && needs_app(&rules, &names) {
             self.pending_bytes += pkt.len();
             self.pending.insert(key, Pending { since: now, packets: vec![pkt.to_vec()], bytes: pkt.len() });
             return Verdict::NeedApp(key);
         }
-        let route = decide(&rules, dst, None, &names, up, server, own_net);
-        if !lone_rst {
-            self.flows.insert(key, route, flags, now);
-        }
+        let route = self.choose(&rules, key, None, &names, up);
+        self.flows.insert(key, route, flags, now);
         verdict(route)
     }
 
@@ -602,9 +661,10 @@ impl Splitter {
     }
 
     fn route_fragment(&mut self, frag: FragKey, pkt: &[u8], now: Instant) -> Verdict {
-        let Some(&(key, seen)) = self.fragments.get(&frag) else { return Verdict::Stack };
+        let Some(&(key, seen, seq)) = self.fragments.get(&frag) else { return Verdict::Stack };
         if now.saturating_duration_since(seen) >= FRAGMENT_TTL {
             self.fragments.remove(&frag);
+            self.fragment_order.remove(&seq);
             return Verdict::Stack;
         }
         if self.pending.contains_key(&key) {
@@ -616,33 +676,36 @@ impl Splitter {
         }
     }
 
+    /// Remembers the flow of a fragmented datagram. When full, the oldest goes (expired ones
+    /// are the oldest): O(log n) per first fragment.
     fn remember_fragment(&mut self, frag: FragKey, key: FlowKey, now: Instant) {
-        if self.fragments.len() >= FRAGMENTS_MAX && !self.fragments.contains_key(&frag) {
-            self.fragments.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FRAGMENT_TTL);
-            if self.fragments.len() >= FRAGMENTS_MAX
-                && let Some(oldest) = self.fragments.iter().min_by_key(|(_, (_, seen))| *seen).map(|(k, _)| *k)
-            {
-                self.fragments.remove(&oldest);
-            }
+        if let Some((_, _, old)) = self.fragments.remove(&frag) {
+            self.fragment_order.remove(&old);
         }
-        self.fragments.insert(frag, (key, now));
+        while self.fragments.len() >= FRAGMENTS_MAX {
+            let Some((_, oldest)) = self.fragment_order.pop_first() else { break };
+            self.fragments.remove(&oldest);
+        }
+        let seq = self.fragment_next;
+        self.fragment_next += 1;
+        self.fragments.insert(frag, (key, now, seq));
+        self.fragment_order.insert(seq, frag);
     }
 
     /// The program of a waiting flow is known (`app`: its file name, `None` if it couldn't be
-    /// found). Decides the flow by the current rules and tunnel state and returns its held
-    /// packets. `None` if the flow isn't waiting (already decided, or never asked).
+    /// found, or the lookup couldn't be asked). Decides the flow by the current rules and
+    /// tunnel state and returns its held packets. `None` if the flow isn't waiting (already
+    /// decided, or never asked).
     pub fn resolve_app(&mut self, key: FlowKey, app: Option<&str>, now: Instant) -> Option<Released> {
         let pending = self.pending.remove(&key)?;
         self.pending_bytes = self.pending_bytes.saturating_sub(pending.bytes);
         let rules = self.rules.get();
-        let SplitterConfig { server, own_net, .. } = self.config;
-        let dst = *key.dst.ip();
         let up = (self.tunnel_up)();
-        let names = if up { (self.names_of)(dst) } else { Vec::new() };
-        let route = decide(&rules, dst, app, &names, up, server, own_net);
+        let names = if up { (self.names_of)(*key.dst.ip()) } else { Vec::new() };
+        let route = self.choose(&rules, key, app, &names, up);
         let mut first = true;
         for pkt in &pending.packets {
-            if let Some((Parsed::Flow(k, flags), _)) = parse(pkt)
+            if let Some((Parsed::Flow(k, flags), _, _)) = parse(pkt)
                 && k == key
             {
                 if first {
@@ -686,11 +749,18 @@ impl Splitter {
         self.flows.forget_tunnel_flows()
     }
 
-    /// Forgets expired flows and fragments. Call it now and then (every few seconds) so idle
-    /// flows don't hold memory until the table is full.
+    /// Forgets expired flows and fragments (looks at all of them). Call it every 5 to 10
+    /// seconds so idle flows don't hold memory until the table is full.
     pub fn sweep(&mut self, now: Instant) {
         self.flows.sweep(now);
-        self.fragments.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FRAGMENT_TTL);
+        let order = &mut self.fragment_order;
+        self.fragments.retain(|_, (_, seen, seq)| {
+            let keep = now.saturating_duration_since(*seen) < FRAGMENT_TTL;
+            if !keep {
+                order.remove(seq);
+            }
+            keep
+        });
     }
 
     pub fn flows(&self) -> &FlowTable {

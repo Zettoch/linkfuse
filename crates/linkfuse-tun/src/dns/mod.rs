@@ -6,10 +6,10 @@
 //! that address can be matched to a domain rule.
 //!
 //! Where a question goes:
-//! - mode off, the tunnel not up, or a name that the rules keep direct: the DNS servers of the
-//!   link that carries the question (as Windows would ask them), sent from that link's
-//!   address. A link without DNS servers asks 1.1.1.1 over that link.
-//! - every other name: 1.1.1.1, then 8.8.8.8, through the tunnel, so the answers fit the
+//! - mode off, the tunnel not up, or a name or asking program that the rules keep direct: the
+//!   DNS servers of the link that carries the question (as Windows would ask them), sent from
+//!   that link's address. A link without DNS servers asks 1.1.1.1 over that link.
+//! - every other question:1.1.1.1, then 8.8.8.8, through the tunnel, so the answers fit the
 //!   server's location. If both fail, the link's DNS servers are asked, so DNS keeps working
 //!   when the tunnel breaks (fail-open). The whole answer takes at most [`ANSWER_BUDGET`].
 //!
@@ -227,9 +227,6 @@ struct Named {
     recorded: u64,
 }
 
-/// How many of the table's oldest names are looked at for one that may go, before the oldest
-/// goes anyway. Keeps the work per new name small when the table is full.
-const KEEP_SCAN: usize = 64;
 /// When the table is full, its expired names are cleaned up at most this often (a clean-up
 /// looks at every name).
 const PURGE_EVERY: Duration = Duration::from_secs(1);
@@ -239,6 +236,9 @@ struct Names {
     by_ip: HashMap<Ipv4Addr, Vec<Named>>,
     /// Every name held, by when it was recorded: oldest first.
     order: BTreeMap<u64, Ipv4Addr>,
+    /// The names that were not kept when recorded, by when they were recorded: oldest first.
+    /// They are the first to make room when the table is full.
+    loose: BTreeMap<u64, Ipv4Addr>,
     next: u64,
     last_purge: Option<Instant>,
 }
@@ -251,11 +251,12 @@ impl Names {
     /// Removes the expired names of `ip`.
     fn drop_expired_of(&mut self, ip: Ipv4Addr, now: Instant) {
         let Some(list) = self.by_ip.get_mut(&ip) else { return };
-        let order = &mut self.order;
+        let (order, loose) = (&mut self.order, &mut self.loose);
         list.retain(|n| {
             let live = n.expires > now;
             if !live {
                 order.remove(&n.recorded);
+                loose.remove(&n.recorded);
             }
             live
         });
@@ -266,12 +267,13 @@ impl Names {
 
     /// Removes the expired names of every address.
     fn drop_expired(&mut self, now: Instant) {
-        let order = &mut self.order;
+        let (order, loose) = (&mut self.order, &mut self.loose);
         self.by_ip.retain(|_, list| {
             list.retain(|n| {
                 let live = n.expires > now;
                 if !live {
                     order.remove(&n.recorded);
+                    loose.remove(&n.recorded);
                 }
                 live
             });
@@ -282,6 +284,7 @@ impl Names {
 
     /// Removes the name recorded as `seq`.
     fn remove(&mut self, seq: u64) {
+        self.loose.remove(&seq);
         let Some(ip) = self.order.remove(&seq) else { return };
         if let Some(list) = self.by_ip.get_mut(&ip) {
             list.retain(|n| n.recorded != seq);
@@ -291,16 +294,53 @@ impl Names {
         }
     }
 
+    /// The name recorded as `seq` for `ip`.
+    fn get(&self, seq: u64, ip: Ipv4Addr) -> Option<&Named> {
+        self.by_ip.get(&ip).and_then(|list| list.iter().find(|n| n.recorded == seq))
+    }
+
     /// Of `candidates` (oldest first), the one to drop: the first that is expired or that
     /// `keep` doesn't want kept, else the first.
     fn pick(&self, candidates: &[(u64, Ipv4Addr)], now: Instant, keep: &dyn Fn(&str) -> bool) -> Option<u64> {
         for (seq, ip) in candidates {
-            let named = self.by_ip.get(ip).and_then(|list| list.iter().find(|n| n.recorded == *seq));
-            if named.is_some_and(|n| n.expires <= now || !keep(&n.name)) {
+            if self.get(*seq, *ip).is_some_and(|n| n.expires <= now || !keep(&n.name)) {
                 return Some(*seq);
             }
         }
         candidates.first().map(|(seq, _)| *seq)
+    }
+
+    /// Makes room for one more name in the table: expired names first (cleaned up at most once
+    /// per [`PURGE_EVERY`]), then the oldest name that was not kept when recorded and that
+    /// `keep` still doesn't want kept, and only when there is none the oldest name.
+    ///
+    /// A loose name that `keep` now wants kept (the rules changed) leaves the loose index for
+    /// good, so each name is checked at most once: O(log n) per new name over time.
+    fn make_room(&mut self, now: Instant, keep: &dyn Fn(&str) -> bool) {
+        if self.total() < DOMAIN_TABLE_MAX {
+            return;
+        }
+        if self.last_purge.is_none_or(|last| now.duration_since(last) >= PURGE_EVERY) {
+            self.drop_expired(now);
+        }
+        while self.total() >= DOMAIN_TABLE_MAX {
+            if let Some((&seq, &ip)) = self.loose.first_key_value() {
+                match self.get(seq, ip) {
+                    Some(n) if n.expires > now && keep(&n.name) => {
+                        // Kept by the current rules: move it to the kept side.
+                        self.loose.remove(&seq);
+                    }
+                    Some(_) => self.remove(seq),
+                    None => {
+                        self.loose.remove(&seq);
+                    }
+                }
+            } else if let Some(&seq) = self.order.keys().next() {
+                self.remove(seq);
+            } else {
+                return;
+            }
+        }
     }
 }
 
@@ -308,9 +348,10 @@ impl Names {
 ///
 /// One address can have several names (shared CDN addresses, or a page that looks up a name of
 /// its own pointing at a bank's address): up to [`NAMES_PER_IP`] each, each with its own
-/// expiry, and at most [`DOMAIN_TABLE_MAX`] names in all. The splitter sends a new flow direct
-/// if **any** live name of its address is direct by the current rules, so a later name can't
-/// pull a bank's flows into the tunnel.
+/// expiry, and at most [`DOMAIN_TABLE_MAX`] names in all. A listed name wins: the splitter
+/// gives a new flow the listed treatment if **any** live name of its address is listed (direct
+/// in All except, the tunnel in Only listed), so a later name can't pull a bank's flows into
+/// the tunnel, or an Only listed site's flows out of it.
 #[derive(Debug, Default)]
 pub struct DomainTable {
     inner: Mutex<Names>,
@@ -332,8 +373,8 @@ impl DomainTable {
     /// name always gets in. When `ip` already has [`NAMES_PER_IP`] names, or the table holds
     /// [`DOMAIN_TABLE_MAX`] names, one makes room: an expired name first, then the oldest
     /// recorded name for which `keep` is false, and only if `keep` is true for all of them the
-    /// oldest. For the whole table only the [`KEEP_SCAN`] oldest names are looked at. The
-    /// service's `keep` is "direct by the current rules".
+    /// oldest. For the whole table this is exact: no kept name goes while a name that `keep`
+    /// doesn't want kept is held. The service's `keep` is "the name is listed".
     pub fn record_with(&self, ip: Ipv4Addr, name: &str, ttl: Duration, keep: &dyn Fn(&str) -> bool) {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if name.is_empty() || name.len() > 253 {
@@ -341,13 +382,18 @@ impl DomainTable {
         }
         let now = Instant::now();
         let expires = now + ttl.clamp(DOMAIN_TTL_MIN, DOMAIN_TTL_MAX);
+        let kept = keep(&name);
         let mut names = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let names = &mut *names;
         let recorded = names.next;
         names.next += 1;
         if let Some(held) = names.by_ip.get_mut(&ip).and_then(|list| list.iter_mut().find(|n| *n.name == *name)) {
             names.order.remove(&held.recorded);
+            names.loose.remove(&held.recorded);
             names.order.insert(recorded, ip);
+            if !kept {
+                names.loose.insert(recorded, ip);
+            }
             held.expires = expires;
             held.recorded = recorded;
             return;
@@ -365,21 +411,12 @@ impl DomainTable {
                 }
             }
         }
-        // Room for one more name in the table.
-        if names.total() >= DOMAIN_TABLE_MAX {
-            if names.last_purge.is_none_or(|last| now.duration_since(last) >= PURGE_EVERY) {
-                names.drop_expired(now);
-            }
-            if names.total() >= DOMAIN_TABLE_MAX {
-                let candidates: Vec<(u64, Ipv4Addr)> =
-                    names.order.iter().take(KEEP_SCAN).map(|(seq, ip)| (*seq, *ip)).collect();
-                if let Some(seq) = names.pick(&candidates, now, keep) {
-                    names.remove(seq);
-                }
-            }
-        }
+        names.make_room(now, keep);
         names.by_ip.entry(ip).or_default().push(Named { name: Arc::from(name), expires, recorded });
         names.order.insert(recorded, ip);
+        if !kept {
+            names.loose.insert(recorded, ip);
+        }
     }
 
     /// The live names looked up for `ip`, oldest first; empty if no recent answer gave that
@@ -455,12 +492,13 @@ impl DnsService {
     }
 
     /// The reply to one DNS message sent to the adapter's DNS server by a program, carried by
-    /// `link`. Always a reply with the query's id: the answer, SERVFAIL when no server
+    /// `link`. `app` is the asking program's file name (from the question's source port), if
+    /// known: the rules decide the way by the app and the name together. Always a reply with the query's id: the answer, SERVFAIL when no server
     /// answered, FORMERR for a bad question, NOTIMP for what is not supported (other opcodes,
     /// other classes than IN), REFUSED at once while [`MAX_IN_FLIGHT`] answers are being worked
     /// on. Empty only when there is nothing to answer: fewer bytes than a header, or a message
     /// that is itself a reply.
-    pub async fn answer(&self, query: &[u8], link: &LinkDns) -> Vec<u8> {
+    pub async fn answer(&self, query: &[u8], link: &LinkDns, app: Option<&str>) -> Vec<u8> {
         let Some(h) = wire::header(query) else { return Vec::new() };
         if h.flags & FLAG_QR != 0 {
             return Vec::new();
@@ -491,7 +529,7 @@ impl DnsService {
         if !off && rules.has_domains() && name.as_deref().is_some_and(is_refused_name) {
             return wire::error_reply(query, Some(q.end), rcode::NXDOMAIN);
         }
-        let via = if off || !(self.tunnel_up)() || !rules.wants_tunnel(None, name.as_deref()) {
+        let via = if off || !(self.tunnel_up)() || !rules.wants_tunnel(app, name.as_deref()) {
             Via::Direct
         } else {
             Via::Tunnel
@@ -585,7 +623,7 @@ impl DnsService {
 
     /// Notes the IPv4 addresses of an A answer under the name that was asked for, following
     /// CNAMEs within the answer (the addresses usually belong to a CDN's name). Names that
-    /// `rules` send direct are the last to make room for others.
+    /// `rules` list (in either list mode) are the last to make room for others.
     fn record(&self, q: &Question, reply: &[u8], rules: &TunnelRules) {
         if q.qtype != wire::TYPE_A {
             return;
@@ -619,7 +657,7 @@ impl DnsService {
                 && let Some(d) = reply.get(r.rdata.clone())
                 && let Ok(octets) = <[u8; 4]>::try_from(d)
             {
-                let keep = |name: &str| !rules.wants_tunnel(None, Some(name));
+                let keep = |name: &str| rules.is_listed(None, &[name]);
                 self.table.record_with(Ipv4Addr::from(octets), &asked, Duration::from_secs(u64::from(r.ttl)), &keep);
             }
         }

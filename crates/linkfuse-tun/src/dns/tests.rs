@@ -245,7 +245,7 @@ async fn answers_are_recorded_ip_to_domain() {
         Rec::A("www.example.com", CDN_SG, 300),
         Rec::A("www.example.com", Ipv4Addr::new(104, 16, 0, 2), 300),
     ]));
-    let out = s.service.answer(&query(7, "WWW.Example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(7, "WWW.Example.com", TYPE_A), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(a_records(&out), [CDN_SG, Ipv4Addr::new(104, 16, 0, 2)]);
     assert_eq!(names_of(&s.table, CDN_SG), ["www.example.com"], "stored lower-case");
@@ -257,7 +257,7 @@ async fn answers_are_recorded_ip_to_domain() {
 async fn aaaa_answers_are_not_recorded() {
     let s = bank_setup();
     s.tunnel.set(Behaviour::Answer(vec![Rec::Aaaa("example.com", "2001:db8::1".parse().expect("ip"), 300)]));
-    let out = s.service.answer(&query(8, "example.com", TYPE_AAAA), &link()).await;
+    let out = s.service.answer(&query(8, "example.com", TYPE_AAAA), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(s.tunnel.calls().len(), 1, "AAAA goes the same way as A");
     assert!(s.table.is_empty());
@@ -267,7 +267,7 @@ async fn aaaa_answers_are_not_recorded() {
 async fn listed_direct_domain_uses_link_dns() {
     let s = bank_setup();
     s.direct.set(Behaviour::Answer(vec![Rec::A("ibank.klikbca.com", CDN_ID, 60)]));
-    let out = s.service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
     assert_eq!(s.direct.calls(), [(Some(LINK_LOCAL), ROUTER)], "asked the link's own DNS, from the link");
     assert!(s.tunnel.calls().is_empty());
@@ -281,14 +281,14 @@ async fn a_link_without_dns_servers_asks_1111_over_the_link() {
         // Only addresses that can't be used from the link's IPv4 address.
         servers: vec!["fe80::1".parse().expect("ip"), IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(ADAPTER_DNS)],
     };
-    s.service.answer(&query(1, "klikbca.com", TYPE_A), &no_dns).await;
+    s.service.answer(&query(1, "klikbca.com", TYPE_A), &no_dns, None).await;
     assert_eq!(s.direct.calls(), [(Some(LINK_LOCAL), Ipv4Addr::new(1, 1, 1, 1))]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn other_names_use_tunnel_upstream() {
     let s = bank_setup();
-    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_SG]);
     assert_eq!(s.tunnel.calls(), [(None, TUNNEL_UPSTREAMS[0])]);
     assert!(s.direct.calls().is_empty());
@@ -298,7 +298,7 @@ async fn other_names_use_tunnel_upstream() {
 async fn second_tunnel_upstream_is_tried_when_the_first_fails() {
     let s = bank_setup();
     s.tunnel.for_server(TUNNEL_UPSTREAMS[0], Behaviour::Hang);
-    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_SG]);
     assert_eq!(s.tunnel.calls(), [(None, TUNNEL_UPSTREAMS[0]), (None, TUNNEL_UPSTREAMS[1])]);
     assert!(s.direct.calls().is_empty());
@@ -307,13 +307,13 @@ async fn second_tunnel_upstream_is_tried_when_the_first_fails() {
 #[tokio::test(start_paused = true)]
 async fn mode_off_and_only_listed_send_unlisted_names_direct() {
     let off = setup(TunnelMode::Off, &[]);
-    off.service.answer(&query(3, "example.com", TYPE_A), &link()).await;
+    off.service.answer(&query(3, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(off.direct.calls().len(), 1);
     assert!(off.tunnel.calls().is_empty());
 
     let only = setup(TunnelMode::OnlyListed, &["*.netflix.com"]);
-    only.service.answer(&query(3, "example.com", TYPE_A), &link()).await;
-    only.service.answer(&query(4, "www.netflix.com", TYPE_A), &link()).await;
+    only.service.answer(&query(3, "example.com", TYPE_A), &link(), None).await;
+    only.service.answer(&query(4, "www.netflix.com", TYPE_A), &link(), None).await;
     assert_eq!(only.direct.calls().len(), 1);
     assert_eq!(only.tunnel.calls().len(), 1);
 }
@@ -325,9 +325,9 @@ async fn direct_upstream_used_when_tunnel_unavailable() {
     s.up.store(false, Ordering::Relaxed);
     s.tunnel.set(Behaviour::Hang); // must never be asked
     let start = tokio::time::Instant::now();
-    let out = s.service.answer(&query(5, "klikbca.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(5, "klikbca.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
-    let out = s.service.answer(&query(6, "example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(6, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
     assert!(start.elapsed() < Duration::from_secs(1), "no tunnel timeout waited: {:?}", start.elapsed());
     assert!(s.tunnel.calls().is_empty());
@@ -339,7 +339,7 @@ async fn tunnel_upstream_failure_falls_back_to_direct() {
     let s = bank_setup();
     s.tunnel.set(Behaviour::Hang);
     let start = tokio::time::Instant::now();
-    let out = s.service.answer(&query(9, "example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(9, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(a_records(&out), [CDN_ID], "answered by the link's DNS");
     assert_eq!(s.tunnel.calls().len(), 2, "both tunnel upstreams tried first");
@@ -349,7 +349,7 @@ async fn tunnel_upstream_failure_falls_back_to_direct() {
     // Upstreams that answer with an error: the same.
     let s = bank_setup();
     s.tunnel.set(Behaviour::Rcode(rcode::SERVFAIL));
-    let out = s.service.answer(&query(10, "example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(10, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
 }
 
@@ -360,7 +360,7 @@ async fn everything_failing_gives_servfail_in_bounded_time() {
     s.direct.set(Behaviour::Hang);
     let start = tokio::time::Instant::now();
     let q = query(0x4242, "example.com", TYPE_A);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::SERVFAIL);
     assert_eq!(id_of(&out), 0x4242);
     assert_eq!(&out[12..], &q[12..], "the question is echoed");
@@ -368,7 +368,7 @@ async fn everything_failing_gives_servfail_in_bounded_time() {
     // A failure is not cached.
     s.direct.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_ID, 60)]));
     s.up.store(false, Ordering::Relaxed);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
 }
 
@@ -379,7 +379,7 @@ async fn upstream_answers_that_do_not_match_are_refused() {
     let other_question = reply(&query(1, "other.test", TYPE_A), &[Rec::A("other.test", CDN_SG, 60)]);
     for bad in [Behaviour::WrongId, Behaviour::Raw(other_question), Behaviour::Raw(vec![1, 2, 3]), Behaviour::Raw(Vec::new())] {
         s.direct.set(bad);
-        let out = s.service.answer(&query(77, "example.com", TYPE_A), &link()).await;
+        let out = s.service.answer(&query(77, "example.com", TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::SERVFAIL);
         assert_eq!(id_of(&out), 77);
     }
@@ -391,7 +391,7 @@ async fn reply_id_matches_query() {
     let s = bank_setup();
     for id in [0u16, 1, 0x8000, 0xffff] {
         let q = query(id, "example.com", TYPE_A);
-        let out = s.service.answer(&q, &link()).await;
+        let out = s.service.answer(&q, &link(), None).await;
         assert_eq!(id_of(&out), id, "fresh answer");
         assert_eq!(&out[12..question_end(&out)], &q[12..question_end(&q)]);
     }
@@ -399,14 +399,14 @@ async fn reply_id_matches_query() {
     assert_eq!(s.tunnel.calls().len(), 1);
     // The question comes back as the asker wrote it, even when the cache holds another case.
     let q = query(0x1234, "EXAMPLE.COM", TYPE_A);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(id_of(&out), 0x1234);
     assert_eq!(&out[12..question_end(&out)], &q[12..question_end(&q)]);
     // Error replies too.
     let mut bad_class = query(0xabcd, "example.com", TYPE_A);
     let n = bad_class.len();
     bad_class[n - 1] = 3; // class CH
-    let out = s.service.answer(&bad_class, &link()).await;
+    let out = s.service.answer(&bad_class, &link(), None).await;
     assert_eq!((id_of(&out), rcode_of(&out)), (0xabcd, rcode::NOTIMP));
 }
 
@@ -420,22 +420,22 @@ async fn only_one_question_of_class_in_is_forwarded() {
     let mut none = query(7, "example.com", TYPE_A);
     none[5] = 0;
     for q in [two, with_answer, none] {
-        let out = s.service.answer(&q, &link()).await;
+        let out = s.service.answer(&q, &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::FORMERR, "{q:?}");
         assert_eq!(id_of(&out), id_of(&q));
         assert_ne!(out[2] & 0x80, 0, "QR set");
     }
     let mut notify = query(8, "example.com", TYPE_A);
     notify[2] |= 4 << 3; // opcode NOTIFY
-    assert_eq!(rcode_of(&s.service.answer(&notify, &link()).await), rcode::NOTIMP);
+    assert_eq!(rcode_of(&s.service.answer(&notify, &link(), None).await), rcode::NOTIMP);
     let mut too_long = query(9, "example.com", TYPE_A);
     too_long.resize(wire::MAX_QUERY + 1, 0);
-    assert_eq!(rcode_of(&s.service.answer(&too_long, &link()).await), rcode::FORMERR);
+    assert_eq!(rcode_of(&s.service.answer(&too_long, &link(), None).await), rcode::FORMERR);
     // Too short for an id, or a reply: nothing to answer.
-    assert!(s.service.answer(&[1], &link()).await.is_empty());
-    assert!(s.service.answer(&reply(&query(1, "a.test", TYPE_A), &[]), &link()).await.is_empty());
+    assert!(s.service.answer(&[1], &link(), None).await.is_empty());
+    assert!(s.service.answer(&reply(&query(1, "a.test", TYPE_A), &[]), &link(), None).await.is_empty());
     // A header alone (an id but no question): FORMERR with that id.
-    let out = s.service.answer(&query(0x0102, "x.test", TYPE_A)[..12], &link()).await;
+    let out = s.service.answer(&query(0x0102, "x.test", TYPE_A)[..12], &link(), None).await;
     assert_eq!((id_of(&out), rcode_of(&out)), (0x0102, rcode::FORMERR));
     assert!(s.tunnel.calls().is_empty() && s.direct.calls().is_empty());
 }
@@ -450,7 +450,7 @@ async fn cname_answers_record_the_asked_name() {
         // Not part of the chain: not recorded.
         Rec::A("unrelated.net", Ipv4Addr::new(5, 5, 5, 5), 300),
     ]));
-    s.service.answer(&query(1, "www.example.com", TYPE_A), &link()).await;
+    s.service.answer(&query(1, "www.example.com", TYPE_A), &link(), None).await;
     assert_eq!(names_of(&s.table, CDN_SG), ["www.example.com"]);
     assert_eq!(names_of(&s.table, Ipv4Addr::new(5, 5, 5, 5)), Vec::<String>::new());
 }
@@ -483,7 +483,7 @@ async fn compressed_cname_chain_is_followed() {
         Arc::new(Patch(r)),
         Arc::new(|| true),
     );
-    let out = service.answer(&q, &link()).await;
+    let out = service.answer(&q, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(names_of(&s.table, CDN_SG), ["a.example.com"]);
 }
@@ -493,17 +493,17 @@ async fn cache_answers_count_down_and_expire() {
     let s = bank_setup();
     s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, 100)]));
     let q = query(1, "example.com", TYPE_A);
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     tokio::time::advance(Duration::from_secs(40)).await;
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(ttls(&out), [60], "the TTL counts down in cached answers");
     assert_eq!(s.tunnel.calls().len(), 1);
     tokio::time::advance(Duration::from_secs(61)).await;
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 2, "expired: asked again");
     // Direct and tunnel answers are kept apart.
     s.up.store(false, Ordering::Relaxed);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
     assert_eq!(s.direct.calls().len(), 1);
 }
@@ -513,9 +513,9 @@ async fn cache_ttl_is_capped_and_negative_answers_kept_briefly() {
     let s = bank_setup();
     s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, 86_400)]));
     let q = query(1, "example.com", TYPE_A);
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     tokio::time::advance(CACHE_TTL_MAX + Duration::from_secs(1)).await;
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 2, "kept at most an hour");
 
     let s = bank_setup();
@@ -528,7 +528,7 @@ async fn cache_ttl_is_capped_and_negative_answers_kept_briefly() {
         }
     }
     let service = DnsService::new(s.rules.clone(), s.table.clone(), Arc::new(FakeDirect(s.direct.clone())), Arc::new(Nx), Arc::new(|| true));
-    let out = service.answer(&q, &link()).await;
+    let out = service.answer(&q, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NXDOMAIN);
     assert_eq!(service.cache_len(), 1, "negative answer cached");
     tokio::time::advance(NEGATIVE_TTL_MAX + Duration::from_secs(1)).await;
@@ -542,7 +542,7 @@ async fn cache_is_bounded() {
     s.direct.set(Behaviour::Answer(vec![Rec::A("x.test", CDN_ID, 600)]));
     for i in 0..CACHE_MAX + 100 {
         let q = query(1, &format!("n{i}.example.com"), TYPE_A);
-        s.service.answer(&q, &link()).await;
+        s.service.answer(&q, &link(), None).await;
         if i == 10 {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
@@ -560,7 +560,7 @@ async fn big_answers_are_not_cached_and_huge_ones_refused() {
     let many: Vec<Rec> = (0..70u8).map(|i| Rec::A("example.com", Ipv4Addr::new(10, 0, 0, i), 60)).collect();
     s.tunnel.set(Behaviour::Answer(many));
     let q = query(1, "example.com", TYPE_A);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR, "passed on");
     assert_eq!(s.service.cache_len(), 0, "not cached");
     let mut huge = reply(&q, &[]);
@@ -568,7 +568,7 @@ async fn big_answers_are_not_cached_and_huge_ones_refused() {
     s.tunnel.set(Behaviour::Raw(huge));
     s.up.store(true, Ordering::Relaxed);
     s.direct.set(Behaviour::Fail);
-    let out = s.service.answer(&query(2, "big.example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(2, "big.example.com", TYPE_A), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::SERVFAIL);
 }
 
@@ -587,28 +587,28 @@ async fn doh_endpoints_refused_only_with_domain_rules() {
     ];
     let with_rules = bank_setup();
     for name in names {
-        let out = with_rules.service.answer(&query(3, name, TYPE_A), &link()).await;
+        let out = with_rules.service.answer(&query(3, name, TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NXDOMAIN, "{name}");
         assert_eq!(id_of(&out), 3);
     }
     assert!(with_rules.tunnel.calls().is_empty() && with_rules.direct.calls().is_empty());
     // Look-alikes are not refused.
     for name in ["notdns.google.com", "xcloudflare-dns.com", "google.com"] {
-        let out = with_rules.service.answer(&query(3, name, TYPE_A), &link()).await;
+        let out = with_rules.service.answer(&query(3, name, TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NOERROR, "{name}");
     }
     // No domain rules (only apps, or mode off): answered normally.
     for s in [setup(TunnelMode::AllExcept, &[]), setup(TunnelMode::Off, &["klikbca.com"])] {
         for name in names {
-            let out = s.service.answer(&query(4, name, TYPE_A), &link()).await;
+            let out = s.service.answer(&query(4, name, TYPE_A), &link(), None).await;
             assert_eq!(rcode_of(&out), rcode::NOERROR, "{name}");
         }
     }
     // Rules change live.
     let s = setup(TunnelMode::AllExcept, &[]);
-    assert_eq!(rcode_of(&s.service.answer(&query(5, "dns.google", TYPE_A), &link()).await), rcode::NOERROR);
+    assert_eq!(rcode_of(&s.service.answer(&query(5, "dns.google", TYPE_A), &link(), None).await), rcode::NOERROR);
     s.rules.replace(rules_for(TunnelMode::AllExcept, &["klikbca.com"]));
-    assert_eq!(rcode_of(&s.service.answer(&query(5, "dns.google", TYPE_A), &link()).await), rcode::NXDOMAIN);
+    assert_eq!(rcode_of(&s.service.answer(&query(5, "dns.google", TYPE_A), &link(), None).await), rcode::NXDOMAIN);
 }
 
 #[test]
@@ -669,7 +669,7 @@ fn domain_table_ttl_is_clamped_and_bounded() {
 
 fn run_answer(service: &DnsService, q: &[u8]) -> Vec<u8> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().expect("runtime");
-    rt.block_on(service.answer(q, &link()))
+    rt.block_on(service.answer(q, &link(), None))
 }
 
 fn check_reply(q: &[u8], out: &[u8]) {
@@ -882,7 +882,7 @@ async fn hostile_queries_get_formerr_with_the_id_and_reach_no_upstream() {
     ];
     let s = failing_setup();
     for (what, q) in &cases {
-        let out = s.service.answer(q, &link()).await;
+        let out = s.service.answer(q, &link(), None).await;
         assert!(out.len() >= 12, "{what}: a reply");
         assert_eq!(id_of(&out), id_of(q), "{what}: id");
         assert_eq!(rcode_of(&out), rcode::FORMERR, "{what}");
@@ -894,13 +894,13 @@ async fn hostile_queries_get_formerr_with_the_id_and_reach_no_upstream() {
     for len in [513, 600, 4096, 65_000] {
         let mut big = query(0x2222, "example.com", TYPE_A);
         big.resize(len, 0xff);
-        let out = s.service.answer(&big, &link()).await;
+        let out = s.service.answer(&big, &link(), None).await;
         assert_eq!((id_of(&out), rcode_of(&out)), (0x2222, rcode::FORMERR), "len {len}");
     }
     // Exactly 512 bytes of a valid query plus padding is still a query and is forwarded.
     let mut exact = query(0x2223, "example.com", TYPE_A);
     exact.resize(wire::MAX_QUERY, 0);
-    let out = s.service.answer(&exact, &link()).await;
+    let out = s.service.answer(&exact, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::SERVFAIL, "forwarded (the fakes fail)");
     assert!(!s.tunnel.calls().is_empty());
 }
@@ -908,14 +908,14 @@ async fn hostile_queries_get_formerr_with_the_id_and_reach_no_upstream() {
 #[tokio::test(start_paused = true)]
 async fn tiny_and_empty_inputs_never_panic() {
     let s = failing_setup();
-    assert!(s.service.answer(&[], &link()).await.is_empty());
+    assert!(s.service.answer(&[], &link(), None).await.is_empty());
     for len in 1..12usize {
         let m: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37)).collect();
         // No full header: nothing is answered (documented in `answer`).
-        assert!(s.service.answer(&m, &link()).await.is_empty(), "{len} bytes");
+        assert!(s.service.answer(&m, &link(), None).await.is_empty(), "{len} bytes");
     }
     // A reply (QR set) gets no answer.
-    assert!(s.service.answer(&raw_msg(1, 0x8000, [1, 0, 0, 0], &[]), &link()).await.is_empty());
+    assert!(s.service.answer(&raw_msg(1, 0x8000, [1, 0, 0, 0], &[]), &link(), None).await.is_empty());
     assert!(s.tunnel.calls().is_empty() && s.direct.calls().is_empty());
 }
 
@@ -927,7 +927,7 @@ async fn pointer_into_the_header_does_not_panic() {
     for target in 0..12u8 {
         for first in [0u8, 1, 3, 5, 0x40, 0xc0, 0xff] {
             let q = raw_msg(u16::from_be_bytes([first, first ^ 0x55]), 0x0100, [1, 0, 0, 0], &[0xc0, target, 0, 1, 0, 1]);
-            let out = s.service.answer(&q, &link()).await;
+            let out = s.service.answer(&q, &link(), None).await;
             check_reply(&q, &out);
             assert!(matches!(rcode_of(&out), rcode::FORMERR | rcode::SERVFAIL), "target {target} first {first}");
         }
@@ -1025,7 +1025,7 @@ async fn hostile_upstream_answers_are_refused_and_record_nothing() {
     ];
     for (what, mangle) in cases {
         let s = made_up_setup(move |q| mangle(base(q), q));
-        let out = s.service.answer(&query(0x3333, "www.example.com", TYPE_A), &link()).await;
+        let out = s.service.answer(&query(0x3333, "www.example.com", TYPE_A), &link(), None).await;
         assert_eq!((id_of(&out), rcode_of(&out)), (0x3333, rcode::SERVFAIL), "{what}");
         assert!(s.table.is_empty(), "{what}: nothing recorded");
         assert_eq!(s.service.cache_len(), 0, "{what}: nothing cached");
@@ -1041,7 +1041,7 @@ async fn an_a_record_that_is_not_four_bytes_records_nothing() {
             push_record(&mut r, &encode_name("www.example.com"), TYPE_A, 60, rdata);
             r
         });
-        let out = s.service.answer(&query(1, "www.example.com", TYPE_A), &link()).await;
+        let out = s.service.answer(&query(1, "www.example.com", TYPE_A), &link(), None).await;
         assert_eq!(id_of(&out), 1);
         assert!(s.table.is_empty(), "rdata {rdata:?}");
     }
@@ -1054,7 +1054,7 @@ async fn a_truncated_answer_is_passed_on_but_not_cached() {
         r[2] |= 0x02; // TC
         r
     });
-    let out = s.service.answer(&query(1, "www.example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(1, "www.example.com", TYPE_A), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(s.service.cache_len(), 0);
 }
@@ -1064,7 +1064,7 @@ async fn only_a_questions_record_and_odd_names_are_not_recorded() {
     // An A record in the answer to an AAAA question is not recorded.
     let s = bank_setup();
     s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, 300)]));
-    s.service.answer(&query(1, "example.com", TYPE_AAAA), &link()).await;
+    s.service.answer(&query(1, "example.com", TYPE_AAAA), &link(), None).await;
     assert!(s.table.is_empty());
 
     // A name with a byte outside a-z 0-9 - _ can't match a rule and is not recorded.
@@ -1075,7 +1075,7 @@ async fn only_a_questions_record_and_odd_names_are_not_recorded() {
         r
     });
     let q = raw_msg(3, 0x0100, [1, 0, 0, 0], &[3, b'a', 0xe9, b'b', 0, 0, 1, 0, 1]);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!((id_of(&out), rcode_of(&out)), (3, rcode::NOERROR));
     assert!(s.table.is_empty(), "a name with an odd byte is not recorded");
 }
@@ -1088,7 +1088,7 @@ async fn a_cname_loop_does_not_hang_and_is_recorded_under_the_asked_name() {
         Rec::Cname("b.example.com", "a.example.com", 60),
         Rec::A("b.example.com", CDN_SG, 60),
     ]));
-    let out = s.service.answer(&query(1, "A.Example.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(1, "A.Example.com", TYPE_A), &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
     assert_eq!(names_of(&s.table, CDN_SG), ["a.example.com"]);
 }
@@ -1098,7 +1098,7 @@ async fn domain_table_ttl_from_answers_is_clamped_through_the_service() {
     for (ttl, kept_secs, gone_secs) in [(0u32, 29u64, 31u64), (5, 29, 31), (0xffff_ffff, 29, 31), (7200, 3599, 3601), (120, 119, 121)] {
         let s = bank_setup();
         s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, ttl)]));
-        s.service.answer(&query(1, "example.com", TYPE_A), &link()).await;
+        s.service.answer(&query(1, "example.com", TYPE_A), &link(), None).await;
         tokio::time::advance(Duration::from_secs(kept_secs)).await;
         assert!(!s.table.lookup(CDN_SG).is_empty(), "ttl {ttl}: still there after {kept_secs} s");
         tokio::time::advance(Duration::from_secs(gone_secs - kept_secs)).await;
@@ -1150,7 +1150,7 @@ async fn a_late_tunnel_answer_is_not_used_and_the_link_dns_answers_within_the_ca
         Arc::new(|| true),
     );
     let start = tokio::time::Instant::now();
-    let out = service.answer(&query(4, "example.com", TYPE_A), &link()).await;
+    let out = service.answer(&query(4, "example.com", TYPE_A), &link(), None).await;
     assert_eq!((id_of(&out), rcode_of(&out)), (4, rcode::NOERROR));
     assert_eq!(a_records(&out), [CDN_ID], "the link's answer, not the late tunnel one");
     assert!(start.elapsed() <= ANSWER_BUDGET, "{:?}", start.elapsed());
@@ -1177,7 +1177,7 @@ async fn a_tunnel_that_hangs_forever_still_answers_from_the_link_in_time_for_eve
             s.up.store(up, Ordering::Relaxed);
             s.tunnel.set(Behaviour::Hang);
             let start = tokio::time::Instant::now();
-            let out = s.service.answer(&query(9, name, TYPE_A), &link()).await;
+            let out = s.service.answer(&query(9, name, TYPE_A), &link(), None).await;
             let took = start.elapsed();
             let ctx = format!("{mode:?} {name} up={up}");
             assert_eq!((id_of(&out), rcode_of(&out)), (9, rcode::NOERROR), "{ctx}");
@@ -1202,7 +1202,7 @@ async fn routing_matrix_picks_the_tunnel_only_when_it_is_up_and_the_rules_say_so
             for (name, listed) in [("klikbca.com", true), ("example.com", false), ("WWW.Example.COM", false), ("a.b.klikbca.com", false)] {
                 let s = setup(mode, &["klikbca.com"]);
                 s.up.store(up, Ordering::Relaxed);
-                let out = s.service.answer(&query(1, name, TYPE_A), &link()).await;
+                let out = s.service.answer(&query(1, name, TYPE_A), &link(), None).await;
                 let wants = match mode {
                     Off => false,
                     All => true,
@@ -1228,7 +1228,7 @@ async fn the_tunnel_state_is_read_for_every_question() {
     for (i, up) in [true, false, true, false].into_iter().enumerate() {
         s.up.store(up, Ordering::Relaxed);
         // A different name each time so the cache can't hide the route.
-        let out = s.service.answer(&query(1, &format!("n{i}.example.com"), TYPE_A), &link()).await;
+        let out = s.service.answer(&query(1, &format!("n{i}.example.com"), TYPE_A), &link(), None).await;
         assert_eq!(a_records(&out), [if up { CDN_SG } else { CDN_ID }], "round {i}");
     }
 }
@@ -1243,7 +1243,7 @@ async fn all_upstreams_failing_gives_servfail_with_the_id_for_every_route() {
             s.direct.set(how);
             let start = tokio::time::Instant::now();
             let q = query(0xbeef, "example.com", TYPE_A);
-            let out = s.service.answer(&q, &link()).await;
+            let out = s.service.answer(&q, &link(), None).await;
             assert_eq!((id_of(&out), rcode_of(&out)), (0xbeef, rcode::SERVFAIL), "up={up}");
             assert_eq!(&out[12..], &q[12..], "question echoed");
             assert!(start.elapsed() <= Duration::from_millis(3100), "{:?}", start.elapsed());
@@ -1262,7 +1262,7 @@ async fn the_links_dns_servers_are_filtered_capped_and_asked_in_order() {
     };
     let s = bank_setup();
     s.up.store(false, Ordering::Relaxed);
-    s.service.answer(&query(1, "example.com", TYPE_A), &unusable).await;
+    s.service.answer(&query(1, "example.com", TYPE_A), &unusable, None).await;
     assert_eq!(s.direct.calls(), [(Some(LINK_LOCAL), LINK_FALLBACK_DNS)]);
 
     // The adapter's own address is skipped (no loop), IPv6 skipped, at most three tried.
@@ -1273,7 +1273,7 @@ async fn the_links_dns_servers_are_filtered_capped_and_asked_in_order() {
     let s = bank_setup();
     s.up.store(false, Ordering::Relaxed);
     s.direct.set(Behaviour::Fail);
-    let out = s.service.answer(&query(1, "example.com", TYPE_A), &many).await;
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &many, None).await;
     assert_eq!(rcode_of(&out), rcode::SERVFAIL);
     let asked: Vec<Ipv4Addr> = s.direct.calls().iter().map(|c| c.1).collect();
     assert_eq!(asked, [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)]);
@@ -1284,14 +1284,14 @@ async fn the_links_dns_servers_are_filtered_capped_and_asked_in_order() {
     s.up.store(false, Ordering::Relaxed);
     s.direct.set(Behaviour::Hang);
     let start = tokio::time::Instant::now();
-    let out = s.service.answer(&query(1, "example.com", TYPE_A), &three).await;
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &three, None).await;
     assert_eq!(rcode_of(&out), rcode::SERVFAIL);
     assert!(start.elapsed() <= ANSWER_BUDGET + Duration::from_millis(50), "{:?}", start.elapsed());
     // Second server answers after the first hangs.
     let s = bank_setup();
     s.up.store(false, Ordering::Relaxed);
     s.direct.for_server(Ipv4Addr::new(10, 0, 0, 1), Behaviour::Hang);
-    let out = s.service.answer(&query(1, "example.com", TYPE_A), &three).await;
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &three, None).await;
     assert_eq!(a_records(&out), [CDN_ID]);
     assert_eq!(s.direct.calls().len(), 2);
 }
@@ -1302,16 +1302,16 @@ async fn the_links_dns_servers_are_filtered_capped_and_asked_in_order() {
 async fn the_cache_is_per_route_when_the_rules_change() {
     let s = bank_setup(); // AllExcept [klikbca.com, *.klikbca.com]
     let q = query(1, "klikbca.com", TYPE_A);
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(a_records(&out), [CDN_ID], "direct, and cached as direct");
     // The rules change: the name now goes through the tunnel. The direct answer must not serve it.
     s.rules.replace(rules_for(TunnelMode::AllExcept, &["other.example"]));
-    let out = s.service.answer(&query(2, "klikbca.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(2, "klikbca.com", TYPE_A), &link(), None).await;
     assert_eq!(a_records(&out), [CDN_SG], "asked through the tunnel, not served from the direct cache");
     assert_eq!((s.tunnel.calls().len(), s.direct.calls().len()), (1, 1));
     // Back again: served from the direct entry that is still cached, no new question.
     s.rules.replace(rules_for(TunnelMode::AllExcept, &["klikbca.com"]));
-    let out = s.service.answer(&query(3, "klikbca.com", TYPE_A), &link()).await;
+    let out = s.service.answer(&query(3, "klikbca.com", TYPE_A), &link(), None).await;
     assert_eq!((id_of(&out), a_records(&out)), (3, vec![CDN_ID]));
     assert_eq!((s.tunnel.calls().len(), s.direct.calls().len()), (1, 1));
 }
@@ -1324,19 +1324,19 @@ async fn the_cache_uses_the_smallest_ttl_of_the_answer() {
         Rec::A("e.cdn.net", CDN_SG, 10),
     ]));
     let q = query(1, "example.com", TYPE_A);
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     tokio::time::advance(Duration::from_secs(5)).await;
-    let out = s.service.answer(&q, &link()).await;
+    let out = s.service.answer(&q, &link(), None).await;
     assert_eq!(ttls(&out), [2995, 5]);
     assert_eq!(s.tunnel.calls().len(), 1);
     tokio::time::advance(Duration::from_secs(6)).await;
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 2, "expired with the shortest TTL");
     // TTL 0: not cached at all.
     let s = bank_setup();
     s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, 0)]));
-    s.service.answer(&q, &link()).await;
-    s.service.answer(&q, &link()).await;
+    s.service.answer(&q, &link(), None).await;
+    s.service.answer(&q, &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 2);
     assert_eq!(s.service.cache_len(), 0);
 }
@@ -1359,14 +1359,14 @@ async fn negative_answers_are_cached_only_with_an_soa_and_for_at_most_30_seconds
     for (rc, soa, life) in cases {
         let s = made_up_setup(move |q| reply_full(q, rc, &[], soa));
         let q = query(1, "nothing.example.com", TYPE_A);
-        s.service.answer(&q, &link()).await;
+        s.service.answer(&q, &link(), None).await;
         let ctx = format!("rcode {rc} soa {soa:?}");
         match life {
             None => assert_eq!(s.service.cache_len(), 0, "{ctx}: not cached"),
             Some(secs) => {
                 assert_eq!(s.service.cache_len(), 1, "{ctx}");
                 tokio::time::advance(Duration::from_secs(secs - 1)).await;
-                let out = s.service.answer(&query(0x7777, "nothing.example.com", TYPE_A), &link()).await;
+                let out = s.service.answer(&query(0x7777, "nothing.example.com", TYPE_A), &link(), None).await;
                 assert_eq!((id_of(&out), rcode_of(&out)), (0x7777, rc), "{ctx}: served from the cache with the new id");
                 tokio::time::advance(Duration::from_secs(2)).await;
                 assert!(s.service.cached(&q).is_none(), "{ctx}: gone after {secs} s");
@@ -1378,10 +1378,10 @@ async fn negative_answers_are_cached_only_with_an_soa_and_for_at_most_30_seconds
 #[tokio::test(start_paused = true)]
 async fn the_cache_key_ignores_letter_case_and_keeps_types_apart() {
     let s = bank_setup();
-    s.service.answer(&query(1, "Example.COM", TYPE_A), &link()).await;
-    s.service.answer(&query(2, "example.com", TYPE_A), &link()).await;
+    s.service.answer(&query(1, "Example.COM", TYPE_A), &link(), None).await;
+    s.service.answer(&query(2, "example.com", TYPE_A), &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 1, "same name in another case: one question");
-    s.service.answer(&query(3, "example.com", TYPE_AAAA), &link()).await;
+    s.service.answer(&query(3, "example.com", TYPE_AAAA), &link(), None).await;
     assert_eq!(s.tunnel.calls().len(), 2, "another type: asked again");
 }
 
@@ -1405,7 +1405,7 @@ async fn doh_names_are_refused_for_every_type_subdomain_and_active_mode() {
             "foo.use-application-dns.net",
         ] {
             for qtype in [TYPE_A, TYPE_AAAA, 16, 65] {
-                let out = s.service.answer(&query(5, name, qtype), &link()).await;
+                let out = s.service.answer(&query(5, name, qtype), &link(), None).await;
                 assert_eq!((id_of(&out), rcode_of(&out)), (5, rcode::NXDOMAIN), "{mode:?} {name} {qtype}");
             }
         }
@@ -1414,14 +1414,14 @@ async fn doh_names_are_refused_for_every_type_subdomain_and_active_mode() {
     // Not refused: look-alikes and parents.
     let s = bank_setup();
     for name in ["google", "opendns.com", "quad9.net", "net", "dns.google.evil.com", "adns.google", "one.one.one", "xuse-application-dns.net", "use-application-dns.net.evil.com"] {
-        let out = s.service.answer(&query(6, name, TYPE_A), &link()).await;
+        let out = s.service.answer(&query(6, name, TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NOERROR, "{name}");
     }
     // An empty domain list, or mode off: answered.
     let s = setup(TunnelMode::All, &[]);
-    assert_eq!(rcode_of(&s.service.answer(&query(7, "dns.google", TYPE_A), &link()).await), rcode::NOERROR);
+    assert_eq!(rcode_of(&s.service.answer(&query(7, "dns.google", TYPE_A), &link(), None).await), rcode::NOERROR);
     let s = setup(TunnelMode::Off, &["klikbca.com"]);
-    assert_eq!(rcode_of(&s.service.answer(&query(7, "use-application-dns.net", TYPE_A), &link()).await), rcode::NOERROR);
+    assert_eq!(rcode_of(&s.service.answer(&query(7, "use-application-dns.net", TYPE_A), &link(), None).await), rcode::NOERROR);
 }
 
 #[test]
@@ -1670,10 +1670,10 @@ async fn the_service_keeps_names_that_the_rules_send_direct() {
         Arc::new(SameIp(BANK_IP)),
         Arc::new(|| true),
     );
-    service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link()).await;
+    service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link(), None).await;
     // A page looks up names of its own that point at the bank's address.
     for i in 0..NAMES_PER_IP + 2 {
-        service.answer(&query(2, &format!("evil{i}.example"), TYPE_A), &link()).await;
+        service.answer(&query(2, &format!("evil{i}.example"), TYPE_A), &link(), None).await;
     }
     let names = names_of(&s.table, BANK_IP);
     assert_eq!(names.len(), NAMES_PER_IP);
@@ -1690,7 +1690,7 @@ async fn answers_in_flight_are_limited() {
     for i in 0..MAX_IN_FLIGHT {
         let service = service.clone();
         let q = query(u16::try_from(i).expect("small"), &format!("n{i}.example.com"), TYPE_A);
-        running.push(tokio::spawn(async move { service.answer(&q, &link()).await }));
+        running.push(tokio::spawn(async move { service.answer(&q, &link(), None).await }));
     }
     // Wait until each of them is asking upstream.
     let start = std::time::Instant::now();
@@ -1700,7 +1700,7 @@ async fn answers_in_flight_are_limited() {
     }
     let q = query(0x7777, "one-more.example.com", TYPE_A);
     let started = std::time::Instant::now();
-    let out = service.answer(&q, &link()).await;
+    let out = service.answer(&q, &link(), None).await;
     assert!(started.elapsed() < Duration::from_millis(100));
     assert_eq!((id_of(&out), rcode_of(&out)), (0x7777, rcode::REFUSED));
     assert_eq!(&out[12..], &q[12..], "the question is echoed");
@@ -1713,7 +1713,7 @@ async fn answers_in_flight_are_limited() {
     }
     // Once they are gone, answers work again.
     s.tunnel.set(Behaviour::Answer(vec![Rec::A("one-more.example.com", CDN_SG, 60)]));
-    let out = service.answer(&q, &link()).await;
+    let out = service.answer(&q, &link(), None).await;
     assert_eq!(rcode_of(&out), rcode::NOERROR);
 }
 
@@ -1756,7 +1756,7 @@ async fn the_edns_size_asked_upstream_is_at_most_1232() {
     let opt_size = |m: &[u8]| u16::from_be_bytes([m[m.len() - 8], m[m.len() - 7]]);
     for (asked, sent) in [(4096u16, 1232u16), (1232, 1232), (1400, 1232), (512, 512)] {
         let q = with_opt(1, &format!("s{asked}.example.com"), asked);
-        let out = service.answer(&q, &link()).await;
+        let out = service.answer(&q, &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NOERROR);
         let up = keeps.0.lock().expect("lock").last().cloned().expect("asked");
         assert_eq!(up.len(), q.len(), "nothing added or removed");
@@ -1765,7 +1765,7 @@ async fn the_edns_size_asked_upstream_is_at_most_1232() {
     }
     // No OPT: none is added.
     let q = query(2, "plain.example.com", TYPE_A);
-    service.answer(&q, &link()).await;
+    service.answer(&q, &link(), None).await;
     let up = keeps.0.lock().expect("lock").last().cloned().expect("asked");
     assert_eq!(up.len(), q.len());
 }
@@ -1782,11 +1782,11 @@ async fn more_doh_names_are_refused() {
         "dns.adguard-dns.com",
         "family.dns.adguard-dns.com",
     ] {
-        let out = s.service.answer(&query(3, name, TYPE_A), &link()).await;
+        let out = s.service.answer(&query(3, name, TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NXDOMAIN, "{name}");
     }
     for name in ["nextdns.io", "adguard-dns.com", "dns12.quad9.net"] {
-        let out = s.service.answer(&query(3, name, TYPE_A), &link()).await;
+        let out = s.service.answer(&query(3, name, TYPE_A), &link(), None).await;
         assert_eq!(rcode_of(&out), rcode::NOERROR, "{name}");
     }
 }
@@ -1818,5 +1818,238 @@ fn more_doh_addresses() {
         let ip: IpAddr = ip.parse().expect("ip");
         assert!(is_doh_endpoint(ip, 443) && is_doh_endpoint(ip, 853), "{ip}");
         assert!(!is_doh_endpoint(ip, 53), "{ip}");
+    }
+}
+
+// ---- exact eviction, listed names kept, the asking app ----
+
+#[tokio::test(start_paused = true)]
+async fn table_wide_eviction_never_drops_a_kept_name_while_unkept_names_exist() {
+    let keep = |n: &str| n.ends_with(".bank.example");
+    let t = DomainTable::new();
+    // Many kept names, recorded first, so they are older than every other name.
+    let kept = 200u32;
+    for i in 0..kept {
+        t.record_with(Ipv4Addr::from(0x0a00_0000 + i), &format!("n{i}.bank.example"), Duration::from_secs(600), &keep);
+    }
+    // A flood of names that are not kept, three times the table's size.
+    let flood = DOMAIN_TABLE_MAX as u32 * 3;
+    for i in 0..flood {
+        t.record_with(Ipv4Addr::from(0x0b00_0000 + i), "evil.example", Duration::from_secs(600), &keep);
+        assert!(t.len() <= DOMAIN_TABLE_MAX);
+    }
+    assert_eq!(t.len(), DOMAIN_TABLE_MAX);
+    for i in 0..kept {
+        assert_eq!(names_of(&t, Ipv4Addr::from(0x0a00_0000 + i)), [format!("n{i}.bank.example")]);
+    }
+    // The newest flood names got in; the oldest went.
+    assert!(!t.lookup(Ipv4Addr::from(0x0b00_0000 + flood - 1)).is_empty());
+    assert!(t.lookup(Ipv4Addr::from(0x0b00_0000)).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_kept_by_the_current_rules_is_not_evicted_though_it_was_not_kept_when_recorded() {
+    let t = DomainTable::new();
+    let late = Ipv4Addr::new(10, 9, 9, 9);
+    // Recorded while the rules did not keep it (say the user added the domain later).
+    t.record_with(late, "late.bank.example", Duration::from_secs(600), &|_| false);
+    let keep = |n: &str| n.ends_with(".bank.example");
+    for i in 0..DOMAIN_TABLE_MAX as u32 * 2 {
+        t.record_with(Ipv4Addr::from(0x0b00_0000 + i), "evil.example", Duration::from_secs(600), &keep);
+    }
+    assert_eq!(t.len(), DOMAIN_TABLE_MAX);
+    assert_eq!(names_of(&t, late), ["late.bank.example"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_every_name_kept_the_oldest_goes_and_the_new_one_gets_in() {
+    let t = DomainTable::new();
+    for i in 0..DOMAIN_TABLE_MAX as u32 {
+        t.record_with(Ipv4Addr::from(0x0a00_0000 + i), "n.bank.example", Duration::from_secs(600), &|_| true);
+    }
+    let newest = Ipv4Addr::new(10, 200, 0, 1);
+    t.record_with(newest, "new.bank.example", Duration::from_secs(600), &|_| true);
+    assert_eq!(t.len(), DOMAIN_TABLE_MAX);
+    assert!(t.lookup(Ipv4Addr::from(0x0a00_0000)).is_empty(), "the oldest went");
+    assert!(!t.lookup(Ipv4Addr::from(0x0a00_0001)).is_empty());
+    assert_eq!(names_of(&t, newest), ["new.bank.example"]);
+    // A refreshed name is no longer the oldest.
+    t.record_with(Ipv4Addr::from(0x0a00_0001), "n.bank.example", Duration::from_secs(600), &|_| true);
+    t.record_with(Ipv4Addr::new(10, 200, 0, 2), "new2.bank.example", Duration::from_secs(600), &|_| true);
+    assert!(!t.lookup(Ipv4Addr::from(0x0a00_0001)).is_empty());
+    assert!(t.lookup(Ipv4Addr::from(0x0a00_0002)).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn listed_names_are_kept_in_both_list_modes() {
+    for mode in [TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let s = setup(mode, &["klikbca.com", "*.klikbca.com"]);
+        let service = DnsService::new(
+            s.rules.clone(),
+            s.table.clone(),
+            Arc::new(SameIp(BANK_IP)),
+            Arc::new(SameIp(BANK_IP)),
+            Arc::new(|| true),
+        );
+        service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link(), None).await;
+        for i in 0..NAMES_PER_IP + 2 {
+            service.answer(&query(2, &format!("evil{i}.example"), TYPE_A), &link(), None).await;
+        }
+        let names = names_of(&s.table, BANK_IP);
+        assert_eq!(names.len(), NAMES_PER_IP);
+        assert!(names.contains(&"ibank.klikbca.com".to_string()), "{mode:?}: {names:?}");
+    }
+}
+
+fn rules_with_apps(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig {
+        mode,
+        apps: apps.iter().map(|a| a.to_string()).collect(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+        ..TunnelConfig::default()
+    })
+}
+
+#[tokio::test]
+async fn a_direct_listed_apps_lookup_of_an_unlisted_name_goes_direct_in_all_except() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::AllExcept, &["game.exe"], &["klikbca.com"]));
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &link(), Some("game.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    assert!(s.tunnel.calls().is_empty());
+    // A full path works, in any case.
+    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link(), Some(r"C:\Games\GAME.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    assert!(s.tunnel.calls().is_empty());
+    // Another program, or an unknown one, asks through the tunnel.
+    let out = s.service.answer(&query(3, "example.com", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_SG]);
+    let out = s.service.answer(&query(4, "example.com", TYPE_A), &link(), None).await;
+    assert_eq!(a_records(&out), [CDN_SG]);
+}
+
+#[tokio::test]
+async fn a_tunnel_listed_apps_lookup_goes_via_the_tunnel_in_only_listed() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::OnlyListed, &["discord.exe"], &["netflix.com"]));
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &link(), Some("discord.exe")).await;
+    assert_eq!(a_records(&out), [CDN_SG]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+    // Other programs ask directly.
+    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    let out = s.service.answer(&query(3, "example.com", TYPE_A), &link(), None).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+    // The tunnel not up, or mode off: direct even for the listed app.
+    s.up.store(false, Ordering::Relaxed);
+    let out = s.service.answer(&query(4, "other.example", TYPE_A), &link(), Some("discord.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    s.up.store(true, Ordering::Relaxed);
+    s.rules.replace(rules_with_apps(TunnelMode::Off, &["discord.exe"], &[]));
+    let out = s.service.answer(&query(5, "third.example", TYPE_A), &link(), Some("discord.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+}
+
+// ---- tester additions (task 12a) ----
+
+#[tokio::test(start_paused = true)]
+async fn the_cache_never_hands_one_apps_route_answer_to_another_app() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::AllExcept, &["game.exe"], &["klikbca.com"]));
+    let out = s.service.answer(&query(1, "example.com", TYPE_A), &link(), Some("game.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    let out = s.service.answer(&query(2, "example.com", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_SG]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+    let out = s.service.answer(&query(3, "example.com", TYPE_A), &link(), Some("game.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listed_name_asked_by_any_app_goes_direct_in_all_except_and_via_tunnel_in_only_listed() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::AllExcept, &["game.exe"], &["klikbca.com"]));
+    s.direct.set(Behaviour::Answer(vec![Rec::A("klikbca.com", BANK_IP, 300)]));
+    let out = s.service.answer(&query(1, "klikbca.com", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [BANK_IP]);
+    assert!(s.tunnel.calls().is_empty());
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::OnlyListed, &["game.exe"], &["netflix.com"]));
+    s.tunnel.set(Behaviour::Answer(vec![Rec::A("netflix.com", CDN_SG, 300)]));
+    let out = s.service.answer(&query(1, "netflix.com", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_SG]);
+    assert_eq!(s.tunnel.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mode_all_sends_every_app_via_the_tunnel_and_off_or_down_goes_direct() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::All, &["game.exe"], &[]));
+    for (i, app) in [None, Some("game.exe"), Some("chrome.exe")].into_iter().enumerate() {
+        let out = s.service.answer(&query(1, &format!("n{i}.example"), TYPE_A), &link(), app).await;
+        assert_eq!(a_records(&out), [CDN_SG], "{app:?}");
+    }
+    s.up.store(false, Ordering::Relaxed);
+    let out = s.service.answer(&query(2, "down.example", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+    s.up.store(true, Ordering::Relaxed);
+    s.rules.replace(rules_with_apps(TunnelMode::Off, &[], &[]));
+    let out = s.service.answer(&query(3, "off.example", TYPE_A), &link(), Some("chrome.exe")).await;
+    assert_eq!(a_records(&out), [CDN_ID]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_apps_answer_is_recorded_in_the_table_too() {
+    let s = bank_setup();
+    s.rules.replace(rules_with_apps(TunnelMode::AllExcept, &["game.exe"], &["klikbca.com"]));
+    s.service.answer(&query(1, "example.com", TYPE_A), &link(), Some("game.exe")).await;
+    assert_eq!(names_of(&s.table, CDN_ID), ["example.com"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_name_survives_per_address_floods_and_expired_names_go_first() {
+    let keep = |n: &str| n.ends_with(".bank.example");
+    let t = DomainTable::new();
+    let ip = Ipv4Addr::new(10, 1, 1, 1);
+    t.record_with(ip, "a.bank.example", Duration::from_secs(600), &keep);
+    for i in 0..NAMES_PER_IP * 3 {
+        t.record_with(ip, &format!("evil{i}.example"), Duration::from_secs(600), &keep);
+    }
+    let names = names_of(&t, ip);
+    assert_eq!(names.len(), NAMES_PER_IP);
+    assert!(names.contains(&"a.bank.example".to_string()));
+    let t = DomainTable::new();
+    for i in 0..DOMAIN_TABLE_MAX as u32 {
+        let (name, ttl) = if i % 2 == 0 { ("k.bank.example", 600) } else { ("x.example", 30) };
+        t.record_with(Ipv4Addr::from(0x0a00_0000 + i), name, Duration::from_secs(ttl), &keep);
+    }
+    tokio::time::advance(Duration::from_secs(40)).await;
+    for i in 0..DOMAIN_TABLE_MAX as u32 / 2 {
+        t.record_with(Ipv4Addr::from(0x0c00_0000 + i), "y.example", Duration::from_secs(600), &keep);
+    }
+    for i in (0..DOMAIN_TABLE_MAX as u32).step_by(2) {
+        assert!(!t.lookup(Ipv4Addr::from(0x0a00_0000 + i)).is_empty(), "kept name {i} was evicted");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_old_kept_names_survive_a_mixed_flood_with_refreshes() {
+    let keep = |n: &str| n.ends_with(".bank.example");
+    let t = DomainTable::new();
+    let kept = 100u32;
+    for i in 0..kept {
+        t.record_with(Ipv4Addr::from(0x0a00_0000 + i), "k.bank.example", Duration::from_secs(600), &keep);
+    }
+    for round in 0..3u32 {
+        for i in 0..DOMAIN_TABLE_MAX as u32 {
+            t.record_with(Ipv4Addr::from(0x0b00_0000 + (i + round * 7) % 5000), "u.example", Duration::from_secs(600), &keep);
+        }
+    }
+    assert!(t.len() <= DOMAIN_TABLE_MAX);
+    for i in 0..kept {
+        assert!(!t.lookup(Ipv4Addr::from(0x0a00_0000 + i)).is_empty(), "kept name {i} was evicted");
     }
 }

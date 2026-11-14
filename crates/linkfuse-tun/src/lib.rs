@@ -20,6 +20,7 @@ pub mod dns;
 pub mod flows;
 pub mod pipe;
 pub mod routes;
+pub mod splitter;
 pub mod tunnel;
 pub mod v6block;
 #[cfg(windows)]

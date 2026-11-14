@@ -1,0 +1,1449 @@
+use super::*;
+use etherparse::{PacketBuilder, PacketBuilderStep, TcpHeader};
+use linkfuse_core::config::{TunnelConfig, TunnelMode};
+use proptest::prelude::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const APP_IP: [u8; 4] = [198, 18, 0, 1];
+const SITE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+const BANK: Ipv4Addr = Ipv4Addr::new(103, 28, 0, 7);
+const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+const OWN_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 30);
+const UDP_IDLE: Duration = Duration::from_secs(60);
+
+fn rules(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig {
+        mode,
+        apps: apps.iter().map(|a| a.to_string()).collect(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+        ..TunnelConfig::default()
+    })
+}
+
+fn tcp_with(
+    sport: u16,
+    dst: Ipv4Addr,
+    dport: u16,
+    flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>,
+) -> Vec<u8> {
+    let mut v = Vec::new();
+    flags(PacketBuilder::ipv4(APP_IP, dst.octets(), 64).tcp(sport, dport, 1_000, 64_240)).write(&mut v, &[1, 2, 3]).expect("build");
+    v
+}
+
+fn syn(sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+    tcp_with(sport, dst, dport, |b| b.syn())
+}
+
+fn ack(sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+    tcp_with(sport, dst, dport, |b| b.ack(1))
+}
+
+fn udp(sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+    let mut v = Vec::new();
+    PacketBuilder::ipv4(APP_IP, dst.octets(), 64).udp(sport, dport).write(&mut v, &[7; 20]).expect("build");
+    v
+}
+
+/// The same packet as sent back by the remote side (addresses and ports swapped).
+fn reply_to(pkt: &[u8], flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+    let (key, _) = FlowKey::from_ipv4(pkt).expect("flow");
+    let mut v = Vec::new();
+    flags(PacketBuilder::ipv4(key.dst.ip().octets(), key.src.ip().octets(), 64).tcp(key.dst.port(), key.src.port(), 5, 100))
+        .write(&mut v, &[])
+        .expect("build");
+    v
+}
+
+fn key_of(pkt: &[u8]) -> FlowKey {
+    FlowKey::from_ipv4(pkt).expect("flow").0
+}
+
+/// Fake domain table: address → names.
+type FakeNames = Arc<Mutex<Vec<(Ipv4Addr, Vec<Arc<str>>)>>>;
+
+/// A splitter with switchable rules, tunnel state and domain names.
+struct Rig {
+    splitter: Splitter,
+    rules: Arc<LiveRules>,
+    up: Arc<AtomicBool>,
+    names: FakeNames,
+    asked: Arc<Mutex<Vec<Ipv4Addr>>>,
+}
+
+impl Rig {
+    fn new(r: TunnelRules) -> Rig {
+        let rules = Arc::new(LiveRules::new(r));
+        let up = Arc::new(AtomicBool::new(true));
+        let names: FakeNames = Arc::default();
+        let asked: Arc<Mutex<Vec<Ipv4Addr>>> = Arc::default();
+        let (n, a, u) = (names.clone(), asked.clone(), up.clone());
+        let splitter = Splitter::new(
+            rules.clone(),
+            Box::new(move |ip| {
+                a.lock().expect("lock").push(ip);
+                n.lock().expect("lock").iter().find(|(i, _)| *i == ip).map(|(_, v)| v.clone()).unwrap_or_default()
+            }),
+            Box::new(move || u.load(Ordering::Relaxed)),
+            SplitterConfig { server: Some(SERVER), own_net: OWN_NET, udp_idle: UDP_IDLE },
+        );
+        Rig { splitter, rules, up, names, asked }
+    }
+
+    fn name(&self, ip: Ipv4Addr, names: &[&str]) {
+        self.names.lock().expect("lock").push((ip, names.iter().map(|n| Arc::from(*n)).collect()));
+    }
+
+    fn route(&mut self, pkt: &[u8], now: Instant) -> Verdict {
+        self.splitter.route(pkt, now)
+    }
+}
+
+// ---- decide ----
+
+#[test]
+fn builtin_direct_list_always_wins() {
+    let builtin = [
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "169.254.1.1",
+        "0.1.2.3",
+        "224.0.0.251",
+        "239.255.255.250",
+        "240.0.0.1",
+        "255.255.255.255",
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.19.255.255",
+        "203.0.113.9", // the server
+    ];
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let r = rules(mode, &["discord.exe"], &["example.com"]);
+        for ip in builtin {
+            let ip: Ipv4Addr = ip.parse().expect("ip");
+            let names = [Arc::<str>::from("example.com")];
+            assert_eq!(decide(&r, ip, Some("discord.exe"), &names, true, Some(SERVER), OWN_NET), Route::Direct, "{mode:?} {ip}");
+        }
+    }
+    // Just outside the ranges.
+    let all = rules(TunnelMode::All, &[], &[]);
+    for ip in ["172.32.0.1", "100.128.0.1", "198.20.0.1", "11.0.0.1", "223.255.255.255", "203.0.113.10"] {
+        let ip: Ipv4Addr = ip.parse().expect("ip");
+        assert_eq!(decide(&all, ip, None, &[] as &[Arc<str>], true, Some(SERVER), OWN_NET), Route::Tunnel, "{ip}");
+    }
+    // An adapter subnet configured elsewhere is direct too.
+    let other_net = (Ipv4Addr::new(10, 99, 0, 0), 30);
+    let moved: Ipv4Addr = "11.22.33.44".parse().expect("ip");
+    assert_eq!(decide(&all, moved, None, &[] as &[Arc<str>], true, None, (Ipv4Addr::new(11, 22, 33, 44), 30)), Route::Direct);
+    assert_eq!(decide(&all, moved, None, &[] as &[Arc<str>], true, None, other_net), Route::Tunnel);
+}
+
+#[test]
+fn decision_per_mode() {
+    use TunnelMode::*;
+    let none: &[Arc<str>] = &[];
+    let unlisted: Vec<Arc<str>> = vec![Arc::from("example.com")];
+    let listed: Vec<Arc<str>> = vec![Arc::from("www.klikbca.com")];
+    let mixed: Vec<Arc<str>> = vec![Arc::from("example.com"), Arc::from("www.klikbca.com")];
+    let sets: [&[Arc<str>]; 4] = [none, &unlisted, &listed, &mixed];
+    // Per mode: an unlisted app, then a listed app; per name set above.
+    let table = [
+        (Off, [false; 4], [false; 4]),
+        (All, [true; 4], [true; 4]),
+        (OnlyListed, [false, false, true, true], [true; 4]),
+        (AllExcept, [true, true, false, false], [false; 4]),
+    ];
+    for (mode, other_app, listed_app) in table {
+        let r = rules(mode, &["discord.exe"], &["*.klikbca.com"]);
+        for (i, names) in sets.iter().enumerate() {
+            for (app, want) in [(Some("chrome.exe"), other_app[i]), (Some("discord.exe"), listed_app[i]), (None, other_app[i])] {
+                let got = decide(&r, SITE, app, names, true, Some(SERVER), OWN_NET);
+                assert_eq!(got == Route::Tunnel, want, "{mode:?} app={app:?} names={names:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fail_open_sends_new_flows_direct() {
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let r = rules(mode, &["discord.exe"], &["example.com"]);
+        let names = [Arc::<str>::from("example.com")];
+        assert_eq!(decide(&r, SITE, Some("discord.exe"), &names, false, Some(SERVER), OWN_NET), Route::Direct, "{mode:?}");
+    }
+    // Through the splitter: a new flow goes to the stack while the tunnel is down, and once it
+    // is up again new flows use the tunnel; the direct flow stays direct.
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(40_000, SITE, 443), now), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&ack(40_000, SITE, 443), now), Verdict::Stack, "a flow keeps its route");
+    assert_eq!(rig.route(&syn(40_001, SITE, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn refuse_doh_only_with_domain_rules_and_an_active_mode() {
+    let doh = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 443);
+    let dot = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 853);
+    let dns = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
+    let other = SocketAddrV4::new(SITE, 443);
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let with = rules(mode, &[], &["klikbca.com"]);
+        for proto in [TCP, UDP] {
+            assert!(refuse_doh(&with, doh, proto) && refuse_doh(&with, dot, proto), "{mode:?} {proto}");
+            assert!(!refuse_doh(&with, dns, proto) && !refuse_doh(&with, other, proto));
+        }
+        assert!(!refuse_doh(&with, doh, 1), "only TCP and UDP");
+        assert!(!refuse_doh(&rules(mode, &["discord.exe"], &[]), doh, TCP), "apps alone: no refusal");
+    }
+    assert!(!refuse_doh(&rules(TunnelMode::Off, &[], &["klikbca.com"]), doh, TCP));
+}
+
+// ---- the splitter, packet by packet ----
+
+#[test]
+fn doh_is_refused_with_a_reset_or_dropped() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["klikbca.com"]));
+    let now = Instant::now();
+    let dns_google = Ipv4Addr::new(8, 8, 8, 8);
+    assert_eq!(rig.route(&syn(40_000, dns_google, 443), now), Verdict::RefuseTcp);
+    assert_eq!(rig.route(&ack(40_000, dns_google, 443), now), Verdict::RefuseTcp, "not stored: refused again");
+    assert_eq!(rig.route(&udp(40_001, dns_google, 443), now), Verdict::Drop, "QUIC");
+    assert_eq!(rig.route(&udp(40_002, dns_google, 853), now), Verdict::Drop);
+    assert!(rig.splitter.flows().is_empty());
+    // Plain DNS to it is fine, and without domain rules nothing is refused.
+    assert_eq!(rig.route(&udp(40_003, dns_google, 53), now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::AllExcept, &[], &[]));
+    assert_eq!(rig.route(&syn(40_004, dns_google, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn dns_to_the_adapter_goes_to_the_resolver() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    assert_eq!(rig.route(&udp(50_000, ADAPTER_DNS, 53), now), Verdict::Dns);
+    assert_eq!(rig.route(&udp(50_000, ADAPTER_DNS, 53), now), Verdict::Dns);
+    // DNS over TCP to the adapter goes to the stack (12b serves it there).
+    assert_eq!(rig.route(&syn(50_001, ADAPTER_DNS, 53), now), Verdict::Stack);
+    // Other ports of that address are just the own subnet.
+    assert_eq!(rig.route(&udp(50_002, ADAPTER_DNS, 54), now), Verdict::Stack);
+    assert!(rig.splitter.flows().len() <= 2, "DNS questions are not flows");
+    rig.up.store(false, Ordering::Relaxed);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&udp(50_003, ADAPTER_DNS, 53), now), Verdict::Dns);
+}
+
+#[test]
+fn flows_keep_their_route_after_rules_change() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    rig.name(BANK, &["www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(41_000, BANK, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), Verdict::Tunnel, "running flows keep their decision");
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn new_flows_use_the_new_rules_immediately() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    rig.name(BANK, &["www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(42_000, BANK, 443), now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    assert_eq!(rig.route(&syn(42_001, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&syn(42_003, SITE, 443), now), Verdict::Stack);
+}
+
+#[test]
+fn a_listed_name_wins_for_a_shared_address() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    let now = Instant::now();
+    // A page looked up a name of its own that points at the bank's address.
+    rig.name(BANK, &["evil.example", "www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(43_000, BANK, 443), now), Verdict::Stack);
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.netflix.com"]));
+    rig.name(SITE, &["other.example", "www.netflix.com"]);
+    assert_eq!(rig.route(&syn(43_001, SITE, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn flow_table_is_bounded_and_expires() {
+    let t0 = Instant::now();
+    let mut table = FlowTable::new(UDP_IDLE);
+    let key = |i: u32, proto: u8| FlowKey {
+        proto,
+        src: SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 1), (i % 60_000) as u16 + 1),
+        dst: SocketAddrV4::new(Ipv4Addr::from(0x0b00_0000 + i), 443),
+    };
+    let none = TcpFlags::default();
+    for i in 0..FLOW_TABLE_MAX as u32 + 100 {
+        table.insert(key(i, TCP), Route::Tunnel, none, t0 + Duration::from_millis(u64::from(i)));
+        assert!(table.len() <= FLOW_TABLE_MAX);
+    }
+    assert_eq!(table.len(), FLOW_TABLE_MAX);
+    let late = t0 + Duration::from_secs(100);
+    // The least recently seen went first.
+    assert_eq!(table.outbound(key(0, TCP), none, late), None);
+    assert_eq!(table.outbound(key(99, TCP), none, late), None);
+    assert_eq!(table.outbound(key(100, TCP), none, late), Some(Route::Tunnel));
+    // A packet makes a flow recently seen: it is not the next to go.
+    table.insert(key(1_000_000, TCP), Route::Direct, none, late);
+    assert_eq!(table.outbound(key(100, TCP), none, late), Some(Route::Tunnel), "seen just now");
+    assert_eq!(table.outbound(key(101, TCP), none, late), None, "the oldest went");
+
+    // Idle expiry: TCP 2 h after the last packet, UDP after udp_idle.
+    let mut table = FlowTable::new(UDP_IDLE);
+    table.insert(key(1, TCP), Route::Tunnel, none, t0);
+    table.insert(key(2, UDP), Route::Tunnel, none, t0);
+    let t = t0 + UDP_IDLE - Duration::from_secs(1);
+    assert_eq!(table.outbound(key(2, UDP), none, t), Some(Route::Tunnel));
+    assert_eq!(table.outbound(key(2, UDP), none, t + UDP_IDLE), None, "idle UDP flow expired");
+    assert_eq!(table.outbound(key(1, TCP), none, t0 + TCP_IDLE - Duration::from_secs(1)), Some(Route::Tunnel));
+    let t = t0 + TCP_IDLE - Duration::from_secs(1);
+    assert_eq!(table.outbound(key(1, TCP), none, t + TCP_IDLE - Duration::from_secs(1)), Some(Route::Tunnel), "refreshed");
+    assert_eq!(table.outbound(key(1, TCP), none, t + TCP_IDLE * 3), None);
+    assert!(table.is_empty());
+
+    // A sweep frees expired flows without a packet for them.
+    table.insert(key(3, UDP), Route::Direct, none, t0);
+    table.insert(key(4, TCP), Route::Direct, none, t0);
+    table.sweep(t0 + UDP_IDLE);
+    assert_eq!(table.len(), 1);
+    // A full table drops expired flows before live ones.
+    let mut small = FlowTable::with_max(4, UDP_IDLE);
+    for i in 0..3 {
+        small.insert(key(i, UDP), Route::Tunnel, none, t0);
+    }
+    small.insert(key(10, TCP), Route::Tunnel, none, t0);
+    let later = t0 + UDP_IDLE + Duration::from_secs(1);
+    small.insert(key(11, TCP), Route::Tunnel, none, later);
+    assert_eq!(small.len(), 2);
+    assert_eq!(small.outbound(key(10, TCP), none, later), Some(Route::Tunnel), "the live one stayed");
+}
+
+#[test]
+fn closed_tcp_flows_expire_after_10_seconds() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let t0 = Instant::now();
+    let open = syn(44_000, SITE, 443);
+    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    // FIN out only: still open (half close) for long.
+    assert_eq!(rig.route(&tcp_with(44_000, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
+    let t1 = t0 + TCP_CLOSED_IDLE * 2;
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), Verdict::Tunnel, "half closed: kept");
+    // FIN back too: closed; gone 10 s after the last packet.
+    rig.splitter.note_reply(&reply_to(&open, |b| b.fin().ack(1)), t1);
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE - Duration::from_secs(1)), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE * 2), Verdict::Stack, "forgotten, decided again");
+
+    // An RST either way: the same.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    let open = syn(44_001, SITE, 443);
+    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&open, |b| b.rst()), t0);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&ack(44_001, SITE, 443), t0 + TCP_CLOSED_IDLE * 2), Verdict::Stack);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(44_002, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(44_002, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&ack(44_002, SITE, 443), t0 + TCP_CLOSED_IDLE * 2), Verdict::Stack);
+    // A reply for an unknown flow changes nothing.
+    rig.splitter.note_reply(&reply_to(&syn(44_999, SITE, 443), |b| b.rst()), t0);
+    rig.splitter.note_reply(&[0x45, 0, 0], t0);
+}
+
+#[test]
+fn a_new_syn_on_a_closed_flows_ports_is_decided_again() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let t0 = Instant::now();
+    let open = syn(45_000, SITE, 443);
+    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(45_000, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&syn(45_000, SITE, 443), t0 + Duration::from_secs(1)), Verdict::Stack);
+    // But a SYN of an open flow (a retry) keeps its route.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), Verdict::Tunnel);
+}
+
+#[test]
+fn forget_tunnel_flows_sends_their_next_packet_direct() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    let now = Instant::now();
+    rig.name(BANK, &["www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(46_000, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(46_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(46_002, BANK, 443), now), Verdict::Stack);
+    // The tunnel becomes unavailable.
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.forget_tunnel_flows(), 2);
+    assert_eq!(rig.splitter.flows().len(), 1, "direct flows stay");
+    assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::Stack, "the stack resets it; the app reconnects");
+    assert_eq!(rig.route(&udp(46_001, SITE, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&ack(46_002, BANK, 443), now), Verdict::Stack);
+    // Back up: those flows stay direct now, new ones use the tunnel.
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(46_003, SITE, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn a_tcp_packet_without_a_flow_never_starts_a_tunnel_flow_mid_stream() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let t0 = Instant::now();
+    // A direct flow (made while the tunnel was down) idles past the TCP limit.
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(56_000, SITE, 443), t0), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    let late = t0 + TCP_IDLE + Duration::from_secs(1);
+    assert_eq!(rig.route(&ack(56_000, SITE, 443), late), Verdict::Stack, "expired direct flow stays direct");
+    assert_eq!(rig.route(&ack(56_000, SITE, 443), late), Verdict::Stack, "recorded as direct");
+    assert_eq!(rig.splitter.flows().len(), 1);
+    // A SYN+ACK, a FIN or a data packet without a flow: direct as well.
+    for (i, pkt) in [
+        tcp_with(56_001, SITE, 443, |b| b.syn().ack(1)),
+        tcp_with(56_002, SITE, 443, |b| b.fin().ack(1)),
+        tcp_with(56_003, SITE, 443, |b| b.ack(1).psh()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(rig.route(pkt, late), Verdict::Stack, "case {i}");
+    }
+    // After forget_tunnel_flows, even with the tunnel back up at once.
+    assert_eq!(rig.route(&syn(56_010, SITE, 443), late), Verdict::Tunnel);
+    rig.splitter.forget_tunnel_flows();
+    assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::Stack);
+    assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::Stack);
+    // No app lookup for them either.
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    assert_eq!(rig.route(&ack(56_020, SITE, 443), t0), Verdict::Stack);
+    assert_eq!(rig.splitter.pending_len(), 0);
+    // A bare SYN and a UDP first packet still decide freshly.
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(56_030, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(56_031, SITE, 443), t0), Verdict::Tunnel);
+}
+
+// ---- finding the app ----
+
+#[test]
+fn the_app_is_asked_only_when_it_can_change_the_route() {
+    let now = Instant::now();
+    // No app list, mode All or Off, a listed name, the built-in list, the tunnel down: no lookup.
+    let cases: [(TunnelRules, Ipv4Addr, bool); 5] = [
+        (rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]), SITE, true),
+        (rules(TunnelMode::All, &["discord.exe"], &[]), SITE, true),
+        (rules(TunnelMode::AllExcept, &["discord.exe"], &["*.klikbca.com"]), BANK, true),
+        (rules(TunnelMode::OnlyListed, &["discord.exe"], &["*.klikbca.com"]), Ipv4Addr::new(192, 168, 1, 5), true),
+        (rules(TunnelMode::OnlyListed, &["discord.exe"], &[]), SITE, false),
+    ];
+    for (i, (r, dst, up)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::new(r);
+        rig.name(BANK, &["www.klikbca.com"]);
+        rig.up.store(up, Ordering::Relaxed);
+        let v = rig.route(&syn(47_000, dst, 443), now);
+        assert!(matches!(v, Verdict::Stack | Verdict::Tunnel), "case {i}: {v:?}");
+        assert_eq!(rig.splitter.pending_len(), 0, "case {i}");
+    }
+    // Otherwise the first packet waits for the app.
+    for mode in [TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let mut rig = Rig::new(rules(mode, &["discord.exe"], &["*.klikbca.com"]));
+        let pkt = syn(47_001, SITE, 443);
+        assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)), "{mode:?}");
+        assert_eq!(key_of(&pkt).owner_proto(), Some(Proto::Tcp));
+        assert_eq!(rig.splitter.pending_len(), 1);
+    }
+}
+
+#[test]
+fn the_apps_answer_releases_the_held_packets_with_its_route() {
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["discord.exe"], &[]));
+    let now = Instant::now();
+    let first = syn(48_000, SITE, 443);
+    let key = key_of(&first);
+    assert_eq!(rig.route(&first, now), Verdict::NeedApp(key));
+    let second = syn(48_000, SITE, 443);
+    assert_eq!(rig.route(&second, now), Verdict::Held);
+    let released = rig.splitter.resolve_app(key, Some("Discord.exe"), now).expect("pending");
+    assert_eq!(released.key, key);
+    assert_eq!(released.route, Route::Tunnel);
+    assert_eq!(released.packets, vec![first.clone(), second]);
+    assert_eq!(rig.splitter.pending_len(), 0);
+    assert_eq!(rig.route(&ack(48_000, SITE, 443), now), Verdict::Tunnel, "later packets follow");
+    assert!(rig.splitter.resolve_app(key, None, now).is_none(), "answered once");
+
+    // Another app: direct.
+    let pkt = udp(48_001, SITE, 3478);
+    let key = key_of(&pkt);
+    assert_eq!(key.owner_proto(), Some(Proto::Udp));
+    assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key));
+    let released = rig.splitter.resolve_app(key, Some("chrome.exe"), now).expect("pending");
+    assert_eq!(released.route, Route::Direct);
+    assert_eq!(rig.route(&pkt, now), Verdict::Stack);
+
+    // All except: a listed app goes direct, an unknown one through the tunnel.
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
+    let a = syn(48_002, SITE, 443);
+    let b = syn(48_003, SITE, 443);
+    assert_eq!(rig.route(&a, now), Verdict::NeedApp(key_of(&a)));
+    assert_eq!(rig.route(&b, now), Verdict::NeedApp(key_of(&b)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&a), Some("game.exe"), now).expect("a").route, Route::Direct);
+    assert_eq!(rig.splitter.resolve_app(key_of(&b), None, now).expect("b").route, Route::Tunnel);
+    // Unknown keys are ignored.
+    assert!(rig.splitter.resolve_app(key_of(&syn(1, SITE, 1)), Some("x.exe"), now).is_none());
+}
+
+#[test]
+fn the_tunnel_state_and_rules_at_the_answer_decide() {
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["discord.exe"], &[]));
+    let now = Instant::now();
+    let pkt = syn(49_000, SITE, 443);
+    assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
+    rig.up.store(false, Ordering::Relaxed);
+    let released = rig.splitter.resolve_app(key_of(&pkt), Some("discord.exe"), now).expect("pending");
+    assert_eq!(released.route, Route::Direct, "fail-open");
+}
+
+#[test]
+fn pending_flows_hold_a_few_packets_and_drop_the_rest() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
+    let now = Instant::now();
+    let pkt = udp(50_000, SITE, 27_015);
+    let key = key_of(&pkt);
+    assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key));
+    for _ in 1..PENDING_PACKETS_MAX {
+        assert_eq!(rig.route(&pkt, now), Verdict::Held);
+    }
+    for _ in 0..5 {
+        assert_eq!(rig.route(&pkt, now), Verdict::Drop, "over {PENDING_PACKETS_MAX} packets");
+    }
+    let released = rig.splitter.resolve_app(key, Some("game.exe"), now).expect("pending");
+    assert_eq!(released.packets.len(), PENDING_PACKETS_MAX);
+    assert_eq!(released.route, Route::Direct);
+}
+
+#[test]
+fn pending_flows_are_bounded_in_number_and_bytes() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
+    let now = Instant::now();
+    for i in 0..PENDING_FLOWS_MAX as u16 {
+        let pkt = syn(1 + i, SITE, 443);
+        assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
+    }
+    assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
+    // One more: decided at once, without the app (domain rules only).
+    let pkt = syn(60_000, SITE, 443);
+    assert_eq!(rig.route(&pkt, now), Verdict::Tunnel);
+    assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
+    assert!(rig.splitter.pending_bytes() <= PENDING_BYTES_MAX);
+
+    // Big packets: the byte bound holds.
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
+    let mut big = Vec::new();
+    PacketBuilder::ipv4(APP_IP, SITE.octets(), 64).udp(1, 9).write(&mut big, &vec![0u8; 60_000]).expect("build");
+    let mut held = 0usize;
+    for i in 0..200u16 {
+        let mut pkt = big.clone();
+        pkt[20..22].copy_from_slice(&(1000 + i).to_be_bytes());
+        match rig.route(&pkt, now) {
+            Verdict::NeedApp(_) => held += pkt.len(),
+            Verdict::Tunnel => {}
+            v => panic!("{v:?}"),
+        }
+        assert!(rig.splitter.pending_bytes() <= PENDING_BYTES_MAX);
+    }
+    assert_eq!(rig.splitter.pending_bytes(), held);
+}
+
+#[test]
+fn flows_without_an_answer_are_decided_without_the_app_after_the_wait() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &["*.klikbca.com"]));
+    let t0 = Instant::now();
+    let a = syn(51_000, SITE, 443);
+    let b = syn(51_001, SITE, 443);
+    assert_eq!(rig.route(&a, t0), Verdict::NeedApp(key_of(&a)));
+    assert_eq!(rig.route(&b, t0 + PENDING_WAIT / 2), Verdict::NeedApp(key_of(&b)));
+    assert!(rig.splitter.expire_pending(t0 + PENDING_WAIT / 2).is_empty());
+    let released = rig.splitter.expire_pending(t0 + PENDING_WAIT);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].key, key_of(&a));
+    assert_eq!(released[0].route, Route::Tunnel);
+    assert_eq!(released[0].packets, vec![a]);
+    assert_eq!(rig.splitter.pending_len(), 1);
+    // A late answer for it is ignored.
+    assert!(rig.splitter.resolve_app(key_of(&released[0].packets[0]), Some("game.exe"), t0 + PENDING_WAIT).is_none());
+}
+
+#[test]
+fn forget_tunnel_flows_leaves_pending_flows_alone() {
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["discord.exe"], &[]));
+    let now = Instant::now();
+    let pkt = syn(52_000, SITE, 443);
+    assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
+    rig.up.store(false, Ordering::Relaxed);
+    rig.splitter.forget_tunnel_flows();
+    assert_eq!(rig.splitter.resolve_app(key_of(&pkt), Some("discord.exe"), now).expect("pending").route, Route::Direct);
+}
+
+#[test]
+fn domain_names_are_looked_up_once_per_new_flow() {
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    let now = Instant::now();
+    for _ in 0..5 {
+        rig.route(&syn(53_000, SITE, 443), now);
+    }
+    assert_eq!(rig.asked.lock().expect("lock").as_slice(), [SITE]);
+    // Not at all for the built-in list or while the tunnel is down.
+    rig.route(&syn(53_001, Ipv4Addr::new(10, 0, 0, 1), 443), now);
+    rig.up.store(false, Ordering::Relaxed);
+    rig.route(&syn(53_002, SITE, 443), now);
+    assert_eq!(rig.asked.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn works_with_the_real_domain_table() {
+    let table = Arc::new(crate::dns::DomainTable::new());
+    let rules = Arc::new(LiveRules::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"])));
+    let t = table.clone();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("runtime");
+    let _guard = rt.enter();
+    let mut splitter = Splitter::new(
+        rules,
+        Box::new(move |ip| t.lookup(ip)),
+        Box::new(|| true),
+        SplitterConfig { server: None, own_net: OWN_NET, udp_idle: UDP_IDLE },
+    );
+    table.record(BANK, "www.klikbca.com", Duration::from_secs(60));
+    table.record(BANK, "evil.example", Duration::from_secs(60));
+    let now = Instant::now();
+    assert_eq!(splitter.route(&syn(54_000, BANK, 443), now), Verdict::Stack);
+    assert_eq!(splitter.route(&syn(54_001, SITE, 443), now), Verdict::Tunnel);
+}
+
+// ---- parsing ----
+
+#[test]
+fn from_ipv4_reads_tcp_and_udp_flows() {
+    let (key, flags) = FlowKey::from_ipv4(&syn(1234, SITE, 443)).expect("tcp");
+    assert_eq!(key, FlowKey { proto: TCP, src: SocketAddrV4::new(APP_IP.into(), 1234), dst: SocketAddrV4::new(SITE, 443) });
+    assert!(flags.syn && !flags.ack && !flags.fin && !flags.rst);
+    let (_, flags) = FlowKey::from_ipv4(&tcp_with(1, SITE, 2, |b| b.fin().ack(5))).expect("tcp");
+    assert!(flags.fin && flags.ack && !flags.syn);
+    let (_, flags) = FlowKey::from_ipv4(&tcp_with(1, SITE, 2, |b| b.rst())).expect("tcp");
+    assert!(flags.rst);
+    let (key, flags) = FlowKey::from_ipv4(&udp(5353, SITE, 53)).expect("udp");
+    assert_eq!(key.proto, UDP);
+    assert_eq!(key.dst, SocketAddrV4::new(SITE, 53));
+    assert_eq!(flags, TcpFlags::default());
+    assert_eq!(key.reversed().src, key.dst);
+    assert_eq!(key.reversed().reversed(), key);
+    assert_eq!(FlowKey { proto: 1, ..key }.owner_proto(), None);
+
+    // Not a TCP or UDP flow.
+    let mut icmp = Vec::new();
+    PacketBuilder::ipv4(APP_IP, SITE.octets(), 64).icmpv4_echo_request(1, 1).write(&mut icmp, &[0; 8]).expect("build");
+    assert!(FlowKey::from_ipv4(&icmp).is_none());
+    let mut v6 = Vec::new();
+    PacketBuilder::ipv6([0xfd; 16], [0x20; 16], 64).udp(1, 2).write(&mut v6, &[]).expect("build");
+    assert!(FlowKey::from_ipv4(&v6).is_none());
+    // Cut short, or a length that doesn't fit.
+    let pkt = syn(1, SITE, 2);
+    for n in 0..pkt.len() {
+        assert!(FlowKey::from_ipv4(&pkt[..n]).is_none(), "{n} bytes");
+    }
+    let mut long_len = pkt.clone();
+    long_len[2..4].copy_from_slice(&(pkt.len() as u16 + 1).to_be_bytes());
+    assert!(FlowKey::from_ipv4(&long_len).is_none());
+    let mut bad_ihl = pkt.clone();
+    bad_ihl[0] = 0x44;
+    assert!(FlowKey::from_ipv4(&bad_ihl).is_none());
+    // Trailing bytes past the IP length are ignored.
+    let mut padded = pkt.clone();
+    padded.extend_from_slice(&[0; 6]);
+    assert_eq!(FlowKey::from_ipv4(&padded), FlowKey::from_ipv4(&pkt));
+}
+
+/// `pkt` as a fragment: `more` sets the more-fragments flag, `offset` is in 8-byte units.
+fn as_fragment(pkt: &[u8], id: u16, more: bool, offset: u16) -> Vec<u8> {
+    let mut p = pkt.to_vec();
+    let len = p.len() as u16;
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p[4..6].copy_from_slice(&id.to_be_bytes());
+    let v = (if more { 0x2000 } else { 0 }) | offset;
+    p[6..8].copy_from_slice(&v.to_be_bytes());
+    p
+}
+
+#[test]
+fn fragments_follow_their_flow() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    let whole = udp(55_000, SITE, 4500);
+    let first = as_fragment(&whole, 77, true, 0);
+    // A later fragment has no ports: it is not a flow by itself.
+    let rest = as_fragment(&whole[..28], 77, false, 185);
+    assert!(FlowKey::from_ipv4(&rest).is_none());
+    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&rest, now), Verdict::Tunnel, "follows the first fragment");
+    // A fragment with another id, or of an unknown datagram, goes to the stack.
+    assert_eq!(rig.route(&as_fragment(&whole[..28], 78, false, 185), now), Verdict::Stack);
+    // Direct flows' fragments go to the stack too.
+    let mut rig = Rig::new(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&first, now), Verdict::Stack);
+    assert_eq!(rig.route(&rest, now), Verdict::Stack);
+    // Fragments of a flow that waits for its app wait with it.
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    assert_eq!(rig.route(&first, now), Verdict::NeedApp(key_of(&whole)));
+    assert_eq!(rig.route(&rest, now), Verdict::Held);
+    let released = rig.splitter.resolve_app(key_of(&whole), Some("game.exe"), now).expect("pending");
+    assert_eq!(released.packets, vec![first.clone(), rest.clone()]);
+    assert_eq!(released.route, Route::Tunnel);
+    // Fragment memory expires and is bounded.
+    assert_eq!(rig.route(&rest, now + FRAGMENT_TTL * 2), Verdict::Stack);
+    for id in 0..FRAGMENTS_MAX as u32 + 50 {
+        rig.route(&as_fragment(&whole, id as u16 ^ 0x5555, true, 0), now);
+        assert!(rig.splitter.fragments_len() <= FRAGMENTS_MAX);
+    }
+}
+
+#[test]
+fn other_packets() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    let mut icmp = Vec::new();
+    PacketBuilder::ipv4(APP_IP, SITE.octets(), 64).icmpv4_echo_request(1, 1).write(&mut icmp, &[0; 8]).expect("build");
+    assert_eq!(rig.route(&icmp, now), Verdict::Stack, "ICMP: as before");
+    let mut v6 = Vec::new();
+    PacketBuilder::ipv6([0xfd; 16], [0x20; 16], 64).udp(1, 2).write(&mut v6, &[]).expect("build");
+    assert_eq!(rig.route(&v6, now), Verdict::Stack, "IPv6 is system.rs's business");
+    assert_eq!(rig.route(&[], now), Verdict::Drop);
+    assert_eq!(rig.route(&[0x45, 0, 0, 10], now), Verdict::Drop);
+    // A TCP or UDP header cut short.
+    let pkt = syn(1, SITE, 2);
+    let mut cut = pkt[..30].to_vec();
+    cut[2..4].copy_from_slice(&30u16.to_be_bytes());
+    assert_eq!(rig.route(&cut, now), Verdict::Drop);
+}
+
+fn run_everything(rig: &mut Rig, pkt: &[u8], now: Instant) {
+    let v = rig.route(pkt, now);
+    if let Verdict::NeedApp(key) = v {
+        rig.splitter.resolve_app(key, Some("x.exe"), now);
+    }
+    rig.splitter.note_reply(pkt, now);
+    rig.splitter.expire_pending(now + PENDING_WAIT);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2000, rng_seed: proptest::test_runner::RngSeed::Fixed(12), ..ProptestConfig::default() })]
+
+    #[test]
+    fn malformed_packets_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..120)) {
+        let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &["*.klikbca.com"]));
+        let now = Instant::now();
+        run_everything(&mut rig, &bytes, now);
+        let _ = FlowKey::from_ipv4(&bytes);
+    }
+
+    #[test]
+    fn mangled_real_packets_never_panic(which in 0usize..3, at in 0usize..48, val in any::<u8>(), cut in 0usize..60) {
+        let base = [syn(1, SITE, 443), udp(2, SITE, 53), as_fragment(&udp(3, SITE, 9), 5, false, 3)];
+        let mut pkt = base[which].clone();
+        if let Some(b) = pkt.get_mut(at) {
+            *b = val;
+        }
+        pkt.truncate(pkt.len().saturating_sub(cut));
+        let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+        run_everything(&mut rig, &pkt, Instant::now());
+    }
+}
+
+// ---- tester additions (task 12a) ----
+
+fn ip(s: &str) -> Ipv4Addr {
+    s.parse().expect("ip")
+}
+
+#[test]
+fn builtin_ranges_at_their_edges() {
+    // (address, goes direct)
+    let cases = [
+        ("9.255.255.255", false),
+        ("10.0.0.0", true),
+        ("10.255.255.255", true),
+        ("11.0.0.0", false),
+        ("172.15.255.255", false),
+        ("172.16.0.0", true),
+        ("172.31.255.255", true),
+        ("172.32.0.0", false),
+        ("192.167.255.255", false),
+        ("192.168.0.0", true),
+        ("192.168.255.255", true),
+        ("192.169.0.0", false),
+        ("100.63.255.255", false),
+        ("100.64.0.0", true),
+        ("100.127.255.255", true),
+        ("100.128.0.0", false),
+        ("126.255.255.255", false),
+        ("127.0.0.0", true),
+        ("127.255.255.255", true),
+        ("128.0.0.0", false),
+        ("169.253.255.255", false),
+        ("169.254.0.0", true),
+        ("169.254.255.255", true),
+        ("169.255.0.0", false),
+        ("198.17.255.255", false),
+        ("198.18.0.0", true),
+        ("198.19.255.255", true),
+        ("198.20.0.0", false),
+        ("0.0.0.0", true),
+        ("0.255.255.255", true),
+        ("1.0.0.0", false),
+        ("223.255.255.255", false),
+        ("224.0.0.0", true),
+        ("239.255.255.255", true),
+        ("240.0.0.0", true),
+        ("255.255.255.254", true),
+        ("255.255.255.255", true),
+    ];
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let r = rules(mode, &["discord.exe"], &["x.example"]);
+        for (addr, direct) in cases {
+            let (app, names): (_, Vec<Arc<str>>) = match mode {
+                TunnelMode::AllExcept => (Some("chrome.exe"), vec![Arc::from("other.example")]),
+                _ => (Some("discord.exe"), vec![Arc::from("x.example")]),
+            };
+            let got = decide(&r, ip(addr), app, &names, true, Some(SERVER), OWN_NET);
+            assert_eq!(got == Route::Direct, direct, "{mode:?} {addr}");
+            assert_eq!(decide(&r, ip(addr), app, &names, false, Some(SERVER), OWN_NET), Route::Direct);
+        }
+    }
+}
+
+#[test]
+fn the_servers_address_is_direct_in_every_mode_even_with_a_listed_name() {
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let r = rules(mode, &["discord.exe"], &["server.example"]);
+        let names = [Arc::<str>::from("server.example")];
+        for app in [None, Some("discord.exe")] {
+            assert_eq!(decide(&r, SERVER, app, &names, true, Some(SERVER), OWN_NET), Route::Direct, "{mode:?}");
+        }
+    }
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    assert_eq!(rig.route(&syn(41_000, SERVER, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(41_001, SERVER, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(41_002, Ipv4Addr::new(203, 0, 113, 8), 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn a_listed_name_wins_in_both_list_modes_for_several_names() {
+    let now = Instant::now();
+    for order in [
+        ["a.example", "www.klikbca.com", "b.example"],
+        ["www.klikbca.com", "a.example", "b.example"],
+        ["a.example", "b.example", "www.klikbca.com"],
+    ] {
+        let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+        rig.name(BANK, &order);
+        assert_eq!(rig.route(&syn(42_000, BANK, 443), now), Verdict::Stack, "{order:?}");
+        let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.klikbca.com"]));
+        rig.name(BANK, &order);
+        assert_eq!(rig.route(&syn(42_001, BANK, 443), now), Verdict::Tunnel, "{order:?}");
+    }
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
+    rig.name(SITE, &["a.example", "b.example"]);
+    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), Verdict::Tunnel);
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.klikbca.com"]));
+    rig.name(SITE, &["a.example", "b.example"]);
+    assert_eq!(rig.route(&syn(42_003, SITE, 443), now), Verdict::Stack);
+}
+
+#[test]
+fn app_listed_and_name_listed_conflicts() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &["*.klikbca.com"]));
+    rig.name(BANK, &["www.klikbca.com"]);
+    let p = syn(43_000, SITE, 443);
+    assert_eq!(rig.route(&p, now), Verdict::NeedApp(key_of(&p)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("game.exe"), now).expect("pending").route, Route::Direct);
+    assert_eq!(rig.route(&syn(43_001, BANK, 443), now), Verdict::Stack);
+    let p = syn(43_002, SITE, 443);
+    assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("chrome.exe"), now).expect("pending").route, Route::Tunnel);
+    let p = syn(43_003, SITE, 443);
+    assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), None, now).expect("pending").route, Route::Tunnel);
+
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &["*.klikbca.com"]));
+    rig.name(BANK, &["www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(43_100, BANK, 443), now), Verdict::Tunnel, "listed name, no app lookup");
+    let p = syn(43_101, SITE, 443);
+    assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("game.exe"), now).expect("pending").route, Route::Tunnel);
+    let p = syn(43_102, SITE, 443);
+    assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("chrome.exe"), now).expect("pending").route, Route::Direct);
+}
+
+#[test]
+fn the_app_is_asked_only_in_list_modes_with_apps_and_a_tunnel() {
+    let now = Instant::now();
+    for mode in [TunnelMode::All, TunnelMode::Off] {
+        let mut rig = Rig::new(rules(mode, &["game.exe"], &[]));
+        assert!(!matches!(rig.route(&syn(44_000, SITE, 443), now), Verdict::NeedApp(_)), "{mode:?}");
+    }
+    for mode in [TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let mut rig = Rig::new(rules(mode, &[], &["x.example"]));
+        assert!(!matches!(rig.route(&syn(44_001, SITE, 443), now), Verdict::NeedApp(_)), "{mode:?}");
+    }
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(44_002, SITE, 443), now), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    let u = udp(44_003, SITE, 9999);
+    assert_eq!(rig.route(&u, now), Verdict::NeedApp(key_of(&u)));
+    assert_eq!(rig.route(&udp(44_004, ip("192.168.1.1"), 9999), now), Verdict::Stack);
+}
+
+#[test]
+fn dns_verdicts_by_port_protocol_and_address() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &["x.example"]));
+    let now = Instant::now();
+    assert_eq!(rig.route(&udp(45_000, ADAPTER_DNS, 53), now), Verdict::Dns);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&udp(45_000, ADAPTER_DNS, 53), now), Verdict::Dns);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&udp(45_001, ADAPTER_DNS, 53), now), Verdict::Dns);
+    assert_eq!(rig.route(&syn(45_002, ADAPTER_DNS, 53), now), Verdict::Stack);
+    assert_eq!(rig.route(&ack(45_002, ADAPTER_DNS, 53), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(45_003, ADAPTER_DNS, 5353), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(45_004, Ipv4Addr::new(198, 18, 0, 3), 53), now), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&udp(45_005, ip("8.8.4.4"), 53), now), Verdict::Tunnel);
+}
+
+#[test]
+fn refused_doh_flows_are_not_stored_and_midstream_packets_are_refused_too() {
+    let now = Instant::now();
+    let doh = Ipv4Addr::new(8, 8, 8, 8);
+    let mut rig = Rig::new(rules(TunnelMode::All, &["x.exe"], &[]));
+    assert_eq!(rig.route(&syn(46_000, doh, 443), now), Verdict::Tunnel);
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["klikbca.com"]));
+    assert_eq!(rig.route(&syn(46_001, doh, 443), now), Verdict::RefuseTcp);
+    assert_eq!(rig.route(&ack(46_001, doh, 443), now), Verdict::RefuseTcp);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(46_002, doh, 443), now), Verdict::RefuseTcp);
+    assert_eq!(rig.route(&udp(46_003, doh, 443), now), Verdict::Drop);
+    assert_eq!(rig.splitter.flows().len(), 0);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &["klikbca.com"]));
+    assert_eq!(rig.route(&syn(46_004, doh, 443), now), Verdict::Stack);
+    rig.rules.replace(rules(TunnelMode::All, &[], &["klikbca.com"]));
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&udp(46_005, doh, 53), now), Verdict::Tunnel);
+}
+
+#[test]
+fn the_first_packet_decision_is_sticky_through_udp_and_tcp() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let (t, u) = (syn(47_000, SITE, 443), udp(47_001, SITE, 443));
+    assert_eq!(rig.route(&t, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&u, now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.up.store(false, Ordering::Relaxed);
+    rig.name(SITE, &["x.example"]);
+    for later in [now + Duration::from_secs(5), now + Duration::from_secs(50)] {
+        assert_eq!(rig.route(&ack(47_000, SITE, 443), later), Verdict::Tunnel);
+        assert_eq!(rig.route(&u, later), Verdict::Tunnel);
+        assert_eq!(rig.route(&t, later), Verdict::Tunnel, "a SYN retry on an open flow keeps its route");
+    }
+    let d = udp(47_002, SITE, 443);
+    assert_eq!(rig.route(&d, now), Verdict::Stack);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&d, now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(47_002, BANK, 443), now), Verdict::Tunnel);
+}
+
+#[test]
+fn forget_tunnel_flows_decides_udp_again_and_keeps_direct_flows() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let tun = udp(48_000, SITE, 443);
+    assert_eq!(rig.route(&tun, now), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    let direct = udp(48_001, SITE, 443);
+    assert_eq!(rig.route(&direct, now), Verdict::Stack);
+    assert_eq!(rig.splitter.forget_tunnel_flows(), 1);
+    assert_eq!(rig.splitter.forget_tunnel_flows(), 0);
+    assert_eq!(rig.route(&tun, now), Verdict::Stack, "decided again: tunnel is down");
+    assert_eq!(rig.route(&direct, now), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&tun, now), Verdict::Stack);
+    assert_eq!(rig.splitter.flows().len(), 2);
+}
+
+#[test]
+fn rules_changes_while_a_flow_waits_use_the_rules_at_the_answer() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    let p = udp(49_000, SITE, 9000);
+    assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+    rig.rules.replace(rules(TunnelMode::Off, &["game.exe"], &[]));
+    assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("game.exe"), now).expect("pending").route, Route::Direct);
+    assert_eq!(rig.route(&p, now), Verdict::Stack);
+    assert!(rig.splitter.resolve_app(key_of(&p), Some("game.exe"), now).is_none());
+}
+
+#[test]
+fn pending_order_is_kept_and_the_bound_is_exactly_eight_packets() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &[]));
+    let first = syn(50_000, SITE, 443);
+    let key = key_of(&first);
+    assert_eq!(rig.route(&first, now), Verdict::NeedApp(key));
+    let mut sent = vec![first.clone()];
+    for i in 1..PENDING_PACKETS_MAX {
+        let p = tcp_with(50_000, SITE, 443, |b| b.ack(i as u32));
+        assert_eq!(rig.route(&p, now), Verdict::Held, "packet {i}");
+        sent.push(p);
+    }
+    assert_eq!(rig.route(&ack(50_000, SITE, 443), now), Verdict::Drop, "the ninth");
+    assert_eq!(rig.route(&ack(50_000, SITE, 443), now), Verdict::Drop);
+    let held: usize = sent.iter().map(Vec::len).sum();
+    assert_eq!(rig.splitter.pending_bytes(), held);
+    let released = rig.splitter.resolve_app(key, Some("chrome.exe"), now).expect("pending");
+    assert_eq!(released.packets, sent, "in order");
+    assert_eq!(released.route, Route::Tunnel);
+    assert_eq!(rig.splitter.pending_bytes(), 0);
+    assert_eq!(rig.splitter.pending_len(), 0);
+}
+
+#[test]
+fn pending_wait_is_exactly_one_second_and_accounting_returns_to_zero() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    for port in 51_000..51_010 {
+        let p = syn(port, SITE, 443);
+        assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
+        rig.route(&ack(port, SITE, 443), now);
+    }
+    assert!(rig.splitter.expire_pending(now + PENDING_WAIT - Duration::from_millis(1)).is_empty());
+    assert_eq!(rig.splitter.pending_len(), 10);
+    let late = rig.splitter.expire_pending(now + PENDING_WAIT);
+    assert_eq!(late.len(), 10);
+    for r in &late {
+        assert_eq!(r.route, Route::Direct, "OnlyListed, no app, no names");
+        assert_eq!(r.packets.len(), 2);
+    }
+    assert_eq!(rig.splitter.pending_len(), 0);
+    assert_eq!(rig.splitter.pending_bytes(), 0);
+    assert_eq!(rig.route(&ack(51_000, SITE, 443), now + PENDING_WAIT), Verdict::Stack);
+}
+
+#[test]
+fn an_overflow_flow_is_decided_by_domain_rules_at_once_not_dropped() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &["game.exe"], &["*.klikbca.com"]));
+    for port in 0..PENDING_FLOWS_MAX as u16 {
+        assert!(matches!(rig.route(&syn(10_000 + port, SITE, 443), now), Verdict::NeedApp(_)));
+    }
+    assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
+    assert_eq!(rig.route(&syn(30_000, SITE, 443), now), Verdict::Tunnel);
+    rig.name(BANK, &["www.klikbca.com"]);
+    assert_eq!(rig.route(&syn(30_001, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.splitter.pending_len(), PENDING_FLOWS_MAX);
+    let first = syn(10_000, SITE, 443);
+    rig.splitter.resolve_app(key_of(&first), None, now).expect("pending");
+    assert!(matches!(rig.route(&syn(30_002, SITE, 443), now), Verdict::NeedApp(_)));
+}
+
+#[test]
+fn the_byte_bound_holds_for_big_packets() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
+    let big = |port: u16| {
+        let mut v = Vec::new();
+        PacketBuilder::ipv4(APP_IP, SITE.octets(), 64).udp(port, 9000).write(&mut v, &vec![0u8; 1400]).expect("build");
+        v
+    };
+    // 1,024 flows x 8 packets of ~1.4 KB would be about 11 MB: the 4 MiB bound must cut in.
+    let mut dropped = 0;
+    for port in 0..PENDING_FLOWS_MAX as u16 {
+        for _ in 0..PENDING_PACKETS_MAX {
+            match rig.route(&big(20_000 + port), now) {
+                Verdict::NeedApp(_) | Verdict::Held => {}
+                Verdict::Drop => dropped += 1,
+                Verdict::Stack => {}
+                v => panic!("unexpected {v:?}"),
+            }
+            assert!(rig.splitter.pending_bytes() <= PENDING_BYTES_MAX);
+        }
+    }
+    assert!(dropped > 0, "the byte bound never cut in");
+    assert!(rig.splitter.pending_bytes() > PENDING_BYTES_MAX - 2000);
+    // Everything held comes back and the count returns to zero.
+    let released = rig.splitter.expire_pending(now + PENDING_WAIT);
+    assert!(released.iter().map(|r| r.packets.len()).sum::<usize>() > 0);
+    assert_eq!(rig.splitter.pending_bytes(), 0);
+    assert_eq!(rig.splitter.pending_len(), 0);
+}
+
+#[test]
+fn flow_table_evicts_the_least_recently_seen_and_touching_saves_a_flow() {
+    let now = Instant::now();
+    let mut t = FlowTable::with_max(3, UDP_IDLE);
+    let k = |n: u16| key_of(&udp(n, SITE, 9));
+    let f = TcpFlags::default();
+    t.insert(k(1), Route::Tunnel, f, now);
+    t.insert(k(2), Route::Tunnel, f, now);
+    t.insert(k(3), Route::Tunnel, f, now);
+    assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
+    t.insert(k(4), Route::Direct, f, now);
+    assert_eq!(t.len(), 3);
+    assert_eq!(t.outbound(k(2), f, now), None, "2 was the least recently seen");
+    assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k(3), f, now), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k(4), f, now), Some(Route::Direct));
+    let mut t = FlowTable::with_max(2, UDP_IDLE);
+    t.insert(k(1), Route::Tunnel, f, now);
+    t.insert(k(2), Route::Tunnel, f, now);
+    t.note_reply(k(1).reversed(), f, now);
+    t.insert(k(3), Route::Tunnel, f, now);
+    assert_eq!(t.outbound(k(2), f, now), None);
+    assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
+    let mut t = FlowTable::with_max(2, UDP_IDLE);
+    t.insert(k(1), Route::Tunnel, f, now);
+    t.insert(k(2), Route::Tunnel, f, now);
+    t.insert(k(2), Route::Direct, f, now);
+    assert_eq!(t.len(), 2);
+    assert_eq!(t.outbound(k(1), f, now), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k(2), f, now), Some(Route::Direct));
+}
+
+#[test]
+fn full_flow_table_prefers_expired_flows_and_stays_bounded() {
+    let now = Instant::now();
+    let mut t = FlowTable::with_max(100, UDP_IDLE);
+    let f = TcpFlags::default();
+    for n in 0..100 {
+        t.insert(key_of(&udp(n, SITE, 9)), Route::Tunnel, f, now);
+    }
+    let later = now + UDP_IDLE;
+    let live = key_of(&udp(1000, SITE, 9));
+    t.insert(live, Route::Direct, f, later);
+    assert_eq!(t.len(), 1, "expired flows were swept");
+    for n in 0..10_000u16 {
+        t.insert(key_of(&udp(2000 + n, SITE, 9)), Route::Tunnel, f, later);
+        assert!(t.len() <= 100);
+    }
+}
+
+#[test]
+fn tcp_and_udp_expiry_edges() {
+    let now = Instant::now();
+    let f = TcpFlags::default();
+    let s = TcpFlags { syn: true, ..f };
+    let tcp = key_of(&syn(1, SITE, 443));
+    let u = key_of(&udp(2, SITE, 443));
+    let one = Duration::from_secs(1);
+    let mut t = FlowTable::new(UDP_IDLE);
+    t.insert(u, Route::Tunnel, f, now);
+    assert_eq!(t.outbound(u, f, now + UDP_IDLE - one), Some(Route::Tunnel));
+    let mut t = FlowTable::new(UDP_IDLE);
+    t.insert(u, Route::Tunnel, f, now);
+    assert_eq!(t.outbound(u, f, now + UDP_IDLE), None);
+    let mut t = FlowTable::new(UDP_IDLE);
+    t.insert(tcp, Route::Tunnel, s, now);
+    assert_eq!(t.outbound(tcp, f, now + TCP_IDLE - one), Some(Route::Tunnel));
+    let mut t = FlowTable::new(UDP_IDLE);
+    t.insert(tcp, Route::Tunnel, s, now);
+    assert_eq!(t.outbound(tcp, f, now + TCP_IDLE), None);
+}
+
+#[test]
+fn tcp_closing_rules() {
+    let now = Instant::now();
+    let f = TcpFlags::default();
+    let fin = TcpFlags { fin: true, ack: true, ..f };
+    let rst = TcpFlags { rst: true, ..f };
+    let s = TcpFlags { syn: true, ..f };
+    let k = key_of(&syn(7, SITE, 443));
+    let ten = TCP_CLOSED_IDLE;
+    let new = || {
+        let mut t = FlowTable::new(UDP_IDLE);
+        t.insert(k, Route::Tunnel, s, now);
+        t
+    };
+
+    let mut t = new();
+    assert_eq!(t.outbound(k, fin, now), Some(Route::Tunnel));
+    assert_eq!(t.outbound(k, f, now + ten * 6), Some(Route::Tunnel), "FIN one way only");
+
+    let mut t = new();
+    t.outbound(k, fin, now);
+    t.note_reply(k.reversed(), fin, now);
+    assert_eq!(t.outbound(k, f, now + ten - Duration::from_millis(1)), Some(Route::Tunnel));
+    let mut t = new();
+    t.outbound(k, fin, now);
+    t.note_reply(k.reversed(), fin, now);
+    assert_eq!(t.outbound(k, f, now + ten), None, "FIN both ways: 10 s");
+
+    let mut t = new();
+    t.note_reply(k.reversed(), fin, now);
+    t.outbound(k, fin, now);
+    assert_eq!(t.outbound(k, f, now + ten), None, "remote FIN first");
+
+    let mut t = new();
+    t.outbound(k, rst, now);
+    assert_eq!(t.outbound(k, f, now + ten), None, "RST from the program");
+    let mut t = new();
+    t.note_reply(k.reversed(), rst, now);
+    assert_eq!(t.outbound(k, f, now + ten), None, "RST from the remote");
+
+    // SYN on a closed flow is decided again, on an open one it is not.
+    let mut t = new();
+    t.outbound(k, rst, now);
+    assert_eq!(t.outbound(k, s, now + Duration::from_secs(1)), None);
+    let mut t = new();
+    assert_eq!(t.outbound(k, s, now), Some(Route::Tunnel));
+    // SYN+ACK on a closed flow is not a new connection.
+    let mut t = new();
+    t.outbound(k, rst, now);
+    assert_eq!(t.outbound(k, TcpFlags { syn: true, ack: true, ..f }, now + Duration::from_secs(1)), Some(Route::Tunnel));
+    // A UDP flow ignores FIN/RST flags.
+    let u = key_of(&udp(8, SITE, 443));
+    let mut t = FlowTable::new(UDP_IDLE);
+    t.insert(u, Route::Tunnel, f, now);
+    t.outbound(u, rst, now);
+    assert_eq!(t.outbound(u, f, now + ten * 2), Some(Route::Tunnel));
+}
+
+#[test]
+fn a_reused_port_after_rst_goes_through_the_decision_again() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let s = syn(52_500, SITE, 443);
+    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&s, now + Duration::from_secs(1)), Verdict::Stack);
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
+    assert_eq!(rig.route(&ack(52_500, SITE, 443), now + Duration::from_secs(2)), Verdict::Tunnel);
+    let n = rig.splitter.flows().len();
+    assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.rst()), now), Verdict::Stack);
+    assert_eq!(rig.splitter.flows().len(), n);
+}
+
+#[test]
+fn non_syn_tcp_without_a_flow_never_reaches_the_tunnel_in_any_mode() {
+    let now = Instant::now();
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let mut rig = Rig::new(rules(mode, &["game.exe"], &["*.klikbca.com"]));
+        rig.name(SITE, &["www.klikbca.com"]);
+        rig.name(BANK, &["other.example"]);
+        for dst in [SITE, BANK] {
+            let pkts = [
+                tcp_with(1, dst, 443, |b| b.ack(1)),
+                tcp_with(2, dst, 443, |b| b.fin().ack(1)),
+                tcp_with(3, dst, 443, |b| b.syn().ack(1)),
+                tcp_with(4, dst, 443, |b| b.psh().ack(1)),
+                tcp_with(5, dst, 443, |b| b),
+            ];
+            for (i, p) in pkts.iter().enumerate() {
+                assert_eq!(rig.route(p, now), Verdict::Stack, "{mode:?} {dst} #{i}");
+            }
+        }
+        assert!(rig.asked.lock().expect("lock").is_empty());
+        assert_eq!(rig.splitter.pending_len(), 0);
+    }
+}
+
+#[test]
+fn a_syn_with_extra_flags_still_decides() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&tcp_with(70, SITE, 443, |b| b.syn().psh()), now), Verdict::Tunnel);
+}
+
+// ---- parser ----
+
+/// An IPv4 packet with a given IHL (in words), zeroed options, protocol and payload.
+fn raw_v4(ihl: u8, proto: u8, total: Option<u16>, payload: &[u8]) -> Vec<u8> {
+    let hlen = usize::from(ihl).max(5) * 4;
+    let mut p = vec![0u8; hlen];
+    p[0] = 0x40 | ihl;
+    let len = total.unwrap_or((hlen + payload.len()) as u16);
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p[8] = 64;
+    p[9] = proto;
+    p[12..16].copy_from_slice(&APP_IP);
+    p[16..20].copy_from_slice(&SITE.octets());
+    p.extend_from_slice(payload);
+    p
+}
+
+fn tcp_header(sport: u16, dport: u16, flags: u8) -> Vec<u8> {
+    let mut h = vec![0u8; 20];
+    h[0..2].copy_from_slice(&sport.to_be_bytes());
+    h[2..4].copy_from_slice(&dport.to_be_bytes());
+    h[12] = 5 << 4;
+    h[13] = flags;
+    h
+}
+
+#[test]
+fn ip_options_are_skipped_and_bad_header_lengths_are_refused() {
+    for ihl in 6..=15u8 {
+        let p = raw_v4(ihl, TCP, None, &tcp_header(1111, 443, 0x02));
+        let (key, flags) = FlowKey::from_ipv4(&p).unwrap_or_else(|| panic!("ihl {ihl}"));
+        assert_eq!((key.src.port(), key.dst.port(), flags.syn), (1111, 443, true), "ihl {ihl}");
+    }
+    for ihl in 0..5u8 {
+        let mut p = raw_v4(5, TCP, None, &tcp_header(1, 2, 2));
+        p[0] = 0x40 | ihl;
+        assert!(FlowKey::from_ipv4(&p).is_none(), "ihl {ihl}");
+    }
+    let mut p = raw_v4(5, TCP, None, &tcp_header(1, 2, 2));
+    p[0] = 0x4f;
+    assert!(FlowKey::from_ipv4(&p).is_none());
+    assert!(FlowKey::from_ipv4(&raw_v4(5, UDP, Some(20), &[])).is_none(), "no UDP header");
+    for total in [0u16, 19, 20, 27, 39] {
+        let p = raw_v4(5, TCP, Some(total), &tcp_header(1, 2, 2));
+        assert!(FlowKey::from_ipv4(&p).is_none(), "total {total}");
+    }
+    assert!(FlowKey::from_ipv4(&raw_v4(5, TCP, Some(41), &tcp_header(1, 2, 2))).is_none());
+    assert!(FlowKey::from_ipv4(&raw_v4(5, TCP, Some(u16::MAX), &tcp_header(1, 2, 2))).is_none());
+    assert!(FlowKey::from_ipv4(&raw_v4(5, UDP, None, &[0, 1, 0, 2, 0, 8, 0])).is_none());
+    assert!(FlowKey::from_ipv4(&raw_v4(5, UDP, None, &[0, 1, 0, 2, 0, 8, 0, 0])).is_some());
+    assert!(FlowKey::from_ipv4(&raw_v4(5, TCP, None, &tcp_header(1, 2, 2)[..19])).is_none());
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    for total in [0u16, 19, 27, 41, u16::MAX] {
+        let p = raw_v4(5, TCP, Some(total), &tcp_header(1, 2, 2));
+        assert_eq!(rig.route(&p, now), Verdict::Drop, "total {total}");
+    }
+    assert_eq!(rig.route(&[], now), Verdict::Drop);
+    assert_eq!(rig.route(&[0x45], now), Verdict::Drop);
+    assert_eq!(rig.route(&[0x60; 40], now), Verdict::Stack, "IPv6 is the caller's");
+    assert_eq!(rig.route(&[0x10; 40], now), Verdict::Drop, "version 1");
+    assert_eq!(rig.splitter.flows().len(), 0);
+}
+
+#[test]
+fn a_packet_with_options_is_the_same_flow_as_one_without() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let with = raw_v4(8, TCP, None, &tcp_header(5000, 443, 0x02));
+    let without = raw_v4(5, TCP, None, &tcp_header(5000, 443, 0x10));
+    assert_eq!(rig.route(&with, now), Verdict::Tunnel);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&without, now), Verdict::Tunnel);
+}
+
+#[test]
+fn fragment_edges() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let whole = udp(56_000, SITE, 4500);
+    let first = as_fragment(&whole, 9, true, 0);
+    let rest = as_fragment(&whole[..28], 9, false, 100);
+    assert_eq!(rig.route(&rest, now), Verdict::Stack, "no first fragment seen");
+    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&rest, now + FRAGMENT_TTL - Duration::from_millis(1)), Verdict::Tunnel);
+    assert_eq!(rig.route(&rest, now + FRAGMENT_TTL), Verdict::Stack, "forgotten after the TTL");
+    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    let mut other = rest.clone();
+    other[12] ^= 1;
+    assert_eq!(rig.route(&other, now), Verdict::Stack, "other source");
+    let mut other = rest.clone();
+    other[9] = TCP;
+    assert_eq!(rig.route(&other, now), Verdict::Stack, "other protocol");
+    for i in 0..(FRAGMENTS_MAX as u16 * 3) {
+        rig.route(&as_fragment(&udp(1000 + (i % 500), SITE, 4500), i, true, 0), now);
+        assert!(rig.splitter.fragments_len() <= FRAGMENTS_MAX);
+    }
+    rig.splitter.sweep(now + FRAGMENT_TTL);
+    assert_eq!(rig.splitter.fragments_len(), 0);
+    // After the tunnel flows are forgotten and the tunnel is down, the tail goes to the stack.
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    rig.splitter.forget_tunnel_flows();
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&rest, now), Verdict::Stack);
+}
+
+#[test]
+fn a_fragmented_dns_question_is_not_sent_to_the_tunnel() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let whole = udp(57_000, ADAPTER_DNS, 53);
+    let first = as_fragment(&whole, 3, true, 0);
+    let rest = as_fragment(&whole[..28], 3, false, 100);
+    assert_eq!(rig.route(&first, now), Verdict::Dns);
+    assert_ne!(rig.route(&rest, now), Verdict::Tunnel);
+}
+
+#[test]
+fn a_fragmented_refused_doh_datagram_does_not_leak_its_tail_to_the_tunnel() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &["klikbca.com"]));
+    let whole = udp(57_100, Ipv4Addr::new(8, 8, 8, 8), 443);
+    let first = as_fragment(&whole, 4, true, 0);
+    let rest = as_fragment(&whole[..28], 4, false, 100);
+    assert_eq!(rig.route(&first, now), Verdict::Drop);
+    assert_ne!(rig.route(&rest, now), Verdict::Tunnel);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4000, rng_seed: proptest::test_runner::RngSeed::Fixed(34), ..ProptestConfig::default() })]
+
+    #[test]
+    fn random_header_fields_never_panic_or_misroute(
+        ihl in 0u8..16,
+        proto in prop_oneof![Just(TCP), Just(UDP), Just(1u8), any::<u8>()],
+        total in any::<u16>(),
+        frag in any::<u16>(),
+        extra in proptest::collection::vec(any::<u8>(), 0..80),
+        mode in 0usize..3,
+    ) {
+        let mut p = raw_v4(ihl, proto, Some(total), &extra);
+        p[0] = 0x40 | ihl;
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
+        let mode = [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept][mode];
+        let mut rig = Rig::new(rules(mode, &["game.exe"], &["x.example"]));
+        let now = Instant::now();
+        let v = rig.route(&p, now);
+        let wellformed = ihl >= 5 && usize::from(total) >= usize::from(ihl) * 4 && usize::from(total) <= p.len();
+        if !wellformed {
+            prop_assert_eq!(v, Verdict::Drop);
+        }
+        run_everything(&mut rig, &p, now);
+        if FlowKey::from_ipv4(&p).is_none() {
+            prop_assert_eq!(rig.splitter.flows().len() + rig.splitter.pending_len(), 0);
+        }
+    }
+}

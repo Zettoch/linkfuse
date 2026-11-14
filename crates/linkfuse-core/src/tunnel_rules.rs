@@ -132,6 +132,11 @@ impl TunnelRules {
         !self.exact.is_empty() || !self.wildcards.is_empty()
     }
 
+    /// Whether the app list has any entry. Only then is it worth finding a flow's program.
+    pub fn has_apps(&self) -> bool {
+        !self.apps.is_empty()
+    }
+
     /// Whether a new flow goes through the tunnel. `app` is the program's file name or full path
     /// (`None` if unknown); `domain` is the name the program looked up (`None` if unknown).
     ///
@@ -140,16 +145,24 @@ impl TunnelRules {
     /// entry, or a wildcard `*.x.y` when it ends in `.x.y`; `*.x.y` does not match `x.y` itself.
     /// A trailing dot on the domain is ignored.
     pub fn wants_tunnel(&self, app: Option<&str>, domain: Option<&str>) -> bool {
+        self.wants_tunnel_for(app, domain.as_slice())
+    }
+
+    /// Like [`TunnelRules::wants_tunnel`], for a flow whose address has several names (a shared
+    /// CDN address). A listed name wins: Only listed sends the flow through the tunnel when any
+    /// name is listed, All except sends it direct when any name is listed.
+    pub fn wants_tunnel_for(&self, app: Option<&str>, names: &[impl AsRef<str>]) -> bool {
         match self.mode {
             TunnelMode::Off => false,
             TunnelMode::All => true,
-            TunnelMode::OnlyListed => self.listed(app, domain),
-            TunnelMode::AllExcept => !self.listed(app, domain),
+            TunnelMode::OnlyListed => self.is_listed(app, names),
+            TunnelMode::AllExcept => !self.is_listed(app, names),
         }
     }
 
-    fn listed(&self, app: Option<&str>, domain: Option<&str>) -> bool {
-        app.is_some_and(|a| self.app_listed(a)) || domain.is_some_and(|d| self.domain_listed(d))
+    /// Whether the app or any of the names is on the lists (whatever the mode).
+    pub fn is_listed(&self, app: Option<&str>, names: &[impl AsRef<str>]) -> bool {
+        app.is_some_and(|a| self.app_listed(a)) || names.iter().any(|d| self.domain_listed(d.as_ref()))
     }
 
     fn app_listed(&self, app: &str) -> bool {
@@ -247,6 +260,54 @@ mod tests {
         let except = rules(AllExcept);
         assert!(!except.wants_tunnel(None, Some("klikbca.com")));
         assert!(except.wants_tunnel(Some("chrome.exe"), None));
+    }
+
+    #[test]
+    fn wants_tunnel_for_several_names_per_mode() {
+        use TunnelMode::*;
+        let none: &[&str] = &[];
+        let unlisted: &[&str] = &["example.com", "cdn.example.net"];
+        let listed: &[&str] = &["klikbca.com", "x.go.id"];
+        let mixed: &[&str] = &["example.com", "klikbca.com", "cdn.example.net"];
+        let names = [none, unlisted, listed, mixed];
+        // Per mode: for an unlisted app, then a listed app; one value per name set above.
+        let table = [
+            (Off, [false, false, false, false], [false, false, false, false]),
+            (All, [true, true, true, true], [true, true, true, true]),
+            // A listed name wins: one listed name is enough.
+            (OnlyListed, [false, false, true, true], [true, true, true, true]),
+            (AllExcept, [true, true, false, false], [false, false, false, false]),
+        ];
+        for (mode, unlisted_app, listed_app) in table {
+            let r = rules(mode);
+            for (i, names) in names.iter().enumerate() {
+                for (app, want) in [(Some("chrome.exe"), unlisted_app[i]), (Some("discord.exe"), listed_app[i])] {
+                    assert_eq!(r.wants_tunnel_for(app, names), want, "{mode:?} app={app:?} names={names:?}");
+                    assert_eq!(r.is_listed(app, names), app == Some("discord.exe") || i >= 2, "{app:?} {names:?}");
+                }
+                assert_eq!(r.wants_tunnel_for(None, names), unlisted_app[i], "{mode:?} no app, names={names:?}");
+            }
+        }
+        // Owned names work too, and the one-name form agrees.
+        let r = rules(AllExcept);
+        let owned: Vec<Arc<str>> = vec![Arc::from("example.com"), Arc::from("KLIKBCA.com.")];
+        assert!(!r.wants_tunnel_for(None, &owned));
+        assert!(r.is_listed(None, &owned));
+        for d in ["example.com", "klikbca.com"] {
+            assert_eq!(r.wants_tunnel(None, Some(d)), r.wants_tunnel_for(None, &[d]));
+        }
+    }
+
+    #[test]
+    fn has_apps_counts_the_app_list() {
+        assert!(rules(TunnelMode::AllExcept).has_apps());
+        assert!(!TunnelRules::default().has_apps());
+        let domains_only = TunnelRules::new(&TunnelConfig {
+            mode: TunnelMode::AllExcept,
+            domains: vec!["klikbca.com".into()],
+            ..TunnelConfig::default()
+        });
+        assert!(!domains_only.has_apps());
     }
 
     #[test]
@@ -379,5 +440,56 @@ mod tests {
         let list = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
         let cfg = crate::Config::from_toml(&format!("[tunnel]\ndomains = [{list}]")).expect("valid");
         assert_eq!(cfg.tunnel.domains, SUGGESTED_DIRECT_DOMAINS);
+    }
+
+    #[test]
+    fn several_names_case_paths_and_dots_are_handled() {
+        use TunnelMode::*;
+        let r = |mode| {
+            TunnelRules::new(&TunnelConfig {
+                mode,
+                apps: vec!["Game.EXE".into()],
+                domains: vec!["klikbca.com".into(), "*.klikbca.com".into()],
+                ..TunnelConfig::default()
+            })
+        };
+        let none: [&str; 0] = [];
+        for mode in [Off, All, OnlyListed, AllExcept] {
+            let r = r(mode);
+            assert!(r.is_listed(None, &["a.example", "IBANK.KlikBCA.com."]));
+            assert!(r.is_listed(None, &["klikbca.com", "a.example"]));
+            assert!(!r.is_listed(None, &["a.example", "klikbca.com.evil.net", "notklikbca.com"]));
+            assert!(!r.is_listed(None, &none));
+            assert!(!r.is_listed(None, &[""]));
+            assert!(r.is_listed(Some(r"C:\Games\GAME.exe"), &none));
+            assert!(r.is_listed(Some("/opt/game.exe"), &["a.example"]));
+            assert!(!r.is_listed(Some("game.exe.bak"), &none));
+            assert!(!r.is_listed(Some(""), &none));
+            let owned = vec![String::from("x.klikbca.com")];
+            assert!(r.is_listed(None, &owned));
+        }
+        let mixed = ["a.example", "b.example", "www.klikbca.com", "c.example"];
+        assert!(!r(AllExcept).wants_tunnel_for(None, &mixed));
+        assert!(r(OnlyListed).wants_tunnel_for(None, &mixed));
+        assert!(!r(Off).wants_tunnel_for(Some("game.exe"), &mixed));
+        assert!(r(All).wants_tunnel_for(None, &none));
+        for mode in [Off, All, OnlyListed, AllExcept] {
+            for app in [None, Some("game.exe"), Some("chrome.exe")] {
+                for d in [None, Some("klikbca.com"), Some("example.com")] {
+                    let names: Vec<&str> = d.into_iter().collect();
+                    assert_eq!(r(mode).wants_tunnel(app, d), r(mode).wants_tunnel_for(app, &names), "{mode:?} {app:?} {d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_lists_never_match() {
+        for mode in [TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+            let r = TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() });
+            assert!(!r.has_apps() && !r.has_domains());
+            assert!(!r.is_listed(Some("a.exe"), &["a.example"]));
+            assert_eq!(r.wants_tunnel_for(Some("a.exe"), &["a.example"]), mode == TunnelMode::AllExcept);
+        }
     }
 }

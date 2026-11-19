@@ -101,12 +101,14 @@ fn init(path: &Path, force: bool) -> Result<(), Failure> {
 }
 
 /// The service runs as `linkfuse` and must be able to read the key. A key made by root for the
-/// first time belongs to root: say how to fix that.
+/// first time belongs to root. The install script gives it to `linkfuse` right after `init`,
+/// so the hint says that, and what to do after an `init` by hand.
 fn owner_hint(key_file: &Path) {
     use std::os::unix::fs::MetadataExt;
     if std::fs::symlink_metadata(key_file).is_ok_and(|m| m.uid() == 0) {
         println!(
-            "The key belongs to root. If the service uses it, run: chown linkfuse:linkfuse {}",
+            "The key belongs to root for now. The install script gives it to the linkfuse user. \
+             If you ran init yourself, run: chown linkfuse:linkfuse {}",
             key_file.display()
         );
     }
@@ -182,15 +184,28 @@ fn run(path: &Path, debug: bool) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| Failure::runtime(format!("could not start: {e}")))?;
-    runtime
-        .block_on(serve(cfg, keypair, client))
-        .map_err(|e| {
-            error!(error = %e, "the server stopped");
-            Failure::runtime(format!("the server stopped: {e}"))
-        })
+    runtime.block_on(serve(cfg, keypair, client))
 }
 
-async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> io::Result<()> {
+/// An error that stopped the running server, logged. systemd starts it again.
+fn stopped(e: io::Error) -> Failure {
+    error!(error = %e, "the server stopped");
+    Failure::runtime(format!("the server stopped: {e}"))
+}
+
+/// Packets longer than MAX_INNER cannot go through the tunnel and would be dropped. A device
+/// with a bigger MTU is a setup error (exit 78): starting again would not help.
+fn check_mtu(device: &str, mtu: u16) -> Result<(), Failure> {
+    if usize::from(mtu) > MAX_INNER {
+        return Err(Failure::config(format!(
+            "the TUN device {device} has MTU {mtu}; it must be at most {MAX_INNER}. The service \
+             sets it: run scripts/server-install.sh again to restore the service file"
+        )));
+    }
+    Ok(())
+}
+
+async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result<(), Failure> {
     // Attach only: no address, MTU or up/down change, so no CAP_NET_ADMIN is needed. Attaching
     // to a persistent device works for its owner (`ip tuntap add ... user linkfuse`).
     let device = tun_rs::DeviceBuilder::new()
@@ -198,25 +213,23 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> io::Re
         .inherit_enable_state()
         .build_async()
         .map_err(|e| {
-            io::Error::new(
+            stopped(io::Error::new(
                 e.kind(),
                 format!(
                     "could not open the TUN device {} ({e}). systemd makes it before the server starts: start the server with systemctl",
                     cfg.tun_name
                 ),
-            )
+            ))
         })?;
-    // Packets longer than MAX_INNER cannot go through the tunnel and would be dropped.
-    let mtu = device.mtu()?;
-    if usize::from(mtu) > MAX_INNER {
-        return Err(io::Error::other(format!(
-            "the TUN device {} has MTU {mtu}; it must be at most {MAX_INNER}",
-            cfg.tun_name
-        )));
-    }
+    check_mtu(&cfg.tun_name, device.mtu().map_err(stopped)?)?;
     let socket = UdpSocket::bind(SocketAddr::V4(cfg.listen))
         .await
-        .map_err(|e| io::Error::new(e.kind(), format!("could not listen on {}: {e}", cfg.listen)))?;
+        .map_err(|e| {
+            stopped(io::Error::new(
+                e.kind(),
+                format!("could not listen on {}: {e}", cfg.listen),
+            ))
+        })?;
     info!(
         listen = %cfg.listen,
         device = %cfg.tun_name,
@@ -228,7 +241,9 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> io::Re
         client,
         client_inner: DEFAULT_CLIENT_INNER,
     };
-    linkfuse_server::run(server_cfg, socket, Arc::new(Tun(device))).await
+    linkfuse_server::run(server_cfg, socket, Arc::new(Tun(device)))
+        .await
+        .map_err(stopped)
 }
 
 /// The Linux TUN device as the server's packet device.
@@ -246,5 +261,35 @@ impl PacketDevice for Tun {
             return Err(io::Error::other("the TUN device took only part of a packet"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_mtu_above_the_tunnel_limit_is_a_config_error() {
+        assert!(check_mtu("lf0", 1420).is_ok());
+        assert!(check_mtu("lf0", 576).is_ok());
+        let Err(failure) = check_mtu("lf0", 1500) else {
+            panic!("MTU 1500 is refused");
+        };
+        // 78: systemd does not restart the server over and over.
+        assert_eq!(failure.code, EXIT_CONFIG);
+        assert!(failure.message.contains("lf0") && failure.message.contains("1420"));
+    }
+
+    #[test]
+    fn the_mtu_limit_is_exactly_the_tunnels_inner_limit() {
+        // One more than the limit is refused with exit 78; the extremes behave too.
+        assert_eq!(usize::from(u16::try_from(MAX_INNER).expect("fits")), MAX_INNER);
+        assert!(check_mtu("lf0", u16::try_from(MAX_INNER).expect("fits")).is_ok());
+        for mtu in [u16::try_from(MAX_INNER + 1).expect("fits"), u16::MAX] {
+            let Err(failure) = check_mtu("lf0", mtu) else { panic!("MTU {mtu} is refused") };
+            assert_eq!(failure.code, EXIT_CONFIG);
+            assert!(failure.message.contains(&mtu.to_string()), "{}", failure.message);
+        }
+        assert!(check_mtu("lf0", 0).is_ok());
     }
 }

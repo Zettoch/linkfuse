@@ -4,8 +4,8 @@
 //! `desktop`, `hardening` and `procinfo`), in the private `imp` module only. It calls Windows'
 //! DPAPI (`CryptProtectData`, `CryptUnprotectData`) for the current user, with no prompts and a
 //! fixed LinkFuse value mixed in. Only your Windows user account can decrypt the result (with
-//! a roaming profile, that account may also do so on other PCs). Windows allocates the output; it is always freed with `LocalFree`, and the decrypted
-//! copy is wiped first.
+//! a roaming profile, that account may also do so on other PCs). Windows allocates the output;
+//! it is always freed with `LocalFree`, and the decrypted copy is wiped first.
 
 use std::io;
 

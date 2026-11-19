@@ -131,7 +131,8 @@ fn tunnel_pill(state: Option<&TunnelState>) -> (&'static str, Color32, bool) {
 }
 
 /// The state the tunnel card shows: the client's, or Unavailable when no client runs although
-/// the mode asks for the tunnel (`wanted`): it was stopped because this PC's key can't be used.
+/// the mode asks for the tunnel (`wanted`): it was stopped (for example, this PC's key can't be
+/// used; the log says why).
 fn shown_state(state: Option<&TunnelState>, wanted: bool) -> Option<TunnelState> {
     match state {
         Some(s) => Some(s.clone()),
@@ -142,7 +143,7 @@ fn shown_state(state: Option<&TunnelState>, wanted: bool) -> Option<TunnelState>
 
 /// The banner when the tunnel client was stopped (see [`shown_state`]) and no reason came with
 /// the change.
-const STOPPED_TEXT: &str = "The tunnel stopped because this PC's tunnel key can't be used. The Log page says why.";
+const STOPPED_TEXT: &str = "The tunnel stopped. The Log page says why.";
 
 /// The banner when whole-system mode runs without the tunnel. `problem`: the engine's reason, if
 /// a change brought one.
@@ -737,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_client_stopped_while_the_mode_is_on_reads_unavailable() {
-        // No client although the mode asks for the tunnel (this PC's key can't be used): not "off".
+        // No client although the mode asks for the tunnel (it stopped; the log says why): not "off".
         let shown = shown_state(None, true);
         assert_eq!(tunnel_text(shown.as_ref()), "Tunnel unavailable: using your connections directly");
         assert_eq!(tunnel_pill(shown.as_ref()).0, "Unavailable");
@@ -760,6 +761,8 @@ mod tests {
         }
         // Its banner says the tunnel stopped, not that the server can't be reached.
         assert!(STOPPED_TEXT.starts_with("The tunnel stopped") && !STOPPED_TEXT.contains("can't be reached"));
+        // It doesn't guess the reason (a bad key is only one); the log has it.
+        assert_eq!(STOPPED_TEXT, "The tunnel stopped. The Log page says why.");
         v.info = Some(run_info(true, TunnelMode::All, true));
         v.tunnel = Some(status(None));
         assert!(draw_tunnel_card(&v));

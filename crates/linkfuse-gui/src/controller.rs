@@ -293,10 +293,15 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
 async fn change_tunnel(engine: &mut Option<Engine>, shared: &SharedState, cfg: &TunnelConfig, restart: bool) -> Option<bool> {
     let e = engine.as_mut()?;
     let change = if restart { e.restart_tunnel(cfg).await } else { e.set_tunnel_rules(cfg).await };
+    // Read before taking the lock, as in the update loop: the window waits on this lock.
+    let tunnel = e.status().tunnel;
     let mut s = lock(shared);
     if let Some(info) = &mut s.info {
         info.config.tunnel = cfg.clone();
     }
+    // With the new mode, so the card doesn't show the old client's state (a stopped client
+    // after Off → All) until the next update.
+    set_tunnel_status(&mut s.status, tunnel);
     // The window shows why the tunnel stays off (the engine has logged it too, as it is).
     s.tunnel_problem = match &change {
         TunnelChange::Unavailable(why) => Some(tunnel_problem_text(why)),
@@ -304,6 +309,14 @@ async fn change_tunnel(engine: &mut Option<Engine>, shared: &SharedState, cfg: &
     };
     drop(s);
     (change == TunnelChange::RestartNeeded).then(|| e.system())
+}
+
+/// Puts the engine's tunnel status into the window's status, leaving the rest for the next
+/// update. Nothing while there is no status yet: the next update brings all of it.
+fn set_tunnel_status(status: &mut Option<EngineStatus>, tunnel: Option<linkfuse_engine::TunnelStatus>) {
+    if let Some(s) = status {
+        s.tunnel = tunnel;
+    }
 }
 
 /// Why the tunnel can't start, as the engine says it (for the log and the console), reworded
@@ -462,6 +475,47 @@ mod tests {
         }
     }
 
+    // ---- Task 16a follow-up: the tunnel's status follows a change at once ----
+
+    fn engine_status(tunnel: Option<linkfuse_engine::TunnelStatus>) -> EngineStatus {
+        EngineStatus {
+            links: Vec::new(),
+            game_link: None,
+            cap_unclear: None,
+            month_saved: Default::default(),
+            backup: None,
+            tunnel,
+        }
+    }
+
+    fn tunnel_status(state: Option<linkfuse_engine::TunnelState>) -> linkfuse_engine::TunnelStatus {
+        linkfuse_engine::TunnelStatus {
+            state,
+            server: "203.0.113.9:443".parse().expect("addr"),
+            bytes_up: 1,
+            bytes_down: 2,
+            month_bytes: 3,
+        }
+    }
+
+    #[test]
+    fn a_tunnel_change_replaces_only_the_tunnel_part_of_the_status() {
+        // Off → All: the window showed a stopped client; the engine now has one connecting.
+        let mut status = Some(engine_status(Some(tunnel_status(None))));
+        status.as_mut().expect("status").game_link = Some(1);
+        set_tunnel_status(&mut status, Some(tunnel_status(Some(linkfuse_engine::TunnelState::Connecting))));
+        let s = status.as_ref().expect("status");
+        assert_eq!(s.tunnel.as_ref().and_then(|t| t.state.clone()), Some(linkfuse_engine::TunnelState::Connecting));
+        assert_eq!(s.game_link, Some(1), "the rest waits for the next update");
+        // No tunnel any more (proxy mode, or whole-system mode without it).
+        set_tunnel_status(&mut status, None);
+        assert!(status.as_ref().expect("status").tunnel.is_none());
+        // No status yet (just started): nothing to update; the next update fills it.
+        let mut none = None;
+        set_tunnel_status(&mut none, Some(tunnel_status(None)));
+        assert!(none.is_none());
+    }
+
     #[test]
     fn a_new_shared_state_has_no_tunnel_problem() {
         assert_eq!(Shared::default().tunnel_problem, None);
@@ -486,11 +540,15 @@ mod tests {
             s.info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg });
             s.phase = Phase::Running;
             s.tunnel_problem = Some("old problem".into());
+            // A stale tunnel line: the engine (proxy mode) has none.
+            s.status = Some(engine_status(Some(tunnel_status(None))));
         }
         let mut engine = Some(e);
         let new = tunnel_cfg(linkfuse_core::config::TunnelMode::All);
         assert_eq!(change_tunnel(&mut engine, &shared, &new, false).await, None);
         assert_eq!(lock(&shared).tunnel_problem, None, "a change that works clears it");
+        let tunnel = lock(&shared).status.as_ref().map(|s| s.tunnel.is_some());
+        assert_eq!(tunnel, Some(false), "the tunnel's status is read from the engine at once");
         // Stopping clears it, and the rest of the window's state with it.
         lock(&shared).tunnel_problem = Some("another".into());
         stop(&mut engine, &shared, "test", &|| {});

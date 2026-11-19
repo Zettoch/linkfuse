@@ -13,6 +13,9 @@ ways:
 - **Whole-system mode** (`linkfuse run --system`, needs administrator rights): every app,
   TCP and UDP, with no proxy settings.
 
+New in 0.6, optional: an encrypted [tunnel to your own server](#tunnel-to-your-own-server), so
+connections keep running when the line they use drops.
+
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
 > In whole-system mode, IPv6 is refused by default so apps use IPv4 (`[system] ipv6 = "pass"`
@@ -82,8 +85,8 @@ dark look (the colours of its icon), with short animations.
   already count it).
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
-  daily data caps and *Mobile data* (Backup only / When full / Always), the tunnel, notifications and start when I log in. Changes collect in a bar at the
-  bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
+  daily data caps and *Mobile data* (Backup only / When full / Always), the tunnel,
+  notifications and start when I log in. Changes collect in a bar at the bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
   your comments and every other setting, after checking the result is valid (the previous file
   is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
   them.
@@ -108,8 +111,9 @@ in the window and in a notification.
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap, and when the tunnel to your server becomes
-unavailable or is back. Short blips and the checks at start-up are not reported. Turn them off under *Settings → App* or in the tray menu (at once, no
-restart); switching them back on shows one notification to confirm. With `linkfuse.png`
+unavailable or is back. Short blips and the checks at start-up are not reported. Turn them off
+under *Settings → App* or in the tray menu (at once, no restart); switching them back on shows
+one notification to confirm. With `linkfuse.png`
 installed, they carry the LinkFuse icon.
 
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
@@ -134,8 +138,8 @@ The menu always shows the current state, including changes made in the window or
 settings file. Only one LinkFuse window runs at a time: opening it again (for example from the
 desktop shortcut while it sits in the tray) brings the running one to the front.
 
-**Start when you log in:** switch it on under *Settings → App* (or in the tray menu). LinkFuse then starts in the
-tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
+**Start when you log in:** switch it on under *Settings → App* (or in the tray menu). LinkFuse
+then starts in the tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
 isn't ready yet it keeps trying for 3 minutes. This creates a Windows scheduled task named
 `LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest privileges, for your account
 only. Because that task runs LinkFuse as administrator, the option is offered only for a copy
@@ -162,8 +166,8 @@ short steps instead of the screens. LinkFuse doesn't start until you press *Fini
    connections with the same public IP are one internet line, so using both adds no speed; the
    setup says so, and you can switch one off. *Check again* looks once more, for example after
    you plug in a phone.
-2. **Daily data caps**: *Mobile data* (Backup only by default), and a cap for each connection you kept on.
-   Connections that Windows marks as metered, or that look like phone USB tethering, are pointed
+2. **Daily data caps**: *Mobile data* (Backup only by default), and a cap for each connection
+   you kept on. Connections that Windows marks as metered, or that look like phone USB tethering, are pointed
    out. LinkFuse only suggests: nothing gets a cap unless you switch it on (see
    [Mobile data](#mobile-data-daily-caps-and-data-saver)).
 3. **Start when you log in**: yes or no. It is offered only for a copy in Program Files that runs
@@ -179,8 +183,9 @@ change everything later under *Settings*.
 
 Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
 click Yes. It removes the *Start when I log in* task, the shortcuts and
-`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use, logs and crash
-record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification registration).
+`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use, tunnel key, logs
+and crash record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification
+registration). To remove the tunnel server too, see [docs/server.md](docs/server.md#uninstall).
 
 LinkFuse removes its routes and virtual adapter whenever it stops. Windows keeps the Wintun
 driver it used, which other VPN apps (such as WireGuard) use too. If none of them needs it: in
@@ -209,11 +214,9 @@ starts with the next whole-system run. Ctrl+C stops pairing with nothing saved i
 file (the PC's key file may already be made).
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
-your user account (DPAPI). It is never in the config file. Only your Windows user account can
-read it, so a copy in another account doesn't work. (With a roaming profile, your account may
-also read it on other PCs.) If the file can't be read, LinkFuse
-says so and doesn't replace it: `linkfuse server pair --new-key` makes a new key (the old file
-is kept as `tunnel-key.bin.old`), and the server then needs the new public key.
+your user account (see [The key](#the-key)). If the file can't be read, LinkFuse says so and
+doesn't replace it: `linkfuse server pair --new-key` makes a new key (the old file is kept as
+`tunnel-key.bin.old`), and the server then needs the new public key.
 
 `list` adds "metered" after the status of a usable link when Windows marks a connection as
 metered, or "phone" for phone USB tethering. Such links may need a daily data cap.
@@ -432,6 +435,91 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   `usage-history.toml.bad` and starts a new one.
 - As with caps, only traffic LinkFuse carries is counted.
 
+## Tunnel to your own server
+
+In whole-system mode, LinkFuse can send connections through an encrypted tunnel to a small
+Linux server of your own (for example a free Oracle Cloud VM). The server sends them on to the
+internet and sends the answers back.
+
+**Why a server?** Without the tunnel, each connection goes out over one link with that link's
+public IP address. When the link drops, the connection dies, and the app has to reconnect.
+Through the tunnel, every site sees the server's address instead. The tunnel runs over your best
+working link (one without a daily cap, if one works) and moves to another link within about 2
+seconds when that one fails. Connections inside it keep going: a download, a call or a game
+carries on over the phone while the home line is down.
+
+To set up the server, see [docs/server.md](docs/server.md). The tunnel carries IPv4 only, and
+proxy mode never uses it.
+
+### Pairing
+
+The PC and the server each make a key pair and keep only the other's public key. Pair once,
+under *Settings → Tunnel* or with `linkfuse server pair` (see [Usage](#usage-console-app)):
+give the server this PC's public key (`sudo linkfuse-server set-client <key>`), then enter the
+server's address and paste its public key here. The first pairing sets the mode to *All except
+listed*, with the suggested banking and government sites going direct.
+
+### Which connections use it
+
+| Mode | File value | New connections through the tunnel |
+|---|---|---|
+| **Off** | `"off"` | none |
+| **All** | `"all"` | all of them |
+| **Only listed** | `"only_listed"` | only those of the listed apps or to the listed sites |
+| **All except listed** (after pairing) | `"all_except"` | all except those of the listed apps or to the listed sites |
+
+- **Apps** are listed by program file name, ending in `.exe`, like `discord.exe`. A file name
+  only: a folder is refused (`\`, `/` and `:` can't be used). Case doesn't matter.
+- **Sites** are domain names: `example.com` matches that name only, and `*.example.com` matches
+  every name below it (not `example.com` itself). To cover a site and its subdomains, list both,
+  as the suggestions do for each bank (`klikbca.com` and `*.klikbca.com`); `*.go.id` alone
+  covers the government sites below `go.id`. At most 256 apps and 256 sites.
+- One address can serve several names (a shared CDN address). If any of the names it was looked
+  up as is listed, **the listed name wins**: *Only listed* sends the connection through the
+  tunnel, *All except listed* sends it direct.
+- Changing the mode or the lists applies to new connections at once, without a restart.
+  Connections already open keep their way.
+- **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
+  192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
+  `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),
+  multicast and the reserved ranges above `224.0.0.0`, the server's own address, and LinkFuse's
+  own connections (health checks, the tunnel itself). The server refuses the same ranges.
+
+**DNS.** While the tunnel is set up, LinkFuse answers DNS for its adapter itself, so it knows
+which name each address was looked up as. Names that go through the tunnel are looked up at
+1.1.1.1 (then 8.8.8.8) through the tunnel; names that go direct are looked up at the DNS
+servers of the link that carries them. Most programs look names up through Windows, and then
+LinkFuse can't tell which program asked: those lookups follow the Sites list only. So when you
+list an app, also list the sites it uses, or its lookups may go the other way. While the mode
+isn't Off and the Sites list has entries, the names and addresses of well-known encrypted DNS
+services (DNS over HTTPS and TLS) are refused, so browsers fall back to Windows' DNS and the
+Sites list keeps working.
+
+**When the server can't be reached** (no answer for 5 seconds on every link, or the handshake
+fails), new connections go direct, exactly as without the tunnel. LinkFuse keeps trying in the
+background (at least every 30 seconds) and uses the tunnel again once the server answers. The
+Overview says "Tunnel unavailable: using your connections directly", and a notification says so
+once. DNS keeps working too.
+
+**Data use.** The tunnel's bytes count on the link that carried them, including its keep-alives,
+so a phone's daily cap covers its tunnel traffic too. The tunnel card on the Overview and the
+History screen also show this month's total *through your server* (not added to the totals).
+The usage history keeps that total under the name `(LinkFuse tunnel)`.
+
+### The key
+
+This PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows
+(DPAPI) for your Windows user account. It is never in the config file. Other user accounts
+can't decrypt it, and neither can a copy on another PC (with a roaming profile, your account
+may also read it on other PCs). But any program that runs as you can ask Windows to decrypt
+it: DPAPI doesn't protect against malware running under your account. If the file can't be
+read, `linkfuse server pair --new-key` makes a new key (see [Usage](#usage-console-app)).
+
+LinkFuse runs as administrator. If you start it with *another* administrator account (a
+standard user typing an admin's password), it uses that account's `%APPDATA%`: its own settings
+and its own key. Pair that account too, by running `linkfuse server pair` elevated the same
+way.
+
 ## Security
 
 - **This computer only.** The proxies listen on loopback (the config refuses any other address)
@@ -470,8 +558,8 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
     a fixed-size buffer; the handle is always closed);
   - the tunnel key's encryption (`crates/linkfuse-core/src/secret.rs`): `CryptProtectData` and
     `CryptUnprotectData` (Windows DPAPI, current user, no prompts) on our own data: at most
-    1 KiB to encrypt, at most 4 KiB to decrypt. Windows' output is always freed with `LocalFree`, and the decrypted copy is wiped
-    first.
+    1 KiB to encrypt, at most 4 KiB to decrypt. Windows' output is always freed with
+    `LocalFree`, and the decrypted copy is wiped first.
 
   Adapter names are stripped of control and bidi characters before they are displayed.
 - **IPv6 in whole-system mode** (`[system] ipv6`):
@@ -493,6 +581,15 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   metric goes with the adapter. While the tunnel's mode isn't off and its rules list domains,
   LinkFuse also refuses connections to well-known encrypted DNS services (DNS over HTTPS and
   TLS), so browsers fall back to the system's DNS.
+- **The tunnel** uses Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s, as WireGuard does) from the
+  `snow` library, with new keys every 2 minutes and a check against replayed packets. No
+  cryptography of our own. Each side keeps only the other's public key; the PC's private key is
+  encrypted for your Windows user (see [The key](#the-key)).
+- **The server's exposure**: one UDP port (443), and nothing else. It stays silent to any packet
+  that doesn't carry a valid check made with its public key (`mac1`, as in WireGuard), so a port
+  scan sees nothing, and only the one paired PC can finish a handshake. It never forwards to
+  local, private or special addresses (such as the cloud's metadata service), and runs as its
+  own user with only the right to use that port. See [docs/server.md](docs/server.md).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,
@@ -501,7 +598,8 @@ LinkFuse keeps how much each connection carried per day, so you can look back.
   everything itself, with no web engine, scripting or plugins. Its only network use of its own
   is in the [first-run setup](#first-run-setup): one public-IP lookup per connection, the same
   one LinkFuse makes for its [shared-line warning](#how-it-works). It reads and writes only
-  `%APPDATA%\LinkFuse\` (settings, usage and its history) and `%LOCALAPPDATA%\LinkFuse\` (its log,
+  `%APPDATA%\LinkFuse\` (settings, usage and its history, the tunnel key) and
+  `%LOCALAPPDATA%\LinkFuse\` (its log,
   a lock file that keeps it to one window), never a file in the current folder. For
   notifications it registers the name "LinkFuse" and its icon under
   `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
@@ -518,11 +616,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo audit
 cargo deny check
+cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-unknown-linux-gnu --exclude-dev check
 ```
 
-  GitHub Actions runs the same four checks on a clean Windows machine for every pull request
-  and every push to `master` (`.github/workflows/ci.yml`). The workflow can only read the
-  repository, and each action it uses is pinned to an exact commit.
+  The last one checks the server's own dependencies as built for Linux, which the plain
+  `cargo deny check` (Windows only) doesn't see. GitHub Actions runs the first four checks on a
+  clean Windows machine for every pull request and every push to `master`
+  (`.github/workflows/ci.yml`). The workflow can only read the repository, and each action it
+  uses is pinned to an exact commit.
 
 ## Roadmap
 
@@ -531,13 +632,13 @@ Done:
 1. ✅ Load-balancing proxy (Windows, CLI)
 2. ✅ Whole-system mode (Wintun virtual adapter, TCP + UDP)
 3. ✅ Desktop window with tray icon and start at login (Windows)
+4. ✅ Encrypted tunnel to your own server, with seamless failover between links (0.6)
 
 Planned:
 
-- **Bonding mode (coming in a future version):** a multipath encrypted tunnel (QUIC/TLS 1.3)
-  to your own server, so even a single download or video stream gets the combined speed, with
-  seamless failover. It needs a small always-on server outside your home: a VPS, or a free
-  cloud tier such as Oracle Cloud Always Free (sign-up needs a credit card or a debit card that
-  works like one). Until then, use a download manager with multi-part downloads to get the
-  combined speed for big files.
+- **Bonding mode (coming in a future version):** the tunnel uses several links at once, so even
+  a single download or video stream gets the combined speed. It needs the same small always-on
+  server as the tunnel: a VPS, or a free cloud tier such as Oracle Cloud Always Free (sign-up
+  needs a credit card or a debit card that works like one). Until then, use a download manager
+  with multi-part downloads to get the combined speed for big files.
 - Android app (VpnService + Wi-Fi + cellular)

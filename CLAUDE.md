@@ -26,13 +26,16 @@ cargo test -p linkfuse-core scheduler          # tests whose name matches
 cargo test -p linkfuse-engine -- --ignored public_ips   # the one test that needs the internet
 cargo clippy --all-targets -- -D warnings      # must be clean
 cargo deny check                               # licences/advisories/sources (deny.toml)
+cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-unknown-linux-gnu --exclude-dev check   # the server's Linux tree
+cargo clippy -p linkfuse-server --all-targets --target aarch64-unknown-linux-gnu -- -D warnings   # the server's Linux code
 cargo audit
 cargo run -p linkfuse-icongen                  # regenerate assets/icons after changing the icon code
 ```
 
 Release checklist (from README): clippy `-D warnings`, `cargo test`, `cargo audit`,
-`cargo deny check`. GitHub Actions (`.github/workflows/ci.yml`, Windows, Rust pinned to 1.99.1 in
-its `RUST_VERSION`; raise it there when the local toolchain moves on) runs the same four checks on every pull request and push to `master`; actions are
+`cargo deny check`, and the server-only `cargo deny` run above (`deny.toml` lists Windows
+targets only, so the plain run never sees the server's Linux dependencies). GitHub Actions (`.github/workflows/ci.yml`, Windows, Rust pinned to 1.99.1 in
+its `RUST_VERSION`; raise it there when the local toolchain moves on) runs the first four checks on every pull request and push to `master`; actions are
 pinned to commit SHAs and the job has read-only permissions. The repo is private, so Actions
 minutes are limited (budgets are $0, so going over stops CI instead of costing money): keep the
 triggers narrow. Install with `scripts\install.cmd` (self-elevates, checks the wintun.dll
@@ -46,18 +49,22 @@ in `crates/linkfuse-tun/src/dll.rs`). For development it lives in `third_party/w
 ## Workspace layout
 
 Dependency direction: `core` ← `proxy` ← `tun` ← `engine` ← `cli` / `gui`; `icon` ← `icongen`,
-and `icon` is also a build-dependency of `cli` and `gui`.
+and `icon` is also a build-dependency of `cli` and `gui`. `wire` (the tunnel protocol, no
+platform code) ← `tun`, `engine`, `cli` and `server`; `server` is the Linux tunnel server and
+depends only on `wire` (`tun` uses it in tests; `core` uses `wire` in tests).
 
 | Crate | Role |
 |---|---|
-| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `degraded` (when an up link counts as unreliable), `backup` (backup episodes for "backup" data saver mode), `policy` (destination rules / DNS-rebinding protection), `publicip` (the periodic checker; `check_all` is one round, for the setup), daily `usage` caps (+ the midnight `Tracker`), `usage_history` (per-day history file, 13 months, strict limits), `metered` (cap suggestions: Windows metered connections, phones), `safe_write` (atomic writes and bounded reads that never follow a link), `names` (case-insensitive name keys), `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard), `procinfo` (which program owns a local socket), `secret` (DPAPI encryption for the current user, for the tunnel key). |
+| `linkfuse-core` | Adapter discovery (`iface/`, `GetAdaptersAddresses`), `LinkTable`/`Link` live state (`link.rs`, the biggest file), weighted least-connections `scheduler`, `dial` (pinned connects, 1.5 s link racing), `health` checks, `latency`, automatic weights (`rates`), `degraded` (when an up link counts as unreliable), `backup` (backup episodes for "backup" data saver mode), `policy` (destination rules / DNS-rebinding protection), `publicip` (the periodic checker; `check_all` is one round, for the setup), daily `usage` caps (+ the midnight `Tracker`), `usage_history` (per-day history file, 13 months, strict limits), `metered` (cap suggestions: Windows metered connections, phones), `safe_write` (atomic writes and bounded reads that never follow a link), `names` (case-insensitive name keys), `config` (TOML), `clock`, `desktop` (taskbar theme), `hardening` (Redirection Guard), `procinfo` (which program owns a local socket), `secret` (DPAPI encryption for the current user, for the tunnel key), `tunnel_rules` (the tunnel's modes and apps/sites lists: `TunnelRules`, swapped live through `LiveRules`; a listed name wins). |
 | `linkfuse-proxy` | SOCKS5 + HTTP proxy servers (`socks5.rs`, `http.rs`, `relay.rs`), loopback-only; `tests/e2e.rs`. |
-| `linkfuse-tun` | Whole-system mode: Wintun load + hash check (`dll.rs`), routes via netsh (`routes.rs`, `RouteGuard`), packet pipe, ipstack flows (`flows.rs`), IPv6 block (`v6block.rs`), `system.rs` start/stop. |
-| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`) and renames their usage history (`Tracker::rename`), `tunnel` (key + rules at start, fail-open on a bad key; live `set_tunnel_rules` / `restart_tunnel` through `linkfuse_tun::tunnel::TunnelSlot`; `RestartNeeded` only when paired while running without it, the mode is not Off, whole-system mode didn't refuse it at start, and the key loads; else `Unavailable(why)` or `Applied`), `settings` (toml_edit editor that keeps comments, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
+| `linkfuse-tun` | Whole-system mode: Wintun load + hash check (`dll.rs`), routes via netsh (`routes.rs`, `RouteGuard`), packet pipe, ipstack flows (`flows.rs`), IPv6 block (`v6block.rs`), `system.rs` start/stop. The tunnel side: `tunnel/` (the client, one path per link, and `TunnelSlot` for live restarts), `splitter/` (tunnel or direct per new flow), `dns/` (the resolver on 198.18.0.2, DoH refusal), `datapath/` (wiring between the adapter, the splitter, DNS and the tunnel). |
+| `linkfuse-engine` | `Engine::start`/`stop` shared by CLI and GUI (restartable in-process), named background tasks + `Engine::stopped_task` and the `Watchdog` (restart once, give up on a 2nd failure within 10 min), the task that saves caps that followed a phone (`settings::move_cap`) and renames their usage history (`Tracker::rename`), `tunnel` (key + rules at start, fail-open on a bad key; live `set_tunnel_rules` / `restart_tunnel` through `linkfuse_tun::tunnel::TunnelSlot`; `RestartNeeded` only when paired while running without it, the mode is not Off, whole-system mode didn't refuse it at start, and the key loads; else `Unavailable(why)` or `Applied`), `pairing` (pairing checks shared by CLI and GUI: server address and key), `tunnel_key` (this PC's DPAPI-encrypted key file), `settings` (toml_edit editor that keeps comments and a file's CRLF line endings, writes `.bak`, atomic write), `crash` (panic hook → log + `crash.log`, 64 KB), `paths`, `format`, `logfile` (5 MiB cap, keeps `.prev.log`), `DEFAULT_LOG_FILTER`. |
 | `linkfuse-cli` | `linkfuse list` / `test` / `run [--system] [--log] [--pause-on-error]` / `server pair [--new-key]` / `tunnel status`. |
-| `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,data_use_page,settings_page,log_page,setup_page}.rs` (`data_use_page` is the History screen; `history.rs` is the speed graphs' samples), `setup.rs` (first-run setup model: choices → `Settings`, connection + public-IP check on its own thread, `finish` with an injected save; shown by `app/setup_page.rs` while there is no `linkfuse.toml`, and the engine isn't started until Finish), `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
+| `linkfuse-gui` | eframe/egui 0.37 window. `controller.rs` (one tokio task owns the `Engine`; window sends `Command`s), `app.rs` + `app/{overview,data_use_page,settings_page,log_page,setup_page,tunnel_card}.rs` (`data_use_page` is the History screen; `tunnel_card` is the Settings page's Tunnel card: pairing, mode, lists; `history.rs` is the speed graphs' samples), `setup.rs` (first-run setup model: choices → `Settings`, connection + public-IP check on its own thread, `finish` with an injected save; shown by `app/setup_page.rs` while there is no `linkfuse.toml`, and the engine isn't started until Finish), `tray.rs`, `notify.rs` (WinRT toasts, AUMID `LinkFuse.App`), `autostart.rs` (scheduled task), `instance.rs` (single-instance lock + show-window request), `theme.rs`, `widgets.rs`, `charts.rs`. |
 | `linkfuse-icon` | Icon geometry drawn as SVG and as pixels (SDF), ICO writer, `.res` writer incl. VERSIONINFO (`res::program`). |
 | `linkfuse-icongen` | Writes `assets/icons/*`. |
+| `linkfuse-wire` | The tunnel protocol, shared by the Windows app and the server, no I/O: `frame` (16-byte header: version, kind, path id, session index, counter; also the AEAD's associated data), `keys` (X25519 key pairs, base64), `session` (Noise IK via `snow`, mac1, sessions with rekey and `Rotating`), `replay` (the anti-replay window), `NEVER_TUNNELLED` (ranges the PC never tunnels and the server never forwards to). |
+| `linkfuse-server` | The tunnel server, **Linux only** (on other systems the binary only says so and exits 2). Platform-neutral `core.rs` (one client, paths, rate limits, inner source/destination checks; tests in `core_tests.rs` with the fake device in `testing.rs`), `config.rs` (`/etc/linkfuse/server.toml`, refuses a config others could change or a link), `keyfile.rs`, `cli.rs`; `linux.rs` is the daemon (attaches to the TUN device systemd made; exit 78 for config errors). Installed by `scripts/server-install.sh` with `scripts/linkfuse-server.service`; see `docs/server.md`. |
 
 Runtime files: config `%APPDATA%\LinkFuse\linkfuse.toml` (a `linkfuse.toml` in the current folder
 is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, usage history
@@ -65,9 +72,11 @@ is deliberately ignored), usage `%APPDATA%\LinkFuse\usage.toml`, usage history
 tunnel's bytes, not a connection: left out of link totals and the History screen; an adapter
 with that name has its use left unsaved, with a warning), the
 PC's tunnel key `%APPDATA%\LinkFuse\tunnel-key.bin` (DPAPI-encrypted; `engine::tunnel_key`;
-`.old` after `server pair --new-key`), logs
+`.old` after `server pair --new-key`; temp names `.tmp` while a new key replaces it and
+`.<pid>.tmp` while the first key is made, then hard-linked into place, which needs NTFS), logs
 (and `*.prev.log`), `crash.log` and lock file in `%LOCALAPPDATA%\LinkFuse\`
-(`scripts\uninstall.ps1` deletes user files by name: add new ones to its list).
+(`scripts\uninstall.ps1` deletes user files by name: add new ones to its list; the key's
+`.<pid>.tmp` names go by an exact pattern, in that folder only).
 
 Daily caps are keyed by adapter name, which Windows changes when a phone moves to another USB
 port. `LinkTable::follow_phone` moves a missing adapter's cap and today's usage to the one

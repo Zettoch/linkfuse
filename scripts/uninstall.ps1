@@ -36,7 +36,9 @@ function Test-Link([string] $Path) {
 # Delete LinkFuse's own files from one of your folders, by name, then the folder if that left
 # it empty. Never a whole folder tree: this runs as administrator in a folder any program
 # running as you can change, so it must not follow a link planted there to somewhere else.
-function Remove-OwnFiles([string] $Folder, [string[]] $Names) {
+# $Pattern also deletes the files in that folder (not below it) whose whole name matches it.
+# A file that is a link is deleted itself, never the file it points to.
+function Remove-OwnFiles([string] $Folder, [string[]] $Names, [string] $Pattern = '') {
     if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
     if (Test-Link $Folder) {
         Write-Host "  skipped $Folder (it is a link to another folder)"
@@ -45,6 +47,11 @@ function Remove-OwnFiles([string] $Folder, [string[]] $Names) {
     foreach ($name in $Names) {
         $file = Join-Path $Folder $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+    }
+    if ($Pattern) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force -File | Where-Object { $_.Name -match $Pattern })) {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
     }
     if (@(Get-ChildItem -LiteralPath $Folder -Force).Count -eq 0) {
         [IO.Directory]::Delete($Folder, $false)
@@ -90,7 +97,8 @@ try {
         $roaming = [Environment]::GetFolderPath('ApplicationData')
         $local = [Environment]::GetFolderPath('LocalApplicationData')
         if ($roaming) {
-            Remove-OwnFiles (Join-Path $roaming 'LinkFuse') @('linkfuse.toml', 'linkfuse.toml.bak', 'linkfuse.toml.tmp', 'usage.toml', 'usage.toml.tmp', 'usage-history.toml', 'usage-history.toml.tmp', 'usage-history.toml.bad', 'usage-history.toml.bad2', 'usage-history.toml.bad3', 'usage-history.toml.bad4', 'usage-history.toml.bad5', 'usage-history.toml.bad6', 'usage-history.toml.bad7', 'usage-history.toml.bad8', 'usage-history.toml.bad9', 'linkfuse.toml.bak.tmp', 'tunnel-key.bin', 'tunnel-key.bin.tmp', 'tunnel-key.bin.old')
+            # The pattern: a new tunnel key's temp file left by a crash (tunnel-key.bin.<pid>.tmp).
+            Remove-OwnFiles (Join-Path $roaming 'LinkFuse') @('linkfuse.toml', 'linkfuse.toml.bak', 'linkfuse.toml.tmp', 'usage.toml', 'usage.toml.tmp', 'usage-history.toml', 'usage-history.toml.tmp', 'usage-history.toml.bad', 'usage-history.toml.bad2', 'usage-history.toml.bad3', 'usage-history.toml.bad4', 'usage-history.toml.bad5', 'usage-history.toml.bad6', 'usage-history.toml.bad7', 'usage-history.toml.bad8', 'usage-history.toml.bad9', 'linkfuse.toml.bak.tmp', 'tunnel-key.bin', 'tunnel-key.bin.tmp', 'tunnel-key.bin.old') '^tunnel-key\.bin\.[0-9]+\.tmp$'
         }
         if ($local) {
             Remove-OwnFiles (Join-Path $local 'LinkFuse') @('linkfuse-gui.log', 'linkfuse-gui.prev.log', 'linkfuse.log', 'linkfuse.prev.log', 'crash.log', 'crash.log.tmp', 'linkfuse-gui.lock', 'show-window', 'show-window.tmp')

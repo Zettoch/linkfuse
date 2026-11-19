@@ -88,6 +88,8 @@ pub enum ConfigError {
         "others could change {0}. It must belong to root and must not be writable by its group or others. Run: chown root {0} && chmod go-w {0}"
     )]
     Unsafe(String),
+    #[error("{0} is a link. Use the real file and folder, owned by root")]
+    IsLink(String),
 }
 
 const KEYS: [&str; 5] = ["listen", "key_file", "client_key", "tun_name", "tun_address"];
@@ -154,11 +156,7 @@ impl Config {
     /// script compares them with its own values. The PC's key is shown only as set or not set.
     pub fn summary(&self) -> String {
         format!(
-            "listen={}
-key_file={}
-tun_name={}
-tun_address={}/{}
-client_key={}",
+            "listen={}\nkey_file={}\ntun_name={}\ntun_address={}/{}\nclient_key={}",
             self.listen,
             self.key_file.display(),
             self.tun_name,
@@ -217,7 +215,8 @@ pub fn is_safe_owner_and_mode(uid: u32, mode: u32) -> bool {
 }
 
 /// Refuses a config file, or the folder it is in, that anyone but root can change. The config
-/// decides which PC may use the server, so whoever can write it can pair their own PC.
+/// decides which PC may use the server, so whoever can write it can pair their own PC. A link
+/// (for the file or the folder) is refused too: what it points to isn't checked.
 #[cfg(unix)]
 pub fn check_safe_location(path: &Path) -> Result<(), ConfigError> {
     use std::os::unix::fs::MetadataExt;
@@ -225,8 +224,15 @@ pub fn check_safe_location(path: &Path) -> Result<(), ConfigError> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    let mut found = Vec::with_capacity(2);
     for p in [path, folder] {
-        let meta = fs::metadata(p)?;
+        let meta = fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::IsLink(p.display().to_string()));
+        }
+        found.push((p, meta));
+    }
+    for (p, meta) in found {
         if !is_safe_owner_and_mode(meta.uid(), meta.mode()) {
             return Err(ConfigError::Unsafe(p.display().to_string()));
         }
@@ -477,6 +483,17 @@ mod tests {
     }
 
     #[test]
+    fn the_link_refusal_says_what_to_do_and_is_not_the_owner_message() {
+        // Runs on every platform: the text, apart from the Unix-only check that raises it.
+        let text = ConfigError::IsLink("/etc/linkfuse/server.toml".into()).to_string();
+        assert!(text.contains("/etc/linkfuse/server.toml") && text.contains("is a link"), "{text}");
+        assert!(text.contains("real file") && text.contains("root"), "{text}");
+        let unsafe_text = ConfigError::Unsafe("/etc/linkfuse".into()).to_string();
+        assert_ne!(text, unsafe_text);
+        assert!(!text.contains("chmod"), "{text}");
+    }
+
+    #[test]
     fn set_client_adds_or_replaces_the_key_and_keeps_comments() {
         let key = PublicKey([9; 32]);
         let added = with_client_key(DEFAULT_CONFIG_TEXT, &key).expect("added");
@@ -546,6 +563,25 @@ mod tests {
         } else {
             assert!(matches!(result, Err(ConfigError::Unsafe(_))), "{result:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_or_folder_that_is_a_link_is_refused() {
+        // The check looks at the link itself, never at what it points to.
+        let dir = temp_dir("link");
+        let real = dir.join("real.toml");
+        write_new(&real, DEFAULT_CONFIG_TEXT).expect("written");
+        let link = dir.join("server.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("file link");
+        let result = check_safe_location(&link);
+        assert!(matches!(result, Err(ConfigError::IsLink(_))), "{result:?}");
+
+        let linked_dir = dir.join("linked");
+        std::os::unix::fs::symlink(&dir, &linked_dir).expect("folder link");
+        let result = check_safe_location(&linked_dir.join("real.toml"));
+        assert!(matches!(&result, Err(ConfigError::IsLink(p)) if p.ends_with("linked")), "{result:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

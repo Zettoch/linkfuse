@@ -34,7 +34,9 @@ link dies, the connection dies.
 4. **Only the user's PC can use the server.** Mutual authentication with key pairs.
 5. **Proven crypto, own protocol**: our own tunnel protocol, designed for several paths from day
    one (bonding and duplicate game packets later), with **no home-made cryptography**: the
-   Noise framework (the same construction WireGuard uses) from an audited Rust library.
+   Noise framework (the same construction WireGuard uses) from a mature Noise library (`snow`)
+   on audited primitives (RustCrypto `chacha20poly1305`, `curve25519-dalek` /
+   `x25519-dalek`).
 6. **Phone stays a backup** (0.5 data saver rules): the tunnel runs over the home line; the phone
    carries it only while the home line is down or unreliable, then the tunnel returns home.
 7. **Thoroughly tested** (the user's explicit condition): unit, property and integration tests,
@@ -65,7 +67,7 @@ link dies, the connection dies.
 | | What | Trade-off |
 |---|---|---|
 | A | Plain WireGuard (kernel on the server, library on the PC) | Fastest and proven, has roaming, but answers over **one path at a time**: bonding and duplicate game packets impossible, 0.7 would rebuild it |
-| **B (chosen)** | **Own tunnel protocol on Noise (audited library)**, own server program | Most work and the protocol's security is ours (audit mandatory), but multi-path from the start; 0.7 and 0.8 build on it |
+| **B (chosen)** | **Own tunnel protocol on Noise (a mature Noise library, `snow`, on audited primitives)**, own server program | Most work and the protocol's security is ours (audit mandatory), but multi-path from the start; 0.7 and 0.8 build on it |
 | C | QUIC (TLS 1.3, connection migration) | Multipath support in Rust libraries is experimental; stream-oriented and heavier, adds latency for raw IP/game packets |
 
 The user picked **B**: "most work is fine, as long as it is tested and the best".
@@ -169,11 +171,16 @@ sockets), never into the tunnel (no loops).
 ### The protocol (`linkfuse-wire`)
 
 - **Handshake**: Noise **IK** (client knows the server's static key; server knows exactly one
-  client static key), X25519, ChaCha20-Poly1305, BLAKE2s: WireGuard's suite. Implemented with an
+  client static key), X25519, ChaCha20-Poly1305, BLAKE2s: WireGuard's suite. Implemented with a
   mature Noise library, `snow` (the user's decision, 2026-11-13: snow has no formal audit of
-  its own; its primitives, RustCrypto `chacha20poly1305` and `curve25519-dalek`, have been
-  audited). Compensating checks: tests against the official Noise test vectors (cacophony) and a
-  cross-check with a second Noise implementation, plus the security audit of how we use it. A pre-shared key layer is optional (builder's call).
+  its own; its primitives, RustCrypto `chacha20poly1305` and `curve25519-dalek` /
+  `x25519-dalek`, have been audited). Compensating checks: tests against the official Noise test vectors (cacophony) and a
+  cross-check with a second Noise implementation, plus the security audit of how we use it. A
+  pre-shared key layer is optional (builder's call).
+  Accepted residual: snow does not wipe its handshake state. Its chaining key, handshake hash,
+  HKDF output and the temporary key copies inside `dangerously_get_raw_split` stay in freed
+  memory after the handshake. Our own DH private keys, cipher keys and the split's output are
+  wiped (see the doc on `builder()` in `linkfuse-wire`'s `session.rs`).
 - **Sessions**: rekey every 2 minutes or 2^60 messages, whichever first (WireGuard's timers);
   keys zeroised on drop; a 64-bit counter nonce per direction; a sliding **anti-replay window**
   (at least 2,048 packets, so reordering across two paths is tolerated).

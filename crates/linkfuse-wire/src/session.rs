@@ -375,7 +375,9 @@ impl CryptoResolver for Resolver {
 /// Known limit: snow 0.10 does not wipe its handshake state. The chaining key, the handshake
 /// hash, the BLAKE2s state, the HKDF output, and the temporary transport key copies inside
 /// `dangerously_get_raw_split` stay in freed memory after the handshake. Our DH private keys
-/// (x25519-dalek), cipher keys (`AeadKey`) and the arrays the split returns are wiped.
+/// (x25519-dalek), cipher keys (`AeadKey`) and the arrays the split returns are wiped. This is
+/// an accepted residual (see the 0.6 tunnel spec): snow is a mature Noise library on audited
+/// primitives, not audited itself.
 pub(crate) fn builder(prologue: &[u8]) -> snow::Builder<'_> {
     let params: NoiseParams = NOISE_PARAMS
         .parse()

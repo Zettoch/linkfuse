@@ -1589,8 +1589,8 @@ async fn blocked_range_edges_end_to_end_get_no_reply_and_public_neighbours_pass(
         h.send(&sock, &mut s, Kind::Data, 0, &p).await;
         assert_eq!(h.dev.next_written(ARRIVE).await, Some(p), "{dst:?}");
     }
-    // Dropped packets used up counters in a way the session survives: keepalive still works,
-    // and a replay of an old (dropped) counter is not delivered.
+    // The dropped packets did not break the session: a keepalive is still answered, and
+    // nothing else reached the device.
     barrier(&h, &sock, &mut s, 0).await;
     assert_eq!(h.dev.next_written(SILENCE).await, None);
 }

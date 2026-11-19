@@ -12,7 +12,8 @@ You implement the plan step you are given, nothing more.
 ## Rules
 
 - Read the files before changing them. Match the code around you.
-- Follow CLAUDE.md: `unsafe` only in the four allowed files; Windows tools by full path from
+- Follow CLAUDE.md: `unsafe` only in the six allowed files (`linkfuse-core`'s `iface/windows.rs`,
+  `clock.rs`, `desktop.rs`, `hardening.rs`, `procinfo.rs`, `secret.rs`); Windows tools by full path from
   `hardening::system_dir()` with fixed args and `CREATE_NO_WINDOW`; nothing read from
   environment variables in elevated code paths without a reason; bounded memory and file sizes;
   no URLs in logs.

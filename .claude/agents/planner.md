@@ -22,7 +22,9 @@ You plan; you don't change files.
 5. **Docs**: README (user-visible behaviour), CHANGELOG, `linkfuse.example.toml`, CLAUDE.md if
    the layout or a rule changes.
 6. **Risks**: security (the GUI runs as administrator), compatibility with existing config files,
-   anything needing an `unsafe` block (only in the four allowed files, and documented).
+   anything needing an `unsafe` block (only in the six allowed files: `linkfuse-core`'s
+   `iface/windows.rs`, `clock.rs`, `desktop.rs`, `hardening.rs`, `procinfo.rs`, `secret.rs`;
+   a new one needs the same documentation in README and the root `Cargo.toml`).
 
 Keep to the project's rules in CLAUDE.md. Prefer the simplest design that fits the existing
 code. If something must be decided by the user, list it under **Decisions for the user**.

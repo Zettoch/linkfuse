@@ -108,7 +108,9 @@ pub fn move_cap(path: &Path, from: &str, to: &str) -> Result<bool> {
     }
     let text = match rename_cap_key(&original, from, to) {
         // Only if the result is exactly the wanted settings; otherwise the plain way below.
-        Some(text) if Config::from_toml(&text).is_ok_and(|c| Settings::from_config(&c) == s) => text,
+        Some(text) if Config::from_toml(&text).is_ok_and(|c| Settings::from_config(&c) == s) => {
+            if uses_crlf(&original) { with_crlf(&text) } else { text }
+        }
         _ => apply(&original, &s)?,
     };
     write(path, Some(&original), &text)?;
@@ -218,13 +220,35 @@ fn make_explicit(parent: &mut dyn TableLike, key: &str) {
 }
 
 /// Apply `s` to the config text and return the new text (validated). Settings that already have
-/// the wanted value aren't written, so an untouched file stays byte-for-byte the same.
+/// the wanted value aren't written, so an untouched file stays byte-for-byte the same. A file
+/// with CRLF line endings (as Windows editors write) keeps them.
 pub fn apply(original: &str, s: &Settings) -> Result<String> {
+    let text = apply_lf(original, s)?;
+    if !uses_crlf(original) {
+        return Ok(text);
+    }
+    let text = with_crlf(&text);
+    Config::from_toml(&text).context("the new settings are not valid")?;
+    Ok(text)
+}
+
+/// Whether `text` ends its lines with CRLF (its first line does).
+fn uses_crlf(text: &str) -> bool {
+    text.find('\n').is_some_and(|i| text[..i].ends_with('\r'))
+}
+
+/// `text` with every line ending CRLF.
+fn with_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// [`apply`], with LF line endings: toml_edit writes LF, also for a CRLF file.
+fn apply_lf(original: &str, s: &Settings) -> Result<String> {
     let mut doc: DocumentMut = original.parse().context("the config file is not valid TOML")?;
     if doc.as_table().is_empty() && !original.trim().is_empty() {
         // Only comments (a new file has its header): toml_edit keeps them as the text after the
         // last table, so they would end up below the tables. Keep them at the top instead.
-        let tables = apply("", s)?;
+        let tables = apply_lf("", s)?;
         if tables.trim().is_empty() {
             return Ok(original.to_string());
         }
@@ -660,6 +684,47 @@ mod tests {
     fn unchanged_settings_leave_the_file_byte_for_byte() {
         let cfg = Config::from_toml(USER_FILE).expect("valid");
         assert_eq!(apply(USER_FILE, &Settings::from_config(&cfg)).expect("apply"), USER_FILE);
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings() {
+        // Notepad and other Windows editors write CRLF.
+        let crlf = USER_FILE.replace('\n', "\r\n");
+        let cfg = Config::from_toml(&crlf).expect("valid");
+        assert_eq!(apply(&crlf, &Settings::from_config(&cfg)).expect("apply"), crlf, "unchanged: byte for byte");
+
+        // A change (new keys, a new table, a long list) is written with CRLF too.
+        let mut s = wanted();
+        s.tunnel_domains = SUGGESTED_DIRECT_DOMAINS.iter().map(|d| d.to_string()).collect();
+        let out = apply(&crlf, &s).expect("apply");
+        assert_ne!(out, crlf);
+        assert!(out.contains("\r\n") && !out.replace("\r\n", "").contains('\n'), "only CRLF: {out:?}");
+        assert!(out.starts_with("# My LinkFuse settings\r\n\r\n"), "{out:?}");
+        assert!(out.contains("[links.data_caps]\r\n# phone\r\n"), "{out:?}");
+        // The same edit as on the LF file, only with CRLF.
+        assert_eq!(out, apply(USER_FILE, &s).expect("apply").replace('\n', "\r\n"));
+
+        // A comments-only file (as made by `save`) too.
+        let header = format!("{NEW_FILE_HEADER}\r\n");
+        let out = apply(&header, &wanted()).expect("apply");
+        assert!(out.starts_with(&header) && !out.replace("\r\n", "").contains('\n'), "{out:?}");
+
+        // An LF file stays LF.
+        let out = apply(USER_FILE, &s).expect("apply");
+        assert!(!out.contains('\r'), "{out:?}");
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings_when_a_cap_moves() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-crlf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("linkfuse.toml");
+        std::fs::write(&path, USER_FILE.replace('\n', "\r\n")).expect("write");
+        assert!(move_cap(&path, "Ethernet 3", "Ethernet 4").expect("move"));
+        let out = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(out, USER_FILE.replace("Ethernet 3", "Ethernet 4").replace('\n', "\r\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

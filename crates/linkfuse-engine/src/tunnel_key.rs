@@ -99,16 +99,13 @@ fn seal() -> io::Result<(StaticKeypair, Vec<u8>)> {
 /// (also a link). So a key file that appeared in between is never replaced.
 fn create_with(path: &Path, before_save: impl FnOnce()) -> io::Result<StaticKeypair> {
     let (pair, file) = seal()?;
-    let Some(name) = path.file_name() else {
+    let Some(tmp) = pid_temp_path(path) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file path"));
     };
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
         safe_write::check_folder(dir)?;
     }
-    let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
     // Left over from a crash, or planted. A link is removed, not the file it points to.
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
@@ -120,7 +117,7 @@ fn create_with(path: &Path, before_save: impl FnOnce()) -> io::Result<StaticKeyp
         f.sync_all()
     });
     before_save();
-    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path).map_err(|e| link_error(path, e)));
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(pair),
@@ -131,6 +128,32 @@ fn create_with(path: &Path, before_save: impl FnOnce()) -> io::Result<StaticKeyp
         }
         Err(e) => Err(e),
     }
+}
+
+/// This process's temp file for a new key: `<name>.<pid>.tmp` next to `path`. `None` when
+/// `path` has no file name. (The uninstall script removes these names too.)
+fn pid_temp_path(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    Some(path.with_file_name(name))
+}
+
+/// The error for a hard link to `path` that failed. A drive that has no hard links (FAT32,
+/// exFAT, some network drives) gets a clear text; other errors are kept as they are.
+fn link_error(path: &Path, e: io::Error) -> io::Error {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
+    let unsupported = e.kind() == io::ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(1 | 50));
+    if !unsupported {
+        return e;
+    }
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "can't save the tunnel key file {}: its drive can't make a hard link ({e}), which \
+             LinkFuse needs to save the key safely. Keep %APPDATA% on an NTFS drive",
+            path.display()
+        ),
+    )
 }
 
 /// `<name>.old` next to `path`.
@@ -451,15 +474,41 @@ mod extra_tests {
         let path = dir.join("tunnel-key.bin");
         let victim = dir.join("victim.txt");
         std::fs::write(&victim, b"victim").expect("write");
-        if let Err(e) = std::os::windows::fs::symlink_file(&victim, safe_write::temp_path(&path)) {
-            skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
+        // Both temp names: this process's own (a new key) and the shared one (a replaced key).
+        let pid_tmp = pid_temp_path(&path).expect("a file name");
+        assert_eq!(pid_tmp, dir.join(format!("tunnel-key.bin.{}.tmp", std::process::id())));
+        for tmp in [pid_tmp, safe_write::temp_path(&path)] {
+            if let Err(e) = std::os::windows::fs::symlink_file(&victim, tmp) {
+                skip_or_fail(&format!("can't make a file link here ({e}); needs Developer Mode or admin"));
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
         }
         let made = load_or_create_key(&path).expect("created");
         assert_eq!(std::fs::read(&victim).expect("read"), b"victim");
         assert_eq!(load_key(&path).expect("ok").expect("present").public, made.public);
+        let replaced = replace_key(&path).expect("replaced");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"victim");
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, replaced.public);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drive_without_hard_links_gets_a_clear_error() {
+        let path = Path::new(r"C:\Users\someone\AppData\Roaming\LinkFuse\tunnel-key.bin");
+        // ERROR_INVALID_FUNCTION (FAT32, exFAT) and ERROR_NOT_SUPPORTED (some network drives).
+        for code in [1, 50] {
+            let e = link_error(path, io::Error::from_raw_os_error(code));
+            let text = e.to_string();
+            assert!(text.contains("hard link") && text.contains("NTFS"), "{text}");
+            assert!(text.contains("tunnel-key.bin"), "{text}");
+        }
+        // Other errors keep their kind; "already exists" is how a key saved at the same moment
+        // is noticed.
+        let e = link_error(path, io::Error::from(io::ErrorKind::AlreadyExists));
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        let e = link_error(path, io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -532,6 +581,84 @@ mod junction_at_path_tests {
         assert!(load_or_create_key(&path).is_err());
         assert!(std::fs::read_dir(&real).expect("dir").next().is_none(), "something was written in the target");
         let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Task 16a (tester): the per-PID temp name and the hard-link error.
+#[cfg(test)]
+mod pid_temp_tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-tunnel-key-t16a-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn the_pid_temp_name_sits_next_to_the_key_and_has_digits_only() {
+        let p = pid_temp_path(Path::new(r"C:\a\b\tunnel-key.bin")).expect("name");
+        let name = p.file_name().and_then(|n| n.to_str()).expect("utf8").to_string();
+        assert_eq!(p.parent(), Some(Path::new(r"C:\a\b")));
+        // The uninstall script matches `^tunnel-key\.bin\.[0-9]+\.tmp$`.
+        let digits = name.strip_prefix("tunnel-key.bin.").and_then(|r| r.strip_suffix(".tmp")).expect(&name);
+        assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()), "{name}");
+        assert_eq!(digits, std::process::id().to_string());
+        // Never the shared temp name or the old name.
+        assert_ne!(p, safe_write::temp_path(Path::new(r"C:\a\b\tunnel-key.bin")));
+        assert_ne!(p, old_path(Path::new(r"C:\a\b\tunnel-key.bin")));
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_has_no_temp_name() {
+        assert!(pid_temp_path(Path::new(r"C:\")).is_none());
+        assert!(pid_temp_path(Path::new("..")).is_none());
+        assert!(pid_temp_path(Path::new("")).is_none());
+    }
+
+    #[test]
+    fn the_hard_link_error_names_the_cause_and_other_codes_pass_through() {
+        let path = Path::new(r"D:\LinkFuse\tunnel-key.bin");
+        let e = link_error(path, io::Error::from(io::ErrorKind::Unsupported));
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        let text = e.to_string();
+        assert!(text.contains(r"D:\LinkFuse\tunnel-key.bin") && text.contains("NTFS") && text.contains("%APPDATA%"), "{text}");
+        // The underlying Windows text is kept in the message.
+        let e = link_error(path, io::Error::from_raw_os_error(1));
+        assert!(e.to_string().contains(&io::Error::from_raw_os_error(1).to_string()), "{e}");
+        // Access denied (5), sharing violation (32), already exists (183), disk full (112): kept as they are.
+        for code in [5, 32, 112, 183] {
+            let e = link_error(path, io::Error::from_raw_os_error(code));
+            assert_eq!(e.raw_os_error(), Some(code), "{e}");
+            assert!(!e.to_string().contains("NTFS"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_new_key_leaves_no_temp_file_and_replaces_a_stale_one_from_a_crash() {
+        let dir = tmp_dir("stale");
+        let path = dir.join("tunnel-key.bin");
+        // A leftover of this PID (a plain file, as a crash leaves it).
+        let stale = pid_temp_path(&path).expect("name");
+        std::fs::write(&stale, b"junk from a crash").expect("write");
+        let made = load_or_create_key(&path).expect("created");
+        assert_eq!(load_key(&path).expect("ok").expect("present").public, made.public);
+        let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").map(|e| e.expect("e").file_name()).collect();
+        assert_eq!(names, ["tunnel-key.bin"], "no temp file stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_at_the_temp_name_fails_without_a_key_or_a_removed_folder() {
+        let dir = tmp_dir("tmpdir");
+        let path = dir.join("tunnel-key.bin");
+        let tmp = pid_temp_path(&path).expect("name");
+        std::fs::create_dir_all(&tmp).expect("folder at the temp name");
+        assert!(load_or_create_key(&path).is_err());
+        assert!(!path.exists(), "no key was made");
+        assert!(tmp.is_dir(), "the folder stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

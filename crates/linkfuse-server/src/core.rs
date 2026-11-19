@@ -16,9 +16,9 @@
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
 //! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
-//! whose destination is a public address (`is_blocked_destination`); anything else is dropped. `Keepalive` is answered with a `Keepalive` on the
-//! same path, with the same payload, so the client can time each path. `PathActive` is one
-//! byte: the path id to send on.
+//! whose destination is a public address (`is_blocked_destination`); anything else is dropped.
+//! `Keepalive` is answered with a `Keepalive` on the same path, with the same payload, so the
+//! client can time each path. `PathActive` is one byte: the path id to send on.
 
 use std::collections::VecDeque;
 use std::io;

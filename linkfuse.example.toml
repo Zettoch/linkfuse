@@ -97,7 +97,8 @@ public_ip_interval_secs = 600
 
 [notifications]
 # Windows notifications from the LinkFuse window when a connection stops working (for 3 s or
-# more), comes back, or reaches its daily data cap.
+# more), comes back, or reaches its daily data cap, and when the tunnel to your server becomes
+# unavailable or is back.
 enabled = true
 
 [tunnel]
@@ -129,5 +130,6 @@ enabled = true
 # "bankmandiri.co.id", "*.bankmandiri.co.id", "bni.co.id", "*.bni.co.id", "*.go.id".
 # domains = []
 # Programs by file name only (no folder), ending in .exe, like "discord.exe". Case doesn't
-# matter. At most 256. (Kept last here, so the keys pairing adds go below these notes.)
+# matter. At most 256. Pairing adds the settings above (mode, server, server_key and, the first
+# time, domains) below this one.
 apps = []

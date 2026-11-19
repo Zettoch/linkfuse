@@ -1,9 +1,9 @@
 //! Which program owns a local socket (for the tunnel's app list).
 //!
 //! One of the small places in LinkFuse that use `unsafe` (with `iface/windows.rs`, `clock`,
-//! `desktop`, `hardening` and `secret`), in the private `imp` module only. It asks Windows for its TCP and
-//! UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer of our own, then for
-//! the owning program's path (`OpenProcess` + `QueryFullProcessImageNameW`). The tables are
+//! `desktop`, `hardening` and `secret`), in the private `imp` module only. It asks Windows for
+//! its TCP and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) into a buffer of our
+//! own, then for the owning program's path (`OpenProcess` + `QueryFullProcessImageNameW`). The tables are
 //! decoded with safe code.
 
 use std::collections::HashMap;
@@ -38,8 +38,8 @@ static NAMES: LazyLock<Mutex<NameCache>> = LazyLock::new(|| Mutex::new(NameCache
 ///
 /// This makes blocking Win32 calls: it reads the whole TCP or UDP table (about 0.1 ms or less
 /// with a few hundred connections) and, when the PID isn't cached, opens the process. Don't
-/// call it on an async worker thread: use `tokio::task::spawn_blocking`, or better one dedicated thread
-/// that takes lookups from a queue, so a slow lookup never holds up packets.
+/// call it on an async worker thread: use `tokio::task::spawn_blocking`, or better one
+/// dedicated thread that takes lookups from a queue, so a slow lookup never holds up packets.
 pub fn owner_exe(proto: Proto, local: SocketAddrV4) -> Option<String> {
     let pid = imp::owner_pid(proto, local)?;
     if pid == 0 || pid == 4 {

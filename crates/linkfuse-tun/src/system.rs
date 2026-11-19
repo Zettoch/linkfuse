@@ -144,7 +144,8 @@ impl SystemMode {
 
     /// Why a tunnel asked for at start was not set up (the adapter's address can't use it, or
     /// the program lookup couldn't start), with what to do. A restart with the same `[system]`
-    /// settings would refuse it again.
+    /// settings would refuse the address again; a lookup thread that couldn't start may start
+    /// next time, so that text says to restart LinkFuse.
     pub fn tunnel_refused(&self) -> Option<&str> {
         self.tunnel_refused.as_deref()
     }
@@ -179,7 +180,7 @@ type StartLookups = fn(OwnerFn, mpsc::Sender<(FlowKey, Option<String>)>) -> std:
 ///
 /// `Err` (why, for a warning) when the lookup thread can't start. Nothing is left running then,
 /// and whole-system mode goes on without the tunnel (fail-open).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the parts of whole-system mode it joins; the test swaps start_lookups")]
 async fn start_tunnel(
     setup: TunnelSetup,
     table: &Arc<LinkTable>,
@@ -218,7 +219,7 @@ async fn start_tunnel(
     let owner: OwnerFn = Arc::new(linkfuse_core::procinfo::owner_exe);
     // First of everything that runs, so a failure leaves nothing behind.
     let lookups = start_lookups(owner, answers_tx)
-        .map_err(|e| format!("cannot start the program lookup ({e}); running without the tunnel"))?;
+        .map_err(|e| format!("cannot start the program lookup ({e}); running without the tunnel. Restart LinkFuse to try again."))?;
 
     let tunnel_dns = Arc::new(TunnelDns::new(slot.clone()));
     let service = DnsService::new(setup.rules, domains, Arc::new(UdpDirect::new()), tunnel_dns.clone(), Arc::new(up));
@@ -537,6 +538,8 @@ mod tests {
             Err(why) => why,
         };
         assert!(why.contains("program lookup") && why.contains("without the tunnel"), "{why}");
+        // Unlike the address check, this can pass on the next start.
+        assert!(why.contains("Restart LinkFuse to try again."), "{why}");
         assert!(tasks.0.is_empty(), "nothing left running");
 
         // A thread that starts: the tunnel side runs (no client while the mode is Off).

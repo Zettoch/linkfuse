@@ -19,6 +19,18 @@ What it does and does not do:
 The server is tested in design for Ubuntu on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
 
+## Other servers
+
+- **Any Linux VPS** works if it has KVM (or another full virtual machine, so it can make a TUN
+  device), a public IPv4 address, and UDP port 443 open in its provider's firewall. Some
+  container-based VPS plans (OpenVZ, LXC) can't make a TUN device.
+- **A PC at another place** (a friend's or family's house) works too, if its internet provider
+  gives it a public IPv4 address (not carrier-grade NAT: the router's WAN address must be the
+  same as the address that sites see), and the router forwards UDP port 443 to it.
+- LinkFuse takes the server's address as an IPv4 address and port (`ip:port`), not a host
+  name. If the server's public address changes (common on home lines), enter the new address
+  in LinkFuse again.
+
 ## Install
 
 1. Make the VM. In Oracle Cloud, pick an Ubuntu image and the shape VM.Standard.A1.Flex.
@@ -70,7 +82,8 @@ linkfuse-server`. The server itself still refuses local and private addresses.
 
 ## Pair the PC
 
-1. In LinkFuse on the PC, enter the server's address and the server's public key.
+1. In LinkFuse on the PC (*Settings → Tunnel*, or `linkfuse server pair`), enter the server's
+   address and the server's public key.
 2. Copy the PC's public key from LinkFuse.
 3. On the server, run:
 
@@ -107,7 +120,7 @@ example to one of the VM's addresses), but not the port. To see the settings in 
 `sudo linkfuse-server check-config`.
 
 Only root may change the config file and its folder: it decides which PC may connect. The
-server does not start when others could change them.
+server does not start when others could change them, or when either is a link.
 
 Restart the service after a change: `sudo systemctl restart linkfuse-server`.
 
@@ -131,7 +144,8 @@ sudo bash scripts/server-install.sh
 
 It rebuilds and reinstalls the server and restarts it. The key and the config are kept.
 
-If the VM's internet interface changes, run the script again too.
+If the VM's internet interface changes, run the script again too. It removes the iptables
+rules for the old interface and writes them for the new one.
 
 ## Uninstall
 

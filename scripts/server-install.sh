@@ -294,6 +294,15 @@ umask 022
 sh -n "${IPT_SCRIPT}.new"
 chown root:root -- "${IPT_SCRIPT}.new"
 chmod 0600 -- "${IPT_SCRIPT}.new"
+# The old helper's rules may name another internet interface (the VM's changed), and the new
+# helper would not find them. Remove them with the old helper first (only a root-owned file
+# written by this script). The service adds the new rules when it starts.
+if [ -f "${IPT_SCRIPT}" ] && [ ! -L "${IPT_SCRIPT}" ] &&
+    [ "$(stat -c '%u' -- "${IPT_SCRIPT}")" = "0" ] &&
+    ! cmp -s -- "${IPT_SCRIPT}" "${IPT_SCRIPT}.new"; then
+    sh "${IPT_SCRIPT}" remove ||
+        say "Warning: could not remove the old iptables rules. Check them with: sudo iptables -S"
+fi
 mv -f -- "${IPT_SCRIPT}.new" "${IPT_SCRIPT}"
 
 # --- Service -----------------------------------------------------------------------------

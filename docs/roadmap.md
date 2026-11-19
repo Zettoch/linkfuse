@@ -1,7 +1,7 @@
-# Roadmap: 0.3 to 0.5
+# Roadmap: 0.3 to 0.6
 
-0.3.0 and 0.4.0 are released. Developing and testing needs Smart App
-Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
+0.3.0 to 0.5.0 are released; 0.6.0 waits for its live tests on a real server. Developing and
+testing needs Smart App Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
 until Microsoft clears them.
 
 ## 0.3: reliability (released 2026-11-12)
@@ -118,8 +118,74 @@ phone "Ethernet 3" with a 1024 MiB cap:
   host retried, a full line, a line that keeps dropping out) or announced wrongly; all fixed with
   tests before the live tests above.
 
-## After 0.5
+## 0.6: a tunnel to your own server (not released yet)
 
+Goal: connections that are already running survive a line drop. They go through an encrypted
+tunnel to the user's own server, so sites see the server's address, and the tunnel moves to
+another link within 2 s. Spec: `docs/superpowers/specs/2026-11-13-tunnel-design.md`; plan:
+`docs/superpowers/plans/2026-11-13-tunnel.md`.
+
+### Done
+
+- **Protocol** (`linkfuse-wire`): Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s) via `snow`, a
+  16-byte header with a version byte and a path id, rekey every 120 s, a replay window of 2,048
+  packets, mac1 so the server stays silent to strangers, keys wiped on drop where we hold them.
+- **Server** (`linkfuse-server`, Linux): one UDP port, one PC, IPv4 only, never forwards to
+  local, private or special addresses; handshakes rate-limited. Install script with nftables
+  and iptables rules and a hardened systemd unit (no `CAP_NET_ADMIN`). First security audit
+  done; its findings are fixed.
+- **Client** (`linkfuse-tun`): one path per link, keep-alives (250 ms on the active path, 5 s
+  on a capped standby), a path is dead after 1 s without an answer, failover under 2 s,
+  fail-open after 5 s without the server, retries up to every 30 s. The tunnel's link is the
+  best healthy link without a cap; a capped link only when none is healthy.
+- **Which flows** (splitter): modes Off / All / Only listed / All except listed, apps and sites
+  lists (a listed name wins for a shared address), built-in never-tunnelled ranges, live rule
+  changes for new flows.
+- **DNS**: LinkFuse answers DNS on 198.18.0.2 (UDP and TCP), tunnelled names through the tunnel
+  (1.1.1.1, then 8.8.8.8), direct names at the link's own DNS servers; well-known encrypted DNS
+  services refused while the Sites list has entries.
+- **Keys and pairing**: the PC's key encrypted with DPAPI (`tunnel-key.bin`), `linkfuse server
+  pair [--new-key]`, `linkfuse tunnel status`, *Settings → Tunnel*.
+- **Window**: tunnel card on the Overview, the month's total through the server, tray
+  *Settings ▸ Tunnel*, notifications when the tunnel is unavailable and back.
+
+### Still to do: the live tests
+
+On a real server (the results go here):
+
+- [ ] Unplug test with a running download and a UDP flow: gap under 2 s, the download carries on.
+- [ ] Phone keep-alive data over 1 hour.
+- [ ] Throughput through the tunnel: at least 150 Mbit/s (target about 300).
+- [ ] Ping direct and through the server.
+- [ ] Fail-open: stop the server; new connections go direct.
+- [ ] Server restart: the tunnel comes back by itself.
+- [ ] Sleep and wake: the tunnel comes back within seconds.
+
+### Known limits
+
+Small things found in reviews, left as they are for 0.6:
+
+- Right after the server starts, its handshake limit can let a few extra handshakes through in
+  the first 100 ms.
+- When the PC can't keep up with a fast download through the tunnel, uploads can wait behind
+  it.
+- A handshake gives up after 1 s and tries again. Over a phone whose upload is full, that can
+  be too short a few times in a row.
+- While the home line is down, an idle tunnel on the phone costs about 45 MB a day in
+  keep-alives (plus about 5 MB for path messages).
+- Packets that arrive out of order while the tunnel moves home, to the phone and home again can
+  make a path count as confirmed too early. It heals with the next data packet.
+- When two links are both unreliable, the tunnel may move back and forth between them. Moving
+  is seamless, so connections don't notice.
+- After a server restart, the tunnel may use the phone for about a second before it returns
+  home.
+- Settings: app names are lower-cased letter by letter, so a Greek capital Σ at the end of a
+  name doesn't match the final ς. Saving a changed Apps or Sites list rewrites the whole list
+  in `linkfuse.toml`, so comments inside the list are lost (comments around it are kept).
+
+## After 0.6
+
+- **0.7**: bonding (one download over several links at once), on the tunnel's packet format.
+- **0.8**: game routes through the server.
 - **1.0**: feature freeze, a full security review, documentation, release.
-- **2.0**: bonding mode (one download over several links; needs a server) and distribution to
-  other computers (code signing or the Microsoft Store).
+- **2.0**: distribution to other computers (code signing or the Microsoft Store).

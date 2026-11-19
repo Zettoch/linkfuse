@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+The release waits for the live tests on a real server (see `docs/roadmap.md`).
+
+### Added
+
+- **Tunnel to your own server** (whole-system mode, optional): connections go through an
+  encrypted tunnel to a small Linux server of your own, so they keep running when the line they
+  use drops. The tunnel runs over the best working link (one without a daily cap while one
+  works) and moves to another link within about 2 s. Protocol: Noise IK (X25519,
+  ChaCha20-Poly1305, BLAKE2s) from the `snow` library, new keys every 2 minutes, a replay
+  window, UDP port 443. IPv4 only.
+- **The server** (`linkfuse-server`, Linux): one UDP port, silent to anyone without its public
+  key, accepts one PC only, never forwards to local, private or special addresses (such as the
+  cloud's metadata service). `scripts/server-install.sh` builds and installs it as a hardened
+  systemd service with its firewall rules. See `docs/server.md`.
+- **Which connections use it** (`[tunnel] mode`): *Off*, *All*, *Only listed* or *All except
+  listed* (the default after pairing), with lists of apps (`discord.exe`) and sites
+  (`example.com`, `*.example.com`). For an address shared by several names, a listed name wins.
+  Changes apply to new connections at once, without a restart. Private, LAN, loopback and
+  link-local addresses never use it. The first pairing keeps a few banking and government sites
+  direct.
+- **DNS for the tunnel**: LinkFuse answers DNS on its adapter (198.18.0.2) so the Sites list can
+  see which name a program looked up; tunnelled names are looked up through the tunnel. While
+  the Sites list has entries, well-known encrypted DNS services are refused so browsers use
+  Windows' DNS.
+- **Fail-open**: when the server can't be reached, new connections go direct, as without the
+  tunnel, and LinkFuse keeps trying. The Overview and a notification say so.
+- **Pairing**: `linkfuse server pair` and *Settings → Tunnel* (this PC's public key with *Copy*,
+  the server's address and key, the mode and the lists); `linkfuse tunnel status`. This PC's key
+  is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted for your Windows user (DPAPI);
+  `server pair --new-key` replaces a key that can't be used.
+- **The window**: a tunnel card on the Overview (the link it uses, latency, this month's total
+  through your server), a line on the History screen, *Settings ▸ Tunnel* in the tray menu, and
+  notifications when the tunnel becomes unavailable and when it is back.
+
+### Changed
+
+- The tunnel's bytes count on the link that carried them, so a phone's daily cap covers its
+  tunnel traffic too. The month's total through your server is kept in the usage history under
+  `(LinkFuse tunnel)` and is not added to the connection totals.
+- Saving settings keeps a file's CRLF line endings (Notepad's); before, the whole file was
+  rewritten with LF, even when nothing changed.
+
+### Security
+
+- Two new small `unsafe` spots in `linkfuse-core`, documented in the README: `procinfo.rs`
+  (which program owns a local socket, for the Apps list) and `secret.rs` (DPAPI for the tunnel
+  key).
+- The uninstall script also removes the tunnel key's temporary files left by a crash.
+
 ## 0.5.0 (2026-11-13)
 
 ### Added

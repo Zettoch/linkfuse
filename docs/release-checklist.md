@@ -11,7 +11,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
 cargo audit
+# The server's own dependencies as built for Linux (the line above checks Windows only).
+cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-unknown-linux-gnu --exclude-dev check
 ```
+
+If the server changed: `cargo clippy -p linkfuse-server --all-targets --target
+aarch64-unknown-linux-gnu -- -D warnings` (needs `rustup target add aarch64-unknown-linux-gnu`).
 
 Scan `git diff` for personal data (public IP addresses, names, e-mail addresses) before
 committing.

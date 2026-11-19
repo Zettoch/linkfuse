@@ -74,7 +74,8 @@ pub(crate) struct TunnelPart {
     /// This PC's key file, read again for each new client.
     pub(crate) key_path: Option<PathBuf>,
     /// Why whole-system mode refused the tunnel at start (see `SystemMode::tunnel_refused`).
-    /// The `[system]` settings only change with a restart, which would refuse it again.
+    /// The `[system]` settings only change with a restart. A restart refuses a bad address
+    /// again; after a lookup thread that couldn't start, it may help (the text says so).
     pub(crate) refused: Option<String>,
 }
 
@@ -431,7 +432,8 @@ mod tests {
     #[tokio::test]
     async fn a_tunnel_refused_at_start_asks_for_no_restart() {
         // Paired with a good key, but whole-system mode refused the tunnel at start (here: the
-        // adapter's address is outside 198.18.0.0/30). A restart would refuse it again.
+        // adapter's address is outside 198.18.0.0/30). The address only changes with the
+        // `[system]` settings, so a restart would refuse it again.
         let dir = tmp_dir("refused");
         let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
         e.system = true;
@@ -442,6 +444,25 @@ mod tests {
             let TunnelChange::Unavailable(why) = change else { panic!("no restart: {change:?}") };
             assert!(why.contains("198.18.0.0/30"), "{why}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_thread_failure_reaches_the_window_with_its_restart_advice_intact() {
+        // The text from `linkfuse_tun::system` for a lookup thread that couldn't start ends with
+        // the advice; the engine passes it on word for word (the window shows it as it is).
+        let dir = tmp_dir("refused-lookup");
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key_in(&dir));
+        let text = "cannot start the program lookup (out of threads); running without the tunnel. Restart LinkFuse to try again.";
+        e.tunnel.refused = Some(text.into());
+        let cfg = paired(TunnelMode::AllExcept, &[]);
+        for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
+            assert_eq!(change, TunnelChange::Unavailable(text.into()));
+        }
+        // Mode Off asks for nothing, whatever was refused at start.
+        assert_eq!(e.set_tunnel_rules(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

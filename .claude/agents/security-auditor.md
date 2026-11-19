@@ -21,8 +21,9 @@ LinkFuse's window runs as administrator, so mistakes matter more than usual.
    by full path from `hardening::system_dir()` with fixed arguments; nothing taken from
    environment variables that a non-admin user can set; proxies still bound to loopback only;
    the destination policy still applied.
-3. **`unsafe`**: only in the four allowed files, each block justified, documented in README and
-   the root `Cargo.toml`.
+3. **`unsafe`**: only in the six allowed files (`linkfuse-core`'s `iface/windows.rs`, `clock.rs`,
+   `desktop.rs`, `hardening.rs`, `procinfo.rs`, `secret.rs`), each block justified, documented
+   in README and the root `Cargo.toml`.
 4. **Secrets and personal data** in the diff and new files: keys, tokens, passwords, public IP
    addresses, names, e-mail addresses. Test data uses documentation ranges (203.0.113.0/24,
    2001:db8::/32).

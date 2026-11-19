@@ -2,6 +2,7 @@
 //! to the user's server (when it is set up), then a card per connection.
 
 use super::LinkFuseApp;
+use super::tunnel_card::{problem_text, sentence};
 use crate::charts::{self, Series};
 use crate::controller::{Phase, RunInfo, lock};
 use crate::history::Rate;
@@ -72,9 +73,12 @@ impl View {
     /// Whole-system mode runs paired with a mode other than Off, but without the tunnel (it
     /// could not start: this PC's key is missing or damaged, or the adapter refused it).
     fn tunnel_missing(&self) -> bool {
-        self.phase == Phase::Running
-            && self.tunnel.is_none()
-            && self.info.as_ref().is_some_and(|i| i.system && i.config.tunnel.effective_mode() != TunnelMode::Off)
+        self.phase == Phase::Running && self.tunnel.is_none() && self.tunnel_wanted()
+    }
+
+    /// Whole-system mode runs paired with a mode other than Off: the tunnel should run.
+    fn tunnel_wanted(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.system && i.config.tunnel.effective_mode() != TunnelMode::Off)
     }
 
     /// The newest combined speed.
@@ -124,6 +128,27 @@ fn tunnel_pill(state: Option<&TunnelState>) -> (&'static str, Color32, bool) {
         Some(TunnelState::Unavailable { .. }) => ("Unavailable", RED, false),
         None => ("Off", TEXT_DIM, false),
     }
+}
+
+/// The state the tunnel card shows: the client's, or Unavailable when no client runs although
+/// the mode asks for the tunnel (`wanted`): it was stopped because this PC's key can't be used.
+fn shown_state(state: Option<&TunnelState>, wanted: bool) -> Option<TunnelState> {
+    match state {
+        Some(s) => Some(s.clone()),
+        None if wanted => Some(TunnelState::Unavailable { since: Instant::now() }),
+        None => None,
+    }
+}
+
+/// The banner when the tunnel client was stopped (see [`shown_state`]) and no reason came with
+/// the change.
+const STOPPED_TEXT: &str = "The tunnel stopped because this PC's tunnel key can't be used. The Log page says why.";
+
+/// The banner when whole-system mode runs without the tunnel. `problem`: the engine's reason, if
+/// a change brought one.
+fn missing_text(problem: Option<&str>) -> String {
+    let why = problem.map_or_else(|| "The Log page says why.".to_string(), sentence);
+    format!("Tunnel unavailable: using your connections directly. The tunnel did not start. {why}")
 }
 
 /// How much went through the tunnel this month, both ways.
@@ -292,7 +317,9 @@ fn tunnel_card(ui: &mut Ui, v: &View) -> bool {
     }
     let problem = v.tunnel_problem.as_deref().filter(|_| v.info.as_ref().is_some_and(|i| i.system));
     if let Some(t) = &v.tunnel {
-        let state = t.state.as_ref();
+        let stopped = t.state.is_none() && v.tunnel_wanted();
+        let shown = shown_state(t.state.as_ref(), v.tunnel_wanted());
+        let state = shown.as_ref();
         widgets::card(ui, Id::unique("tunnel"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tunnel_text(state)).font(semibold(15.5)).color(TEXT));
@@ -303,21 +330,21 @@ fn tunnel_card(ui: &mut Ui, v: &View) -> bool {
             });
             detail_row(ui, &[("Server", t.server.to_string())]);
             ui.label(RichText::new(tunnel_month_text(t.month_bytes)).small().color(TEXT_DIM));
-            if let Some(text) = tunnel_banner(state) {
+            // A stopped client isn't retrying: say why instead of "LinkFuse keeps trying".
+            let banner = if stopped { problem.is_none().then_some(STOPPED_TEXT) } else { tunnel_banner(state) };
+            if let Some(text) = banner {
                 ui.add_space(6.0);
                 widgets::banner(ui, Tone::Warning, text, 1.0);
             }
             if let Some(why) = problem {
                 ui.add_space(6.0);
-                widgets::banner(ui, Tone::Warning, &format!("The tunnel can't start: {why}."), 1.0);
+                widgets::banner(ui, Tone::Warning, &problem_text(why), 1.0);
             }
         });
         return true;
     }
     if v.tunnel_missing() {
-        let why = problem.map_or_else(|| "The Log page says why.".to_string(), |w| format!("{w}."));
-        let text = format!("Tunnel unavailable: using your connections directly. The tunnel did not start. {why}");
-        widgets::banner(ui, Tone::Warning, &text, 1.0);
+        widgets::banner(ui, Tone::Warning, &missing_text(problem), 1.0);
         return true;
     }
     false
@@ -706,6 +733,50 @@ mod tests {
         v.phase = Phase::Running;
         v.tunnel = Some(status(None));
         assert!(!v.tunnel_missing(), "a status (even with no client) is shown as the tunnel card");
+    }
+
+    #[test]
+    fn a_client_stopped_while_the_mode_is_on_reads_unavailable() {
+        // No client although the mode asks for the tunnel (this PC's key can't be used): not "off".
+        let shown = shown_state(None, true);
+        assert_eq!(tunnel_text(shown.as_ref()), "Tunnel unavailable: using your connections directly");
+        assert_eq!(tunnel_pill(shown.as_ref()).0, "Unavailable");
+        // Mode Off: off.
+        assert_eq!(shown_state(None, false), None);
+        assert_eq!(tunnel_text(shown_state(None, false).as_ref()), "Tunnel: off");
+        // A running client is shown as it is.
+        let up = TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 21 };
+        for wanted in [true, false] {
+            assert_eq!(shown_state(Some(&up), wanted), Some(up.clone()));
+            assert_eq!(shown_state(Some(&TunnelState::Connecting), wanted), Some(TunnelState::Connecting));
+        }
+        // The view decides "wanted": whole-system mode, paired, a mode other than Off.
+        let mut v = blank_view();
+        v.info = Some(run_info(true, TunnelMode::AllExcept, true));
+        assert!(v.tunnel_wanted());
+        for info in [run_info(true, TunnelMode::Off, true), run_info(true, TunnelMode::All, false), run_info(false, TunnelMode::All, true)] {
+            v.info = Some(info);
+            assert!(!v.tunnel_wanted());
+        }
+        // Its banner says the tunnel stopped, not that the server can't be reached.
+        assert!(STOPPED_TEXT.starts_with("The tunnel stopped") && !STOPPED_TEXT.contains("can't be reached"));
+        v.info = Some(run_info(true, TunnelMode::All, true));
+        v.tunnel = Some(status(None));
+        assert!(draw_tunnel_card(&v));
+    }
+
+    #[test]
+    fn engine_reasons_start_their_sentence_with_a_capital() {
+        assert_eq!(
+            missing_text(Some("this PC has no tunnel key. Pair this PC in Settings > Tunnel")),
+            "Tunnel unavailable: using your connections directly. The tunnel did not start. This PC has no tunnel \
+             key. Pair this PC in Settings > Tunnel."
+        );
+        assert_eq!(
+            missing_text(None),
+            "Tunnel unavailable: using your connections directly. The tunnel did not start. The Log page says why."
+        );
+        assert_eq!(super::super::tunnel_card::problem_text("no tunnel server is set"), "The tunnel can't start: No tunnel server is set.");
     }
 
     /// Draw `tunnel_card` for a frame or two without a window. Returns whether it showed anything.

@@ -199,11 +199,16 @@ impl LinkFuseApp {
     }
 }
 
+/// How visible a result message is `age` seconds after it came: a success fades away after
+/// [`MESSAGE_SHOWN`], an error stays.
+pub(super) fn fade(ok: bool, age: f32) -> f32 {
+    if ok { (1.0 - (age - MESSAGE_SHOWN) / 0.5).clamp(0.0, 1.0) } else { 1.0 }
+}
+
 /// The last save's result: success fades away, an error stays.
 fn message(ui: &mut Ui, form: &mut SettingsForm) {
     let Some((ok, text)) = form.message.clone() else { return };
-    let age = form.message_at.elapsed().as_secs_f32();
-    let opacity = if ok { (1.0 - (age - MESSAGE_SHOWN) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+    let opacity = fade(ok, form.message_at.elapsed().as_secs_f32());
     if opacity <= 0.0 {
         form.message = None;
         return;

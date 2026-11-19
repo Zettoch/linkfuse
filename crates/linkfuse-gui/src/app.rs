@@ -124,7 +124,7 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
                 (true, "Saved. LinkFuse is restarting with the new settings.".into())
             } else if phase == Phase::Running && restart_needed {
                 (true, "Saved. The new settings apply the next time LinkFuse starts.".into())
-            } else if phase == Phase::Running && system && tunnel.is_some() {
+            } else if phase == Phase::Running && system && tunnel.is_some() && tunnel_card::is_paired(&form.saved) {
                 (true, "Saved. New connections follow the new tunnel settings.".into())
             } else {
                 (true, "Saved.".into())
@@ -490,7 +490,7 @@ impl LinkFuseApp {
                     .unwrap_or_default();
                 // The Tunnel card keeps what is typed in it; this PC's key is looked at again
                 // (never made here: that waits for the user to open the pairing fields).
-                let mut tunnel = self.form.take().map(|f| f.tunnel).unwrap_or_default();
+                let mut tunnel = self.form.take().map(|f| f.tunnel.carried_over()).unwrap_or_default();
                 if tunnel_card::is_paired(&s) || tunnel.pairing {
                     tunnel.pc_key = tunnel_card::PcKey::look(paths::tunnel_key_path().as_deref(), false);
                 }
@@ -1278,6 +1278,18 @@ mod tests {
 
     fn restarts(cmds: &[Command]) -> usize {
         cmds.iter().filter(|c| matches!(c, Command::Restart { .. })).count()
+    }
+
+    #[test]
+    fn an_unpaired_list_edit_says_only_saved() {
+        let (dir, path) = tmp_config("tunnel-unpaired");
+        let mut f = form(s());
+        f.edit.tunnel_apps.push("discord.exe".into());
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved."), "the tunnel isn't used until paired");
+        // The (harmless) rules still go to the engine, which keeps the mode Off until paired.
+        assert_eq!(tunnel_commands(&cmds).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

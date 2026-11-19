@@ -16,6 +16,10 @@ use tokio::sync::mpsc;
 
 const TICK: Duration = crate::history::SAMPLE_EVERY;
 
+/// The notification that confirms notifications were switched on.
+const NOTIFICATIONS_ON: &str = "Notifications are on. LinkFuse will tell you when a connection stops working, comes \
+                                back, or reaches its daily data cap, and when the tunnel to your server is down.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Stopped,
@@ -130,12 +134,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         }
                         notify = on;
                         if on && announce {
-                            toasts.show(
-                                "LinkFuse".into(),
-                                "Notifications are on. LinkFuse will tell you when a connection stops working, \
-                                 comes back, or reaches its daily data cap."
-                                    .into(),
-                            );
+                            toasts.show("LinkFuse".into(), NOTIFICATIONS_ON.into());
                         }
                     }
                     Command::Quit { done } => {
@@ -408,6 +407,12 @@ mod tests {
         }
         assert_eq!(engine.as_ref().expect("engine").config().tunnel, new);
         engine.take().expect("engine").stop("test");
+    }
+
+    #[test]
+    fn the_notifications_on_toast_mentions_the_tunnel() {
+        assert!(NOTIFICATIONS_ON.contains("daily data cap") && NOTIFICATIONS_ON.contains("tunnel to your server"));
+        assert!(!NOTIFICATIONS_ON.contains("  "), "{NOTIFICATIONS_ON:?}");
     }
 
     #[test]

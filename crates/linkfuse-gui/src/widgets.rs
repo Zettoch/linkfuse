@@ -172,13 +172,30 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32, dot: bool, pulse: bool) -> 
     response
 }
 
+/// The most characters a chip shows; a longer entry is cut, with "…".
+const CHIP_MAX_CHARS: usize = 48;
+
+/// A chip's text: `text`, cut to [`CHIP_MAX_CHARS`] characters plus "…" when longer.
+fn chip_text(text: &str) -> String {
+    match text.char_indices().nth(CHIP_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// A list entry as a small rounded label with a × that removes it. Its size is known before it
-/// is drawn, so a row of them wraps. Returns true when the × was clicked.
+/// is drawn, so a row of them wraps. A long entry is cut (the full one is in the hover text).
+/// Returns true when the × was clicked.
 pub fn chip(ui: &mut Ui, id: Id, text: &str) -> bool {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), regular(13.0), Color32::PLACEHOLDER);
+    let shown = chip_text(text);
+    let cut = shown != text;
+    let galley = ui.painter().layout_no_wrap(shown, regular(13.0), Color32::PLACEHOLDER);
     let cross = 22.0;
     let size = vec2(galley.size().x + 10.0 + cross, 26.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, body) = ui.allocate_exact_size(size, Sense::hover());
+    if cut {
+        body.on_hover_text(text);
+    }
     let x_rect = Rect::from_min_max(pos2(rect.right() - cross, rect.top()), rect.right_bottom());
     let response = ui.interact(x_rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {text}")));
@@ -436,6 +453,20 @@ mod tests {
         assert!((pts[0] - pos2(10.0, 0.0)).length() < 1e-4);
         assert!((pts[4] - pos2(-10.0, 0.0)).length() < 1e-4);
         assert!((pts[2] - pos2(0.0, 10.0)).length() < 1e-4, "clockwise on screen: through the bottom");
+    }
+
+    #[test]
+    fn a_long_chip_is_cut_at_a_character() {
+        assert_eq!(chip_text("example.com"), "example.com");
+        let exact = "a".repeat(CHIP_MAX_CHARS);
+        assert_eq!(chip_text(&exact), exact, "at the limit: as it is");
+        let long = format!("{}.com", "b".repeat(249));
+        let cut = chip_text(&long);
+        assert_eq!(cut.chars().count(), CHIP_MAX_CHARS + 1);
+        assert!(cut.ends_with('…') && long.starts_with(cut.trim_end_matches('…')), "{cut}");
+        // Multi-byte characters at the cut: never split.
+        let wide = "é".repeat(100);
+        assert_eq!(chip_text(&wide), format!("{}…", "é".repeat(CHIP_MAX_CHARS)));
     }
 
     #[test]

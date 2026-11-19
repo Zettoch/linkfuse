@@ -17,6 +17,7 @@ use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{paths, tunnel_key};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Instant;
 
 /// The longest text the address, key and list fields take (longer is never valid).
 const MAX_FIELD_CHARS: usize = 300;
@@ -57,13 +58,18 @@ pub(super) fn mode_control(s: &Settings) -> (bool, &'static str) {
 }
 
 /// A message from the shared checks as a sentence: a capital first letter and a full stop.
-fn sentence(text: &str) -> String {
+pub(super) fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     let mut out: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
     if !out.is_empty() && !out.ends_with(['.', '!', '?']) {
         out.push('.');
     }
     out
+}
+
+/// The banner for why a running LinkFuse couldn't start the tunnel (Overview and this card).
+pub(super) fn problem_text(why: &str) -> String {
+    format!("The tunnel can't start: {}", sentence(why))
 }
 
 /// What was wrong with the pairing fields, per field.
@@ -197,18 +203,53 @@ pub(super) struct TunnelForm {
     pub(super) new_site: String,
     pub(super) app_error: Option<String>,
     pub(super) site_error: Option<String>,
-    /// The last pairing or key change: (ok, text).
+    /// The last pairing or key change: (ok, text). A success fades like the save message.
     pub(super) note: Option<(bool, String)>,
+    /// When `note` came (`None`: just now).
+    pub(super) note_at: Option<Instant>,
 }
 
 impl TunnelForm {
-    /// Open the pairing fields, filled with the server now set (if any).
-    pub(super) fn open_pairing(&mut self, saved: &Settings, key_path: Option<&Path>) {
-        self.pairing = true;
-        self.address = saved.tunnel_server.map(|a| a.to_string()).unwrap_or_default();
-        self.server_key = saved.tunnel_server_key.clone().unwrap_or_default();
-        self.errors = PairingErrors::default();
+    pub(super) fn set_note(&mut self, ok: bool, text: String) {
+        self.note = Some((ok, text));
+        self.note_at = Some(Instant::now());
+    }
+
+    /// The note and how visible it is at `now`; a success that has faded is dropped.
+    pub(super) fn shown_note(&mut self, now: Instant) -> Option<(bool, String, f32)> {
+        let (ok, text) = self.note.clone()?;
+        let age = self.note_at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+        let opacity = super::settings_page::fade(ok, age);
+        if opacity <= 0.0 {
+            self.note = None;
+            self.note_at = None;
+            return None;
+        }
+        Some((ok, text, opacity))
+    }
+
+    /// The card's state when the Settings screen is read again: what was typed stays, old
+    /// messages go.
+    pub(super) fn carried_over(mut self) -> Self {
         self.note = None;
+        self.note_at = None;
+        self.errors = PairingErrors::default();
+        self.app_error = None;
+        self.site_error = None;
+        self
+    }
+
+    /// Open the pairing fields, filled with the server now set (if any).
+    /// Already open (a new key was just made): what was typed stays.
+    pub(super) fn open_pairing(&mut self, saved: &Settings, key_path: Option<&Path>) {
+        if !self.pairing {
+            self.pairing = true;
+            self.address = saved.tunnel_server.map(|a| a.to_string()).unwrap_or_default();
+            self.server_key = saved.tunnel_server_key.clone().unwrap_or_default();
+            self.errors = PairingErrors::default();
+            self.note = None;
+            self.note_at = None;
+        }
         // A key that can't be used stays as it is: the card offers a new one.
         if self.pc_key != PcKey::Damaged {
             self.pc_key = PcKey::look(key_path, true);
@@ -317,11 +358,10 @@ impl LinkFuseApp {
                             Ok(tunnel) => {
                                 tracing::info!("paired with a tunnel server");
                                 form.tunnel.close_pairing();
-                                form.tunnel.note =
-                                    Some((true, format!("Paired with {server}. The tunnel runs in whole-system mode.")));
+                                form.tunnel.set_note(true, format!("Paired with {server}. The tunnel runs in whole-system mode."));
                                 command = Some(Command::RestartTunnel(tunnel));
                             }
-                            Err(e) => form.tunnel.note = Some((false, format!("Not saved: {e:#}"))),
+                            Err(e) => form.tunnel.set_note(false, format!("Not saved: {e:#}")),
                         }
                     }
                 }
@@ -340,15 +380,15 @@ impl LinkFuseApp {
                         form.tunnel.open_pairing(&form.saved, Some(&path));
                         let old = tunnel_key::old_path(&path);
                         let old = old.file_name().map_or_else(|| old.display().to_string(), |n| n.to_string_lossy().into_owned());
-                        form.tunnel.note = Some((
+                        form.tunnel.set_note(
                             true,
                             format!("Made a new key for this PC (the old key file is kept as {old}). Give your server the new public key below."),
-                        ));
+                        );
                         if is_paired(&form.saved) {
                             command = Some(Command::RestartTunnel(tunnel_config(&form.saved)));
                         }
                     }
-                    Err(e) => form.tunnel.note = Some((false, format!("Could not make a new key: {e}."))),
+                    Err(e) => form.tunnel.set_note(false, format!("Could not make a new key: {e}.")),
                 }
             }
         }
@@ -375,7 +415,7 @@ pub(super) fn tunnel_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, pr
         );
         ui.add_space(4.0);
         if let Some(why) = problem {
-            widgets::banner(ui, Tone::Warning, &format!("The tunnel can't start: {}", sentence(why)), 1.0);
+            widgets::banner(ui, Tone::Warning, &problem_text(why), 1.0);
             ui.add_space(6.0);
         }
         mode_row(ui, &mut form.edit, system);
@@ -458,9 +498,12 @@ fn server_rows(ui: &mut Ui, form: &mut SettingsForm) -> Option<TunnelAction> {
     {
         action = Some(a);
     }
-    if let Some((ok, text)) = &t.note {
+    if let Some((ok, text, opacity)) = t.shown_note(Instant::now()) {
         ui.add_space(4.0);
-        widgets::banner(ui, if *ok { Tone::Success } else { Tone::Error }, text, 1.0);
+        widgets::banner(ui, if ok { Tone::Success } else { Tone::Error }, &text, opacity);
+        if ok {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
     action
 }
@@ -499,7 +542,7 @@ fn pairing_fields(ui: &mut Ui, t: &mut TunnelForm, paired: bool) -> Option<Tunne
             ui.label(RichText::new(&text).font(mono(13.0)).color(TEXT));
             if widgets::button(ui, "Copy", ButtonStyle::Secondary, true).clicked() {
                 ui.ctx().copy_text(text.clone());
-                t.note = Some((true, "Copied this PC's public key.".into()));
+                t.set_note(true, "Copied this PC's public key.".into());
             }
         });
         ui.label(
@@ -978,6 +1021,47 @@ mod tests {
         f.tunnel.open_pairing(&f.saved, Some(&junk));
         assert_eq!(f.tunnel.pc_key, PcKey::Damaged);
         assert_eq!(std::fs::read(&junk).expect("read"), b"junk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_fades_when_it_went_well_and_goes_on_a_reload() {
+        let mut t = TunnelForm::default();
+        t.set_note(true, "Copied this PC's public key.".into());
+        let at = t.note_at.expect("time");
+        let shown = t.shown_note(at).expect("shown at first");
+        assert_eq!((shown.0, shown.1.as_str(), shown.2), (true, "Copied this PC's public key.", 1.0));
+        assert!(t.shown_note(at + std::time::Duration::from_secs(3)).is_some(), "still there");
+        assert_eq!(t.shown_note(at + std::time::Duration::from_secs(5)), None, "faded");
+        assert_eq!(t.note, None, "and dropped");
+        // An error stays until the form is read again.
+        t.set_note(false, "Not saved: nope".into());
+        let at = t.note_at.expect("time");
+        assert_eq!(t.shown_note(at + std::time::Duration::from_secs(3600)).map(|n| n.2), Some(1.0));
+        t.address = "typed".into();
+        t.errors.address = Some("old".into());
+        let t = t.carried_over();
+        assert_eq!((t.note.clone(), t.note_at, t.errors.clone()), (None, None, PairingErrors::default()));
+        assert_eq!(t.address, "typed", "what was typed stays");
+    }
+
+    #[test]
+    fn a_new_key_keeps_what_was_typed_in_the_open_fields() {
+        let dir = tmp("typed");
+        let path = dir.join("tunnel-key.bin");
+        let mut form = blank_form(paired(TunnelMode::All));
+        form.tunnel.open_pairing(&form.saved, Some(&path));
+        form.tunnel.address = "198.51.100.4:8443".into();
+        form.tunnel.server_key = "typed but not saved".into();
+        // "Make a new key" opens the fields again to show the new key.
+        form.tunnel.open_pairing(&form.saved, Some(&path));
+        assert_eq!(form.tunnel.address, "198.51.100.4:8443");
+        assert_eq!(form.tunnel.server_key, "typed but not saved");
+        assert!(form.tunnel.pairing && matches!(form.tunnel.pc_key, PcKey::Ready(_)));
+        // Closed and opened again: filled from the saved settings.
+        form.tunnel.close_pairing();
+        form.tunnel.open_pairing(&form.saved, Some(&path));
+        assert_eq!(form.tunnel.address, "203.0.113.9:443");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

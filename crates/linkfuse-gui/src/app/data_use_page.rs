@@ -396,7 +396,7 @@ impl LinkFuseApp {
 /// This month's tunnel total. Those bytes are already in the connections that carried them, so
 /// they are not added to any total here.
 fn tunnel_line(bytes: u64) -> String {
-    format!("Through your server this month: {} (already counted in the connections above).", human_bytes(bytes))
+    format!("Through your server this month: {} (already in each connection's use).", human_bytes(bytes))
 }
 
 /// Nothing saved yet (and nothing used today).
@@ -775,7 +775,7 @@ mod tests {
     fn the_tunnel_line_says_it_is_not_extra() {
         assert_eq!(
             tunnel_line(3 * 1024 * 1024),
-            "Through your server this month: 3.0 MiB (already counted in the connections above)."
+            "Through your server this month: 3.0 MiB (already in each connection's use)."
         );
     }
 
@@ -822,10 +822,10 @@ mod tests {
 
     #[test]
     fn the_tunnel_line_formats_the_size() {
-        assert_eq!(tunnel_line(0), "Through your server this month: 0 B (already counted in the connections above).");
+        assert_eq!(tunnel_line(0), "Through your server this month: 0 B (already in each connection's use).");
         assert_eq!(
             tunnel_line(1_288_490_189),
-            "Through your server this month: 1.2 GiB (already counted in the connections above)."
+            "Through your server this month: 1.2 GiB (already in each connection's use)."
         );
         assert!(!tunnel_line(u64::MAX).contains("NaN"));
     }

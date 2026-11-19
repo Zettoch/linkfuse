@@ -172,6 +172,29 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32, dot: bool, pulse: bool) -> 
     response
 }
 
+/// A list entry as a small rounded label with a × that removes it. Its size is known before it
+/// is drawn, so a row of them wraps. Returns true when the × was clicked.
+pub fn chip(ui: &mut Ui, id: Id, text: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), regular(13.0), Color32::PLACEHOLDER);
+    let cross = 22.0;
+    let size = vec2(galley.size().x + 10.0 + cross, 26.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let x_rect = Rect::from_min_max(pos2(rect.right() - cross, rect.top()), rect.right_bottom());
+    let response = ui.interact(x_rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {text}")));
+    let hover = ui.ctx().animate_bool_with_time(id.with("hover"), response.hovered(), QUICK);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(R_CONTROL), SUNKEN);
+    p.rect_stroke(rect, CornerRadius::same(R_CONTROL), Stroke::new(1.0, mix(LINE, LINE_STRONG, hover)), StrokeKind::Inside);
+    p.galley(pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    // The ×, drawn (not every font has the sign).
+    let (c, s) = (x_rect.center(), 3.5);
+    let stroke = Stroke::new(1.5, mix(TEXT_FAINT, RED, hover));
+    p.line_segment([c + vec2(-s, -s), c + vec2(s, s)], stroke);
+    p.line_segment([c + vec2(-s, s), c + vec2(s, -s)], stroke);
+    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Remove {text}")).clicked()
+}
+
 /// 0 to 1, repeating every `period` seconds (asks for repaints while used).
 pub fn pulse_phase(ui: &Ui, period: f32) -> f32 {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));

@@ -10,6 +10,7 @@ mod log_page;
 mod overview;
 mod settings_page;
 mod setup_page;
+mod tunnel_card;
 
 use crate::autostart;
 use crate::controller::{Command, Phase, SharedState, lock};
@@ -21,11 +22,12 @@ use crate::tray::{Tray, TrayAction, TrayInput, TrayModel, connection_items};
 use crate::widgets::{self, ButtonStyle};
 use anyhow::Context as _;
 use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, pos2, vec2};
-use linkfuse_core::config::{DataSaver, Ipv6Mode};
+use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelConfig, TunnelMode};
 use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{desktop, iface};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
@@ -62,6 +64,8 @@ struct SettingsForm {
     /// Connections that look like they should have a daily cap, and why (from the metered job).
     /// Only shown as text: a cap is set only by the user's switch.
     suggest: Vec<(String, CapReason)>,
+    /// The Tunnel card's own state (pairing fields, text being typed).
+    tunnel: tunnel_card::TunnelForm,
 }
 
 impl SettingsForm {
@@ -76,12 +80,59 @@ impl SettingsForm {
     }
 }
 
-/// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications
-/// switch at once; everything else is read at start).
+/// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications and
+/// the tunnel's settings apply at once; everything else is read at start).
 fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     let mut edit = edit.clone();
     edit.notifications = saved.notifications;
+    edit.tunnel_mode = saved.tunnel_mode;
+    edit.tunnel_server = saved.tunnel_server;
+    edit.tunnel_server_key.clone_from(&saved.tunnel_server_key);
+    edit.tunnel_apps.clone_from(&saved.tunnel_apps);
+    edit.tunnel_domains.clone_from(&saved.tunnel_domains);
     edit != *saved
+}
+
+/// Save the Settings screen's changes to `path` (`None`: there is no place for the file) and
+/// set the form's message. Returns the commands for the controller: notifications, then a
+/// restart (`restart` and running), or else the tunnel's changes (applied without a restart).
+fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase: Phase, system: bool) -> Vec<Command> {
+    let restart_needed = needs_restart(&form.edit, &form.saved);
+    let was_on = form.saved.notifications;
+    let before = form.saved.clone();
+    let result = match path {
+        Some(p) => settings::save(p, &form.edit),
+        None => Err(anyhow::anyhow!("%APPDATA% is not set")),
+    };
+    form.message_at = Instant::now();
+    let mut commands = Vec::new();
+    form.message = Some(match result {
+        Ok(cfg) => {
+            form.saved = form.edit.clone();
+            let on = form.saved.notifications;
+            commands.push(Command::SetNotifications { on, announce: on && !was_on });
+            let restarting = restart && phase == Phase::Running;
+            // A restart reads the file, so the tunnel needs no command of its own then.
+            let tunnel = tunnel_card::tunnel_change(&before, &form.saved).filter(|_| !restarting);
+            match tunnel {
+                Some(tunnel_card::TunnelEdit::Rules) => commands.push(Command::SetTunnelRules(cfg.tunnel)),
+                Some(tunnel_card::TunnelEdit::Server) => commands.push(Command::RestartTunnel(cfg.tunnel)),
+                None => {}
+            }
+            if restarting {
+                commands.push(Command::Restart { system });
+                (true, "Saved. LinkFuse is restarting with the new settings.".into())
+            } else if phase == Phase::Running && restart_needed {
+                (true, "Saved. The new settings apply the next time LinkFuse starts.".into())
+            } else if phase == Phase::Running && system && tunnel.is_some() {
+                (true, "Saved. New connections follow the new tunnel settings.".into())
+            } else {
+                (true, "Saved.".into())
+            }
+        }
+        Err(e) => (false, format!("Not saved: {e:#}")),
+    });
+    commands
 }
 
 /// A finished background job on "Start when I log in": the change's result (if it was a change)
@@ -437,6 +488,12 @@ impl LinkFuseApp {
                 let adapters = iface::list()
                     .map(|all| all.into_iter().filter(|i| i.is_usable()).map(|i| i.name).collect())
                     .unwrap_or_default();
+                // The Tunnel card keeps what is typed in it; this PC's key is looked at again
+                // (never made here: that waits for the user to open the pairing fields).
+                let mut tunnel = self.form.take().map(|f| f.tunnel).unwrap_or_default();
+                if tunnel_card::is_paired(&s) || tunnel.pairing {
+                    tunnel.pc_key = tunnel_card::PcKey::look(paths::tunnel_key_path().as_deref(), false);
+                }
                 self.form = Some(SettingsForm {
                     edit: s.clone(),
                     saved: s,
@@ -445,6 +502,7 @@ impl LinkFuseApp {
                     adapters,
                     include: cfg.links.include.clone(),
                     suggest: Vec::new(),
+                    tunnel,
                 });
                 self.form_error = None;
                 self.start_metered_job(ctx);
@@ -464,32 +522,13 @@ impl LinkFuseApp {
         self.reveal(ctx);
     }
 
-    /// Save the Settings screen's changes; a running LinkFuse restarts if `restart`.
+    /// Save the Settings screen's changes; a running LinkFuse restarts if `restart`, and takes
+    /// tunnel changes without a restart.
     fn save_settings(&mut self, restart: bool, phase: Phase) {
         let Some(form) = &mut self.form else { return };
-        let restart_needed = needs_restart(&form.edit, &form.saved);
-        let was_on = form.saved.notifications;
-        let result = match paths::config_path() {
-            Some(p) => settings::save(&p, &form.edit).map(|_| ()),
-            None => Err(anyhow::anyhow!("%APPDATA% is not set")),
-        };
-        form.message_at = Instant::now();
-        form.message = Some(match result {
-            Ok(()) => {
-                form.saved = form.edit.clone();
-                let on = form.saved.notifications;
-                let _ = self.commands.send(Command::SetNotifications { on, announce: on && !was_on });
-                if restart && phase == Phase::Running {
-                    let _ = self.commands.send(Command::Restart { system: self.system });
-                    (true, "Saved. LinkFuse is restarting with the new settings.".into())
-                } else if phase == Phase::Running && restart_needed {
-                    (true, "Saved. The new settings apply the next time LinkFuse starts.".into())
-                } else {
-                    (true, "Saved.".into())
-                }
-            }
-            Err(e) => (false, format!("Not saved: {e:#}")),
-        });
+        for command in save_form(form, paths::config_path().as_deref(), restart, phase, self.system) {
+            let _ = self.commands.send(command);
+        }
         self.refresh_saved(true); // the tray shows the new settings at once
     }
 
@@ -678,13 +717,14 @@ impl LinkFuseApp {
     }
 
     /// A settings item in the tray: change that one setting in the file, starting from what the
-    /// file holds now. A running LinkFuse restarts to use it (notifications apply at once).
+    /// file holds now. A running LinkFuse restarts to use it (notifications and the tunnel's mode
+    /// apply at once).
     fn change_setting(&mut self, ctx: &egui::Context, phase: Phase, action: &TrayAction) {
         if !matches!(phase, Phase::Running | Phase::Stopped) {
             return; // greyed out while LinkFuse starts or stops
         }
         let adapters = &self.adapters;
-        let result = (|| -> anyhow::Result<Option<Change>> {
+        let result = (|| -> anyhow::Result<Option<(Change, TunnelConfig)>> {
             let path = paths::config_path().context("%APPDATA% is not set")?;
             let (cfg, _, _) = load_config(None)?;
             let now = Settings::from_config(&cfg);
@@ -693,12 +733,12 @@ impl LinkFuseApp {
             };
             let mut wanted = now;
             change.apply(&mut wanted);
-            settings::save(&path, &wanted)?;
-            Ok(Some(change))
+            let saved = settings::save(&path, &wanted)?;
+            Ok(Some((change, saved.tunnel)))
         })();
         match result {
             Ok(None) => {}
-            Ok(Some(change)) => {
+            Ok(Some((change, tunnel))) => {
                 tracing::info!("tray: {}", change.describe());
                 // The Settings screen shows the same, and won't write the old value back.
                 if let Some(form) = &mut self.form {
@@ -710,7 +750,11 @@ impl LinkFuseApp {
                     Change::Notifications(on) => {
                         let _ = self.commands.send(Command::SetNotifications { on, announce: on });
                     }
-                    _ if phase == Phase::Running => {
+                    // Applied to new connections without a restart (ignored while stopped).
+                    Change::TunnelMode(_) => {
+                        let _ = self.commands.send(Command::SetTunnelRules(tunnel));
+                    }
+                    _ if change.restarts() && phase == Phase::Running => {
                         let _ = self.commands.send(Command::Restart { system: self.system });
                     }
                     _ => {}
@@ -812,6 +856,7 @@ enum Change {
     DataSaver(DataSaver),
     Ipv6(Ipv6Mode),
     Link { name: String, on: bool },
+    TunnelMode(TunnelMode),
 }
 
 impl Change {
@@ -831,6 +876,10 @@ impl Change {
                 }
                 Change::Link { name: item.name, on: !item.on }
             }
+            // Only once paired (the item is greyed out before).
+            TrayAction::TunnelMode(mode) if tunnel_card::is_paired(now) && *mode != now.tunnel_mode => {
+                Change::TunnelMode(*mode)
+            }
             _ => return None,
         })
     }
@@ -843,7 +892,13 @@ impl Change {
             Change::DataSaver(mode) => s.data_saver = *mode,
             Change::Ipv6(mode) => s.ipv6 = *mode,
             Change::Link { name, on } => s.set_excluded(name, !on),
+            Change::TunnelMode(mode) => s.tunnel_mode = *mode,
         }
+    }
+
+    /// Whether a running LinkFuse restarts to use the change (the others apply at once).
+    fn restarts(&self) -> bool {
+        !matches!(self, Change::Notifications(_) | Change::TunnelMode(_))
     }
 
     fn describe(&self) -> String {
@@ -855,6 +910,7 @@ impl Change {
             Change::DataSaver(mode) => format!("mobile data {}", mode.as_str()),
             Change::Ipv6(mode) => format!("IPv6 {mode:?}"),
             Change::Link { name, on } => format!("connection {name} {}", onoff(*on)),
+            Change::TunnelMode(mode) => format!("tunnel mode {}", mode.as_str()),
         }
     }
 }
@@ -1018,6 +1074,7 @@ mod tests {
             adapters: Vec::new(),
             include: Vec::new(),
             suggest: Vec::new(),
+            tunnel: Default::default(),
         }
     }
 
@@ -1074,6 +1131,14 @@ mod tests {
         let mut caps = s();
         caps.data_caps.insert("Ethernet 3".into(), 512);
         assert!(needs_restart(&caps, &saved));
+        // The tunnel's settings apply live too.
+        let mut tunnel = s();
+        tunnel.tunnel_mode = TunnelMode::All;
+        tunnel.tunnel_apps.push("discord.exe".into());
+        tunnel.tunnel_domains.push("example.com".into());
+        tunnel.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        tunnel.tunnel_server_key = Some(SERVER_KEY.into());
+        assert!(!needs_restart(&tunnel, &saved));
     }
 
     #[test]
@@ -1116,6 +1181,7 @@ mod tests {
             TrayAction::DataSaver(DataSaver::Off),
             TrayAction::Ipv6(Ipv6Mode::Pass),
             TrayAction::ToggleLink("Wi-Fi".into()),
+            TrayAction::TunnelMode(TunnelMode::All),
         ];
         for action in only_show {
             assert_eq!(tray_action_in_setup(action.clone()), TrayAction::Show, "{action:?}");
@@ -1141,7 +1207,10 @@ mod tests {
                 | TrayAction::ToggleAutoWeights
                 | TrayAction::DataSaver(DataSaver::Backup | DataSaver::WhenFull | DataSaver::Off)
                 | TrayAction::Ipv6(Ipv6Mode::Block | Ipv6Mode::Route | Ipv6Mode::Pass)
-                | TrayAction::ToggleLink(_) => TrayAction::Show,
+                | TrayAction::ToggleLink(_)
+                | TrayAction::TunnelMode(
+                    TunnelMode::Off | TunnelMode::All | TunnelMode::OnlyListed | TunnelMode::AllExcept,
+                ) => TrayAction::Show,
             }
         }
         let all = [
@@ -1162,6 +1231,10 @@ mod tests {
             TrayAction::Ipv6(Ipv6Mode::Pass),
             TrayAction::ToggleLink(String::new()),
             TrayAction::ToggleLink("Ethernet 3".into()),
+            TrayAction::TunnelMode(TunnelMode::Off),
+            TrayAction::TunnelMode(TunnelMode::All),
+            TrayAction::TunnelMode(TunnelMode::OnlyListed),
+            TrayAction::TunnelMode(TunnelMode::AllExcept),
             TrayAction::Quit,
         ];
         for action in all {
@@ -1181,6 +1254,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    const SERVER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    fn tmp_config(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("linkfuse-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("linkfuse.toml");
+        (dir, path)
+    }
+
+    fn tunnel_commands(cmds: &[Command]) -> Vec<(&'static str, TunnelConfig)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::SetTunnelRules(t) => Some(("rules", t.clone())),
+                Command::RestartTunnel(t) => Some(("restart tunnel", t.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn restarts(cmds: &[Command]) -> usize {
+        cmds.iter().filter(|c| matches!(c, Command::Restart { .. })).count()
+    }
+
+    #[test]
+    fn mode_edit_sends_set_tunnel_rules_not_restart() {
+        let (dir, path) = tmp_config("tunnel-save");
+        let cfg = settings::save_pairing(&path, "203.0.113.9:443".parse().expect("addr"), SERVER_KEY).expect("paired");
+        let mut f = form(Settings::from_config(&cfg));
+
+        // Mode and list edits: saved, then applied to the running LinkFuse without a restart.
+        f.edit.tunnel_mode = TunnelMode::OnlyListed;
+        f.edit.tunnel_apps.push("discord.exe".into());
+        assert!(!needs_restart(&f.edit, &f.saved), "tunnel settings apply live");
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let sent = tunnel_commands(&cmds);
+        assert_eq!(sent.len(), 1, "{cmds:?}");
+        assert_eq!(sent[0].0, "rules");
+        assert_eq!((sent[0].1.mode, sent[0].1.apps.as_slice()), (TunnelMode::OnlyListed, &["discord.exe".to_string()][..]));
+        assert_eq!(sent[0].1.server, cfg.tunnel.server, "the whole saved [tunnel] goes along");
+        assert_eq!(restarts(&cmds), 0);
+        assert_eq!(f.saved, f.edit);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true));
+        assert_eq!(linkfuse_core::Config::load(&path).expect("saved").tunnel, sent[0].1);
+
+        // No tunnel change: no tunnel command.
+        f.edit.notifications = !f.edit.notifications;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(tunnel_commands(&cmds).is_empty() && restarts(&cmds) == 0, "{cmds:?}");
+
+        // "Save and restart": the restart reads the file, so no tunnel command besides it.
+        f.edit.tunnel_mode = TunnelMode::All;
+        f.edit.game_enabled = !f.edit.game_enabled;
+        let cmds = save_form(&mut f, Some(&path), true, Phase::Running, true);
+        assert_eq!((restarts(&cmds), tunnel_commands(&cmds).len()), (1, 0), "{cmds:?}");
+
+        // A failed save sends nothing about the tunnel.
+        f.edit.tunnel_mode = TunnelMode::Off;
+        assert!(tunnel_commands(&save_form(&mut f, None, false, Phase::Running, true)).is_empty());
+        assert_ne!(f.saved, f.edit, "not saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tray_changes_the_tunnel_mode_only_when_paired() {
+        let mut now = s();
+        let all = TrayAction::TunnelMode(TunnelMode::All);
+        assert_eq!(Change::from_action(&all, &now, &[], &[]), None, "not paired");
+        now.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        now.tunnel_server_key = Some(SERVER_KEY.into());
+        now.tunnel_mode = TunnelMode::AllExcept;
+        assert_eq!(Change::from_action(&all, &now, &[], &[]), Some(Change::TunnelMode(TunnelMode::All)));
+        let same = TrayAction::TunnelMode(TunnelMode::AllExcept);
+        assert_eq!(Change::from_action(&same, &now, &[], &[]), None, "already All except");
+        let mut wanted = now.clone();
+        Change::TunnelMode(TunnelMode::Off).apply(&mut wanted);
+        assert_eq!(wanted, Settings { tunnel_mode: TunnelMode::Off, ..now });
+        assert!(!Change::TunnelMode(TunnelMode::Off).restarts(), "applied live, like the Settings screen");
+        assert!(!Change::Notifications(true).restarts());
+        assert!(Change::Game(true).restarts());
     }
 
     #[test]
@@ -1205,5 +1360,174 @@ mod tests {
             None,
             "the last connection in use stays on"
         );
+    }
+
+    // ---- tester additions (Task 15) ----
+
+    fn paired_settings(mode: TunnelMode) -> Settings {
+        Settings {
+            tunnel_mode: mode,
+            tunnel_server: Some("203.0.113.9:443".parse().expect("addr")),
+            tunnel_server_key: Some(SERVER_KEY.into()),
+            ..s()
+        }
+    }
+
+    /// A config file holding `edit`, and the form for it.
+    fn saved_form(name: &str, edit: Settings) -> (std::path::PathBuf, std::path::PathBuf, SettingsForm) {
+        let (dir, path) = tmp_config(name);
+        settings::save(&path, &edit).expect("first save");
+        let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+        (dir, path, form(saved))
+    }
+
+    #[test]
+    fn saving_in_each_phase_sends_the_right_tunnel_commands() {
+        let (dir, path, mut f) = saved_form("tunnel-phases", paired_settings(TunnelMode::AllExcept));
+        for (phase, system, restart, rules, restarts, text) in [
+            // (phase, whole-system, "Save and restart", rules sent, restarts sent, message)
+            (Phase::Running, true, false, 1, 0, "Saved. New connections follow the new tunnel settings."),
+            (Phase::Running, false, false, 1, 0, "Saved."),
+            (Phase::Stopped, true, false, 1, 0, "Saved."),
+            (Phase::Stopped, false, true, 1, 0, "Saved."),
+            (Phase::Running, true, true, 0, 1, "Saved. LinkFuse is restarting with the new settings."),
+        ] {
+            f.edit.tunnel_apps = vec![format!("app{rules}{restarts}{}{}.exe", phase as u8, system as u8)];
+            let cmds = save_form(&mut f, Some(&path), restart, phase, system);
+            assert_eq!(tunnel_commands(&cmds).len(), rules, "{phase:?} system={system} restart={restart}: {cmds:?}");
+            assert_eq!(restarts_of(&cmds), restarts, "{phase:?} system={system} restart={restart}: {cmds:?}");
+            assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(text), "{phase:?} system={system} restart={restart}");
+            assert!(matches!(cmds[0], Command::SetNotifications { .. }), "notifications always go first: {cmds:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn restarts_of(cmds: &[Command]) -> usize {
+        cmds.iter().filter(|c| matches!(c, Command::Restart { .. })).count()
+    }
+
+    #[test]
+    fn a_server_or_key_edit_in_the_form_restarts_only_the_tunnel() {
+        let (dir, path, mut f) = saved_form("tunnel-server", paired_settings(TunnelMode::All));
+        f.edit.tunnel_server = Some("198.51.100.5:8443".parse().expect("addr"));
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let sent = tunnel_commands(&cmds);
+        assert_eq!(sent.len(), 1, "{cmds:?}");
+        assert_eq!(sent[0].0, "restart tunnel");
+        assert_eq!(sent[0].1.server, Some("198.51.100.5:8443".parse().expect("addr")));
+        assert_eq!(restarts_of(&cmds), 0);
+        // A new key text: also a tunnel restart.
+        f.edit.tunnel_server_key = Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into());
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(tunnel_commands(&cmds).iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"]);
+        // Both a server edit and a mode edit: the restart carries both (it re-reads everything).
+        f.edit.tunnel_server = Some("198.51.100.6:443".parse().expect("addr"));
+        f.edit.tunnel_mode = TunnelMode::OnlyListed;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let sent = tunnel_commands(&cmds);
+        assert_eq!(sent.iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"], "one command, not two: {cmds:?}");
+        assert_eq!(sent[0].1.mode, TunnelMode::OnlyListed);
+        assert!(!needs_restart(&f.edit, &f.saved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tunnel_edit_with_another_restart_only_setting_is_told_apart() {
+        let (dir, path, mut f) = saved_form("tunnel-mixed", paired_settings(TunnelMode::All));
+        f.edit.tunnel_mode = TunnelMode::Off;
+        f.edit.game_enabled = !f.edit.game_enabled; // needs a restart
+        assert!(needs_restart(&f.edit, &f.saved));
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved. The new settings apply the next time LinkFuse starts."));
+        assert_eq!(tunnel_commands(&cmds).len(), 1, "the tunnel mode applies at once even so: {cmds:?}");
+        assert_eq!(restarts_of(&cmds), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unchanged_save_and_a_notification_only_save_send_no_tunnel_command() {
+        let (dir, path, mut f) = saved_form("tunnel-none", paired_settings(TunnelMode::AllExcept));
+        for _ in 0..2 {
+            let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+            assert!(tunnel_commands(&cmds).is_empty() && restarts_of(&cmds) == 0, "{cmds:?}");
+            assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved."));
+        }
+        // Switching notifications on announces; the command says so.
+        f.edit.notifications = false;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        f.edit.notifications = true;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(matches!(cmds[0], Command::SetNotifications { on: true, announce: true }), "{cmds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_list_in_the_form_is_not_saved_and_sends_nothing() {
+        let (dir, path, mut f) = saved_form("tunnel-bad", paired_settings(TunnelMode::AllExcept));
+        let before = std::fs::read_to_string(&path).expect("read");
+        f.edit.tunnel_apps = vec!["not-an-exe".into()];
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(cmds.is_empty(), "nothing is sent for a save that failed: {cmds:?}");
+        let (ok, text) = f.message.clone().expect("message");
+        assert!(!ok && text.starts_with("Not saved"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before, "the file is as it was");
+        assert!(f.saved.tunnel_apps.is_empty(), "the saved copy is not advanced");
+        // Too many entries.
+        f.edit.tunnel_apps = (0..257).map(|i| format!("a{i}.exe")).collect();
+        assert!(save_form(&mut f, Some(&path), false, Phase::Running, true).is_empty());
+        // A duplicate pair (the form's own add refuses it, a hand-made list must not corrupt the file).
+        f.edit.tunnel_apps = vec!["a.exe".into(), "a.exe".into()];
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(linkfuse_core::Config::load(&path).is_ok(), "the file stays loadable: {cmds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_saved_file_keeps_its_comments_when_the_tunnel_is_edited() {
+        let (dir, path) = tmp_config("tunnel-comments");
+        let key_text = SERVER_KEY;
+        std::fs::write(
+            &path,
+            format!("# my notes\n[tunnel]\n# the mode\nmode = \"all\" # inline\nserver = \"203.0.113.9:443\"\nserver_key = \"{key_text}\"\n"),
+        )
+        .expect("write");
+        let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+        let mut f = form(saved);
+        f.edit.tunnel_mode = TunnelMode::OnlyListed;
+        f.edit.tunnel_domains = vec!["example.com".into(), "*.example.com".into()];
+        let _ = save_form(&mut f, Some(&path), false, Phase::Stopped, true);
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("# my notes") && text.contains("# the mode") && text.contains("# inline"), "{text}");
+        assert!(text.contains("only_listed") && text.contains("\"*.example.com\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_half_paired_pc_cannot_change_the_mode_from_the_tray() {
+        let mut now = s();
+        let all = TrayAction::TunnelMode(TunnelMode::All);
+        now.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        assert_eq!(Change::from_action(&all, &now, &[], &[]), None, "server without key");
+        now.tunnel_server = None;
+        now.tunnel_server_key = Some(SERVER_KEY.into());
+        assert_eq!(Change::from_action(&all, &now, &[], &[]), None, "key without server");
+        // Every mode is reachable from every other once paired.
+        let mut paired = paired_settings(TunnelMode::Off);
+        for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept, TunnelMode::Off] {
+            let change = Change::from_action(&TrayAction::TunnelMode(mode), &paired, &[], &[]).expect("a change");
+            change.apply(&mut paired);
+            assert_eq!(paired.tunnel_mode, mode);
+            assert!(change.describe().contains(mode.as_str()), "{}", change.describe());
+        }
+    }
+
+    #[test]
+    fn a_tray_tunnel_change_keeps_the_lists_and_the_server() {
+        let mut wanted = paired_settings(TunnelMode::All);
+        wanted.tunnel_apps = vec!["discord.exe".into()];
+        wanted.tunnel_domains = vec!["example.com".into()];
+        let before = wanted.clone();
+        Change::TunnelMode(TunnelMode::OnlyListed).apply(&mut wanted);
+        assert_eq!(wanted, Settings { tunnel_mode: TunnelMode::OnlyListed, ..before });
     }
 }

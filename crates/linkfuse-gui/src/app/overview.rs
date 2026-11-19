@@ -1,5 +1,5 @@
-//! The Overview screen: the power button with LinkFuse's state and combined speed, then a card
-//! per connection.
+//! The Overview screen: the power button with LinkFuse's state and combined speed, the tunnel
+//! to the user's server (when it is set up), then a card per connection.
 
 use super::LinkFuseApp;
 use crate::charts::{self, Series};
@@ -10,8 +10,10 @@ use crate::widgets::{self, Power, Tone};
 use eframe::egui::{Align, Color32, Id, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
 use linkfuse_core::backup::{BackupEpisode, BackupReason};
 use linkfuse_core::config::DataSaver;
+use linkfuse_core::config::TunnelMode;
 use linkfuse_core::{LinkSnapshot, clock, names, publicip};
 use linkfuse_engine::format::{human_bytes, human_rate, latency_text, mib, state_text};
+use linkfuse_engine::{TunnelState, TunnelStatus};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,10 @@ struct View {
     month_saved: BTreeMap<String, u64>,
     /// "backup" mode: the backup is in use now.
     backup: Option<BackupEpisode>,
+    /// The tunnel, while whole-system mode runs with it set up.
+    tunnel: Option<TunnelStatus>,
+    /// Why the last tunnel change couldn't start the tunnel.
+    tunnel_problem: Option<String>,
 }
 
 impl View {
@@ -49,6 +55,8 @@ impl View {
             last_sample: s.history.last_sample(),
             month_saved: s.status.as_ref().map(|st| st.month_saved.clone()).unwrap_or_default(),
             backup: s.status.as_ref().and_then(|st| st.backup.clone()),
+            tunnel: s.status.as_ref().and_then(|st| st.tunnel.clone()),
+            tunnel_problem: s.tunnel_problem.clone(),
         }
     }
 
@@ -59,6 +67,14 @@ impl View {
     /// When the connections that have a daily cap are used.
     fn data_saver(&self) -> DataSaver {
         self.info.as_ref().map_or(DataSaver::Off, |i| i.config.links.data_saver)
+    }
+
+    /// Whole-system mode runs paired with a mode other than Off, but without the tunnel (it
+    /// could not start: this PC's key is missing or damaged, or the adapter refused it).
+    fn tunnel_missing(&self) -> bool {
+        self.phase == Phase::Running
+            && self.tunnel.is_none()
+            && self.info.as_ref().is_some_and(|i| i.system && i.config.tunnel.effective_mode() != TunnelMode::Off)
     }
 
     /// The newest combined speed.
@@ -86,6 +102,41 @@ fn headline(v: &View) -> (&'static str, String) {
         Phase::Stopped if v.error.is_some() => ("LinkFuse couldn't start", "See why below, then try again.".into()),
         Phase::Stopped => ("LinkFuse is off", "Your connections work separately. Press the button to combine them.".into()),
     }
+}
+
+/// The tunnel's line: which link carries it, or why it doesn't run. `None`: no tunnel client
+/// runs (the mode is Off).
+fn tunnel_text(state: Option<&TunnelState>) -> String {
+    match state {
+        Some(TunnelState::Up { path, rtt_ms: 0 }) => format!("Tunnel: via {path}"),
+        Some(TunnelState::Up { path, rtt_ms }) => format!("Tunnel: via {path}, {rtt_ms} ms"),
+        Some(TunnelState::Connecting) => "Tunnel: connecting…".into(),
+        Some(TunnelState::Unavailable { .. }) => "Tunnel unavailable: using your connections directly".into(),
+        None => "Tunnel: off".into(),
+    }
+}
+
+/// The tunnel's state as a word, its colour, and whether it's still connecting.
+fn tunnel_pill(state: Option<&TunnelState>) -> (&'static str, Color32, bool) {
+    match state {
+        Some(TunnelState::Up { .. }) => ("Up", GREEN, false),
+        Some(TunnelState::Connecting) => ("Connecting", AMBER, true),
+        Some(TunnelState::Unavailable { .. }) => ("Unavailable", RED, false),
+        None => ("Off", TEXT_DIM, false),
+    }
+}
+
+/// How much went through the tunnel this month, both ways.
+fn tunnel_month_text(bytes: u64) -> String {
+    format!("This month: {} through your server", human_bytes(bytes))
+}
+
+/// The banner while the server can't be reached.
+fn tunnel_banner(state: Option<&TunnelState>) -> Option<&'static str> {
+    matches!(state, Some(TunnelState::Unavailable { .. })).then_some(
+        "Your server can't be reached. LinkFuse keeps trying. Until it answers, new connections use your connections \
+         directly.",
+    )
 }
 
 /// A connection's state as a word, its colour, and whether it's still being checked.
@@ -116,6 +167,9 @@ impl LinkFuseApp {
         widgets::centred(ui, MAX_CONTENT, |ui| {
             self.hero(ui, &v);
             ui.add_space(GAP * 1.5);
+            if tunnel_card(ui, &v) {
+                ui.add_space(GAP);
+            }
             if v.links.is_empty() {
                 self.resting(ui, &v);
             } else {
@@ -228,6 +282,45 @@ impl LinkFuseApp {
             ui.label(RichText::new(sub).color(TEXT_FAINT));
         });
     }
+}
+
+/// The tunnel's card: its state, the link that carries it and this month's total, with a banner
+/// while the server can't be reached. Returns whether anything was shown.
+fn tunnel_card(ui: &mut Ui, v: &View) -> bool {
+    if v.phase != Phase::Running {
+        return false;
+    }
+    let problem = v.tunnel_problem.as_deref().filter(|_| v.info.as_ref().is_some_and(|i| i.system));
+    if let Some(t) = &v.tunnel {
+        let state = t.state.as_ref();
+        widgets::card(ui, Id::unique("tunnel"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tunnel_text(state)).font(semibold(15.5)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (word, color, busy) = tunnel_pill(state);
+                    widgets::pill(ui, word, color, true, busy);
+                });
+            });
+            detail_row(ui, &[("Server", t.server.to_string())]);
+            ui.label(RichText::new(tunnel_month_text(t.month_bytes)).small().color(TEXT_DIM));
+            if let Some(text) = tunnel_banner(state) {
+                ui.add_space(6.0);
+                widgets::banner(ui, Tone::Warning, text, 1.0);
+            }
+            if let Some(why) = problem {
+                ui.add_space(6.0);
+                widgets::banner(ui, Tone::Warning, &format!("The tunnel can't start: {why}."), 1.0);
+            }
+        });
+        return true;
+    }
+    if v.tunnel_missing() {
+        let why = problem.map_or_else(|| "The Log page says why.".to_string(), |w| format!("{w}."));
+        let text = format!("Tunnel unavailable: using your connections directly. The tunnel did not start. {why}");
+        widgets::banner(ui, Tone::Warning, &text, 1.0);
+        return true;
+    }
+    false
 }
 
 /// A card per connection, two per row when there's room, and any warnings under them.
@@ -423,12 +516,45 @@ mod tests {
 
     #[test]
     fn headlines() {
-        let mut v = View { phase: Phase::Stopped, error: None, info: None, links: vec![], game_link: None, cap_unclear: None, rates: vec![], last_sample: None, month_saved: BTreeMap::new(), backup: None };
+        let mut v = View {
+            phase: Phase::Stopped,
+            error: None,
+            info: None,
+            links: vec![],
+            game_link: None,
+            cap_unclear: None,
+            rates: vec![],
+            last_sample: None,
+            month_saved: BTreeMap::new(),
+            backup: None,
+            tunnel: None,
+            tunnel_problem: None,
+        };
         assert_eq!(headline(&v).0, "LinkFuse is off");
         v.error = Some("no usable internet connection found".into());
         assert_eq!(headline(&v).0, "LinkFuse couldn't start");
         v.phase = Phase::Starting;
         assert_eq!(headline(&v).0, "Starting…");
+    }
+
+    #[test]
+    fn tunnel_status_text_per_state() {
+        let up = |path: &str, rtt_ms| TunnelState::Up { path: path.into(), rtt_ms };
+        assert_eq!(tunnel_text(Some(&up("Ethernet 2", 21))), "Tunnel: via Ethernet 2, 21 ms");
+        assert_eq!(tunnel_text(Some(&up("Ethernet 3", 0))), "Tunnel: via Ethernet 3", "no round trip measured yet");
+        assert_eq!(tunnel_text(Some(&TunnelState::Connecting)), "Tunnel: connecting…");
+        assert_eq!(
+            tunnel_text(Some(&TunnelState::Unavailable { since: Instant::now() })),
+            "Tunnel unavailable: using your connections directly"
+        );
+        assert_eq!(tunnel_text(None), "Tunnel: off");
+        assert_eq!(tunnel_month_text(1_288_490_189), "This month: 1.2 GiB through your server");
+        assert_eq!(tunnel_month_text(0), "This month: 0 B through your server");
+        // Only Unavailable gets the banner.
+        assert!(tunnel_banner(Some(&TunnelState::Unavailable { since: Instant::now() })).is_some());
+        for calm in [Some(up("Ethernet 2", 21)), Some(TunnelState::Connecting), None] {
+            assert_eq!(tunnel_banner(calm.as_ref()), None, "{calm:?}");
+        }
     }
 
     #[test]
@@ -475,5 +601,158 @@ mod tests {
         assert_eq!(leftover_text(&none_left), None);
         let home_down = [LinkSnapshot { up: false, ..home }, phone];
         assert_eq!(leftover_text(&home_down), None, "the phone is the only way now");
+    }
+
+    // ---- tester additions (Task 15) ----
+
+    fn blank_view() -> View {
+        View {
+            phase: Phase::Running,
+            error: None,
+            info: None,
+            links: vec![],
+            game_link: None,
+            cap_unclear: None,
+            rates: vec![],
+            last_sample: None,
+            month_saved: BTreeMap::new(),
+            backup: None,
+            tunnel: None,
+            tunnel_problem: None,
+        }
+    }
+
+    fn run_info(system: bool, mode: TunnelMode, paired: bool) -> RunInfo {
+        let mut config = linkfuse_core::Config::default();
+        config.tunnel.mode = mode;
+        if paired {
+            config.tunnel.server = Some("203.0.113.9:443".parse().expect("addr"));
+            config.tunnel.server_key = Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into());
+        }
+        RunInfo { listening: vec![], system, config }
+    }
+
+    fn status(state: Option<TunnelState>) -> TunnelStatus {
+        TunnelStatus {
+            state,
+            server: "203.0.113.9:443".parse().expect("addr"),
+            bytes_up: 0,
+            bytes_down: 0,
+            month_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn tunnel_texts_in_odd_cases() {
+        let up = |path: &str, rtt_ms| TunnelState::Up { path: path.into(), rtt_ms };
+        assert_eq!(tunnel_text(Some(&up("Wi-Fi", 1))), "Tunnel: via Wi-Fi, 1 ms");
+        assert_eq!(tunnel_text(Some(&up("Wi-Fi", u32::MAX))), format!("Tunnel: via Wi-Fi, {} ms", u32::MAX));
+        // An adapter name goes in as it is (no markup, no truncation, no panic).
+        assert_eq!(tunnel_text(Some(&up("Ethernet \u{e9} 2 <x> & y", 5))), "Tunnel: via Ethernet \u{e9} 2 <x> & y, 5 ms");
+        assert_eq!(tunnel_text(Some(&up("", 5))), "Tunnel: via , 5 ms");
+    }
+
+    #[test]
+    fn tunnel_month_text_formats() {
+        assert_eq!(tunnel_month_text(1), "This month: 1 B through your server");
+        assert_eq!(tunnel_month_text(1023), "This month: 1023 B through your server");
+        assert_eq!(tunnel_month_text(1024), "This month: 1.0 KiB through your server");
+        assert_eq!(tunnel_month_text(5 * 1024 * 1024 * 1024), "This month: 5.0 GiB through your server");
+        let max = tunnel_month_text(u64::MAX);
+        assert!(max.starts_with("This month: ") && max.ends_with(" through your server") && !max.contains("NaN"), "{max}");
+    }
+
+    #[test]
+    fn tunnel_pill_words_and_colours() {
+        let up = TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 3 };
+        let down = TunnelState::Unavailable { since: Instant::now() };
+        assert_eq!(tunnel_pill(Some(&up)), ("Up", GREEN, false));
+        assert_eq!(tunnel_pill(Some(&TunnelState::Connecting)), ("Connecting", AMBER, true));
+        assert_eq!(tunnel_pill(Some(&down)), ("Unavailable", RED, false));
+        assert_eq!(tunnel_pill(None), ("Off", TEXT_DIM, false));
+    }
+
+    #[test]
+    fn the_tunnel_banner_is_one_clean_sentence_group() {
+        let text = tunnel_banner(Some(&TunnelState::Unavailable { since: Instant::now() })).expect("banner");
+        assert!(!text.contains("  "), "no run of spaces in the text: {text:?}");
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(text.starts_with("Your server can't be reached."), "{text}");
+        assert!(text.ends_with('.'), "{text}");
+    }
+
+    #[test]
+    fn the_tunnel_is_missing_only_in_a_running_paired_whole_system_mode_without_status() {
+        let mut v = blank_view();
+        assert!(!v.tunnel_missing(), "no info yet");
+        v.info = Some(run_info(true, TunnelMode::AllExcept, true));
+        assert!(v.tunnel_missing());
+        for mode in [TunnelMode::All, TunnelMode::OnlyListed] {
+            v.info = Some(run_info(true, mode, true));
+            assert!(v.tunnel_missing(), "{mode:?}");
+        }
+        // Mode Off, unpaired (the mode is ignored), proxy mode, not running, or the tunnel is there.
+        v.info = Some(run_info(true, TunnelMode::Off, true));
+        assert!(!v.tunnel_missing(), "mode off");
+        v.info = Some(run_info(true, TunnelMode::All, false));
+        assert!(!v.tunnel_missing(), "not paired: effective mode is off");
+        v.info = Some(run_info(false, TunnelMode::All, true));
+        assert!(!v.tunnel_missing(), "proxy mode never runs the tunnel");
+        v.info = Some(run_info(true, TunnelMode::All, true));
+        for phase in [Phase::Stopped, Phase::Starting, Phase::Stopping] {
+            v.phase = phase;
+            assert!(!v.tunnel_missing(), "{phase:?}");
+        }
+        v.phase = Phase::Running;
+        v.tunnel = Some(status(None));
+        assert!(!v.tunnel_missing(), "a status (even with no client) is shown as the tunnel card");
+    }
+
+    /// Draw `tunnel_card` for a frame or two without a window. Returns whether it showed anything.
+    fn draw_tunnel_card(v: &View) -> bool {
+        let ctx = eframe::egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shown = false;
+        for _ in 0..2 {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| shown = tunnel_card(ui, v)).textures_delta.clear();
+        }
+        shown
+    }
+
+    #[test]
+    fn the_tunnel_card_draws_in_every_state_without_panic() {
+        let mut v = blank_view();
+        assert!(!draw_tunnel_card(&v), "no info, no status: nothing to show");
+        v.info = Some(run_info(true, TunnelMode::All, true));
+        v.tunnel_problem = Some("this PC has no tunnel key".into());
+        assert!(draw_tunnel_card(&v), "the missing-tunnel banner");
+        v.tunnel_problem = None;
+        assert!(draw_tunnel_card(&v));
+        for state in [
+            None,
+            Some(TunnelState::Connecting),
+            Some(TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 0 }),
+            Some(TunnelState::Up { path: "x".repeat(500), rtt_ms: 7 }),
+            Some(TunnelState::Unavailable { since: Instant::now() }),
+        ] {
+            v.tunnel = Some(status(state));
+            v.tunnel_problem = Some("the adapter refused it".into());
+            assert!(draw_tunnel_card(&v));
+            v.tunnel_problem = None;
+            assert!(draw_tunnel_card(&v));
+        }
+        // Proxy mode with a stale problem: the card shows the status but never the problem.
+        v.info = Some(run_info(false, TunnelMode::All, true));
+        v.tunnel = None;
+        v.tunnel_problem = Some("stale".into());
+        assert!(!draw_tunnel_card(&v), "proxy mode shows no tunnel at all");
+        // Not running: nothing.
+        v.phase = Phase::Stopped;
+        v.tunnel = Some(status(None));
+        assert!(!draw_tunnel_card(&v));
     }
 }

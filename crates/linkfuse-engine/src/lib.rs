@@ -9,11 +9,13 @@
 pub mod crash;
 pub mod format;
 pub mod logfile;
+pub mod pairing;
 pub mod paths;
 pub mod settings;
 pub mod tunnel;
 pub mod tunnel_key;
 
+pub use linkfuse_tun::tunnel::TunnelState;
 pub use tunnel::{TunnelChange, TunnelStatus};
 
 use anyhow::{Context, Result, bail};

@@ -235,20 +235,22 @@ fn sum(values: &[u64]) -> u64 {
 
 /// Work out the screen from the file. `known`: the connections LinkFuse reports (or reported
 /// last), in the Overview's order. `live`: today's use per connection while LinkFuse runs; it
-/// takes the place of anything the file has for today.
+/// takes the place of anything the file has for today. The tunnel's reserved name is never a
+/// connection: it is left out wherever it comes from (an adapter with that name included).
 fn summarize(history: &History, today: Date, known: &[String], live: Option<&[(String, u64)]>) -> Summary {
-    let mut names = Names::new(known);
+    let known: Vec<String> = known.iter().filter(|n| !usage_history::is_tunnel(n)).cloned().collect();
+    let mut names = Names::new(&known);
     let mut per_day: BTreeMap<Date, Vec<u64>> = BTreeMap::new();
     // Newest first, so a connection's newest spelling is the one shown.
     for (date, used) in history.days.iter().rev() {
         if live.is_some() && *date == today {
             continue;
         }
-        for (name, bytes) in used.iter().filter(|(_, b)| **b > 0) {
+        for (name, bytes) in used.iter().filter(|(n, b)| **b > 0 && !usage_history::is_tunnel(n)) {
             add(per_day.entry(*date).or_default(), names.slot(name), *bytes);
         }
     }
-    for (name, bytes) in live.unwrap_or_default().iter().filter(|(_, b)| *b > 0) {
+    for (name, bytes) in live.unwrap_or_default().iter().filter(|(n, b)| *b > 0 && !usage_history::is_tunnel(n)) {
         add(per_day.entry(today).or_default(), names.slot(name), *bytes);
     }
     let width = names.shown.len();
@@ -332,14 +334,21 @@ fn day_labels(days: &[(Date, Vec<u64>)]) -> Vec<(usize, String)> {
 
 impl LinkFuseApp {
     pub(super) fn data_use_ui(&mut self, ui: &mut Ui) {
-        let (live, saved) = {
+        let (live, saved, tunnel_month) = {
             let s = lock(&self.shared);
             match &s.status {
                 Some(st) => (
-                    Some(st.links.iter().map(|l| (l.name.clone(), l.used_today)).collect::<Vec<_>>()),
+                    Some(
+                        st.links
+                            .iter()
+                            .filter(|l| !usage_history::is_tunnel(&l.name))
+                            .map(|l| (l.name.clone(), l.used_today))
+                            .collect::<Vec<_>>(),
+                    ),
                     Some(st.month_saved.clone()),
+                    st.tunnel.as_ref().map(|t| t.month_bytes),
                 ),
-                None => (None, None),
+                None => (None, None, None),
             }
         };
         if let Some(live) = &live {
@@ -360,6 +369,9 @@ impl LinkFuseApp {
             ui.label(
                 RichText::new("Per connection. LinkFuse saves each day at midnight and keeps 13 months.").color(TEXT_DIM),
             );
+            if let Some(bytes) = tunnel_month {
+                ui.label(RichText::new(tunnel_line(bytes)).small().color(TEXT_FAINT));
+            }
             ui.add_space(GAP);
             let Some(loaded) = &page.loaded else {
                 ui.label(RichText::new("Reading the history…").color(TEXT_FAINT));
@@ -379,6 +391,12 @@ impl LinkFuseApp {
             months_card(ui, summary);
         });
     }
+}
+
+/// This month's tunnel total. Those bytes are already in the connections that carried them, so
+/// they are not added to any total here.
+fn tunnel_line(bytes: u64) -> String {
+    format!("Through your server this month: {} (already counted in the connections above).", human_bytes(bytes))
 }
 
 /// Nothing saved yet (and nothing used today).
@@ -754,10 +772,61 @@ mod tests {
     }
 
     #[test]
+    fn the_tunnel_line_says_it_is_not_extra() {
+        assert_eq!(
+            tunnel_line(3 * 1024 * 1024),
+            "Through your server this month: 3.0 MiB (already counted in the connections above)."
+        );
+    }
+
+    #[test]
     fn a_day_without_use_says_why() {
         assert_eq!(no_use_text(true, false), "Shows while LinkFuse is on.");
         assert_eq!(no_use_text(true, true), "No data use yet.");
         assert_eq!(no_use_text(false, true), "No data use saved.");
         assert_eq!(no_use_text(false, false), "No data use saved.");
+    }
+
+    // ---- tester additions (Task 15): the reserved tunnel name is not a connection ----
+
+    fn with_tunnel() -> History {
+        history(&[
+            (d(2026, 11, 3), &[("Ethernet 2", 100), (usage_history::TUNNEL, 40)]),
+            (d(2026, 11, 4), &[("Ethernet 2", 50), ("(LINKFUSE TUNNEL)", 7), ("Phone", 20)]),
+            (d(2026, 11, 5), &[(usage_history::TUNNEL, 9)]),
+        ])
+    }
+
+    #[test]
+    fn the_tunnel_is_in_no_link_list_or_total_once_the_file_is_read() {
+        // read_file hands the screen `without_tunnel()`; build the summary the same way.
+        let today = d(2026, 11, 6);
+        let s = summarize(&with_tunnel().without_tunnel(), today, &names(&["Ethernet 2"]), None);
+        assert_eq!(s.names, names(&["Ethernet 2", "Phone"]), "no tunnel name in the legend");
+        let month = s.months.first().expect("november");
+        assert_eq!(sum(&month.used), 170, "100 + 50 + 20, nothing from the tunnel");
+        assert_eq!(s.month_totals().iter().sum::<u64>(), 170);
+        let nov5 = s.days.iter().find(|(date, _)| *date == d(2026, 11, 5)).expect("day");
+        assert_eq!(sum(&nov5.1), 0, "a day with only tunnel bytes shows no use");
+    }
+
+    #[test]
+    fn a_live_link_never_shows_under_the_tunnels_reserved_name() {
+        // An adapter that carries the reserved name has its use left unsaved (core/usage.rs). The
+        // live count the screen gets from the engine must not show it as a connection either.
+        let live = vec![("Ethernet 2".to_string(), 10u64), (usage_history::TUNNEL.to_string(), 5u64)];
+        let s = summarize(&History::default(), d(2026, 11, 6), &names(&["Ethernet 2", usage_history::TUNNEL]), Some(&live));
+        assert!(!s.names.iter().any(|n| usage_history::is_tunnel(n)), "legend: {:?}", s.names);
+        assert_eq!(s.month_totals().iter().sum::<u64>(), 10, "month total");
+    }
+
+    #[test]
+    fn the_tunnel_line_formats_the_size() {
+        assert_eq!(tunnel_line(0), "Through your server this month: 0 B (already counted in the connections above).");
+        assert_eq!(
+            tunnel_line(1_288_490_189),
+            "Through your server this month: 1.2 GiB (already counted in the connections above)."
+        );
+        assert!(!tunnel_line(u64::MAX).contains("NaN"));
     }
 }

@@ -70,16 +70,30 @@ dark look (the colours of its icon), with short animations.
   2-minute graph where each connection's download is stacked in its own colour, so you can see
   them add up. Below it, a card per connection: its state, speed with a small graph, latency,
   weight, public IP, and data use today (against its cap, if it has one) and this month;
-  *Game* marks the connection used for game traffic.
+  *Game* marks the connection used for game traffic. When the PC is paired with your own tunnel
+  server (whole-system mode), a tunnel card above them shows where it goes ("Tunnel: via
+  Ethernet 2, 21 ms", "Tunnel: connecting…", "Tunnel: off") and how much went through your
+  server this month. While the server can't be reached it says "Tunnel unavailable: using your
+  connections directly", with a banner, and a notification says so once (and once more when the
+  tunnel is back).
 - **History**: data use per connection for each of the last 30 days, and per month (see
-  [Data use history](#data-use-history)).
+  [Data use history](#data-use-history)). While the tunnel runs, a line gives this month's
+  total through your server; it is not added to the totals (the connections that carried it
+  already count it).
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
-  daily data caps and *Mobile data* (Backup only / When full / Always), notifications and start when I log in. Changes collect in a bar at the
+  daily data caps and *Mobile data* (Backup only / When full / Always), the tunnel, notifications and start when I log in. Changes collect in a bar at the
   bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
   your comments and every other setting, after checking the result is valid (the previous file
   is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
   them.
+  The **Tunnel** card pairs this PC with your own server: it shows this PC's public key (with
+  *Copy*) and takes the server's address and key, checked like `linkfuse server pair` checks
+  them. Pairing is saved at once. Then the mode (*Off / All / Only listed / All except listed*)
+  and the lists of apps (by file name, like `discord.exe`) and sites (`example.com`,
+  `*.example.com`) can be changed; they are saved with *Save* and apply to new connections
+  without a restart. If this PC's key file can't be used, the card says so and offers *Make a
+  new key*.
 - **Log**: the latest log lines in your local time, coloured by level, with a *Copy* button
   (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, new at each start and kept under
   5 MiB; the previous run's log is kept as `linkfuse-gui.prev.log`).
@@ -93,8 +107,8 @@ stops again within 10 minutes, LinkFuse stops instead of restarting over and ove
 in the window and in a notification.
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
-comes back, or reaches its daily data cap. Short blips and the checks at start-up are not
-reported. Turn them off under *Settings → App* or in the tray menu (at once, no
+comes back, or reaches its daily data cap, and when the tunnel to your server becomes
+unavailable or is back. Short blips and the checks at start-up are not reported. Turn them off under *Settings → App* or in the tray menu (at once, no
 restart); switching them back on shows one notification to confirm. With `linkfuse.png`
 installed, they carry the LinkFuse icon.
 
@@ -106,11 +120,12 @@ window back. Right-click it for the menu:
 - **Start** and **Stop**, and **Whole-system mode** (changeable while stopped). Untick it, or
   start with `linkfuse-gui.exe --proxy`, to use proxy mode only, which needs no administrator
   rights.
-- **Settings**: notifications, start when I log in, game mode, automatic weights, save mobile
-  data, IPv6 (Block / Route / Pass) and which connections to use, one click each. They are saved
-  like the Settings screen saves them. While LinkFuse runs, changing any of them except
-  notifications restarts it (a second or two; open connections are closed and apps reconnect),
-  and the menu says so.
+- **Settings**: notifications, start when I log in, the tunnel's mode, game mode, automatic
+  weights, save mobile data, IPv6 (Block / Route / Pass) and which connections to use, one click
+  each. They are saved like the Settings screen saves them. While LinkFuse runs, changing any of
+  them except notifications and the tunnel's mode restarts it (a second or two; open connections
+  are closed and apps reconnect), and the menu says so. *Tunnel* is greyed out until the PC is
+  paired, and in proxy mode.
   *All settings…* opens the Settings screen.
 - **Quit LinkFuse**: stops LinkFuse, saving today's data usage and removing its routes and
   adapter (well under 1 s).

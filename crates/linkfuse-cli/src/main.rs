@@ -4,14 +4,14 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use linkfuse_core::metered::{self, CapReason};
-use linkfuse_core::config::parse_tunnel_server;
 use linkfuse_core::{Config, LinkTable, TunnelConfig, TunnelMode, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
+use linkfuse_engine::pairing::{check_server_address, check_server_key};
 use linkfuse_engine::{
     ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
     tunnel_key,
 };
-use linkfuse_wire::keys::{KeyError, PublicKey};
+use linkfuse_wire::keys::PublicKey;
 use std::io::{BufRead, Read as _, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -456,34 +456,6 @@ fn tunnel_status(cfg: &Config) {
         },
     };
     println!("{}", status_text(&cfg.tunnel, &key));
-}
-
-/// A server address typed by the user: `ip` or `ip:port`, IPv4 only, port 443 by default.
-fn check_server_address(text: &str) -> Result<SocketAddr, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("no address given".into());
-    }
-    parse_tunnel_server(text)
-}
-
-/// The server's public key as pasted by the user (spaces around it are ignored).
-fn check_server_key(text: &str, own: &PublicKey) -> Result<PublicKey, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("no key given".into());
-    }
-    let key = PublicKey::from_base64(text).map_err(|e| match e {
-        KeyError::WrongLength => {
-            format!("that is not a public key: it must be 44 characters (32 bytes), this is {}", text.chars().count())
-        }
-        _ => "that is not a public key: it must be 44 characters of base64, as the server's install script prints it"
-            .into(),
-    })?;
-    if key == *own {
-        return Err("that is this PC's own public key. Paste the server's key (printed by its install script)".into());
-    }
-    Ok(key)
 }
 
 /// One answer from `input`, trimmed. `None` at the end of input. A line longer than

@@ -1,7 +1,8 @@
 //! The Settings screen. Changes are collected here and saved from the bar at the bottom (see
-//! `LinkFuseApp::save_bar`); "Start when I log in" changes at once.
+//! `LinkFuseApp::save_bar`); "Start when I log in", pairing with a tunnel server and a new
+//! tunnel key change at once. The Tunnel card is in `tunnel_card`.
 
-use super::{LinkFuseApp, SettingsForm, link_set};
+use super::{LinkFuseApp, SettingsForm, link_set, tunnel_card};
 use crate::autostart;
 use crate::controller::{Phase, lock};
 use crate::theme::*;
@@ -131,6 +132,12 @@ impl LinkFuseApp {
         let autostart_message = self.autostart_message.clone();
         let mut autostart_click = None;
         let mut reload = false;
+        // The tunnel needs whole-system mode: the mode running now, else the one chosen.
+        let (system, tunnel_problem) = {
+            let s = lock(&self.shared);
+            (s.info.as_ref().map_or(self.system, |i| i.system), s.tunnel_problem.clone())
+        };
+        let mut tunnel_action = None;
 
         widgets::centred(ui, SETTINGS_WIDTH, |ui| {
             ui.label(RichText::new("Settings").font(semibold(22.0)).color(TEXT));
@@ -157,13 +164,15 @@ impl LinkFuseApp {
                 let seen = live.unwrap_or_else(|| form.adapters.clone());
                 caps_card(ui, form, &seen);
                 ui.add_space(GAP);
+                tunnel_action = tunnel_card::tunnel_card(ui, form, system, tunnel_problem.as_deref());
+                ui.add_space(GAP);
                 widgets::card(ui, Id::unique("set-app"), |ui| {
                     widgets::section_label(ui, "App");
                     ui.add_space(2.0);
                     widgets::toggle_row(
                         ui,
                         "Notifications",
-                        "Tell me when a connection stops working, comes back, or reaches its daily cap.",
+                        "Tell me when a connection stops working, comes back, or reaches its daily cap, and when the tunnel is down.",
                         &mut form.edit.notifications,
                         true,
                     );
@@ -179,6 +188,9 @@ impl LinkFuseApp {
         });
         if reload {
             self.load_form(&ctx);
+        }
+        if let Some(action) = tunnel_action {
+            self.tunnel_action(action);
         }
         if let Some(on) = autostart_click {
             self.autostart_message = None;

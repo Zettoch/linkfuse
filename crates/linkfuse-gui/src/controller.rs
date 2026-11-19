@@ -42,6 +42,9 @@ pub struct Shared {
     /// Caps that followed a phone to a new name (already saved), for the Settings screen to
     /// take over so it doesn't write the old name back.
     pub cap_moves: Vec<CapMove>,
+    /// Why the last tunnel change couldn't start the tunnel ([`TunnelChange::Unavailable`]),
+    /// with what to do. Cleared by the next change that works, and at each start and stop.
+    pub tunnel_problem: Option<String>,
 }
 
 impl Default for Shared {
@@ -53,6 +56,7 @@ impl Default for Shared {
             status: None,
             history: History::default(),
             cap_moves: Vec::new(),
+            tunnel_problem: None,
         }
     }
 }
@@ -77,12 +81,10 @@ pub enum Command {
     Quit { done: std::sync::mpsc::Sender<()> },
     /// Tunnel mode or list edits (already saved): applied to new connections at once, without a
     /// restart.
-    #[expect(dead_code, reason = "sent by the Settings page (Task 15)")]
     SetTunnelRules(TunnelConfig),
     /// Tunnel server or key edits (already saved): only the tunnel restarts. When whole-system
     /// mode runs without the tunnel (it wasn't paired at start), LinkFuse restarts instead,
     /// reading the saved settings.
-    #[expect(dead_code, reason = "sent by the Settings page (Task 15)")]
     RestartTunnel(TunnelConfig),
 }
 
@@ -207,6 +209,10 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                         for (title, text) in watcher.observe(&status.links, now) {
                             toasts.show(title, text);
                         }
+                        let tunnel = status.tunnel.as_ref().and_then(|t| t.state.as_ref());
+                        if let Some((title, text)) = watcher.observe_tunnel(tunnel, now) {
+                            toasts.show(title, text);
+                        }
                         for ev in &episodes {
                             let (title, text) = episode_message(ev);
                             toasts.show(title, text);
@@ -254,6 +260,7 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
     // Read before taking the lock, as in the update loop: the window waits on this lock.
     let status = result.as_ref().ok().map(Engine::status);
     let mut s = lock(shared);
+    s.tunnel_problem = None;
     let engine = match result {
         Ok(e) => {
             s.phase = Phase::Running;
@@ -287,10 +294,28 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
 async fn change_tunnel(engine: &mut Option<Engine>, shared: &SharedState, cfg: &TunnelConfig, restart: bool) -> Option<bool> {
     let e = engine.as_mut()?;
     let change = if restart { e.restart_tunnel(cfg).await } else { e.set_tunnel_rules(cfg).await };
-    if let Some(info) = &mut lock(shared).info {
+    let mut s = lock(shared);
+    if let Some(info) = &mut s.info {
         info.config.tunnel = cfg.clone();
     }
+    // The window shows why the tunnel stays off (the engine has logged it too, as it is).
+    s.tunnel_problem = match &change {
+        TunnelChange::Unavailable(why) => Some(tunnel_problem_text(why)),
+        TunnelChange::Applied | TunnelChange::RestartNeeded => None,
+    };
+    drop(s);
     (change == TunnelChange::RestartNeeded).then(|| e.system())
+}
+
+/// Why the tunnel can't start, as the engine says it (for the log and the console), reworded
+/// for the window: where the console says to run `linkfuse server pair`, the window points to
+/// its own Tunnel card.
+fn tunnel_problem_text(why: &str) -> String {
+    why.replace("run `linkfuse server pair --new-key`", "press Make a new key in Settings > Tunnel")
+        .replace("Run `linkfuse server pair` again", "Pair this PC again in Settings > Tunnel")
+        .replace("Run `linkfuse server pair`", "Pair this PC in Settings > Tunnel")
+        .replace("`linkfuse server pair --new-key`", "Make a new key in Settings > Tunnel")
+        .replace("`linkfuse server pair`", "pairing in Settings > Tunnel")
 }
 
 fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint: &impl Fn()) {
@@ -304,6 +329,7 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
     s.phase = Phase::Stopped;
     s.info = None;
     s.status = None;
+    s.tunnel_problem = None;
     s.history = History::default();
     drop(s);
     repaint();
@@ -378,8 +404,92 @@ mod tests {
         for restart in [false, true] {
             assert_eq!(change_tunnel(&mut engine, &shared, &new, restart).await, None, "restart={restart}");
             assert_eq!(lock(&shared).info.as_ref().expect("info").config.tunnel, new, "the window's copy follows");
+            assert_eq!(lock(&shared).tunnel_problem, None, "nothing to show in proxy mode");
         }
         assert_eq!(engine.as_ref().expect("engine").config().tunnel, new);
         engine.take().expect("engine").stop("test");
+    }
+
+    #[test]
+    fn tunnel_problems_tell_window_users_where_to_pair() {
+        let key_file = r"C:\Users\me\AppData\Roaming\LinkFuse\tunnel-key.bin";
+        let cases = [
+            ("no tunnel server is set. Run `linkfuse server pair`", "no tunnel server is set. Pair this PC in Settings > Tunnel"),
+            (
+                "tunnel.server_key is not a valid public key. Run `linkfuse server pair` again",
+                "tunnel.server_key is not a valid public key. Pair this PC again in Settings > Tunnel",
+            ),
+            (
+                &format!("this PC has no tunnel key ({key_file} is missing). Run `linkfuse server pair`") as &str,
+                &format!("this PC has no tunnel key ({key_file} is missing). Pair this PC in Settings > Tunnel") as &str,
+            ),
+            (
+                &format!(
+                    "the tunnel key file {key_file} can't be used: it is too large. It may be damaged, or copied from \
+                     another Windows user or PC. LinkFuse did not replace it. To make a new key, run `linkfuse server \
+                     pair --new-key`, then give the server the new public key"
+                ) as &str,
+                &format!(
+                    "the tunnel key file {key_file} can't be used: it is too large. It may be damaged, or copied from \
+                     another Windows user or PC. LinkFuse did not replace it. To make a new key, press Make a new key in \
+                     Settings > Tunnel, then give the server the new public key"
+                ) as &str,
+            ),
+            // Nothing to say about pairing: as it is.
+            ("the adapter's address is outside 198.18.0.0/30", "the adapter's address is outside 198.18.0.0/30"),
+        ];
+        for (engine, window) in cases {
+            assert_eq!(tunnel_problem_text(engine), window);
+            assert!(!tunnel_problem_text(engine).contains("linkfuse server"), "{engine}");
+        }
+    }
+
+    // ---- tester additions (Task 15) ----
+
+    #[tokio::test]
+    async fn change_tunnel_without_an_engine_leaves_the_problem_alone() {
+        let shared: SharedState = Arc::default();
+        lock(&shared).tunnel_problem = Some("kept".into());
+        let mut engine = None;
+        for restart in [false, true] {
+            assert_eq!(change_tunnel(&mut engine, &shared, &tunnel_cfg(linkfuse_core::config::TunnelMode::All), restart).await, None);
+            assert_eq!(lock(&shared).tunnel_problem.as_deref(), Some("kept"), "restart={restart}");
+        }
+    }
+
+    #[test]
+    fn a_new_shared_state_has_no_tunnel_problem() {
+        assert_eq!(Shared::default().tunnel_problem, None);
+        let shared: SharedState = Arc::default();
+        assert_eq!(lock(&shared).tunnel_problem, None);
+    }
+
+    /// A change that works clears an old problem, and stopping clears it too. Proxy mode keeps this
+    /// off the real network (it binds 127.0.0.1:0) but needs a usable link, so it skips without.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_works_and_a_stop_clear_the_tunnel_problem() {
+        let t = linkfuse_core::LinkTable::new(Config::default());
+        if t.refresh().is_err() || t.links().is_empty() {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+            return;
+        }
+        let cfg = Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
+        let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
+        let shared: SharedState = Arc::default();
+        {
+            let mut s = lock(&shared);
+            s.info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg });
+            s.phase = Phase::Running;
+            s.tunnel_problem = Some("old problem".into());
+        }
+        let mut engine = Some(e);
+        let new = tunnel_cfg(linkfuse_core::config::TunnelMode::All);
+        assert_eq!(change_tunnel(&mut engine, &shared, &new, false).await, None);
+        assert_eq!(lock(&shared).tunnel_problem, None, "a change that works clears it");
+        // Stopping clears it, and the rest of the window's state with it.
+        lock(&shared).tunnel_problem = Some("another".into());
+        stop(&mut engine, &shared, "test", &|| {});
+        let s = lock(&shared);
+        assert_eq!((s.phase, s.tunnel_problem.clone(), s.info.is_none(), s.status.is_none()), (Phase::Stopped, None, true, true));
     }
 }

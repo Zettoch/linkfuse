@@ -1,0 +1,1085 @@
+//! The Settings screen's Tunnel card: the tunnel mode, pairing this PC with your server, and the
+//! lists of apps and sites.
+//!
+//! The mode and the lists are part of the form and saved from the save bar, like every other
+//! setting; a running LinkFuse then applies them to new connections without a restart. Pairing
+//! and a new key for this PC are saved at once (see `LinkFuseApp::tunnel_action`).
+
+use super::{LinkFuseApp, SettingsForm};
+use crate::controller::Command;
+use crate::theme::*;
+use crate::widgets::{self, ButtonStyle, Tone};
+use eframe::egui::{self, Align, Id, Layout, RichText, Ui};
+use linkfuse_core::config::{MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode};
+use linkfuse_core::tunnel_rules::{normalize_app, normalize_domain};
+use linkfuse_engine::pairing::{self, PublicKey};
+use linkfuse_engine::settings::{self, Settings};
+use linkfuse_engine::{paths, tunnel_key};
+use std::net::SocketAddr;
+use std::path::Path;
+
+/// The longest text the address, key and list fields take (longer is never valid).
+const MAX_FIELD_CHARS: usize = 300;
+/// An entry quoted in a message is cut to this many characters.
+const MAX_SHOWN_CHARS: usize = 40;
+
+/// The modes, as the segmented control shows them.
+const MODES: [(TunnelMode, &str); 4] = [
+    (TunnelMode::Off, "Off"),
+    (TunnelMode::All, "All"),
+    (TunnelMode::OnlyListed, "Only listed"),
+    (TunnelMode::AllExcept, "All except listed"),
+];
+
+/// The line under the mode control.
+pub(super) fn mode_help(mode: TunnelMode) -> &'static str {
+    match mode {
+        TunnelMode::Off => "Everything uses your connections directly.",
+        TunnelMode::All => "Everything goes through your server, except local network traffic. The lists below are not used.",
+        TunnelMode::OnlyListed => "Only the apps and sites below go through your server.",
+        TunnelMode::AllExcept => "Everything goes through your server, except the apps and sites below.",
+    }
+}
+
+/// Whether the settings name a server and its key.
+pub(super) fn is_paired(s: &Settings) -> bool {
+    s.tunnel_server.is_some() && s.tunnel_server_key.is_some()
+}
+
+/// Whether the mode control can be used, and the line under it. Until the PC is paired the
+/// control is greyed out and says why.
+pub(super) fn mode_control(s: &Settings) -> (bool, &'static str) {
+    if is_paired(s) {
+        (true, mode_help(s.tunnel_mode))
+    } else {
+        (false, "Pair this PC with your server first (see Server below).")
+    }
+}
+
+/// A message from the shared checks as a sentence: a capital first letter and a full stop.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    if !out.is_empty() && !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+/// What was wrong with the pairing fields, per field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PairingErrors {
+    pub(super) address: Option<String>,
+    pub(super) key: Option<String>,
+}
+
+/// The pairing fields, checked with the same rules as `linkfuse server pair`. `own`: this PC's
+/// public key.
+pub(super) fn check_pairing(address: &str, key: &str, own: &PublicKey) -> Result<(SocketAddr, PublicKey), PairingErrors> {
+    let address = pairing::check_server_address(address);
+    let key = pairing::check_server_key(key, own);
+    match (address, key) {
+        (Ok(a), Ok(k)) => Ok((a, k)),
+        (a, k) => Err(PairingErrors {
+            address: a.err().map(|e| window_message(&e)),
+            key: k.err().map(|e| window_message(&e)),
+        }),
+    }
+}
+
+/// A message from the shared pairing checks, for the window: the config key it starts with
+/// (`tunnel.server 0.0.0.0:443: …`, as the CLI says it) is left out, since the field already
+/// says what it is about; the value goes in brackets at the end. Then made a sentence.
+fn window_message(msg: &str) -> String {
+    for key in ["tunnel.server_key ", "tunnel.server "] {
+        if let Some(rest) = msg.strip_prefix(key) {
+            return match rest.split_once(": ") {
+                Some((value, why)) => sentence(&format!("{why} ({value})")),
+                None => sentence(rest),
+            };
+        }
+    }
+    sentence(msg)
+}
+
+/// Which list an entry goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListKind {
+    Apps,
+    Sites,
+}
+
+/// `text` as a message quotes it: cut to a few words.
+fn shown(text: &str) -> String {
+    match text.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((cut, _)) => format!("\"{}…\"", &text[..cut]),
+        None => format!("\"{text}\""),
+    }
+}
+
+/// Add `text` (spaces around it ignored) to `list` in its stored form. Refused, with the message
+/// to show under the field: an empty field, an entry the settings file would refuse (the same
+/// checks), one already listed, or a full list.
+pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(match kind {
+            ListKind::Apps => "Type a program's file name first, like discord.exe.".into(),
+            ListKind::Sites => "Type a site first, like example.com.".into(),
+        });
+    }
+    let entry = match kind {
+        ListKind::Apps => normalize_app(text),
+        ListKind::Sites => normalize_domain(text),
+    }
+    .map_err(|why| format!("{} {why}.", shown(text)))?;
+    if list.contains(&entry) {
+        return Err(format!("{entry} is already in the list."));
+    }
+    if list.len() >= MAX_TUNNEL_ENTRIES {
+        return Err(format!("The list is full: it can hold {MAX_TUNNEL_ENTRIES} entries. Remove one first."));
+    }
+    list.push(entry);
+    Ok(())
+}
+
+/// This PC's tunnel key, as the card knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum PcKey {
+    /// Not looked at (the PC isn't paired and the pairing fields were never opened).
+    #[default]
+    Unknown,
+    /// There is no key file.
+    Missing,
+    /// The key loads; its public half.
+    Ready(PublicKey),
+    /// The key file can't be used (damaged, or copied from another Windows user or PC).
+    Damaged,
+    /// The key could not be read or made, for another reason.
+    Failed(String),
+}
+
+/// What the card says about a damaged key file.
+const DAMAGED_TEXT: &str = "This PC's tunnel key can't be used. The file may be damaged, or copied from another Windows \
+                            user or PC. LinkFuse did not replace it. Make a new key, then give your server the new \
+                            public key.";
+
+impl PcKey {
+    /// Look at the key file at `path`; make a new key if there is none and `create` (the user
+    /// opened the pairing fields). A key file that can't be used is never replaced here.
+    pub(super) fn look(path: Option<&Path>, create: bool) -> PcKey {
+        let Some(path) = path else {
+            return PcKey::Failed("%APPDATA% is not set, so there is no place for this PC's tunnel key.".into());
+        };
+        let found = if create { tunnel_key::load_or_create_key(path).map(Some) } else { tunnel_key::load_key(path) };
+        match found {
+            Ok(Some(pair)) => PcKey::Ready(pair.public),
+            Ok(None) => PcKey::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => PcKey::Damaged,
+            Err(e) => PcKey::Failed(format!("This PC's tunnel key could not be read: {e}.")),
+        }
+    }
+}
+
+/// The Tunnel card's own state: what isn't a setting (the pairing fields, the text being typed
+/// into the lists, messages).
+#[derive(Debug, Clone, Default)]
+pub(super) struct TunnelForm {
+    pub(super) pc_key: PcKey,
+    /// The pairing fields are open.
+    pub(super) pairing: bool,
+    pub(super) address: String,
+    pub(super) server_key: String,
+    pub(super) errors: PairingErrors,
+    /// "Make a new key" was pressed; waiting for the second press.
+    pub(super) confirm_new_key: bool,
+    pub(super) new_app: String,
+    pub(super) new_site: String,
+    pub(super) app_error: Option<String>,
+    pub(super) site_error: Option<String>,
+    /// The last pairing or key change: (ok, text).
+    pub(super) note: Option<(bool, String)>,
+}
+
+impl TunnelForm {
+    /// Open the pairing fields, filled with the server now set (if any).
+    pub(super) fn open_pairing(&mut self, saved: &Settings, key_path: Option<&Path>) {
+        self.pairing = true;
+        self.address = saved.tunnel_server.map(|a| a.to_string()).unwrap_or_default();
+        self.server_key = saved.tunnel_server_key.clone().unwrap_or_default();
+        self.errors = PairingErrors::default();
+        self.note = None;
+        // A key that can't be used stays as it is: the card offers a new one.
+        if self.pc_key != PcKey::Damaged {
+            self.pc_key = PcKey::look(key_path, true);
+        }
+    }
+
+    pub(super) fn close_pairing(&mut self) {
+        self.pairing = false;
+        self.errors = PairingErrors::default();
+        self.confirm_new_key = false;
+    }
+}
+
+/// What changed in the tunnel's settings, for a running LinkFuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TunnelEdit {
+    /// The mode or a list: new rules for new connections, the same tunnel.
+    Rules,
+    /// The server or its key: the tunnel starts again.
+    Server,
+}
+
+/// What changed in the tunnel's settings from `before` to `after`, if anything.
+pub(super) fn tunnel_change(before: &Settings, after: &Settings) -> Option<TunnelEdit> {
+    if before.tunnel_server != after.tunnel_server || before.tunnel_server_key != after.tunnel_server_key {
+        Some(TunnelEdit::Server)
+    } else if before.tunnel_mode != after.tunnel_mode
+        || before.tunnel_apps != after.tunnel_apps
+        || before.tunnel_domains != after.tunnel_domains
+    {
+        Some(TunnelEdit::Rules)
+    } else {
+        None
+    }
+}
+
+/// The `[tunnel]` section the settings stand for.
+fn tunnel_config(s: &Settings) -> TunnelConfig {
+    TunnelConfig {
+        mode: s.tunnel_mode,
+        server: s.tunnel_server,
+        server_key: s.tunnel_server_key.clone(),
+        apps: s.tunnel_apps.clone(),
+        domains: s.tunnel_domains.clone(),
+    }
+}
+
+impl SettingsForm {
+    /// Pair at once: save the server and its key in the settings file at `path` (a first
+    /// pairing also sets the mode and the suggested sites, see `settings::save_pairing`). The
+    /// form takes the file's new tunnel settings; a mode or list edited but not saved yet stays
+    /// as edited. Returns the saved `[tunnel]`.
+    pub(super) fn save_pairing(&mut self, path: &Path, server: SocketAddr, key: &PublicKey) -> anyhow::Result<TunnelConfig> {
+        let cfg = settings::save_pairing(path, server, &key.to_base64())?;
+        let new = Settings::from_config(&cfg);
+        let (edit, saved) = (&mut self.edit, &mut self.saved);
+        edit.tunnel_server = new.tunnel_server;
+        edit.tunnel_server_key.clone_from(&new.tunnel_server_key);
+        if edit.tunnel_mode == saved.tunnel_mode {
+            edit.tunnel_mode = new.tunnel_mode;
+        }
+        if edit.tunnel_apps == saved.tunnel_apps {
+            edit.tunnel_apps.clone_from(&new.tunnel_apps);
+        }
+        if edit.tunnel_domains == saved.tunnel_domains {
+            edit.tunnel_domains.clone_from(&new.tunnel_domains);
+        }
+        saved.tunnel_mode = new.tunnel_mode;
+        saved.tunnel_server = new.tunnel_server;
+        saved.tunnel_server_key = new.tunnel_server_key;
+        saved.tunnel_apps = new.tunnel_apps;
+        saved.tunnel_domains = new.tunnel_domains;
+        Ok(cfg.tunnel)
+    }
+}
+
+/// What the user asked the card for that needs more than the form: saving or a new key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TunnelAction {
+    OpenPairing,
+    /// Check the pairing fields and save them.
+    Pair,
+    /// Replace this PC's key (confirmed).
+    NewKey,
+}
+
+impl LinkFuseApp {
+    /// Carry out what the Tunnel card asked for. Pairing and a new key are saved at once, and a
+    /// running LinkFuse starts its tunnel again with them.
+    pub(super) fn tunnel_action(&mut self, action: TunnelAction) {
+        let key_path = paths::tunnel_key_path();
+        let Some(form) = &mut self.form else { return };
+        let mut command = None;
+        match action {
+            TunnelAction::OpenPairing => form.tunnel.open_pairing(&form.saved, key_path.as_deref()),
+            TunnelAction::Pair => {
+                let PcKey::Ready(own) = form.tunnel.pc_key.clone() else { return };
+                match check_pairing(&form.tunnel.address, &form.tunnel.server_key, &own) {
+                    Err(errors) => form.tunnel.errors = errors,
+                    Ok((server, key)) => {
+                        let saved = match paths::config_path() {
+                            Some(p) => form.save_pairing(&p, server, &key),
+                            None => Err(anyhow::anyhow!("%APPDATA% is not set")),
+                        };
+                        match saved {
+                            Ok(tunnel) => {
+                                tracing::info!("paired with a tunnel server");
+                                form.tunnel.close_pairing();
+                                form.tunnel.note =
+                                    Some((true, format!("Paired with {server}. The tunnel runs in whole-system mode.")));
+                                command = Some(Command::RestartTunnel(tunnel));
+                            }
+                            Err(e) => form.tunnel.note = Some((false, format!("Not saved: {e:#}"))),
+                        }
+                    }
+                }
+            }
+            TunnelAction::NewKey => {
+                let Some(path) = key_path else {
+                    form.tunnel.pc_key = PcKey::look(None, false);
+                    return;
+                };
+                match tunnel_key::replace_key(&path) {
+                    Ok(pair) => {
+                        tracing::info!("made a new tunnel key for this PC");
+                        form.tunnel.pc_key = PcKey::Ready(pair.public);
+                        drop(pair);
+                        // Show the new public key, with Copy.
+                        form.tunnel.open_pairing(&form.saved, Some(&path));
+                        let old = tunnel_key::old_path(&path);
+                        let old = old.file_name().map_or_else(|| old.display().to_string(), |n| n.to_string_lossy().into_owned());
+                        form.tunnel.note = Some((
+                            true,
+                            format!("Made a new key for this PC (the old key file is kept as {old}). Give your server the new public key below."),
+                        ));
+                        if is_paired(&form.saved) {
+                            command = Some(Command::RestartTunnel(tunnel_config(&form.saved)));
+                        }
+                    }
+                    Err(e) => form.tunnel.note = Some((false, format!("Could not make a new key: {e}."))),
+                }
+            }
+        }
+        if let Some(c) = command {
+            let _ = self.commands.send(c);
+            self.refresh_saved(true); // the tray shows the new settings at once
+        }
+    }
+}
+
+/// The whole card. `system`: whole-system mode is (or will be) used. `problem`: why a running
+/// LinkFuse couldn't apply the last tunnel change.
+pub(super) fn tunnel_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, problem: Option<&str>) -> Option<TunnelAction> {
+    let mut action = None;
+    widgets::card(ui, Id::unique("set-tunnel"), |ui| {
+        widgets::section_label(ui, "Tunnel");
+        ui.label(
+            RichText::new(
+                "An encrypted tunnel to your own server. Traffic through it leaves from the server's address. \
+                 Whole-system mode only.",
+            )
+            .small()
+            .color(TEXT_FAINT),
+        );
+        ui.add_space(4.0);
+        if let Some(why) = problem {
+            widgets::banner(ui, Tone::Warning, &format!("The tunnel can't start: {}", sentence(why)), 1.0);
+            ui.add_space(6.0);
+        }
+        mode_row(ui, &mut form.edit, system);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        action = server_rows(ui, form);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let t = &mut form.tunnel;
+        list_editor(ui, ListKind::Apps, &mut form.edit.tunnel_apps, &mut t.new_app, &mut t.app_error);
+        ui.add_space(8.0);
+        list_editor(ui, ListKind::Sites, &mut form.edit.tunnel_domains, &mut t.new_site, &mut t.site_error);
+    });
+    action
+}
+
+fn mode_row(ui: &mut Ui, edit: &mut Settings, system: bool) {
+    ui.label(RichText::new("Mode").color(TEXT));
+    let (enabled, help) = mode_control(edit);
+    let mut mode = if enabled { edit.tunnel_mode } else { TunnelMode::Off };
+    if widgets::segmented(ui, Id::unique("tunnel-mode"), &MODES, &mut mode, enabled) {
+        edit.tunnel_mode = mode;
+    }
+    ui.label(RichText::new(help).small().color(TEXT_DIM));
+    if enabled && !system {
+        ui.label(RichText::new("Proxy mode doesn't use the tunnel. Switch to whole-system mode on the Overview.").small().color(AMBER));
+    }
+}
+
+/// The server, this PC's key and the pairing fields.
+fn server_rows(ui: &mut Ui, form: &mut SettingsForm) -> Option<TunnelAction> {
+    let mut action = None;
+    let paired = is_paired(&form.saved);
+    let t = &mut form.tunnel;
+    ui.label(RichText::new("Server").color(TEXT));
+    if !t.pairing {
+        ui.horizontal(|ui| {
+            let (text, button) = match form.saved.tunnel_server {
+                Some(addr) if paired => (RichText::new(addr.to_string()).font(mono(13.0)).color(TEXT), "Change…"),
+                _ => (RichText::new("Not paired yet.").color(TEXT_DIM), "Pair with a server…"),
+            };
+            ui.label(text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, button, ButtonStyle::Secondary, true).clicked() {
+                    action = Some(TunnelAction::OpenPairing);
+                }
+            });
+        });
+        if !paired {
+            ui.label(
+                RichText::new("You need your own server with the LinkFuse server installed. Its install script prints its key.")
+                    .small()
+                    .color(TEXT_FAINT),
+            );
+        }
+    }
+    match &t.pc_key {
+        PcKey::Damaged => {
+            ui.add_space(4.0);
+            widgets::banner(ui, Tone::Error, DAMAGED_TEXT, 1.0);
+            ui.add_space(4.0);
+            if new_key_buttons(ui, &mut t.confirm_new_key) {
+                action = Some(TunnelAction::NewKey);
+            }
+        }
+        PcKey::Failed(why) => {
+            ui.add_space(4.0);
+            widgets::banner(ui, Tone::Error, why, 1.0);
+        }
+        PcKey::Missing if paired && !t.pairing => {
+            ui.add_space(4.0);
+            widgets::banner(ui, Tone::Warning, "This PC has no tunnel key. Press Change… to make one and pair again.", 1.0);
+        }
+        _ => {}
+    }
+    if t.pairing
+        && let Some(a) = pairing_fields(ui, t, paired)
+    {
+        action = Some(a);
+    }
+    if let Some((ok, text)) = &t.note {
+        ui.add_space(4.0);
+        widgets::banner(ui, if *ok { Tone::Success } else { Tone::Error }, text, 1.0);
+    }
+    action
+}
+
+/// "Make a new key", then a second press to confirm. True once confirmed.
+fn new_key_buttons(ui: &mut Ui, confirm: &mut bool) -> bool {
+    let mut confirmed = false;
+    ui.horizontal(|ui| {
+        if !*confirm {
+            if widgets::button(ui, "Make a new key", ButtonStyle::Secondary, true).clicked() {
+                *confirm = true;
+            }
+        } else {
+            ui.label(RichText::new("Your server must then get this PC's new public key.").small().color(TEXT_DIM));
+            if widgets::button(ui, "Make the new key", ButtonStyle::Primary(AMBER), true).clicked() {
+                *confirm = false;
+                confirmed = true;
+            }
+            if widgets::button(ui, "Cancel", ButtonStyle::Ghost, true).clicked() {
+                *confirm = false;
+            }
+        }
+    });
+    confirmed
+}
+
+/// This PC's public key with Copy, the address and key fields, and Pair. Returns Pair, or
+/// NewKey when a new key for this PC was confirmed.
+fn pairing_fields(ui: &mut Ui, t: &mut TunnelForm, paired: bool) -> Option<TunnelAction> {
+    let mut action = None;
+    if let PcKey::Ready(own) = &t.pc_key {
+        let text = own.to_base64();
+        ui.add_space(4.0);
+        ui.label(RichText::new("This PC's public key").small().color(TEXT_FAINT));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&text).font(mono(13.0)).color(TEXT));
+            if widgets::button(ui, "Copy", ButtonStyle::Secondary, true).clicked() {
+                ui.ctx().copy_text(text.clone());
+                t.note = Some((true, "Copied this PC's public key.".into()));
+            }
+        });
+        ui.label(
+            RichText::new("Give it to your server: its install script asks for it (or use its set-client command).")
+                .small()
+                .color(TEXT_FAINT),
+        );
+        if new_key_buttons(ui, &mut t.confirm_new_key) {
+            action = Some(TunnelAction::NewKey);
+        }
+    }
+    let ready = matches!(t.pc_key, PcKey::Ready(_));
+    ui.add_space(6.0);
+    field(ui, "Server address", "ip or ip:port (port 443 if left out)", &mut t.address, t.errors.address.as_deref());
+    field(ui, "Server's public key", "44 characters, printed by the server's install script", &mut t.server_key, t.errors.key.as_deref());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if widgets::button(ui, "Pair", ButtonStyle::Primary(GREEN), ready).clicked() {
+            action = Some(TunnelAction::Pair);
+        }
+        if widgets::button(ui, "Cancel", ButtonStyle::Ghost, true).clicked() {
+            t.close_pairing();
+        }
+    });
+    if !paired {
+        ui.label(
+            RichText::new("Pairing saves the server at once and sets the mode to All except listed.")
+                .small()
+                .color(TEXT_FAINT),
+        );
+    }
+    action
+}
+
+/// A labelled one-line text field with its error under it.
+fn field(ui: &mut Ui, title: &str, hint: &str, text: &mut String, error: Option<&str>) {
+    ui.label(RichText::new(title).small().color(TEXT_DIM));
+    ui.add(egui::TextEdit::singleline(text).hint_text(hint).char_limit(MAX_FIELD_CHARS).desired_width(f32::INFINITY));
+    if let Some(e) = error {
+        ui.label(RichText::new(e).small().color(RED));
+    }
+}
+
+/// One list: its entries (each with a remove button), a field to add one, and a note.
+fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut String, error: &mut Option<String>) {
+    let (title, hint, note) = match kind {
+        ListKind::Apps => (
+            "Apps",
+            "discord.exe",
+            "Apps are matched by file name, for example discord.exe. Their DNS lookups follow the Sites list.",
+        ),
+        ListKind::Sites => (
+            "Sites",
+            "example.com or *.example.com",
+            "List both example.com and *.example.com to cover a site and its subdomains.",
+        ),
+    };
+    ui.label(RichText::new(format!("{title} ({} of {MAX_TUNNEL_ENTRIES})", list.len())).color(TEXT));
+    let mut remove = None;
+    if list.is_empty() {
+        ui.label(RichText::new("None yet.").small().color(TEXT_FAINT));
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (i, entry) in list.iter().enumerate() {
+                if widgets::chip(ui, Id::unique(("tunnel-entry", title, entry.as_str())), entry) {
+                    remove = Some(i);
+                }
+            }
+        });
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+        *error = None;
+    }
+    let full = list.len() >= MAX_TUNNEL_ENTRIES;
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 90.0).max(120.0);
+        let edit = ui.add_enabled(
+            !full,
+            egui::TextEdit::singleline(text).hint_text(hint).char_limit(MAX_FIELD_CHARS).desired_width(width),
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if edit.changed() {
+            *error = None;
+        }
+        let clicked = widgets::button(ui, "Add", ButtonStyle::Secondary, !full && !text.trim().is_empty()).clicked();
+        if (clicked || enter) && !full {
+            match add_entry(list, text, kind) {
+                Ok(()) => {
+                    text.clear();
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
+            }
+        }
+    });
+    if full {
+        ui.label(RichText::new(format!("The list is full: it can hold {MAX_TUNNEL_ENTRIES} entries.")).small().color(AMBER));
+    }
+    if let Some(e) = error {
+        ui.label(RichText::new(e.as_str()).small().color(RED));
+    }
+    ui.label(RichText::new(note).small().color(TEXT_FAINT));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkfuse_engine::pairing::{check_server_address, check_server_key};
+
+    fn key(b: u8) -> PublicKey {
+        PublicKey([b; 32])
+    }
+
+    fn unpaired() -> Settings {
+        Settings::from_config(&linkfuse_core::Config::default())
+    }
+
+    fn paired(mode: TunnelMode) -> Settings {
+        Settings {
+            tunnel_mode: mode,
+            tunnel_server: Some("203.0.113.9:443".parse().expect("addr")),
+            tunnel_server_key: Some(key(4).to_base64()),
+            ..unpaired()
+        }
+    }
+
+    #[test]
+    fn pairing_form_validates_like_the_cli() {
+        let own = key(3);
+        let server = key(4).to_base64();
+        let addresses = ["203.0.113.7", " 203.0.113.7:51820 ", "", "  ", "server.example.com", "2001:db8::1", "1.2.3.4:0",
+            "0.0.0.0", "1.2.3", "1.2.3.4:65536"];
+        let keys = [server.clone(), format!("  {server}\r\n"), server[..40].to_string(), String::new(), own.to_base64(),
+            format!("!{}", &server[1..]), "not a key".into()];
+        for a in addresses {
+            for k in &keys {
+                let cli_a = check_server_address(a);
+                let cli_k = check_server_key(k, &own);
+                match check_pairing(a, k, &own) {
+                    Ok((addr, got)) => {
+                        assert_eq!(Ok(addr), cli_a, "{a:?}");
+                        assert_eq!(Ok(got), cli_k, "{k:?}");
+                    }
+                    Err(e) => {
+                        assert!(cli_a.is_err() || cli_k.is_err(), "{a:?} {k:?}: the CLI takes both");
+                        assert_eq!(e.address, cli_a.err().map(|m| window_message(&m)), "{a:?}");
+                        assert_eq!(e.key, cli_k.err().map(|m| window_message(&m)), "{k:?}");
+                    }
+                }
+            }
+        }
+        // The messages read as sentences.
+        let e = check_pairing("", &own.to_base64(), &own).expect_err("both wrong");
+        assert_eq!(e.address.as_deref(), Some("No address given."));
+        assert!(e.key.as_deref().is_some_and(|k| k.starts_with("That is this PC's own public key")), "{e:?}");
+        let (addr, k) = check_pairing("203.0.113.7", &server, &own).expect("valid");
+        assert_eq!((addr.to_string(), k), ("203.0.113.7:443".to_string(), key(4)));
+    }
+
+    #[test]
+    fn list_editor_refuses_bad_entries_with_the_message() {
+        let mut apps = Vec::new();
+        assert_eq!(add_entry(&mut apps, " Discord.EXE ", ListKind::Apps), Ok(()));
+        assert_eq!(apps, ["discord.exe"], "stored like the settings file stores it");
+        let why = normalize_app("discord").expect_err("no .exe");
+        assert_eq!(add_entry(&mut apps, "discord", ListKind::Apps), Err(format!("\"discord\" {why}.")));
+        let why = normalize_app(r"C:\Games\x.exe").expect_err("a folder");
+        assert_eq!(add_entry(&mut apps, r"C:\Games\x.exe", ListKind::Apps), Err(format!("\"C:\\Games\\x.exe\" {why}.")));
+        assert_eq!(add_entry(&mut apps, "DISCORD.exe", ListKind::Apps), Err("discord.exe is already in the list.".into()));
+        assert!(add_entry(&mut apps, "  ", ListKind::Apps).expect_err("empty").contains("discord.exe"));
+
+        let mut sites = Vec::new();
+        assert_eq!(add_entry(&mut sites, "*.Example.com.", ListKind::Sites), Ok(()));
+        assert_eq!(sites, ["*.example.com"]);
+        for bad in ["example", "1.2.3.4", "exa mple.com", "*", "-a.com"] {
+            let why = normalize_domain(bad).expect_err(bad);
+            assert_eq!(add_entry(&mut sites, bad, ListKind::Sites), Err(format!("\"{bad}\" {why}.")), "{bad}");
+        }
+        let long = "a".repeat(300);
+        let msg = add_entry(&mut sites, &long, ListKind::Sites).expect_err("long");
+        assert!(msg.starts_with(&format!("\"{}…\"", "a".repeat(MAX_SHOWN_CHARS))), "cut: {msg}");
+        assert_eq!(sites, ["*.example.com"], "nothing bad was added");
+
+        // A full list says so.
+        let mut full: Vec<String> = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a{i}.exe")).collect();
+        let msg = add_entry(&mut full, "one-more.exe", ListKind::Apps).expect_err("full");
+        assert!(msg.contains("256"), "{msg}");
+        assert_eq!(full.len(), MAX_TUNNEL_ENTRIES);
+    }
+
+    #[test]
+    fn paired_state_enables_the_mode_control() {
+        let (enabled, why) = mode_control(&unpaired());
+        assert!(!enabled);
+        assert!(why.contains("Pair this PC"), "{why}");
+        // A server without its key (or the other way round) is not paired.
+        let half = Settings { tunnel_server_key: None, ..paired(TunnelMode::All) };
+        assert!(!mode_control(&half).0);
+        let half = Settings { tunnel_server: None, ..paired(TunnelMode::All) };
+        assert!(!mode_control(&half).0);
+        for (mode, _) in MODES {
+            let (enabled, help) = mode_control(&paired(mode));
+            assert!(enabled, "{mode:?}");
+            assert_eq!(help, mode_help(mode));
+        }
+        assert_eq!(mode_help(TunnelMode::Off), "Everything uses your connections directly.");
+        assert_eq!(mode_help(TunnelMode::OnlyListed), "Only the apps and sites below go through your server.");
+        assert_eq!(mode_help(TunnelMode::AllExcept), "Everything goes through your server, except the apps and sites below.");
+    }
+
+    #[test]
+    fn pairing_saves_at_once_and_keeps_unsaved_edits() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-gui-pairing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("linkfuse.toml");
+        std::fs::write(&path, "# mine\n[tunnel]\napps = [\"steam.exe\"]\n").expect("write");
+        let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+        let mut form = SettingsForm {
+            edit: saved.clone(),
+            saved: saved.clone(),
+            message: None,
+            message_at: std::time::Instant::now(),
+            adapters: Vec::new(),
+            include: Vec::new(),
+            suggest: Vec::new(),
+            tunnel: TunnelForm::default(),
+        };
+        form.edit.tunnel_apps.push("discord.exe".into()); // not saved yet
+        let server: SocketAddr = "203.0.113.9:443".parse().expect("addr");
+        let tunnel = form.save_pairing(&path, server, &key(4)).expect("paired");
+
+        // The file: server, key, and (first pairing) the mode and the suggested sites.
+        assert_eq!((tunnel.server, tunnel.server_key.clone()), (Some(server), Some(key(4).to_base64())));
+        assert_eq!(tunnel.mode, TunnelMode::AllExcept);
+        assert_eq!(tunnel.apps, ["steam.exe"], "the unsaved edit is not written by pairing");
+        assert!(std::fs::read_to_string(&path).expect("read").contains("# mine"), "comments kept");
+        assert_eq!(tunnel_config(&form.saved), tunnel, "the saved copy is the file");
+        // The edited copy keeps the unsaved app and takes the rest.
+        assert_eq!(form.edit.tunnel_apps, ["steam.exe", "discord.exe"]);
+        assert_eq!(form.edit.tunnel_mode, TunnelMode::AllExcept);
+        assert_eq!(form.edit.tunnel_domains, form.saved.tunnel_domains);
+        assert!(is_paired(&form.edit) && is_paired(&form.saved));
+        assert_eq!(tunnel_change(&saved, &form.saved), Some(TunnelEdit::Server));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_changes_are_told_apart() {
+        let a = paired(TunnelMode::All);
+        assert_eq!(tunnel_change(&a, &a), None);
+        assert_eq!(tunnel_change(&a, &Settings { tunnel_mode: TunnelMode::Off, ..a.clone() }), Some(TunnelEdit::Rules));
+        assert_eq!(tunnel_change(&a, &Settings { tunnel_apps: vec!["x.exe".into()], ..a.clone() }), Some(TunnelEdit::Rules));
+        assert_eq!(tunnel_change(&a, &Settings { tunnel_domains: vec!["a.com".into()], ..a.clone() }), Some(TunnelEdit::Rules));
+        assert_eq!(tunnel_change(&a, &Settings { tunnel_server_key: Some(key(5).to_base64()), ..a.clone() }), Some(TunnelEdit::Server));
+        assert_eq!(tunnel_change(&a, &unpaired()), Some(TunnelEdit::Server));
+        assert_eq!(tunnel_change(&a, &Settings { game_enabled: !a.game_enabled, ..a.clone() }), None);
+    }
+
+    #[test]
+    fn pairing_messages_leave_out_the_config_key() {
+        let own = key(3);
+        let good = key(4).to_base64();
+        let shown = |a: &str| check_pairing(a, &good, &own).expect_err(a).address.expect("address error");
+        assert_eq!(shown("0.0.0.0:443"), "Not a normal unicast IPv4 address (0.0.0.0:443).");
+        assert_eq!(shown("1.2.3.4:0"), "Port 0 is not allowed (1.2.3.4:0).");
+        assert_eq!(
+            shown("[2001:db8::1]:443"),
+            "The tunnel only works over IPv4; use the server's IPv4 address ([2001:db8::1]:443)."
+        );
+        for a in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "1.2.3.4:0", "::1", "[2001:db8::1]:443"] {
+            let msg = shown(a);
+            assert!(!msg.to_lowercase().contains("tunnel.server"), "{a}: {msg}");
+            // The CLI keeps its text, key and all.
+            assert!(check_server_address(a).expect_err(a).starts_with("tunnel.server "), "{a}");
+        }
+        // Messages without a key are only made sentences.
+        assert_eq!(window_message("no key given"), "No key given.");
+        assert_eq!(window_message("tunnel.server_key x: is odd"), "Is odd (x).");
+        assert_eq!(window_message("tunnel.server oops"), "Oops.");
+    }
+
+    #[test]
+    fn messages_become_sentences() {
+        assert_eq!(sentence("no key given"), "No key given.");
+        assert_eq!(sentence("done."), "Done.");
+        assert_eq!(sentence(""), "");
+    }
+
+    // ---- tester additions (Task 15) ----
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-gui-card-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn blank_form(s: Settings) -> SettingsForm {
+        SettingsForm {
+            edit: s.clone(),
+            saved: s,
+            message: None,
+            message_at: std::time::Instant::now(),
+            adapters: Vec::new(),
+            include: Vec::new(),
+            suggest: Vec::new(),
+            tunnel: TunnelForm::default(),
+        }
+    }
+
+    #[test]
+    fn pairing_errors_are_told_per_field() {
+        let own = key(3);
+        let good_key = key(4).to_base64();
+        // Only the address is wrong: the key field stays clean, and the other way round.
+        let e = check_pairing("server.example.com", &good_key, &own).expect_err("bad address");
+        assert_eq!(e.address.as_deref(), Some("\"server.example.com\" is not an IPv4 address or ip:port."));
+        assert_eq!(e.key, None);
+        let e = check_pairing("203.0.113.7", "abc", &own).expect_err("bad key");
+        assert_eq!(e.address, None);
+        assert_eq!(e.key.as_deref(), Some("That is not a public key: it must be 44 characters (32 bytes), this is 3."));
+        let e = check_pairing("203.0.113.7", &format!("!{}", &good_key[1..]), &own).expect_err("not base64");
+        assert!(e.key.expect("key error").contains("base64"));
+        // Both empty.
+        let e = check_pairing("", "", &own).expect_err("both empty");
+        assert_eq!((e.address.as_deref(), e.key.as_deref()), (Some("No address given."), Some("No key given.")));
+        // Refused addresses: IPv6, unspecified, multicast, broadcast, port 0.
+        for bad in ["[2001:db8::1]:443", "2001:db8::1", "::1", "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "1.2.3.4:0"] {
+            let e = check_pairing(bad, &good_key, &own).expect_err(bad);
+            let msg = e.address.unwrap_or_else(|| panic!("{bad} should be refused"));
+            assert!(msg.ends_with('.') && msg.chars().next().is_some_and(char::is_uppercase), "{bad}: {msg}");
+            assert_eq!(e.key, None, "{bad}");
+        }
+        // No port: 443. With a port: as typed.
+        assert_eq!(check_pairing("203.0.113.7", &good_key, &own).expect("ok").0.port(), 443);
+        assert_eq!(check_pairing(" 203.0.113.7:51820 ", &good_key, &own).expect("ok").0.port(), 51820);
+        // Own key pasted by mistake.
+        let e = check_pairing("203.0.113.7", &own.to_base64(), &own).expect_err("own");
+        assert!(e.key.expect("key error").starts_with("That is this PC's own public key"));
+    }
+
+    #[test]
+    fn list_entries_are_added_once_in_stored_form() {
+        let mut sites = Vec::new();
+        assert_eq!(add_entry(&mut sites, "Example.COM", ListKind::Sites), Ok(()));
+        // The same site in another spelling, with a trailing dot, with spaces: already there.
+        for again in ["example.com", "EXAMPLE.com", "example.com.", "  Example.Com.  "] {
+            assert_eq!(add_entry(&mut sites, again, ListKind::Sites), Err("example.com is already in the list.".into()), "{again}");
+        }
+        // `example.com` and `*.example.com` are two different entries.
+        assert_eq!(add_entry(&mut sites, "*.example.com", ListKind::Sites), Ok(()));
+        assert_eq!(add_entry(&mut sites, "*.EXAMPLE.com", ListKind::Sites), Err("*.example.com is already in the list.".into()));
+        assert_eq!(sites, ["example.com", "*.example.com"]);
+        // International names in their xn-- form are fine.
+        assert_eq!(add_entry(&mut sites, "xn--bcher-kva.example", ListKind::Sites), Ok(()));
+        let mut apps = vec!["discord.exe".to_string()];
+        for again in ["Discord.exe", "DISCORD.EXE", "discord.exe"] {
+            assert_eq!(add_entry(&mut apps, again, ListKind::Apps), Err("discord.exe is already in the list.".into()), "{again}");
+        }
+        assert_eq!(add_entry(&mut apps, "my app.exe", ListKind::Apps), Ok(()));
+        assert_eq!(apps, ["discord.exe", "my app.exe"]);
+    }
+
+    #[test]
+    fn bad_entries_never_change_the_list_and_give_the_task_nine_message() {
+        let mut apps = vec!["steam.exe".to_string()];
+        for bad in [".exe", "discord", "discord.com", "a/b.exe", "a\\b.exe", "c:x.exe", "a?.exe", "a*.exe", "a\"b.exe", "tab\there.exe", "\u{7}.exe"] {
+            let why = normalize_app(bad).expect_err(bad);
+            let got = add_entry(&mut apps, bad, ListKind::Apps).expect_err(bad);
+            assert_eq!(got, format!("{} {why}.", shown(bad.trim())), "{bad:?}");
+        }
+        let mut sites = vec!["example.com".to_string()];
+        for bad in ["example", "com.", "*.com", "*", "*.*.example.com", "a..com", "-a.com", "a-.com", "1.2.3.4", "a.b.1", "exa mple.com",
+            "http://example.com", "example.com/path", "example.com:443", "\u{e9}xample.com", "*.example.com.."]
+        {
+            let why = normalize_domain(bad).expect_err(bad);
+            let got = add_entry(&mut sites, bad, ListKind::Sites).expect_err(bad);
+            assert_eq!(got, format!("{} {why}.", shown(bad.trim())), "{bad:?}");
+        }
+        assert_eq!(apps, ["steam.exe"]);
+        assert_eq!(sites, ["example.com"]);
+        // Empty or spaces only: its own message, per list.
+        assert!(add_entry(&mut apps, "", ListKind::Apps).expect_err("empty").contains(".exe"));
+        assert!(add_entry(&mut sites, " \t", ListKind::Sites).expect_err("empty").contains("example.com"));
+    }
+
+    #[test]
+    fn a_long_or_odd_entry_is_quoted_cut_at_a_character() {
+        let mut sites = Vec::new();
+        // Multi-byte characters around the cut point must not panic or split a character.
+        for text in ["\u{e9}".repeat(100), format!("{}\u{1F600}x.com", "a".repeat(39)), "\u{1F600}".repeat(60)] {
+            let msg = add_entry(&mut sites, &text, ListKind::Sites).expect_err("not a site");
+            assert!(msg.chars().count() < 160, "short enough to show: {}", msg.chars().count());
+        }
+        let mut apps = Vec::new();
+        let msg = add_entry(&mut apps, &format!("{}.exe", "a".repeat(300)), ListKind::Apps).expect_err("too long");
+        assert!(msg.contains("longer than"), "{msg}");
+        assert!(apps.is_empty() && sites.is_empty());
+    }
+
+    #[test]
+    fn the_list_limit_is_exactly_256() {
+        let mut apps: Vec<String> = (0..MAX_TUNNEL_ENTRIES - 1).map(|i| format!("a{i}.exe")).collect();
+        assert_eq!(add_entry(&mut apps, "last.exe", ListKind::Apps), Ok(()), "the 256th entry fits");
+        assert_eq!(apps.len(), 256);
+        let full = add_entry(&mut apps, "one-more.exe", ListKind::Apps).expect_err("257th");
+        assert!(full.contains("256") && full.to_lowercase().contains("full"), "{full}");
+        assert_eq!(apps.len(), 256);
+        // A bad entry in a full list says what is wrong with it; a duplicate says it is there.
+        assert!(add_entry(&mut apps, "bad", ListKind::Apps).expect_err("bad").contains("must be a program file name"));
+        assert!(add_entry(&mut apps, "LAST.exe", ListKind::Apps).expect_err("dup").contains("already in the list"));
+        // The same for sites.
+        let mut sites: Vec<String> = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a{i}.example.com")).collect();
+        assert!(add_entry(&mut sites, "new.example.com", ListKind::Sites).expect_err("full").contains("256"));
+        // And lists of 256 entries are accepted by the file's own check.
+        let cfg = TunnelConfig { apps: apps.clone(), domains: sites.clone(), ..TunnelConfig::default() };
+        assert!(cfg.normalized().is_ok());
+    }
+
+    #[test]
+    fn this_pcs_key_is_looked_at_without_being_made_unless_asked() {
+        let dir = tmp("pckey");
+        let path = dir.join("tunnel-key.bin");
+        assert!(matches!(PcKey::look(None, false), PcKey::Failed(_)));
+        assert!(matches!(PcKey::look(None, true), PcKey::Failed(_)));
+        assert_eq!(PcKey::look(Some(&path), false), PcKey::Missing);
+        assert!(!path.exists(), "looking never makes the key");
+        let PcKey::Ready(public) = PcKey::look(Some(&path), true) else { panic!("made") };
+        assert!(path.exists());
+        assert_eq!(PcKey::look(Some(&path), false), PcKey::Ready(public), "the same key");
+        assert_eq!(PcKey::look(Some(&path), true), PcKey::Ready(public), "never replaced by asking again");
+        // A file that is not a key: damaged, and never replaced.
+        let junk = dir.join("junk.bin");
+        std::fs::write(&junk, b"not a key").expect("write");
+        for create in [false, true] {
+            assert_eq!(PcKey::look(Some(&junk), create), PcKey::Damaged, "create={create}");
+            assert_eq!(std::fs::read(&junk).expect("read"), b"not a key", "left as it was");
+        }
+        // A folder where the file should be: some error, no panic, not a key.
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).expect("dir");
+        assert!(matches!(PcKey::look(Some(&folder), false), PcKey::Failed(_) | PcKey::Damaged));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_the_pairing_fields_fills_them_and_makes_the_key_only_then() {
+        let dir = tmp("open");
+        let path = dir.join("tunnel-key.bin");
+        let mut form = blank_form(paired(TunnelMode::All));
+        form.tunnel.errors = PairingErrors { address: Some("old".into()), key: Some("old".into()) };
+        form.tunnel.note = Some((false, "old".into()));
+        form.tunnel.open_pairing(&form.saved, Some(&path));
+        let t = &form.tunnel;
+        assert!(t.pairing && t.errors == PairingErrors::default() && t.note.is_none());
+        assert_eq!(t.address, "203.0.113.9:443");
+        assert_eq!(t.server_key, key(4).to_base64());
+        assert!(matches!(t.pc_key, PcKey::Ready(_)) && path.exists());
+        // Unpaired: empty fields.
+        let mut unpaired_form = blank_form(unpaired());
+        unpaired_form.tunnel.open_pairing(&unpaired_form.saved, Some(&path));
+        assert_eq!((unpaired_form.tunnel.address.as_str(), unpaired_form.tunnel.server_key.as_str()), ("", ""));
+        // Cancel closes and forgets the errors and a pending "make a new key" confirmation.
+        form.tunnel.confirm_new_key = true;
+        form.tunnel.errors.key = Some("x".into());
+        form.tunnel.close_pairing();
+        assert!(!form.tunnel.pairing && !form.tunnel.confirm_new_key && form.tunnel.errors == PairingErrors::default());
+        // A damaged key stays damaged when the fields open, and the file stays as it was.
+        let junk = dir.join("junk.bin");
+        std::fs::write(&junk, b"junk").expect("write");
+        let mut f = blank_form(paired(TunnelMode::All));
+        f.tunnel.pc_key = PcKey::Damaged;
+        f.tunnel.open_pairing(&f.saved, Some(&junk));
+        assert_eq!(f.tunnel.pc_key, PcKey::Damaged);
+        assert_eq!(std::fs::read(&junk).expect("read"), b"junk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_again_keeps_the_mode_and_lists_and_changes_the_server() {
+        let dir = tmp("repair");
+        let path = dir.join("linkfuse.toml");
+        let text = format!(
+            "# mine\n[tunnel]\nmode = \"only_listed\"\nserver = \"203.0.113.9:443\"\nserver_key = \"{}\"\napps = [\"steam.exe\"]\ndomains = [\"example.com\"]\n",
+            key(4).to_base64()
+        );
+        std::fs::write(&path, text).expect("write");
+        let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+        let mut form = blank_form(saved.clone());
+        let new_server: SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let cfg = form.save_pairing(&path, new_server, &key(9)).expect("paired again");
+        assert_eq!((cfg.mode, cfg.server, cfg.server_key.clone()), (TunnelMode::OnlyListed, Some(new_server), Some(key(9).to_base64())));
+        assert_eq!((cfg.apps.as_slice(), cfg.domains.as_slice()), (&["steam.exe".to_string()][..], &["example.com".to_string()][..]));
+        assert_eq!(tunnel_change(&saved, &form.saved), Some(TunnelEdit::Server));
+        assert_eq!(form.edit, form.saved, "nothing was edited, so both copies are the file");
+        assert!(std::fs::read_to_string(&path).expect("read").contains("# mine"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_into_a_broken_file_changes_nothing() {
+        let dir = tmp("broken");
+        let path = dir.join("linkfuse.toml");
+        std::fs::write(&path, "[tunnel\nthis is not toml").expect("write");
+        let mut form = blank_form(unpaired());
+        let before = (form.edit.clone(), form.saved.clone());
+        let server: SocketAddr = "203.0.113.9:443".parse().expect("addr");
+        assert!(form.save_pairing(&path, server, &key(4)).is_err());
+        assert_eq!((form.edit.clone(), form.saved.clone()), before, "the form still shows what the file had");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "[tunnel\nthis is not toml", "the file was not touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_help_has_one_short_plain_line_per_mode() {
+        let mut seen = std::collections::HashSet::new();
+        for (mode, _) in MODES {
+            let help = mode_help(mode);
+            assert!(seen.insert(help), "{mode:?} repeats a line");
+            assert!(help.ends_with('.') && !help.contains("  ") && help.len() < 120, "{help}");
+        }
+        assert_eq!(MODES.map(|(_, label)| label), ["Off", "All", "Only listed", "All except listed"]);
+        // The unpaired line points at the Server row.
+        assert!(mode_control(&unpaired()).1.contains("Server"));
+    }
+
+    /// Draw the card for two frames without a window; the action it asked for, if any.
+    fn draw(form: &mut SettingsForm, system: bool, problem: Option<&str>) -> Option<TunnelAction> {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut action = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 1400.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| action = tunnel_card(ui, form, system, problem)).textures_delta.clear();
+        }
+        action
+    }
+
+    #[test]
+    fn the_card_draws_in_every_state_and_asks_for_nothing_by_itself() {
+        // Unpaired, paired, in proxy mode, with a problem.
+        for (settings, system, problem) in [
+            (unpaired(), false, None),
+            (unpaired(), true, None),
+            (paired(TunnelMode::AllExcept), true, None),
+            (paired(TunnelMode::OnlyListed), false, Some("this PC has no tunnel key. Run `linkfuse server pair`")),
+        ] {
+            let mut form = blank_form(settings);
+            assert_eq!(draw(&mut form, system, problem), None);
+            // The unpaired mode control never changes the setting by being drawn.
+            assert_eq!(form.edit, form.saved);
+        }
+        // Pairing fields open, with errors, with each kind of key state.
+        for pc_key in [
+            PcKey::Unknown,
+            PcKey::Missing,
+            PcKey::Ready(key(3)),
+            PcKey::Damaged,
+            PcKey::Failed("could not be read".into()),
+        ] {
+            let mut form = blank_form(paired(TunnelMode::All));
+            form.tunnel.pc_key = pc_key.clone();
+            form.tunnel.pairing = true;
+            form.tunnel.address = "x".repeat(MAX_FIELD_CHARS);
+            form.tunnel.errors = PairingErrors { address: Some("Bad address.".into()), key: Some("Bad key.".into()) };
+            form.tunnel.note = Some((false, "Not saved: nope".into()));
+            form.tunnel.confirm_new_key = true;
+            assert_eq!(draw(&mut form, true, None), None, "{pc_key:?}");
+        }
+        // Full lists of long entries.
+        let mut form = blank_form(paired(TunnelMode::AllExcept));
+        form.edit.tunnel_apps = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a-long-program-name-{i}.exe")).collect();
+        form.edit.tunnel_domains = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a-long-site-name-{i}.example.com")).collect();
+        form.tunnel.app_error = Some("An error.".into());
+        assert_eq!(draw(&mut form, true, None), None);
+    }
+}

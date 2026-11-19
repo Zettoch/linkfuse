@@ -3,7 +3,8 @@
 //! The icon is the LinkFuse mark, drawn at the tray's exact size: green while LinkFuse runs, amber
 //! while it starts or stops, and white (dark taskbar) or grey (light taskbar) when it's stopped.
 //! A left click opens the window. The right-click menu starts and stops LinkFuse, switches the
-//! main settings, and has the only Quit (the window's X just hides the window).
+//! main settings (also the tunnel's mode), and has the only Quit (the window's X just hides the
+//! window).
 //!
 //! [`TrayModel::new`] works out everything the tray shows from the app's state (tested without a
 //! tray); [`Tray::show`] puts it on screen, changing only what changed.
@@ -11,7 +12,7 @@
 use crate::autostart;
 use crate::controller::Phase;
 use eframe::egui;
-use linkfuse_core::config::{DataSaver, Ipv6Mode};
+use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelMode};
 use linkfuse_engine::settings::Settings;
 use linkfuse_icon::palette;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -37,6 +38,8 @@ pub enum TrayAction {
     Ipv6(Ipv6Mode),
     /// Switch a connection (by adapter name) on or off.
     ToggleLink(String),
+    /// Which new connections use the tunnel to the user's server.
+    TunnelMode(TunnelMode),
     Quit,
 }
 
@@ -61,6 +64,11 @@ mod id {
     pub const IPV6_BLOCK: &str = "ipv6-block";
     pub const IPV6_ROUTE: &str = "ipv6-route";
     pub const IPV6_PASS: &str = "ipv6-pass";
+    pub const TUNNEL_MENU: &str = "tunnel-menu";
+    pub const TUNNEL_OFF: &str = "tunnel-off";
+    pub const TUNNEL_ALL: &str = "tunnel-all";
+    pub const TUNNEL_ONLY_LISTED: &str = "tunnel-only-listed";
+    pub const TUNNEL_ALL_EXCEPT: &str = "tunnel-all-except";
     pub const LINKS_MENU: &str = "links-menu";
     pub const NO_LINKS: &str = "no-links";
     /// Followed by the adapter's name.
@@ -87,6 +95,10 @@ pub fn action_for(item_id: &str) -> Option<TrayAction> {
         id::IPV6_BLOCK => TrayAction::Ipv6(Ipv6Mode::Block),
         id::IPV6_ROUTE => TrayAction::Ipv6(Ipv6Mode::Route),
         id::IPV6_PASS => TrayAction::Ipv6(Ipv6Mode::Pass),
+        id::TUNNEL_OFF => TrayAction::TunnelMode(TunnelMode::Off),
+        id::TUNNEL_ALL => TrayAction::TunnelMode(TunnelMode::All),
+        id::TUNNEL_ONLY_LISTED => TrayAction::TunnelMode(TunnelMode::OnlyListed),
+        id::TUNNEL_ALL_EXCEPT => TrayAction::TunnelMode(TunnelMode::AllExcept),
         id::QUIT => TrayAction::Quit,
         other => TrayAction::ToggleLink(other.strip_prefix(id::LINK).filter(|n| !n.is_empty())?.to_string()),
     })
@@ -171,6 +183,10 @@ pub struct TrayModel {
     /// "Start when I log in": `None` while unknown or unavailable (the item is greyed out).
     pub autostart: Option<bool>,
     pub links: Vec<LinkItem>,
+    /// The tunnel mode that applies (Off until paired); `None` if the settings can't be read.
+    pub tunnel: Option<TunnelMode>,
+    /// The tunnel's modes can be picked: paired, whole-system mode, and settings can change.
+    pub tunnel_enabled: bool,
 }
 
 /// The app state a [`TrayModel`] is made from.
@@ -217,6 +233,9 @@ impl TrayModel {
             (Phase::Stopped, _) => (TrayState::Stopped, "Stopped".into(), "LinkFuse: stopped".into()),
         };
         let idle = matches!(i.phase, Phase::Running | Phase::Stopped);
+        let paired = i.settings.is_some_and(|s| s.tunnel_server.is_some() && s.tunnel_server_key.is_some());
+        // While running, the mode it runs in; while stopped, the one it will start in.
+        let whole_system = i.running.map_or(i.system, |(system, _)| system);
         let autostart = match i.autostart {
             _ if i.autostart_busy => None,
             Some(autostart::Status::On) => Some(true),
@@ -240,6 +259,8 @@ impl TrayModel {
             },
             autostart,
             links: i.settings.map(|s| connection_items(i.adapters, s, i.include)).unwrap_or_default(),
+            tunnel: i.settings.map(|s| if paired { s.tunnel_mode } else { TunnelMode::Off }),
+            tunnel_enabled: idle && paired && whole_system,
         }
     }
 }
@@ -259,6 +280,8 @@ struct Items {
     data_saver_modes: [(DataSaver, CheckMenuItem); 3],
     ipv6: Submenu,
     ipv6_modes: [(Ipv6Mode, CheckMenuItem); 3],
+    tunnel: Submenu,
+    tunnel_modes: [(TunnelMode, CheckMenuItem); 4],
     links: Submenu,
     /// The connection items now in `links` (their names and labels), and the items themselves.
     link_items: Vec<(LinkItem, CheckMenuItem)>,
@@ -310,6 +333,16 @@ impl Tray {
         for (_, i) in &data_saver_modes {
             data_saver.append(i)?;
         }
+        let tunnel_modes = [
+            (TunnelMode::Off, check(id::TUNNEL_OFF, "Off: use your connections directly")),
+            (TunnelMode::All, check(id::TUNNEL_ALL, "All: everything through your server")),
+            (TunnelMode::OnlyListed, check(id::TUNNEL_ONLY_LISTED, "Only listed: just the apps and sites in Settings")),
+            (TunnelMode::AllExcept, check(id::TUNNEL_ALL_EXCEPT, "All except listed: not the apps and sites in Settings")),
+        ];
+        let tunnel = Submenu::with_id(id::TUNNEL_MENU, "Tunnel (whole-system mode)", true);
+        for (_, i) in &tunnel_modes {
+            tunnel.append(i)?;
+        }
         let items = Items {
             status: item(id::STATUS, "LinkFuse", false),
             start: item(id::START, "Start", false),
@@ -324,6 +357,8 @@ impl Tray {
             data_saver_modes,
             ipv6,
             ipv6_modes,
+            tunnel,
+            tunnel_modes,
             links: Submenu::with_id(id::LINKS_MENU, "Connections", true),
             link_items: Vec::new(),
             no_links: None,
@@ -331,9 +366,10 @@ impl Tray {
         // Always enabled: "All settings…" is in it.
         let settings_menu = Submenu::with_id(id::SETTINGS_MENU, "Settings", true);
         let all_settings = item(id::ALL_SETTINGS, "All settings…", true);
-        let settings_entries: [&dyn IsMenuItem; 11] = [
+        let settings_entries: [&dyn IsMenuItem; 12] = [
             &items.notifications,
             &items.autostart,
+            &items.tunnel,
             &separator(),
             &items.note,
             &items.game,
@@ -449,11 +485,13 @@ impl Tray {
         show_choices(&it.ipv6_modes, s.map(|s| s.ipv6), on);
         it.links.set_enabled(on);
         show_links(it, &model.links);
+        it.tunnel.set_enabled(model.tunnel_enabled);
+        show_choices(&it.tunnel_modes, model.tunnel, model.tunnel_enabled);
         self.shown = Some(model.clone());
     }
 }
 
-/// Show one choice of a submenu (IPv6 mode, mobile data): check `current`'s item, and make the
+/// Show one choice of a submenu (IPv6 mode, mobile data, tunnel mode): check `current`'s item, and make the
 /// items clickable only while settings can change. (The items start disabled, like every check
 /// item here; enabling only the submenu leaves them grey.)
 fn show_choices<T: PartialEq + Copy>(items: &[(T, CheckMenuItem)], current: Option<T>, enabled: bool) {
@@ -558,7 +596,9 @@ mod tests {
         assert_eq!(action_for("data-saver-off"), Some(TrayAction::DataSaver(DataSaver::Off)));
         assert_eq!(action_for("link:Ethernet 3"), Some(TrayAction::ToggleLink("Ethernet 3".into())));
         assert_eq!(action_for("link:"), None);
-        for shows_only in ["status", "note", "no-links", "settings-menu", "links-menu", "ipv6-menu", "data-saver-menu", "other"] {
+        for shows_only in
+            ["status", "note", "no-links", "settings-menu", "links-menu", "ipv6-menu", "data-saver-menu", "tunnel-menu", "other"]
+        {
             assert_eq!(action_for(shows_only), None, "{shows_only}");
         }
     }
@@ -634,6 +674,46 @@ mod tests {
     }
 
     #[test]
+    fn tray_tunnel_choices_follow_settings() {
+        let a = names(&["Ethernet 2"]);
+        let mut s = settings(&[]);
+        s.tunnel_mode = TunnelMode::AllExcept;
+        // Not paired: greyed out, with Off checked (that is what applies).
+        let m = TrayModel::new(&input(Phase::Running, Some(&s), &a));
+        assert_eq!((m.tunnel, m.tunnel_enabled), (Some(TunnelMode::Off), false));
+        // Paired, whole-system mode: the saved mode, clickable while running or stopped.
+        s.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        s.tunnel_server_key = Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into());
+        for phase in [Phase::Running, Phase::Stopped] {
+            let m = TrayModel::new(&input(phase, Some(&s), &a));
+            assert_eq!((m.tunnel, m.tunnel_enabled), (Some(TunnelMode::AllExcept), true), "{phase:?}");
+        }
+        for mode in [TunnelMode::Off, TunnelMode::All, TunnelMode::OnlyListed] {
+            let s = Settings { tunnel_mode: mode, ..s.clone() };
+            assert_eq!(TrayModel::new(&input(Phase::Running, Some(&s), &a)).tunnel, Some(mode));
+        }
+        // Proxy mode: greyed out (running in it, or stopped with it chosen).
+        let mut proxy = input(Phase::Running, Some(&s), &a);
+        proxy.running = Some((false, 2));
+        assert!(!TrayModel::new(&proxy).tunnel_enabled);
+        let mut proxy = input(Phase::Stopped, Some(&s), &a);
+        proxy.system = false;
+        assert!(!TrayModel::new(&proxy).tunnel_enabled);
+        // While starting or stopping, and without readable settings: greyed out.
+        for busy in [Phase::Starting, Phase::Stopping] {
+            assert!(!TrayModel::new(&input(busy, Some(&s), &a)).tunnel_enabled, "{busy:?}");
+        }
+        let m = TrayModel::new(&input(Phase::Running, None, &a));
+        assert_eq!((m.tunnel, m.tunnel_enabled), (None, false));
+        // The items' ids.
+        assert_eq!(action_for("tunnel-off"), Some(TrayAction::TunnelMode(TunnelMode::Off)));
+        assert_eq!(action_for("tunnel-all"), Some(TrayAction::TunnelMode(TunnelMode::All)));
+        assert_eq!(action_for("tunnel-only-listed"), Some(TrayAction::TunnelMode(TunnelMode::OnlyListed)));
+        assert_eq!(action_for("tunnel-all-except"), Some(TrayAction::TunnelMode(TunnelMode::AllExcept)));
+        assert_eq!(action_for("tunnel-menu"), None);
+    }
+
+    #[test]
     fn menu_labels_keep_ampersands() {
         assert_eq!(label("Wi-Fi & LAN"), "Wi-Fi && LAN");
     }
@@ -652,5 +732,71 @@ mod tests {
         assert_eq!(items.iter().filter(|(_, i)| i.is_checked()).map(|(m, _)| *m).collect::<Vec<_>>(), [DataSaver::WhenFull]);
         show_choices(&items, None, false);
         assert!(items.iter().all(|(_, i)| !i.is_enabled() && !i.is_checked()));
+    }
+
+    // ---- tester additions (Task 15) ----
+
+    const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    #[test]
+    fn half_paired_tunnel_choices_stay_greyed_and_show_off() {
+        let a = names(&["Ethernet 2"]);
+        let mut s = settings(&[]);
+        s.tunnel_mode = TunnelMode::All;
+        s.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        let m = TrayModel::new(&input(Phase::Running, Some(&s), &a));
+        assert_eq!((m.tunnel, m.tunnel_enabled), (Some(TunnelMode::Off), false), "server without key");
+        s.tunnel_server = None;
+        s.tunnel_server_key = Some(KEY.into());
+        let m = TrayModel::new(&input(Phase::Stopped, Some(&s), &a));
+        assert_eq!((m.tunnel, m.tunnel_enabled), (Some(TunnelMode::Off), false), "key without server");
+    }
+
+    #[test]
+    fn the_running_mode_decides_not_the_windows_choice() {
+        let a = names(&["Ethernet 2"]);
+        let mut s = settings(&[]);
+        s.tunnel_mode = TunnelMode::OnlyListed;
+        s.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
+        s.tunnel_server_key = Some(KEY.into());
+        // Running whole-system while the window's checkbox says proxy: the running mode counts.
+        let mut i = input(Phase::Running, Some(&s), &a);
+        i.system = false;
+        assert!(TrayModel::new(&i).tunnel_enabled);
+        // Running proxy while the checkbox says whole-system: greyed out.
+        let mut i = input(Phase::Running, Some(&s), &a);
+        i.running = Some((false, 1));
+        i.system = true;
+        assert!(!TrayModel::new(&i).tunnel_enabled);
+        // Stopped: the checkbox decides.
+        let mut i = input(Phase::Stopped, Some(&s), &a);
+        i.system = true;
+        assert!(TrayModel::new(&i).tunnel_enabled);
+        i.system = false;
+        assert!(!TrayModel::new(&i).tunnel_enabled);
+        // Even when the last start failed, the choices stay as the file has them.
+        let mut i = input(Phase::Stopped, Some(&s), &a);
+        i.failed = true;
+        let m = TrayModel::new(&i);
+        assert_eq!((m.tunnel, m.tunnel_enabled), (Some(TunnelMode::OnlyListed), true));
+    }
+
+    #[test]
+    fn the_tunnel_ids_are_distinct_and_the_four_modes_are_all_reachable() {
+        let ids = [id::TUNNEL_OFF, id::TUNNEL_ALL, id::TUNNEL_ONLY_LISTED, id::TUNNEL_ALL_EXCEPT];
+        let modes: Vec<_> = ids
+            .iter()
+            .map(|i| match action_for(i) {
+                Some(TrayAction::TunnelMode(m)) => m,
+                other => panic!("{i}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(modes, [TunnelMode::Off, TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept]);
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 4);
+        // A connection that happens to be named like an item can't be confused with it: links have a prefix.
+        assert_eq!(action_for("link:tunnel-off"), Some(TrayAction::ToggleLink("tunnel-off".into())));
     }
 }

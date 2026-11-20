@@ -117,8 +117,8 @@ fn set_client_writes_the_new_key_and_keeps_the_rest_of_the_file() {
     let path = dir.join("server.toml");
     let original = "# my notes\nlisten = \"0.0.0.0:8443\"  # custom port\nkey_file = \"/srv/k\"\ntun_name = \"tt0\"\ntun_address = \"10.9.0.1/29\"\n";
     fs::write(&path, original).expect("write");
-    // As the installer leaves it, whatever the umask: `config::read` refuses a file that the
-    // group or others can change.
+    // Mode 0640, as the installer leaves it, whatever the umask. `config::read` doesn't check
+    // the owner or mode. The daemon does that at start, with `config::check_safe_location`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

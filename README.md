@@ -662,7 +662,9 @@ cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-un
   The last one checks the server's own dependencies as built for Linux, which the plain
   `cargo deny check` (Windows only) doesn't see. GitHub Actions runs the first four checks on a
   clean Windows machine for every pull request and every push to `master`
-  (`.github/workflows/ci.yml`). The workflow can only read the repository, and each action it
+  (`.github/workflows/ci.yml`). A second job does the server's checks on Linux: clippy and the
+  tests of the server and the tunnel protocol, clippy for 64-bit ARM, the last `cargo deny` line
+  and a syntax check of the install script. The workflow can only read the repository, and each action it
   uses is pinned to an exact commit.
 
 ## Roadmap

@@ -34,9 +34,13 @@ cargo run -p linkfuse-icongen                  # regenerate assets/icons after c
 
 Release checklist (from README): clippy `-D warnings`, `cargo test`, `cargo audit`,
 `cargo deny check`, and the server-only `cargo deny` run above (`deny.toml` lists Windows
-targets only, so the plain run never sees the server's Linux dependencies). GitHub Actions (`.github/workflows/ci.yml`, Windows, Rust pinned to 1.99.1 in
-its `RUST_VERSION`; raise it there when the local toolchain moves on) runs the first four checks on every pull request and push to `master`; actions are
-pinned to commit SHAs and the job has read-only permissions. The repo is private, so Actions
+targets only, so the plain run never sees the server's Linux dependencies). GitHub Actions (`.github/workflows/ci.yml`, Rust pinned to 1.99.1 in
+its `RUST_VERSION`; raise it there when the local toolchain moves on) runs on every pull request and push to `master`. Two jobs:
+`checks` (Windows) runs the first four checks; `server-linux` (Ubuntu) runs clippy and the tests of
+`linkfuse-server` and `linkfuse-wire` on Linux (their Linux-only code and tests run nowhere
+else), the server's aarch64 clippy, the server-only `cargo deny` run and `bash -n` on
+`scripts/server-install.sh`. It runs as a normal user, so tests must pass without root. Actions are
+pinned to commit SHAs and the jobs have read-only permissions. The repo is private, so Actions
 minutes are limited (budgets are $0, so going over stops CI instead of costing money): keep the
 triggers narrow. Install with `scripts\install.cmd` (self-elevates, checks the wintun.dll
 SHA-256, copies to `C:\Program Files\LinkFuse`, makes run-as-admin shortcuts); remove with

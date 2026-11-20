@@ -2093,9 +2093,39 @@ fn housekeeping_sweeps_only_when_due_and_expires_pending_every_tick() {
     assert!(timers.tick(&s2, t0 + PENDING_WAIT + Duration::from_millis(100)).is_empty(), "not twice");
 }
 
+#[test]
+fn a_long_outage_logs_at_info_only_when_it_ended_connections() {
+    // The tunnel is down (or the slot is empty, or the client still connects) with no tunnel
+    // flows: the line after the grace is at debug, not info.
+    let log = capture_logs(|| {
+        let rules1 = Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[])));
+        let s = Mutex::new(splitter(rules1, Arc::new(AtomicBool::new(false))));
+        let t0 = Instant::now();
+        let mut timers = Housekeeping::new(t0);
+        timers.tick(&s, t0);
+        timers.tick(&s, t0 + TUNNEL_DOWN_GRACE);
+    });
+    assert!(log.iter().any(|m| m.starts_with("DEBUG ") && m.contains("still down")), "{log:?}");
+    assert!(!log.iter().any(|m| m.starts_with("INFO ")), "{log:?}");
+
+    // With a tunnel flow to end: at info.
+    let log = capture_logs(|| {
+        let up = Arc::new(AtomicBool::new(true));
+        let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up.clone()));
+        let t0 = Instant::now();
+        assert_eq!(lock(&s).route(&syn(42_100, SITE, 443), t0), crate::splitter::Verdict::Tunnel);
+        up.store(false, Ordering::Relaxed);
+        let mut timers = Housekeeping::new(t0);
+        timers.tick(&s, t0);
+        timers.tick(&s, t0 + TUNNEL_DOWN_GRACE);
+        assert!(lock(&s).flows().is_empty());
+    });
+    assert_eq!(log.iter().filter(|m| m.starts_with("INFO ") && m.contains("still down")).count(), 1, "{log:?}");
+}
+
 // ---- state watch ----
 
-/// A tracing subscriber that records each event's message.
+/// A tracing subscriber that records each event's level and message ("INFO the message").
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<String>>>);
 
@@ -2121,16 +2151,30 @@ impl tracing::Subscriber for Capture {
     fn event(&self, e: &tracing::Event<'_>) {
         let mut m = String::new();
         e.record(&mut Msg(&mut m));
-        self.0.lock().expect("lock").push(m);
+        self.0.lock().expect("lock").push(format!("{} {m}", e.metadata().level()));
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Runs `f` with a [`Capture`] as this thread's subscriber and returns the lines it got.
+///
+/// Tests run in parallel, and tracing keeps one interest per log line for all threads. While a
+/// single subscriber is registered, tracing works out the interest of a line first hit on
+/// another thread from that thread's default (none): the line is then switched off for every
+/// thread, ours too, and its events are lost. A second registered subscriber, alive for as
+/// long as `f` runs, makes tracing ask all registered subscribers (ours included) instead.
+fn capture_logs(f: impl FnOnce()) -> Vec<String> {
+    let cap = Capture::default();
+    let _second = tracing::Dispatch::new(Capture::default());
+    let ours = tracing::Dispatch::new(cap.clone());
+    tracing::dispatcher::with_default(&ours, f);
+    cap.0.lock().expect("lock").clone()
+}
+
 #[test]
 fn the_state_watch_logs_each_change_once() {
-    let cap = Capture::default();
-    tracing::subscriber::with_default(cap.clone(), || {
+    let log = capture_logs(|| {
         let rules1 = Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[])));
         let s = Mutex::new(splitter(rules1, Arc::new(AtomicBool::new(true))));
         let t0 = Instant::now();
@@ -2155,7 +2199,6 @@ fn the_state_watch_logs_each_change_once() {
         assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
         assert_eq!(lock(&s).flows().len(), 2, "the flows wait for the tunnel");
     });
-    let log = cap.0.lock().expect("lock").clone();
     assert_eq!(log.iter().filter(|m| m.contains("tunnel up")).count(), 1, "{log:?}");
     assert_eq!(log.iter().filter(|m| m.contains("tunnel unavailable")).count(), 2, "{log:?}");
 }

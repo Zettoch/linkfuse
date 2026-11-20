@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
+use linkfuse_wire::keys::PublicKey;
+
 use super::{TunnelClient, TunnelDown, TunnelParams, TunnelState};
 
 /// How long [`TunnelClient::shutdown`] waits for the client task to end.
@@ -103,6 +105,9 @@ pub type StartClient = Box<dyn Fn(TunnelParams, Arc<TunnelCounters>) -> Box<dyn 
 struct Current {
     client: Box<dyn SlotClient>,
     server: SocketAddr,
+    server_key: PublicKey,
+    /// This PC's public key.
+    own_key: PublicKey,
 }
 
 /// See the module notes.
@@ -167,12 +172,13 @@ impl TunnelSlot {
             tracing::debug!(server = %old.server, "the stopped tunnel client's server");
         }
         if let Some(params) = params {
-            let server = params.server;
+            let (server, server_key, own_key) = (params.server, params.server_key, params.keypair.public);
             if let Some(f) = self.on_start.get() {
                 f(server);
             }
             let client = (self.start)(params, Arc::clone(&self.counters));
-            *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(Current { client, server });
+            *self.current.write().unwrap_or_else(PoisonError::into_inner) =
+                Some(Current { client, server, server_key, own_key });
             tracing::info!("tunnel client started");
             tracing::debug!(%server, "the started tunnel client's server");
         }
@@ -184,6 +190,17 @@ impl TunnelSlot {
     pub fn clear(&self) {
         let old = self.current.write().unwrap_or_else(PoisonError::into_inner).take();
         drop(old);
+    }
+
+    /// Whether a running client already uses `params`: the same server, server key and key of
+    /// this PC. A client that ended by itself doesn't count.
+    pub fn runs_with(&self, params: &TunnelParams) -> bool {
+        self.read().as_ref().is_some_and(|c| {
+            c.server == params.server
+                && c.server_key == params.server_key
+                && c.own_key == params.keypair.public
+                && c.client.is_running()
+        })
     }
 
     /// Whether a client runs in the slot.
@@ -363,6 +380,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn runs_with_compares_the_server_and_both_keys() {
+        let log = Arc::new(Log::default());
+        let s = slot(&log, true, Duration::from_millis(1));
+        let p = params(443);
+        let same = || TunnelParams {
+            server: p.server,
+            server_key: p.server_key,
+            keypair: StaticKeypair::from_private_base64(&p.keypair.private_to_base64()).expect("key"),
+        };
+        assert!(!s.runs_with(&p), "empty");
+        s.set(Some(same())).await;
+        assert!(s.runs_with(&p));
+        assert!(!s.runs_with(&params(8443)), "another server");
+        assert!(!s.runs_with(&TunnelParams { server_key: PublicKey([8; 32]), ..same() }), "another server key");
+        assert!(!s.runs_with(&TunnelParams { keypair: StaticKeypair::generate(), ..same() }), "another key of this PC");
+        // A client that ended by itself doesn't count.
+        log.ended.lock().expect("lock")[0].store(true, Ordering::SeqCst);
+        assert!(!s.runs_with(&p));
+        s.set(None).await;
+        assert!(!s.runs_with(&p));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn clear_drops_the_client_at_once() {
         let log = Arc::new(Log::default());
         let s = slot(&log, true, Duration::from_millis(10));
@@ -408,6 +448,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_servers_address_is_logged_at_debug_level_only() {
         let cap = Capture::default();
+        // A second registered subscriber: with only one, a log line first hit by another
+        // test's thread is switched off for all threads (see `capture_logs` in the datapath
+        // tests).
+        let _second = tracing::Dispatch::new(Capture::default());
         let _guard = tracing::subscriber::set_default(cap.clone());
         let log = Arc::new(Log::default());
         let s = slot(&log, true, Duration::from_millis(1));

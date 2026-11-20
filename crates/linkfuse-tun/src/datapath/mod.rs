@@ -406,12 +406,17 @@ impl Housekeeping {
 
     /// One tick: the flows that waited too long for their program, decided without it. Also
     /// ends the tunnel's flows once it has been down for [`TUNNEL_DOWN_GRACE`]
-    /// ([`Splitter::watch_tunnel`]).
+    /// ([`Splitter::watch_tunnel`]). That is logged at info only when it ended some: the tunnel
+    /// also counts as down while no client runs (mode Off) or the client still connects.
     pub(crate) fn tick(&mut self, splitter: &Mutex<Splitter>, now: Instant) -> Vec<Released> {
         let mut s = lock(splitter);
         if let Some(forgotten) = s.watch_tunnel(now) {
             let grace_s = TUNNEL_DOWN_GRACE.as_secs();
-            tracing::info!(forgotten, grace_s, "the tunnel is still down: its connections reconnect directly");
+            if forgotten > 0 {
+                tracing::info!(forgotten, grace_s, "the tunnel is still down: its connections reconnect directly");
+            } else {
+                tracing::debug!(forgotten, grace_s, "the tunnel is still down: its connections reconnect directly");
+            }
         }
         let late = s.expire_pending(now);
         if now >= self.next_sweep {

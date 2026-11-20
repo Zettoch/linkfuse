@@ -117,6 +117,13 @@ fn set_client_writes_the_new_key_and_keeps_the_rest_of_the_file() {
     let path = dir.join("server.toml");
     let original = "# my notes\nlisten = \"0.0.0.0:8443\"  # custom port\nkey_file = \"/srv/k\"\ntun_name = \"tt0\"\ntun_address = \"10.9.0.1/29\"\n";
     fs::write(&path, original).expect("write");
+    // As the installer leaves it, whatever the umask: `config::read` refuses a file that the
+    // group or others can change.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+    }
     let before = config::read(&path).expect("valid");
     assert!(before.client_key.is_none());
 

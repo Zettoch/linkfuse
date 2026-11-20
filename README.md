@@ -484,7 +484,7 @@ enter the server's address and paste its public key here. The first pairing sets
 - Changing the mode or the lists applies to new connections at once, without a restart.
   Connections already open keep their way, with one exception: setting the mode to **Off**
   closes the connections in the tunnel, and their apps reconnect directly (pairing with another
-  server does the same).
+  server, or a new key for this PC, does the same; saving the same pairing again keeps them).
 - **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
   `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),

@@ -9,7 +9,8 @@
 //! - [`Engine::set_tunnel_rules`]: mode and list edits. The live rules are swapped; a change
 //!   between Off and another mode also stops or starts the client.
 //! - [`Engine::restart_tunnel`]: server or key edits. The key is read again and the client
-//!   replaced (only the client: the adapter, routes and connections stay).
+//!   replaced (only the client: the adapter, routes and connections stay). A client that
+//!   already uses the same server and keys keeps running.
 //!
 //! The adapter's MTU (1420) and its DNS server (LinkFuse) are set when whole-system mode
 //! starts, and only when the PC is paired then (also with the mode Off, so a later mode change
@@ -166,8 +167,9 @@ impl Engine {
     }
 
     /// Server or key edits: the key file is read again and the tunnel client replaced (or
-    /// stopped, when the mode is Off or the key can't be used: fail-open). Whole-system mode
-    /// keeps running. Also swaps the rules.
+    /// stopped, when the mode is Off or the key can't be used: fail-open). A client that
+    /// already uses the same server and keys is kept. Whole-system mode keeps running. Also
+    /// swaps the rules.
     pub async fn restart_tunnel(&mut self, cfg: &TunnelConfig) -> TunnelChange {
         self.config.tunnel = cfg.clone();
         let Some(slot) = self.live_slot(cfg) else {
@@ -214,8 +216,15 @@ impl Engine {
     }
 
     /// A new client in `slot` (the old one stops first); none when the key can't be loaded.
+    /// A running client that already uses the same server, server key and key of this PC
+    /// keeps running, with its connections: as when the window saves the pairing the engine
+    /// already read from the file (after `linkfuse server pair` and a restart).
     async fn start_client(&self, slot: &TunnelSlot, cfg: &TunnelConfig) -> TunnelChange {
         match load_params(cfg, self.tunnel.key_path.as_deref()) {
+            Ok(params) if slot.runs_with(&params) => {
+                tracing::debug!("the tunnel client already uses this server and key: it keeps running");
+                TunnelChange::Applied
+            }
             Ok(params) => {
                 slot.set(Some(params)).await;
                 TunnelChange::Applied
@@ -396,6 +405,61 @@ mod tests {
         assert!(why.contains("linkfuse server pair"), "{why}");
         assert_eq!(fakes.stopped.load(Ordering::SeqCst), 2);
         assert_eq!(e.status().tunnel.expect("still paired").state, None);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_tunnel_keeps_a_client_that_already_uses_the_same_server_and_keys() {
+        // As after `linkfuse server pair` and an engine restart: the engine runs the file's
+        // pairing, and a Save in the window then asks for the same one again.
+        let dir = tmp_dir("restart-same");
+        let key = key_in(&dir);
+        let b = paired(TunnelMode::All, &[]);
+        let (mut e, fakes) = engine(&b, Some(key.clone()), tracker()).await;
+        let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let f = Arc::clone(&forgotten);
+        slot.set_on_stop(Box::new(move || {
+            f.fetch_add(1, Ordering::SeqCst);
+        }));
+        let counts = || (fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst));
+        assert_eq!(counts(), (1, 0));
+
+        // The same server and keys: the same client keeps running; its flows stay.
+        assert_eq!(e.restart_tunnel(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (1, 0), "no new client");
+        assert_eq!(forgotten.load(Ordering::SeqCst), 0, "no on_stop");
+        // The mode and lists still apply.
+        let rules = Arc::clone(e.tunnel.rules.as_ref().expect("rules"));
+        let listed = paired(TunnelMode::OnlyListed, &["example.com"]);
+        assert_eq!(e.restart_tunnel(&listed).await, TunnelChange::Applied);
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(rules.get().mode(), TunnelMode::OnlyListed);
+        assert!(rules.get().wants_tunnel(None, Some("example.com")));
+        assert!(!rules.get().wants_tunnel(None, Some("klikbca.com")));
+        assert_eq!(e.config().tunnel, listed);
+
+        // Another server: a restart.
+        let mut c = paired(TunnelMode::All, &[]);
+        c.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        assert_eq!(e.restart_tunnel(&c).await, TunnelChange::Applied);
+        assert_eq!(counts(), (2, 1));
+        assert_eq!(forgotten.load(Ordering::SeqCst), 1);
+        assert_eq!(e.status().tunnel.map(|t| t.server), c.server);
+
+        // Another server key: a restart.
+        let mut d = c.clone();
+        d.server_key = Some("CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=".into());
+        assert_eq!(e.restart_tunnel(&d).await, TunnelChange::Applied);
+        assert_eq!(counts(), (3, 2));
+
+        // A new key for this PC (the Tunnel card's "new key"): a restart with the same server.
+        crate::tunnel_key::replace_key(&key).expect("new key");
+        assert_eq!(e.restart_tunnel(&d).await, TunnelChange::Applied);
+        assert_eq!(counts(), (4, 3));
+        assert_eq!(e.restart_tunnel(&d).await, TunnelChange::Applied);
+        assert_eq!(counts(), (4, 3), "and then it runs with it");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -663,15 +727,18 @@ mod tests {
         let today = Date { year: 2026, month: 11, day: 29 };
         let table = LinkTable::new(Config::default());
         let tracker = usage::Tracker::start(&table, today, None, Some(history.clone()));
-        let (mut e, _fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker).await;
+        let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker).await;
         let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
         slot.counters().add_up(100);
         slot.counters().add_down(50);
         let a = e.status().tunnel.expect("t");
         assert_eq!((a.bytes_up, a.bytes_down, a.month_bytes), (100, 50, 150));
 
-        // A client restart keeps the totals since whole-system mode started.
-        assert_eq!(e.restart_tunnel(&paired(TunnelMode::All, &[])).await, TunnelChange::Applied);
+        // A client restart (a new server) keeps the totals since whole-system mode started.
+        let mut moved = paired(TunnelMode::All, &[]);
+        moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 2, "a new client");
         slot.counters().add_down(1);
         let b = e.status().tunnel.expect("t");
         assert!(b.bytes_up >= a.bytes_up && b.bytes_down >= a.bytes_down && b.month_bytes >= a.month_bytes);

@@ -1,7 +1,7 @@
 //! Key file edge cases from the outside. Temp dirs only.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use linkfuse_server::keyfile::{self, KeyFileError};
 
@@ -15,13 +15,24 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Writes a key file as `keyfile::create` would leave it: on Unix, for the owner only (0600).
+/// Otherwise `keyfile::read` refuses it as too open before it looks at the content.
+fn write_key_file(path: &Path, content: &str) {
+    fs::write(path, content).expect("write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+}
+
 #[test]
 fn garbage_key_files_give_a_clear_error_that_never_shows_the_content() {
     let dir = temp_dir("garbage");
     let path = dir.join("server.key");
     let wrong_len = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==";
     for content in ["SUPERSECRETGARBAGETEXT-0123456789", wrong_len, "not base64 !!! SUPERSECRET", ""] {
-        fs::write(&path, content).expect("write");
+        write_key_file(&path, content);
         let err = keyfile::read(&path).expect_err("refused");
         assert!(matches!(err, KeyFileError::BadKey(_)), "{content:?}: {err:?}");
         let shown = format!("{err} | {err:?}");

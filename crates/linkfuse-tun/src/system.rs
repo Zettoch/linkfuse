@@ -850,6 +850,13 @@ mod tests {
         assert_eq!(captured_v6(TunnelMode::All, &[], &pkt).await, (true, false));
     }
 
+    /// A ping (ICMPv6 echo request) from the adapter's address to `dst`, 64 bytes of data.
+    fn big_ping(dst: Ipv6Addr) -> Vec<u8> {
+        let mut v = Vec::new();
+        PacketBuilder::ipv6(APP, dst.octets(), 64).icmpv6_echo_request(1, 1).write(&mut v, &[7; 64]).expect("build");
+        v
+    }
+
     #[tokio::test]
     async fn fragmented_ipv6_to_other_addresses_or_ports_is_untouched() {
         let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
@@ -861,6 +868,9 @@ mod tests {
             as_later_fragment(&with_v6_extension(&v6_to(site, 443, true), true)),
             // The service's address, but a first fragment to another port (plain DNS).
             with_v6_extension(&v6_to(cloudflare, 53, true), true),
+            // The service's address, a big ping (ICMPv6) split in fragments: first and later.
+            with_v6_extension(&big_ping(cloudflare), true),
+            as_later_fragment(&with_v6_extension(&big_ping(cloudflare), true)),
         ];
         for (i, pkt) in cases.iter().enumerate() {
             let (stack, reset) = captured_v6(TunnelMode::All, &["example.com"], pkt).await;

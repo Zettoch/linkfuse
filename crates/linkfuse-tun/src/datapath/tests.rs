@@ -1989,12 +1989,15 @@ fn with_ip_options(pkt: &[u8], extra: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn replies_with_ip_options_pass_and_lying_lengths_do_not() {
+async fn replies_with_ip_options_or_lying_lengths_are_dropped() {
     let s = tunnel_splitter();
     let out = udp(4100, SITE, 443);
     assert_eq!(lock(&s).route(&out, Instant::now()), crate::splitter::Verdict::Tunnel);
     let back = udp_back(SocketAddrV4::new(SITE, 443), 4100);
+    // Real replies carry no IP options; Windows never needs to parse them.
     let with_options = with_ip_options(&back, 8);
+    let most_options = with_ip_options(&back, 40);
+    assert_eq!(most_options[0], 0x4f);
     // Total length shorter than the buffer (trailing bytes), longer than the buffer, and
     // cut to less than the header.
     let mut trailing = back.clone();
@@ -2009,8 +2012,27 @@ async fn replies_with_ip_options_pass_and_lying_lengths_do_not() {
     let mut ttl0 = back.clone();
     ttl0[8] = 0;
     ttl0[10..12].copy_from_slice(&[0xff, 0xff]);
-    let got = through_downstream(s, &[with_options.clone(), trailing, longer, tiny, ihl_too_big, ttl0.clone()]).await;
-    assert_eq!(got, vec![with_options, ttl0], "only well-formed packets; TTL and checksum are Windows' job");
+    let got = through_downstream(s, &[with_options, most_options, trailing, longer, tiny, ihl_too_big, ttl0.clone()]).await;
+    assert_eq!(got, vec![ttl0], "only well-formed packets without options; TTL and checksum are Windows' job");
+}
+
+#[tokio::test]
+async fn an_icmp_error_with_outer_ip_options_is_dropped_but_a_quote_with_options_passes() {
+    let s = tunnel_splitter();
+    let out = udp(4110, SITE, 443);
+    assert_eq!(lock(&s).route(&out, Instant::now()), crate::splitter::Verdict::Tunnel);
+    let router = Ipv4Addr::new(203, 0, 113, 1);
+    let plain = icmp_error(router, 3, 4, &out);
+    let outer_options = with_ip_options(&plain, 4);
+    // The quoted header with 4 bytes of options (the ports come after them).
+    let quoted = with_ip_options(&out, 4);
+    let mut quote_options = Vec::new();
+    PacketBuilder::ipv4(router.octets(), APP_IP.octets(), 64)
+        .icmpv4_raw(3, 4, [0, 0, 5, 0x78])
+        .write(&mut quote_options, &quoted[..32])
+        .expect("build");
+    let got = through_downstream(s, &[plain.clone(), outer_options, quote_options.clone()]).await;
+    assert_eq!(got, vec![plain, quote_options]);
 }
 
 #[tokio::test]

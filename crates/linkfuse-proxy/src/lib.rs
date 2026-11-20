@@ -60,12 +60,15 @@ pub async fn serve(listener: TcpListener, proto: Protocol, ctx: Arc<ProxyCtx>) {
         };
         // The listener is on loopback (the config allows nothing else); checked again here so a
         // mistake elsewhere can never open the proxy to the network.
+        // Addresses only at debug level, like every other address.
         if !is_local(peer) {
-            tracing::warn!(%peer, "rejected connection from another computer");
+            tracing::warn!("rejected connection from another computer");
+            tracing::debug!(%peer, "the rejected connection's address");
             continue;
         }
         let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
-            tracing::warn!(%peer, "connection limit reached; dropping connection");
+            tracing::warn!("connection limit reached; dropping connection");
+            tracing::debug!(%peer, "the dropped connection's address");
             continue;
         };
         let ctx = Arc::clone(&ctx);

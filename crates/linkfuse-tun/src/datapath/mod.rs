@@ -184,9 +184,10 @@ impl Dispatch {
     /// gets a reset; UDP is dropped. `true`: refused, it goes no further.
     ///
     /// A fragment is dropped, without a reset: a first fragment to such a service on 443 or
-    /// 853, and any later fragment to such a service's address (it has no ports to tell which
-    /// service it is for, and its first fragment was refused or never came). This keeps a
-    /// program from slipping past the refusal by fragmenting its packets.
+    /// 853, and any later TCP or UDP fragment to such a service's address (it has no ports to
+    /// tell which service it is for, and its first fragment was refused or never came). Other
+    /// protocols' fragments (a big ping) pass. This keeps a program from slipping past the
+    /// refusal by fragmenting its packets.
     pub(crate) fn refuse_v6_doh(&self, raw: &[u8]) -> bool {
         use crate::v6block::V6Target;
         let (whole, proto, dst) = match crate::v6block::target(raw) {
@@ -285,14 +286,17 @@ pub(crate) enum FromTunnel {
     Drop,
 }
 
-/// Sorts a packet from the tunnel. Only IPv4 with nothing after its total length, to the
-/// adapter's address `adapter`, that is a reply on a live tunnel flow or an ICMP error about
-/// one ([`Splitter::is_tunnel_reply`]), goes to the adapter. IPv6 is dropped: no IPv6 goes
+/// Sorts a packet from the tunnel. Only IPv4 without IP options (real replies carry none, and
+/// Windows then never parses any from the server), with nothing after its total length, to
+/// the adapter's address `adapter`, that is a reply on a live tunnel flow or an ICMP error
+/// about one ([`Splitter::is_tunnel_reply`]), goes to the adapter. The header quoted in an
+/// ICMP error may have options: only the outer header counts. IPv6 is dropped: no IPv6 goes
 /// into the tunnel.
 pub(crate) fn from_tunnel(pkt: &[u8], adapter: Ipv4Addr, splitter: &Mutex<Splitter>, now: Instant) -> FromTunnel {
+    let no_options = pkt.first().is_some_and(|b| b & 0x0f == 5);
     match v4_destination(pkt) {
         Some(ADAPTER_DNS) => FromTunnel::OwnDns,
-        Some(dst) if dst == adapter && ipv4_packet(pkt).is_some_and(|p| p.len() == pkt.len()) => {
+        Some(dst) if dst == adapter && no_options && ipv4_packet(pkt).is_some_and(|p| p.len() == pkt.len()) => {
             if lock(splitter).is_tunnel_reply(pkt, now) { FromTunnel::Adapter } else { FromTunnel::Drop }
         }
         _ => FromTunnel::Drop,

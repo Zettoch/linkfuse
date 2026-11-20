@@ -1750,6 +1750,8 @@ fn a_reply_must_match_protocol_both_addresses_and_both_ports() {
 
 #[test]
 fn replies_with_ip_options_pass_but_lying_headers_do_not() {
+    // The flow match itself copes with options; `datapath::from_tunnel` drops packets with
+    // options before they get here.
     let now = Instant::now();
     let mut rig = rig_with_tunnel_flows(now);
     let payload = udp_header(443, 50_000, 8);

@@ -41,8 +41,9 @@ pub fn is_tcp_syn(packet: &[u8]) -> bool {
 pub enum V6Target {
     /// A whole packet: its protocol number (6 TCP, 17 UDP) and destination.
     Whole(u8, SocketAddrV6),
-    /// A fragment: its protocol number and destination when it is a first fragment that holds
-    /// the ports, else only the destination address (a later fragment has no ports).
+    /// A fragment of TCP or UDP: its protocol number and destination when it is a first
+    /// fragment that holds the ports, else only the destination address (a later fragment has
+    /// no ports; its fragment header still names TCP or UDP).
     Fragment(Option<(u8, SocketAddrV6)>, Ipv6Addr),
 }
 
@@ -92,7 +93,9 @@ pub fn target(packet: &[u8]) -> Option<V6Target> {
                 fragment = true;
                 let offset = u16::from_be_bytes([ext[2], ext[3]]) >> 3;
                 if offset != 0 {
-                    return Some(V6Target::Fragment(None, dst));
+                    // A later fragment of TCP or UDP only; others (a big ping, ESP) are
+                    // none of this.
+                    return matches!(next, 6 | 17).then_some(V6Target::Fragment(None, dst));
                 }
                 at += 8;
             }
@@ -545,6 +548,18 @@ mod tests {
         assert_eq!(target(&first), Some(V6Target::Fragment(Some((17, at(853))), site)));
         let later = with_ext(&udp, 44, &[0, 0, 0, 0x08, 0, 0, 0, 7]);
         assert_eq!(target(&later), Some(V6Target::Fragment(None, site)));
+        let later_tcp = with_ext(&tcp, 44, &[0, 0, 0, 0x08, 0, 0, 0, 7]);
+        assert_eq!(target(&later_tcp), Some(V6Target::Fragment(None, site)));
+        // A later fragment of another protocol (a big ping, ESP) is none of this.
+        let mut big_ping = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).icmpv6_echo_request(1, 1).write(&mut big_ping, &[1; 16]).expect("build");
+        for (name, mut pkt) in [("icmpv6", big_ping), ("esp", udp.clone())] {
+            if name == "esp" {
+                pkt[6] = 50;
+            }
+            assert_eq!(target(&with_ext(&pkt, 44, &[0, 0, 0, 0x08, 0, 0, 0, 7])), None, "{name} later fragment");
+            assert_eq!(target(&with_ext(&pkt, 44, &[0, 0, 0, 1, 0, 0, 0, 7])), None, "{name} first fragment");
+        }
         // A first fragment too short for the ports counts as one without them.
         let mut short = with_ext(&udp, 44, &[0, 0, 0, 1, 0, 0, 0, 7]);
         short.truncate(50);

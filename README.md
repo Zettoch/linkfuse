@@ -143,9 +143,9 @@ then starts in the tray (no window) in whole-system mode after you log in, witho
 prompt; if the network isn't ready yet it keeps trying for 3 minutes. This creates a Windows
 scheduled task named `LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest
 privileges, for your account only. Because that task runs LinkFuse as administrator, the
-option is offered only for a copy
-in Program Files (admin-only); for a copy anywhere else, a program running as you could replace
-it and gain administrator rights at your next login. Switch it off to remove the task.
+option is offered only for a copy in Program Files (admin-only); for a copy anywhere else, a
+program running as you could replace it and gain administrator rights at your next login.
+Switch it off to remove the task.
 
 Settings are read from `%APPDATA%\LinkFuse\linkfuse.toml`. Use the Settings screen, or a normal
 editor such as Notepad for the rest. Files written by programs started from a *packaged*
@@ -495,13 +495,13 @@ which name each address was looked up as. Names that go through the tunnel are l
 servers of the link that carries them. Most programs look names up through Windows, and then
 LinkFuse can't tell which program asked: those lookups follow the Sites list only. So when you
 list an app, also list the sites it uses, or its lookups may go the other way. While the mode
-isn't Off and the Sites list has entries, the names and addresses (IPv4 and IPv6) of
-well-known encrypted DNS services (DNS over HTTPS and TLS) are refused, so browsers fall back
-to Windows' DNS and the Sites list keeps working. Names of the local network (a printer's
-one-label name, `.local`, `.lan`, `.home.arpa`, `.internal`, reverse lookups of private,
-loopback and IPv6 local addresses) are always looked up at the link's own DNS servers. A
-listed name is remembered for an hour after each lookup, so programs that keep using an
-address for a long time still get the listed way.
+isn't Off and the Sites list has entries, the names and addresses (IPv4, and IPv6 unless
+`ipv6 = "pass"`) of well-known encrypted DNS services (DNS over HTTPS and TLS) are
+refused, so browsers fall back to Windows' DNS and the Sites list keeps working. Names of
+the local network (a printer's one-label name, `.local`, `.lan`, `.home.arpa`, `.internal`,
+reverse lookups of private, loopback and IPv6 local addresses) are always looked up at the
+link's own DNS servers. A listed name is remembered for an hour after each lookup, so
+programs that keep using an address for a long time still get the listed way.
 
 **When the server can't be reached** (no answer for 5 seconds on every link, or the handshake
 fails), new connections go direct, exactly as without the tunnel. LinkFuse keeps trying in the
@@ -593,12 +593,13 @@ way.
   adapter); one left behind by a crash is cleared at the next start of whole-system mode. The
   metric goes with the adapter. While the tunnel's mode isn't off and its rules list domains,
   LinkFuse also refuses connections to well-known encrypted DNS services (DNS over HTTPS and
-  TLS), over IPv4 and IPv6, so browsers fall back to the system's DNS. Names of the local
-  network (one-label names, `.local`, `.lan`, `.home.arpa`, `.internal`, and reverse lookups
-  of private and loopback addresses: 10/8, 127/8, 172.16/12, 192.168/16, 169.254/16,
-  100.64/10, and IPv6 ::1, fe80::/10, fc00::/7) are always asked of the connection's own DNS
-  server, never through the tunnel, so the server doesn't learn them. Encrypted DNS split into
-  IPv6 fragments is refused too.
+  TLS), over IPv4 and over IPv6 (IPv6 only when `ipv6` is `"block"` or `"route"`: with
+  `"pass"` IPv6 doesn't go through LinkFuse), so browsers fall back to the system's DNS.
+  Names of the local network (one-label names, `.local`, `.lan`, `.home.arpa`, `.internal`,
+  and reverse lookups of private and loopback addresses: 10/8, 127/8, 172.16/12,
+  192.168/16, 169.254/16, 100.64/10, and IPv6 ::1, fe80::/10, fc00::/7) are always asked of
+  the connection's own DNS server, never through the tunnel, so the server doesn't learn
+  them. Encrypted DNS split into IPv6 fragments is refused too.
 - **The tunnel** uses Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s, as WireGuard does) from the
   `snow` library, with new keys every 2 minutes and a check against replayed packets. No
   cryptography of our own. Each side keeps only the other's public key; the PC's private key is
@@ -606,8 +607,8 @@ way.
 - **What the server can send to this PC.** Only replies on connections that went through the
   tunnel reach Windows, and ICMP errors about them (such as "fragmentation needed"). LinkFuse
   drops everything else that comes out of the tunnel: new connections from outside, IPv6,
-  malformed packets. So even a server in the wrong hands can't reach this PC's services, as
-  your home router keeps the internet out.
+  malformed packets, packets with IP options. So even a server in the wrong hands can't reach
+  this PC's services, as your home router keeps the internet out.
 - **Who decides where the tunnel goes.** The server's address and key are in
   `linkfuse.toml`, which any program running as you can change, and such a program can also
   read or replace the key file (DPAPI doesn't stop it, see [The key](#the-key)). So it could

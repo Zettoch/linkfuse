@@ -189,3 +189,11 @@ Small things found in reviews, left as they are for 0.6:
 - **0.8**: game routes through the server.
 - **1.0**: feature freeze, a full security review, documentation, release.
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).
+- Security, from audit 2 (no version yet):
+  - A pairing record that only an administrator can change (in the registry or
+    `%ProgramData%`), checked at each start, so a program running as you can't point the
+    tunnel at another server (today the server and key are in `linkfuse.toml`, which such a
+    program can change).
+  - Find `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup instead of the
+    environment variables, which a program running as you can set for programs you later
+    start as administrator.

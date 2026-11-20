@@ -218,7 +218,9 @@ pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: Socket
                         MoveReason::BackHome => "home line healthy again".to_string(),
                     };
                     let msg = if back { "moved UDP flow back" } else { "moved UDP flow" };
-                    tracing::info!(%dst, from = %out.link.name, to = %next.name, %why, "{msg}");
+                    // The remote address only at debug level, like every other address.
+                    tracing::info!(from = %out.link.name, to = %next.name, %why, "{msg}");
+                    tracing::debug!(%dst, "the moved UDP flow's remote address");
                     out = new_out; // drops (closes) the old socket
                     if back {
                         moved_back = Some(Instant::now());

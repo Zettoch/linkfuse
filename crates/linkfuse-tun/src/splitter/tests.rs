@@ -139,8 +139,8 @@ fn builtin_direct_list_always_wins() {
     }
     // An adapter subnet configured elsewhere is direct too.
     let other_net = (Ipv4Addr::new(10, 99, 0, 0), 30);
-    let moved: Ipv4Addr = "11.22.33.44".parse().expect("ip");
-    assert_eq!(decide(&all, moved, None, &[] as &[Arc<str>], true, None, (Ipv4Addr::new(11, 22, 33, 44), 30)), Route::Direct);
+    let moved: Ipv4Addr = "198.51.100.44".parse().expect("ip");
+    assert_eq!(decide(&all, moved, None, &[] as &[Arc<str>], true, None, (Ipv4Addr::new(198, 51, 100, 44), 30)), Route::Direct);
     assert_eq!(decide(&all, moved, None, &[] as &[Arc<str>], true, None, other_net), Route::Tunnel);
 }
 
@@ -1616,4 +1616,476 @@ fn trailing_bytes_are_cut_from_what_is_forwarded() {
     assert_eq!(rig.splitter.pending_bytes(), pkt.len());
     let released = rig.splitter.resolve_app(key_of(&pkt), Some("game.exe"), now).expect("pending");
     assert_eq!(released.packets, vec![pkt]);
+}
+
+// ---- audit 2 ----
+
+#[test]
+fn a_new_server_goes_direct_and_the_old_one_follows_the_rules() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    // Mode Off at start: no server known yet.
+    rig.splitter.set_server(None);
+    assert_eq!(rig.route(&syn(45_000, SERVER, 443), now), Verdict::Tunnel, "not known as the server");
+    // A client starts for SERVER.
+    rig.splitter.set_server(Some(SERVER));
+    assert_eq!(rig.splitter.server(), Some(SERVER));
+    assert_eq!(rig.route(&syn(45_001, SERVER, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&udp(45_002, SERVER, 443), now), Verdict::Stack);
+    // A new server: it goes direct, the old one follows the rules (All: the tunnel).
+    let moved = Ipv4Addr::new(198, 51, 100, 20);
+    rig.splitter.set_server(Some(moved));
+    assert_eq!(rig.route(&syn(45_003, moved, 8443), now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(45_004, SERVER, 443), now), Verdict::Tunnel);
+    // Flows already decided keep their route.
+    assert_eq!(rig.route(&ack(45_001, SERVER, 443), now), Verdict::Stack);
+}
+
+#[test]
+fn only_live_tunnel_flows_have_replies() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let now = Instant::now();
+    let out = udp(46_000, SITE, 443);
+    assert_eq!(rig.route(&out, now), Verdict::Tunnel);
+    let mut back = Vec::new();
+    PacketBuilder::ipv4(SITE.octets(), APP_IP, 64).udp(443, 46_000).write(&mut back, &[1]).expect("build");
+    assert!(rig.splitter.is_tunnel_reply(&back, now));
+    // Replies keep nothing alive by themselves (the adapter writer notes them): after the
+    // idle time without a packet of the program, the flow is gone.
+    assert!(!rig.splitter.is_tunnel_reply(&back, now + UDP_IDLE));
+    // A TCP reply on a direct flow, and the program's own packet sent back: no.
+    let direct = syn(46_001, SERVER, 443);
+    assert_eq!(rig.route(&direct, now), Verdict::Stack);
+    assert!(!rig.splitter.is_tunnel_reply(&reply_to(&direct, |b| b.syn().ack(1)), now));
+    assert!(!rig.splitter.is_tunnel_reply(&out, now), "not reversed");
+    for junk in [&[][..], &[0x45][..], &[0x60; 40][..]] {
+        assert!(!rig.splitter.is_tunnel_reply(junk, now));
+    }
+    // Reply fragments are bounded and swept.
+    for id in 0..FRAGMENTS_MAX as u32 + 50 {
+        assert!(rig.splitter.is_tunnel_reply(&as_fragment(&back, id as u16, true, 0), now));
+        assert!(rig.splitter.reply_fragments_len() <= FRAGMENTS_MAX);
+    }
+    rig.splitter.sweep(now + FRAGMENT_TTL);
+    assert_eq!(rig.splitter.reply_fragments_len(), 0);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2000, rng_seed: proptest::test_runner::RngSeed::Fixed(13), ..ProptestConfig::default() })]
+
+    #[test]
+    fn hostile_packets_from_the_tunnel_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..120), at in 0usize..60, val in any::<u8>()) {
+        let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+        let now = Instant::now();
+        let out = udp(47_000, SITE, 443);
+        rig.route(&out, now);
+        let _ = rig.splitter.is_tunnel_reply(&bytes, now);
+        // A real ICMP error about the flow, with one byte changed.
+        let mut icmp = Vec::new();
+        PacketBuilder::ipv4([203, 0, 113, 1], APP_IP, 64).icmpv4_raw(3, 4, [0; 4]).write(&mut icmp, &out[..28]).expect("build");
+        if let Some(b) = icmp.get_mut(at) {
+            *b = val;
+        }
+        let _ = rig.splitter.is_tunnel_reply(&icmp, now);
+    }
+}
+
+// ======================================================================================
+// Audit 2, tester: the downstream filter against a hostile server.
+// ======================================================================================
+
+/// A raw IPv4 packet from `src` to `dst` (header with `ihl` words) carrying `payload`.
+fn raw_between(ihl: u8, proto: u8, src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let mut p = raw_v4(ihl, proto, None, payload);
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    p
+}
+
+fn app_ip() -> Ipv4Addr {
+    Ipv4Addr::from(APP_IP)
+}
+
+fn udp_header(sport: u16, dport: u16, len: u16) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(&sport.to_be_bytes());
+    h.extend_from_slice(&dport.to_be_bytes());
+    h.extend_from_slice(&len.to_be_bytes());
+    h.extend_from_slice(&[0, 0]);
+    h
+}
+
+/// A rig in mode All whose program has two tunnel flows: UDP 50000 -> SITE:443 and TCP
+/// 50001 -> SITE:443.
+fn rig_with_tunnel_flows(now: Instant) -> Rig {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&udp(50_000, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), Verdict::Tunnel);
+    rig
+}
+
+#[test]
+fn a_reply_must_match_protocol_both_addresses_and_both_ports() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let other = Ipv4Addr::new(93, 184, 216, 35);
+    let udp_reply = |src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16| raw_between(5, UDP, src, dst, &udp_header(sport, dport, 8));
+    assert!(rig.splitter.is_tunnel_reply(&udp_reply(SITE, 443, app_ip(), 50_000), now));
+    // One thing wrong at a time.
+    for (name, p) in [
+        ("source address", udp_reply(other, 443, app_ip(), 50_000)),
+        ("source port", udp_reply(SITE, 444, app_ip(), 50_000)),
+        ("destination port", udp_reply(SITE, 443, app_ip(), 50_002)),
+        ("destination address", udp_reply(SITE, 443, Ipv4Addr::new(198, 18, 0, 3), 50_000)),
+        ("same direction as the program sent", udp_reply(app_ip(), 50_000, SITE, 443)),
+        ("reflected to the adapter itself", udp_reply(app_ip(), 443, app_ip(), 50_000)),
+        // The UDP flow's tuple, but as TCP; and the TCP flow's, but as UDP.
+        ("TCP on a UDP flow", raw_between(5, TCP, SITE, app_ip(), &tcp_header(443, 50_000, 0x10))),
+        ("UDP on a TCP flow", udp_reply(SITE, 443, app_ip(), 50_001)),
+    ] {
+        assert!(!rig.splitter.is_tunnel_reply(&p, now), "{name}");
+    }
+    assert!(rig.splitter.is_tunnel_reply(&raw_between(5, TCP, SITE, app_ip(), &tcp_header(443, 50_001, 0x12)), now));
+}
+
+#[test]
+fn replies_with_ip_options_pass_but_lying_headers_do_not() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let payload = udp_header(443, 50_000, 8);
+    for ihl in 5..=15u8 {
+        assert!(rig.splitter.is_tunnel_reply(&raw_between(ihl, UDP, SITE, app_ip(), &payload), now), "ihl {ihl}");
+    }
+    // The ports sit after the options, not at byte 20: junk in the options must not count.
+    let mut p = raw_between(8, UDP, SITE, app_ip(), &udp_header(1, 2, 8));
+    p[20..24].copy_from_slice(&[0x01, 0xbb, 0xc3, 0x50]); // 443 -> 50000 where the options are
+    assert!(!rig.splitter.is_tunnel_reply(&p, now), "ports in the options");
+    // IHL says 60 bytes, the packet has 28.
+    let mut p = raw_between(5, UDP, SITE, app_ip(), &payload);
+    p[0] = 0x4f;
+    assert!(!rig.splitter.is_tunnel_reply(&p, now));
+    // IHL below 5.
+    for ihl in 0..5u8 {
+        let mut p = raw_between(5, UDP, SITE, app_ip(), &payload);
+        p[0] = 0x40 | ihl;
+        assert!(!rig.splitter.is_tunnel_reply(&p, now), "ihl {ihl}");
+    }
+    // Total length longer than the buffer.
+    let mut p = raw_between(5, UDP, SITE, app_ip(), &payload);
+    let longer = (p.len() as u16 + 1).to_be_bytes();
+    p[2..4].copy_from_slice(&longer);
+    assert!(!rig.splitter.is_tunnel_reply(&p, now));
+    // A UDP header too short, and a TCP one too short.
+    assert!(!rig.splitter.is_tunnel_reply(&raw_between(5, UDP, SITE, app_ip(), &payload[..7]), now));
+    assert!(!rig.splitter.is_tunnel_reply(&raw_between(5, TCP, SITE, app_ip(), &tcp_header(443, 50_001, 0x10)[..19]), now));
+    // Version 6 in the first nibble, and version 5.
+    let mut p = raw_between(5, UDP, SITE, app_ip(), &payload);
+    p[0] = 0x65;
+    assert!(!rig.splitter.is_tunnel_reply(&p, now));
+    p[0] = 0x55;
+    assert!(!rig.splitter.is_tunnel_reply(&p, now));
+}
+
+#[test]
+fn ttl_and_checksum_are_not_the_splitters_business() {
+    // Windows checks them. The filter must not panic or change its answer on odd values.
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    for ttl in [0u8, 1, 255] {
+        let mut p = raw_between(5, UDP, SITE, app_ip(), &udp_header(443, 50_000, 8));
+        p[8] = ttl;
+        p[10..12].copy_from_slice(&[0xde, 0xad]);
+        assert!(rig.splitter.is_tunnel_reply(&p, now), "ttl {ttl}");
+    }
+}
+
+#[test]
+fn a_reply_is_dropped_once_its_flow_expired_or_the_tunnel_flows_are_forgotten() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let back = raw_between(5, UDP, SITE, app_ip(), &udp_header(443, 50_000, 8));
+    let tcp_back = raw_between(5, TCP, SITE, app_ip(), &tcp_header(443, 50_001, 0x10));
+    assert!(rig.splitter.is_tunnel_reply(&back, now + UDP_IDLE - Duration::from_millis(1)));
+    assert!(!rig.splitter.is_tunnel_reply(&back, now + UDP_IDLE));
+    // A sweep forgets it for good, even with an earlier clock afterwards.
+    rig.splitter.sweep(now + UDP_IDLE);
+    assert!(!rig.splitter.is_tunnel_reply(&back, now));
+    // The tunnel went unavailable: every tunnel flow is gone, TCP too.
+    assert!(rig.splitter.is_tunnel_reply(&tcp_back, now));
+    assert_eq!(rig.splitter.forget_tunnel_flows(), 1);
+    assert!(!rig.splitter.is_tunnel_reply(&tcp_back, now));
+    // And a new decision (the tunnel is up again) makes the reply valid again.
+    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), Verdict::Tunnel);
+    assert!(rig.splitter.is_tunnel_reply(&tcp_back, now));
+}
+
+#[test]
+fn a_reply_for_a_flow_that_went_direct_stays_dropped() {
+    // The server's own address and a LAN host are never tunnel flows.
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &["example.com"]));
+    let lan = Ipv4Addr::new(192, 168, 1, 10);
+    for dst in [SERVER, lan] {
+        assert_eq!(rig.route(&udp(51_000, dst, 53), now), Verdict::Stack);
+        let back = raw_between(5, UDP, dst, app_ip(), &udp_header(53, 51_000, 8));
+        assert!(!rig.splitter.is_tunnel_reply(&back, now), "{dst}");
+    }
+    // A reply from the server to a port the program never used.
+    let back = raw_between(5, UDP, SERVER, app_ip(), &udp_header(443, 51_001, 8));
+    assert!(!rig.splitter.is_tunnel_reply(&back, now));
+}
+
+#[test]
+fn a_later_fragment_needs_a_passed_first_fragment_with_the_same_protocol_addresses_and_id() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let other = Ipv4Addr::new(93, 184, 216, 35);
+    let whole = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 40), vec![9; 32]].concat());
+    let first = as_fragment(&whole, 7, true, 0);
+    let later = |src: Ipv4Addr, dst: Ipv4Addr, id: u16, proto: u8| {
+        let mut p = as_fragment(&whole[..28], id, false, 6);
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p[9] = proto;
+        p
+    };
+    // Nothing passed yet.
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, UDP), now));
+    assert!(rig.splitter.is_tunnel_reply(&first, now));
+    assert!(rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, UDP), now));
+    // A change in any part of the datagram's key is another datagram.
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 8, UDP), now), "id");
+    assert!(!rig.splitter.is_tunnel_reply(&later(other, app_ip(), 7, UDP), now), "source");
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, Ipv4Addr::new(198, 18, 0, 3), 7, UDP), now), "destination");
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, TCP), now), "protocol");
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, ICMP), now), "icmp");
+    // Past FRAGMENT_TTL it is forgotten, with or without a sweep.
+    assert!(rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, UDP), now + FRAGMENT_TTL - Duration::from_millis(1)));
+    assert!(!rig.splitter.is_tunnel_reply(&later(SITE, app_ip(), 7, UDP), now + FRAGMENT_TTL));
+}
+
+#[test]
+fn a_whole_datagram_or_a_refused_first_fragment_opens_nothing_for_later_fragments() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let whole = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 40), vec![9; 32]].concat());
+    let rest = as_fragment(&whole[..28], 9, false, 6);
+    // An unfragmented datagram with the same id: not a first fragment.
+    assert!(rig.splitter.is_tunnel_reply(&as_fragment(&whole, 9, false, 0), now));
+    assert!(!rig.splitter.is_tunnel_reply(&rest, now));
+    // A "first fragment" of a flow the program never opened.
+    let stray = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_999, 40), vec![9; 32]].concat());
+    assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&stray, 9, true, 0), now));
+    assert!(!rig.splitter.is_tunnel_reply(&rest, now));
+    assert_eq!(rig.splitter.reply_fragments_len(), 0, "nothing remembered for a refused packet");
+    // An ICMP packet that claims to be a first fragment is not remembered either.
+    let icmp = raw_between(5, ICMP, SITE, app_ip(), &[8, 0, 0, 0, 0, 1, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&icmp, 9, true, 0), now));
+    assert_eq!(rig.splitter.reply_fragments_len(), 0);
+}
+
+#[test]
+fn the_reply_fragment_table_stays_bounded_and_the_oldest_make_room() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let whole = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 40), vec![9; 32]].concat());
+    let rest = |id: u16| as_fragment(&whole[..28], id, false, 6);
+    let n = FRAGMENTS_MAX as u16 * 3;
+    for id in 0..n {
+        assert!(rig.splitter.is_tunnel_reply(&as_fragment(&whole, id, true, 0), now + Duration::from_micros(u64::from(id))));
+    }
+    assert_eq!(rig.splitter.reply_fragments_len(), FRAGMENTS_MAX);
+    let t = now + Duration::from_secs(1);
+    assert!(!rig.splitter.is_tunnel_reply(&rest(0), t), "the oldest was pushed out");
+    assert!(rig.splitter.is_tunnel_reply(&rest(n - 1), t), "the newest is there");
+    assert!(rig.splitter.is_tunnel_reply(&rest(n - FRAGMENTS_MAX as u16), t), "the last one that fits");
+    assert!(!rig.splitter.is_tunnel_reply(&rest(n - FRAGMENTS_MAX as u16 - 1), t), "one more than fits");
+    // The same id again: refreshed, not duplicated.
+    for _ in 0..10 {
+        assert!(rig.splitter.is_tunnel_reply(&as_fragment(&whole, n - 1, true, 0), t));
+    }
+    assert_eq!(rig.splitter.reply_fragments_len(), FRAGMENTS_MAX);
+    // Old entries are dead without a sweep, and gone with one.
+    assert!(!rig.splitter.is_tunnel_reply(&rest(n - 1), now + FRAGMENT_TTL + Duration::from_secs(1)));
+    rig.splitter.sweep(now + FRAGMENT_TTL + Duration::from_secs(1));
+    assert_eq!(rig.splitter.reply_fragments_len(), 0);
+}
+
+#[test]
+fn the_programs_own_fragments_and_the_tunnels_reply_fragments_are_separate() {
+    // A fragment the program sent must not open a reply fragment for the server.
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let out = udp(50_000, SITE, 443);
+    assert_eq!(rig.route(&as_fragment(&out, 11, true, 0), now), Verdict::Tunnel);
+    assert_eq!(rig.splitter.fragments_len(), 1);
+    let whole = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 40), vec![9; 32]].concat());
+    assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&whole[..28], 11, false, 6), now));
+    // And a reply fragment is kept apart from the program's.
+    assert!(rig.splitter.is_tunnel_reply(&as_fragment(&whole, 12, true, 0), now));
+    assert_eq!(rig.splitter.reply_fragments_len(), 1);
+    assert_eq!(rig.splitter.fragments_len(), 1);
+}
+
+/// An ICMP error `ty`/`code` from `from` to `to`, quoting `quote`.
+fn icmp_error_pkt(ihl: u8, from: Ipv4Addr, to: Ipv4Addr, ty: u8, code: u8, quote: &[u8]) -> Vec<u8> {
+    let mut payload = vec![ty, code, 0, 0, 0, 0, 5, 0x78];
+    payload.extend_from_slice(quote);
+    raw_between(ihl, ICMP, from, to, &payload)
+}
+
+#[test]
+fn icmp_errors_pass_only_for_a_tunnel_flow_the_program_sent_from_the_adapter_address() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let router = Ipv4Addr::new(203, 0, 113, 1);
+    let out_udp = udp(50_000, SITE, 443);
+    let out_tcp = syn(50_001, SITE, 443);
+    // The quote of a minimal router: header and 8 bytes, or just the 4 bytes of ports.
+    for (name, quote) in [("udp", out_udp[..28].to_vec()), ("tcp", out_tcp[..28].to_vec()), ("ports only", out_tcp[..24].to_vec())] {
+        for (ty, code) in [(3, 0), (3, 3), (3, 4), (11, 0), (12, 0)] {
+            assert!(rig.splitter.is_tunnel_reply(&icmp_error_pkt(5, router, app_ip(), ty, code, &quote), now), "{name} {ty}/{code}");
+        }
+    }
+    // The outer header may carry options.
+    assert!(rig.splitter.is_tunnel_reply(&icmp_error_pkt(8, router, app_ip(), 3, 4, &out_udp[..28]), now));
+    // The quote may carry options too (the ports come after them).
+    let mut quoted = out_udp[..20].to_vec();
+    quoted[0] = 0x46;
+    quoted.extend_from_slice(&[0; 4]);
+    quoted.extend_from_slice(&out_udp[20..28]);
+    assert!(rig.splitter.is_tunnel_reply(&icmp_error_pkt(5, router, app_ip(), 3, 4, &quoted), now));
+    // Other ICMP types, with a good quote.
+    for ty in [0u8, 4, 5, 8, 9, 10, 13, 14, 17, 18, 40, 255] {
+        assert!(!rig.splitter.is_tunnel_reply(&icmp_error_pkt(5, router, app_ip(), ty, 0, &out_udp[..28]), now), "type {ty}");
+    }
+}
+
+#[test]
+fn icmp_errors_about_the_wrong_thing_are_dropped() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    let router = Ipv4Addr::new(203, 0, 113, 1);
+    let out_udp = udp(50_000, SITE, 443);
+    let unknown = udp(50_010, SITE, 443);
+    let direct = udp(50_011, Ipv4Addr::new(192, 168, 1, 10), 443);
+    assert_eq!(rig.route(&direct, now), Verdict::Stack);
+    // The server's own reply (the reverse direction): the program never sent it.
+    let reply = raw_between(5, UDP, SITE, app_ip(), &udp_header(443, 50_000, 8));
+    // A quote with another source than the address the error goes to.
+    let mut foreign = out_udp.clone();
+    foreign[12..16].copy_from_slice(&[198, 18, 0, 3]);
+    // The quote of an ICMP packet (an error about a ping, or about an error).
+    let ping = raw_between(5, ICMP, app_ip(), SITE, &[8, 0, 0, 0, 0, 1, 0, 1]);
+    let nested = icmp_error_pkt(5, SITE, app_ip(), 3, 4, &out_udp[..28]);
+    // The quote of a later fragment (no ports there).
+    let mut later = out_udp.clone();
+    later[6..8].copy_from_slice(&0x0006u16.to_be_bytes());
+    // A quote with version 6 or a short IHL.
+    let mut v6 = out_udp.clone();
+    v6[0] = 0x65;
+    let mut ihl4 = out_udp.clone();
+    ihl4[0] = 0x44;
+    for (name, quote) in [
+        ("unknown flow", unknown[..28].to_vec()),
+        ("direct flow", direct[..28].to_vec()),
+        ("the server's reply", reply[..28].to_vec()),
+        ("another source", foreign[..28].to_vec()),
+        ("a ping", ping.clone()),
+        ("an ICMP error", nested[..28].to_vec()),
+        ("a later fragment", later[..28].to_vec()),
+        ("ip version 6", v6[..28].to_vec()),
+        ("ihl 4", ihl4[..28].to_vec()),
+        ("only the header", out_udp[..20].to_vec()),
+        ("one port byte missing", out_udp[..23].to_vec()),
+        ("nothing", Vec::new()),
+    ] {
+        assert!(!rig.splitter.is_tunnel_reply(&icmp_error_pkt(5, router, app_ip(), 3, 4, &quote), now), "{name}");
+    }
+    // The error itself as a fragment (first or later), or with a truncated ICMP header.
+    let err = icmp_error_pkt(5, router, app_ip(), 3, 4, &out_udp[..28]);
+    assert!(rig.splitter.is_tunnel_reply(&err, now));
+    assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&err, 3, true, 0), now));
+    assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&err, 3, false, 2), now));
+    for cut in [20usize, 21, 27] {
+        let mut short = err[..cut].to_vec();
+        let len = cut as u16;
+        short[2..4].copy_from_slice(&len.to_be_bytes());
+        assert!(!rig.splitter.is_tunnel_reply(&short, now), "cut {cut}");
+    }
+    // Once the flow is forgotten, its errors are dropped too.
+    rig.splitter.forget_tunnel_flows();
+    assert!(!rig.splitter.is_tunnel_reply(&err, now));
+}
+
+#[test]
+fn nothing_but_replies_and_errors_passes_whatever_the_protocol() {
+    let now = Instant::now();
+    let mut rig = rig_with_tunnel_flows(now);
+    for proto in [0u8, 2, 4, 41, 47, 50, 51, 89, 103, 132, 136, 255] {
+        for payload in [&[0u8; 0][..], &[0u8; 40][..], &udp_header(443, 50_000, 8)[..]] {
+            assert!(!rig.splitter.is_tunnel_reply(&raw_between(5, proto, SITE, app_ip(), payload), now), "proto {proto}");
+        }
+    }
+    // An ICMP echo request and echo reply to the adapter.
+    for ty in [0u8, 8] {
+        assert!(!rig.splitter.is_tunnel_reply(&raw_between(5, ICMP, SITE, app_ip(), &[ty, 0, 0, 0, 0, 1, 0, 1, 9, 9, 9, 9]), now), "echo {ty}");
+    }
+}
+
+#[test]
+fn an_address_that_becomes_the_server_keeps_its_existing_flows() {
+    // Flows decided before the address became the server's stay where they are (sticky); only
+    // new flows go direct. This pins down that behaviour.
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let next = Ipv4Addr::new(198, 51, 100, 20);
+    assert_eq!(rig.route(&syn(52_000, next, 443), now), Verdict::Tunnel);
+    rig.splitter.set_server(Some(next));
+    assert_eq!(rig.route(&ack(52_000, next, 443), now), Verdict::Tunnel, "an old flow keeps its route");
+    assert_eq!(rig.route(&syn(52_001, next, 443), now), Verdict::Stack, "a new one goes direct");
+}
+
+#[test]
+fn the_server_is_direct_after_the_mode_goes_from_off_to_all() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::Off, &[], &[]));
+    assert_eq!(rig.route(&syn(53_000, SERVER, 443), now), Verdict::Stack);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(53_001, SERVER, 443), now), Verdict::Stack, "the server never goes through the tunnel");
+    assert_eq!(rig.route(&udp(53_002, SERVER, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(53_003, SITE, 443), now), Verdict::Tunnel);
+    // A server change, mode All -> Off -> All: the new one is direct, the old one follows the rules.
+    let new_server = Ipv4Addr::new(198, 51, 100, 20);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.splitter.set_server(Some(new_server));
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(53_004, new_server, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&syn(53_005, SERVER, 443), now), Verdict::Tunnel);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 3000, rng_seed: proptest::test_runner::RngSeed::Fixed(29), ..ProptestConfig::default() })]
+
+    /// A mangled reply or ICMP error passes only if it still is one: its flow is a live tunnel
+    /// flow (checked against the flow table by hand).
+    #[test]
+    fn a_mangled_packet_passes_only_if_it_still_belongs_to_a_tunnel_flow(at in 0usize..48, val in any::<u8>(), icmp in any::<bool>()) {
+        let now = Instant::now();
+        let mut rig = rig_with_tunnel_flows(now);
+        let out = udp(50_000, SITE, 443);
+        let mut p = if icmp {
+            icmp_error_pkt(5, Ipv4Addr::new(203, 0, 113, 1), app_ip(), 3, 4, &out[..28])
+        } else {
+            raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 12), vec![1, 2, 3, 4]].concat())
+        };
+        if let Some(b) = p.get_mut(at) { *b = val; }
+        if rig.splitter.is_tunnel_reply(&p, now) {
+            let ok = match FlowKey::from_ipv4(&p) {
+                Some((key, _)) => rig.splitter.flows().is_tunnel(key.reversed(), now),
+                None => icmp_error_flow(&p).is_some_and(|f| rig.splitter.flows().is_tunnel(f, now)),
+            };
+            prop_assert!(ok, "{p:?}");
+        }
+    }
 }

@@ -50,6 +50,21 @@ The release waits for the live tests on a real server (see `docs/roadmap.md`).
   (which program owns a local socket, for the Apps list) and `secret.rs` (DPAPI for the tunnel
   key).
 - The uninstall script also removes the tunnel key's temporary files left by a crash.
+- Only replies on tunnelled connections, and ICMP errors about them, come out of the tunnel to
+  Windows. New connections from outside, IPv6 and malformed packets from the server are
+  dropped.
+- The server's own address always goes direct, also after a server change or after the mode is
+  switched on while LinkFuse runs.
+- Encrypted DNS (DNS over HTTPS and TLS) is refused over IPv6 too, like over IPv4, also when
+  the packets are split into fragments.
+- Names of the local network (one label, `.local`, `.lan`, `.home.arpa`, `.internal`, reverse
+  lookups of private, loopback and IPv6 local addresses) are always looked up at the link's own
+  DNS, never through the tunnel.
+- A listed name is remembered for an hour, whatever its TTL, so programs that keep an address
+  for long still get the listed way.
+- The server's address is logged at debug level only.
+- The README says what a program running as you can do to the tunnel (change its server), and
+  that the tunnel is not a privacy guarantee for an address that shares a listed name.
 
 ## 0.5.0 (2026-11-13)
 

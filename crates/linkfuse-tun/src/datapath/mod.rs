@@ -6,7 +6,9 @@
 //! - The adapter writer calls [`note_written`] for each packet, so the splitter sees replies
 //!   (from the stack and from the tunnel) and knows when a TCP flow is closed.
 //! - [`downstream`] takes the tunnel's packets: those for 198.18.0.2 are LinkFuse's own DNS
-//!   answers ([`TunnelDns`]), the rest go to the adapter.
+//!   answers ([`TunnelDns`]). Of the rest, only replies on the tunnel's flows (and ICMP errors
+//!   about them) go to the adapter ([`Splitter::is_tunnel_reply`]); everything else is dropped,
+//!   so the server can't reach Windows with anything it did not ask for.
 //! - [`run_splitter`] applies the lookup thread's answers, the splitter's timers
 //!   ([`Housekeeping`]) and the tunnel's state ([`StateWatch`]).
 //!
@@ -25,9 +27,9 @@ use linkfuse_core::config::SystemConfig;
 use linkfuse_core::tunnel_rules::LiveRules;
 use tokio::sync::mpsc;
 
-use crate::dns::ADAPTER_DNS;
+use crate::dns::{ADAPTER_DNS, is_doh_address, is_doh_endpoint};
 use crate::flows::in_net;
-use crate::splitter::{FlowKey, Released, Route, Splitter, Verdict, ipv4_packet};
+use crate::splitter::{FlowKey, Released, Route, Splitter, TCP, Verdict, ipv4_packet, refuse_doh};
 use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
 
 pub(crate) use self::dnsfront::{DNS_QUEUE, DNS_WORKERS, DnsFront, TunnelDns, dns_pool, link_dns};
@@ -42,6 +44,9 @@ pub(crate) use self::lookup::{ANSWERS_QUEUE, LookupQueue, OwnerFn};
 pub struct TunnelSetup {
     /// `None`: no client at first (tunnel mode Off); one can be started later.
     pub params: Option<TunnelParams>,
+    /// The configured server, also while the mode is Off: its address always goes direct.
+    /// Each new client's server then takes its place.
+    pub server: Option<std::net::SocketAddr>,
     pub rules: Arc<LiveRules>,
     /// Also gets the tunnel's IP bytes, both ways (the engine's count of today's bytes).
     pub day_bytes: Option<Arc<AtomicU64>>,
@@ -174,6 +179,45 @@ impl Dispatch {
         true
     }
 
+    /// Refuses a captured IPv6 packet to a public encrypted DNS service, as the splitter does
+    /// for IPv4 ([`refuse_doh`]: while the mode is not Off and the rules list domains). TCP
+    /// gets a reset; UDP is dropped. `true`: refused, it goes no further.
+    ///
+    /// A fragment is dropped, without a reset: a first fragment to such a service on 443 or
+    /// 853, and any later fragment to such a service's address (it has no ports to tell which
+    /// service it is for, and its first fragment was refused or never came). This keeps a
+    /// program from slipping past the refusal by fragmenting its packets.
+    pub(crate) fn refuse_v6_doh(&self, raw: &[u8]) -> bool {
+        use crate::v6block::V6Target;
+        let (whole, proto, dst) = match crate::v6block::target(raw) {
+            Some(V6Target::Whole(proto, dst)) => (true, proto, dst),
+            Some(V6Target::Fragment(Some((proto, dst)), _)) => (false, proto, dst),
+            Some(V6Target::Fragment(None, ip)) => {
+                // No ports: judged by the address and the rules alone.
+                if !is_doh_address(ip.into()) {
+                    return false;
+                }
+                let rules = lock(&self.splitter).rules();
+                return refuse_doh(&rules, std::net::SocketAddrV6::new(ip, 443, 0, 0), TCP);
+            }
+            None => return false,
+        };
+        if !is_doh_endpoint((*dst.ip()).into(), dst.port()) {
+            return false;
+        }
+        let rules = lock(&self.splitter).rules();
+        if !refuse_doh(&rules, dst, proto) {
+            return false;
+        }
+        if whole
+            && proto == TCP
+            && let Some(reset) = crate::v6block::reject(raw)
+        {
+            let _ = self.replies.try_send(reset);
+        }
+        true
+    }
+
     /// Applies the lookup thread's answer for a waiting flow.
     pub(crate) async fn apply_answer(&self, key: FlowKey, app: Option<&str>, now: Instant) -> bool {
         let released = lock(&self.splitter).resolve_app(key, app, now);
@@ -222,20 +266,91 @@ pub(crate) fn note_written(splitter: &Mutex<Splitter>, pkt: &[u8], now: Instant)
     }
 }
 
-/// Whether a packet from the tunnel is for 198.18.0.2 (LinkFuse's own DNS questions).
-fn for_own_dns(pkt: &[u8]) -> bool {
-    pkt.first().is_some_and(|b| b >> 4 == 4)
-        && pkt.get(16..20).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|d| Ipv4Addr::from(d) == ADAPTER_DNS)
+/// The destination of an IPv4 packet (read without other checks).
+fn v4_destination(pkt: &[u8]) -> Option<Ipv4Addr> {
+    if pkt.first()? >> 4 != 4 {
+        return None;
+    }
+    pkt.get(16..20).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(Ipv4Addr::from)
 }
 
-/// Takes the tunnel's packets: those for 198.18.0.2 go to the tunnel DNS waiters, the rest to
-/// the adapter writer. Ends when the tunnel or the writer is gone.
-pub(crate) async fn downstream(mut from_tunnel: mpsc::Receiver<Vec<u8>>, dns: Arc<TunnelDns>, adapter: mpsc::Sender<Vec<u8>>) {
-    while let Some(pkt) = from_tunnel.recv().await {
-        if for_own_dns(&pkt) {
-            dns.deliver(&pkt);
-        } else if adapter.send(pkt).await.is_err() {
-            return;
+/// What [`downstream`] does with a packet from the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FromTunnel {
+    /// For 198.18.0.2: an answer to LinkFuse's own DNS question.
+    OwnDns,
+    /// A reply the program asked for: to the adapter.
+    Adapter,
+    /// Not asked for, or malformed.
+    Drop,
+}
+
+/// Sorts a packet from the tunnel. Only IPv4 with nothing after its total length, to the
+/// adapter's address `adapter`, that is a reply on a live tunnel flow or an ICMP error about
+/// one ([`Splitter::is_tunnel_reply`]), goes to the adapter. IPv6 is dropped: no IPv6 goes
+/// into the tunnel.
+pub(crate) fn from_tunnel(pkt: &[u8], adapter: Ipv4Addr, splitter: &Mutex<Splitter>, now: Instant) -> FromTunnel {
+    match v4_destination(pkt) {
+        Some(ADAPTER_DNS) => FromTunnel::OwnDns,
+        Some(dst) if dst == adapter && ipv4_packet(pkt).is_some_and(|p| p.len() == pkt.len()) => {
+            if lock(splitter).is_tunnel_reply(pkt, now) { FromTunnel::Adapter } else { FromTunnel::Drop }
+        }
+        _ => FromTunnel::Drop,
+    }
+}
+
+/// Dropped packets from the tunnel are logged at most this often (a hostile server must not
+/// fill the log).
+pub(crate) const DROP_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Counts the tunnel's dropped packets for a rate-limited log line.
+#[derive(Debug, Default)]
+pub(crate) struct DropLog {
+    last: Option<Instant>,
+    since: u64,
+}
+
+impl DropLog {
+    /// Counts one drop. `Some(n)` when a line is due: the drops since the last line, this one
+    /// included. The first drop is logged at once, then at most one line per
+    /// [`DROP_LOG_EVERY`].
+    pub(crate) fn note(&mut self, now: Instant) -> Option<u64> {
+        self.since += 1;
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < DROP_LOG_EVERY) {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.since))
+    }
+}
+
+/// Takes the tunnel's packets: those for 198.18.0.2 go to the tunnel DNS waiters, replies on
+/// the tunnel's flows to the adapter writer, and the rest nowhere (see [`from_tunnel`]).
+/// `adapter_ip` is the adapter's address. Ends when the tunnel or the writer is gone.
+pub(crate) async fn downstream(
+    mut from: mpsc::Receiver<Vec<u8>>,
+    dns: Arc<TunnelDns>,
+    splitter: Arc<Mutex<Splitter>>,
+    adapter_ip: Ipv4Addr,
+    adapter: mpsc::Sender<Vec<u8>>,
+) {
+    let mut drops = DropLog::default();
+    while let Some(pkt) = from.recv().await {
+        let now = Instant::now();
+        match from_tunnel(&pkt, adapter_ip, &splitter, now) {
+            FromTunnel::OwnDns => {
+                dns.deliver(&pkt);
+            }
+            FromTunnel::Adapter => {
+                if adapter.send(pkt).await.is_err() {
+                    return;
+                }
+            }
+            FromTunnel::Drop => {
+                if let Some(dropped) = drops.note(now) {
+                    tracing::debug!(dropped, "dropped packets from the tunnel that no program asked for");
+                }
+            }
         }
     }
 }

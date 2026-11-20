@@ -12,7 +12,7 @@
 
 use etherparse::icmpv6::DestUnreachableCode;
 use etherparse::{Icmpv6Type, NetSlice, PacketBuilder, SlicedPacket, TransportSlice};
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddrV6};
 
 const HOP_LIMIT: u8 = 64;
 /// RFC 4443: an ICMPv6 error must not exceed the IPv6 minimum MTU (1280 bytes).
@@ -34,6 +34,72 @@ pub fn is_tcp_syn(packet: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Where a raw IPv6 TCP or UDP packet goes, read along its extension headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V6Target {
+    /// A whole packet: its protocol number (6 TCP, 17 UDP) and destination.
+    Whole(u8, SocketAddrV6),
+    /// A fragment: its protocol number and destination when it is a first fragment that holds
+    /// the ports, else only the destination address (a later fragment has no ports).
+    Fragment(Option<(u8, SocketAddrV6)>, Ipv6Addr),
+}
+
+/// The most extension headers looked at before the transport header.
+const MAX_EXTENSION_HEADERS: usize = 8;
+
+/// Where a raw IPv6 TCP or UDP packet goes ([`V6Target`]). Hop-by-hop, routing, destination
+/// options, authentication and fragment headers are skipped (at most
+/// [`MAX_EXTENSION_HEADERS`]). `None` for anything else: not IPv6, cut short, another
+/// protocol, or a whole packet whose ports don't fit.
+pub fn target(packet: &[u8]) -> Option<V6Target> {
+    let header = packet.get(..IPV6_HEADER)?;
+    if header.first()? >> 4 != 6 {
+        return None;
+    }
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(header.get(24..40)?).ok()?);
+    let mut next = *header.get(6)?;
+    let mut at = IPV6_HEADER;
+    let mut fragment = false;
+    for _ in 0..=MAX_EXTENSION_HEADERS {
+        match next {
+            6 | 17 => {
+                let ports = packet.get(at..at + 4).map(|p| u16::from_be_bytes([p[2], p[3]]));
+                let to = ports.map(|port| (next, SocketAddrV6::new(dst, port, 0, 0)));
+                return match (fragment, to) {
+                    (false, Some(to)) => Some(V6Target::Whole(to.0, to.1)),
+                    (false, None) => None,
+                    (true, to) => Some(V6Target::Fragment(to, dst)),
+                };
+            }
+            // Hop-by-hop options, routing, destination options: length in 8-byte units, not
+            // counting the first 8.
+            0 | 43 | 60 => {
+                let ext = packet.get(at..at + 2)?;
+                next = ext[0];
+                at += (usize::from(ext[1]) + 1) * 8;
+            }
+            // Authentication: length in 4-byte units, not counting the first 2.
+            51 => {
+                let ext = packet.get(at..at + 2)?;
+                next = ext[0];
+                at += (usize::from(ext[1]) + 2) * 4;
+            }
+            44 => {
+                let ext = packet.get(at..at + 8)?;
+                next = ext[0];
+                fragment = true;
+                let offset = u16::from_be_bytes([ext[2], ext[3]]) >> 3;
+                if offset != 0 {
+                    return Some(V6Target::Fragment(None, dst));
+                }
+                at += 8;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn no_reply_address(a: &Ipv6Addr) -> bool {
@@ -442,5 +508,61 @@ mod tests {
     fn v4_no_reply_to_a_reset_even_with_other_flags() {
         assert!(reject_v4_tcp(&tcp_seg(1, Some(2), &[], |b| b.rst())).is_none());
         assert!(reject_v4_tcp(&tcp_seg(1, None, &[], |b| b.rst().syn())).is_none());
+    }
+
+    /// `pkt` with an extension header `ext` (its first byte is set to the next header) put in
+    /// front of the transport header; `kind` is the extension's protocol number.
+    fn with_ext(pkt: &[u8], kind: u8, ext: &[u8]) -> Vec<u8> {
+        let mut e = ext.to_vec();
+        e[0] = pkt[6];
+        let mut p = pkt[..40].to_vec();
+        p.extend_from_slice(&e);
+        p.extend_from_slice(&pkt[40..]);
+        p[6] = kind;
+        let len = u16::from_be_bytes([p[4], p[5]]) + e.len() as u16;
+        p[4..6].copy_from_slice(&len.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn target_reads_through_extension_headers_and_fragments() {
+        let site = Ipv6Addr::from(SITE);
+        let at = |port| SocketAddrV6::new(site, port, 0, 0);
+        let tcp = syn(APP, SITE);
+        let mut udp = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).udp(53_000, 853).write(&mut udp, &[7; 4]).expect("build");
+        assert_eq!(target(&tcp), Some(V6Target::Whole(6, at(443))));
+        assert_eq!(target(&udp), Some(V6Target::Whole(17, at(853))));
+        // Hop-by-hop, destination options, routing (8 bytes each), authentication (12 bytes).
+        let hop = [0, 0, 1, 4, 0, 0, 0, 0];
+        for (kind, ext) in [(0u8, &hop[..]), (60, &hop[..]), (43, &[0, 0, 0, 0, 0, 0, 0, 0][..]), (51, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..])] {
+            assert_eq!(target(&with_ext(&udp, kind, ext)), Some(V6Target::Whole(17, at(853))), "{kind}");
+        }
+        let two = with_ext(&with_ext(&tcp, 60, &hop), 0, &hop);
+        assert_eq!(target(&two), Some(V6Target::Whole(6, at(443))));
+        // A first fragment holds the ports; a later one only the address.
+        let first = with_ext(&udp, 44, &[0, 0, 0, 1, 0, 0, 0, 7]);
+        assert_eq!(target(&first), Some(V6Target::Fragment(Some((17, at(853))), site)));
+        let later = with_ext(&udp, 44, &[0, 0, 0, 0x08, 0, 0, 0, 7]);
+        assert_eq!(target(&later), Some(V6Target::Fragment(None, site)));
+        // A first fragment too short for the ports counts as one without them.
+        let mut short = with_ext(&udp, 44, &[0, 0, 0, 1, 0, 0, 0, 7]);
+        short.truncate(50);
+        assert_eq!(target(&short), Some(V6Target::Fragment(None, site)));
+        // Other protocols, junk, IPv4, a cut header, too many extension headers.
+        let mut ping = Vec::new();
+        PacketBuilder::ipv6(APP, SITE, 64).icmpv6_echo_request(1, 1).write(&mut ping, &[1]).expect("build");
+        assert_eq!(target(&ping), None);
+        let mut v4 = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 1], [1, 1, 1, 1], 64).udp(1, 443).write(&mut v4, &[]).expect("build");
+        for junk in [&[][..], &[0x60; 39][..], &[0x60; 40][..], &v4[..], &tcp[..42]] {
+            assert_eq!(target(junk), None);
+        }
+        assert_eq!(target(&with_ext(&tcp, 0, &[0, 200, 0, 0, 0, 0, 0, 0])), None, "length past the end");
+        let mut deep = udp.clone();
+        for _ in 0..=MAX_EXTENSION_HEADERS {
+            deep = with_ext(&deep, 60, &hop);
+        }
+        assert_eq!(target(&deep), None);
     }
 }

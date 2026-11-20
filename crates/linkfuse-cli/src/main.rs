@@ -743,20 +743,21 @@ mod extra_tests {
     #[test]
     fn server_address_forms() {
         let ok = |t: &str| check_server_address(t).map(|a| a.to_string());
-        assert_eq!(ok("1.2.3.4").as_deref(), Ok("1.2.3.4:443"));
-        assert_eq!(ok("1.2.3.4:1").as_deref(), Ok("1.2.3.4:1"));
-        assert_eq!(ok("1.2.3.4:65535").as_deref(), Ok("1.2.3.4:65535"));
-        assert_eq!(ok("\t1.2.3.4:8443\n").as_deref(), Ok("1.2.3.4:8443"));
+        assert_eq!(ok("203.0.113.4").as_deref(), Ok("203.0.113.4:443"));
+        assert_eq!(ok("203.0.113.4:1").as_deref(), Ok("203.0.113.4:1"));
+        assert_eq!(ok("203.0.113.4:65535").as_deref(), Ok("203.0.113.4:65535"));
+        assert_eq!(ok("\t203.0.113.4:8443\n").as_deref(), Ok("203.0.113.4:8443"));
         for bad in [
-            "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:", "1.2.3.4:-1", "1.2.3.4:+80", "1.2.3.4:80:80", ":443",
-            "1.2.3.4 junk", "1.2.3.4:80 junk", "1.2.3.4 80", "1.2.3.4 : 80", "1.2.3.4,", "1.2.3.4;", "1.2.3.4/32",
-            "http://1.2.3.4", "1.2.3.4\0", "::1", "[::1]:443", "::ffff:1.2.3.4", "[::ffff:1.2.3.4]:443",
-            "localhost", "localhost:443", "example.com:443", "1.2.3", "1.2.3.4.5", "256.1.1.1",
-            "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "\u{ff11}.2.3.4", "1.2.3.4\u{a0}x",
+            "203.0.113.4:0", "203.0.113.4:65536", "203.0.113.4:", "203.0.113.4:-1", "203.0.113.4:+80",
+            "203.0.113.4:80:80", ":443", "203.0.113.4 junk", "203.0.113.4:80 junk", "203.0.113.4 80",
+            "203.0.113.4 : 80", "203.0.113.4,", "203.0.113.4;", "203.0.113.4/32",
+            "http://203.0.113.4", "203.0.113.4\0", "::1", "[::1]:443", "::ffff:203.0.113.4", "[::ffff:203.0.113.4]:443",
+            "localhost", "localhost:443", "example.com:443", "203.0.113", "203.0.113.4.5", "256.1.1.1",
+            "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "\u{ff12}03.0.113.4", "203.0.113.4\u{a0}x",
         ] {
             assert!(check_server_address(bad).is_err(), "accepted {bad:?}");
         }
-        for odd in ["\u{feff}1.2.3.4", "1.2.3.4\u{200b}", &"9".repeat(10_000)] {
+        for odd in ["\u{feff}203.0.113.4", "203.0.113.4\u{200b}", &"9".repeat(10_000)] {
             let _ = check_server_address(odd);
         }
     }
@@ -815,7 +816,7 @@ mod extra_tests {
         let path = dir.join("linkfuse.toml");
         let own = StaticKeypair::from_private([3; 32]).public;
         let server_key = StaticKeypair::from_private([4; 32]).public.to_base64();
-        for script in ["", "   ", "1.2.3.4", "bad\n", "1.2.3.4\n", "1.2.3.4\nbad\n", "1.2.3.4\n\n"] {
+        for script in ["", "   ", "203.0.113.4", "bad\n", "203.0.113.4\n", "203.0.113.4\nbad\n", "203.0.113.4\n\n"] {
             let mut input = Cursor::new(script.as_bytes().to_vec());
             let mut out = Vec::new();
             let flow = (|| -> Result<()> {
@@ -828,7 +829,7 @@ mod extra_tests {
             assert!(err.to_string().contains("nothing was saved"), "{script:?}: {err:#}");
             assert!(!path.exists(), "{script:?}: wrote the config");
         }
-        let mut input = Cursor::new(format!("1.2.3.4\n{server_key}\n").into_bytes());
+        let mut input = Cursor::new(format!("203.0.113.4\n{server_key}\n").into_bytes());
         let mut out = Vec::new();
         let server = ask(&mut input, &mut out, "A: ", check_server_address).expect("a");
         let key = ask(&mut input, &mut out, "K: ", |t| check_server_key(t, &own)).expect("k");
@@ -839,7 +840,7 @@ mod extra_tests {
 
     #[test]
     fn repeated_bad_answers_repeat_the_prompt() {
-        let mut input = Cursor::new(b"a\nb\nc\n1.2.3.4:80\n".to_vec());
+        let mut input = Cursor::new(b"a\nb\nc\n203.0.113.4:80\n".to_vec());
         let mut out = Vec::new();
         let addr = ask(&mut input, &mut out, "A: ", check_server_address).expect("a");
         assert_eq!(addr.port(), 80);
@@ -856,16 +857,16 @@ mod extra_tests {
         let k2 = StaticKeypair::from_private([5; 32]).public;
         std::fs::write(&path, "# my notes\n[tunnel]\nmode = \"only_listed\"\ndomains = [\"example.org\"]\n")
             .expect("write");
-        let cfg = save_pair(&path, "1.2.3.4:443".parse().expect("a"), &k1).expect("saved");
+        let cfg = save_pair(&path, "203.0.113.4:443".parse().expect("a"), &k1).expect("saved");
         assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
         assert_eq!(cfg.tunnel.domains, vec!["example.org".to_string()]);
         let text = std::fs::read_to_string(&path).expect("file");
         assert!(text.contains("# my notes"), "{text}");
         assert!(path.with_extension("toml.bak").exists());
-        let cfg = save_pair(&path, "5.6.7.8:9".parse().expect("a"), &k2).expect("saved");
+        let cfg = save_pair(&path, "198.51.100.8:9".parse().expect("a"), &k2).expect("saved");
         assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
         assert_eq!(cfg.tunnel.domains, vec!["example.org".to_string()]);
-        assert_eq!(cfg.tunnel.server, Some("5.6.7.8:9".parse().expect("a")));
+        assert_eq!(cfg.tunnel.server, Some("198.51.100.8:9".parse().expect("a")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -875,7 +876,7 @@ mod extra_tests {
         let path = dir.join("linkfuse.toml");
         std::fs::write(&path, "this is [not toml").expect("write");
         let k = StaticKeypair::from_private([4; 32]).public;
-        assert!(save_pair(&path, "1.2.3.4:443".parse().expect("a"), &k).is_err());
+        assert!(save_pair(&path, "203.0.113.4:443".parse().expect("a"), &k).is_err());
         assert_eq!(std::fs::read_to_string(&path).expect("file"), "this is [not toml");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -890,7 +891,7 @@ mod extra_tests {
 
         let dir = tmp_dir("paired-text");
         let path = dir.join("linkfuse.toml");
-        let cfg = save_pair(&path, "1.2.3.4:443".parse().expect("a"), &server).expect("saved");
+        let cfg = save_pair(&path, "203.0.113.4:443".parse().expect("a"), &server).expect("saved");
         let text = paired_text(&cfg, &path);
         assert!(text.contains(&fp), "{text}");
         assert!(!text.contains(&server.to_base64()), "{text}");

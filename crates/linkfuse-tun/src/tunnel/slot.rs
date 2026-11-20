@@ -112,6 +112,8 @@ pub struct TunnelSlot {
     counters: Arc<TunnelCounters>,
     /// Runs after a client has stopped (the splitter forgets the tunnel's flows).
     on_stop: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Runs with the server of a client about to start (the splitter keeps it direct).
+    on_start: OnceLock<Box<dyn Fn(SocketAddr) + Send + Sync>>,
     /// One change at a time.
     changing: tokio::sync::Mutex<()>,
 }
@@ -130,6 +132,7 @@ impl TunnelSlot {
             start,
             counters,
             on_stop: OnceLock::new(),
+            on_start: OnceLock::new(),
             changing: tokio::sync::Mutex::new(()),
         }
     }
@@ -137,6 +140,12 @@ impl TunnelSlot {
     /// What to do after a client has stopped. Set once; later calls are ignored.
     pub fn set_on_stop(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.on_stop.set(f);
+    }
+
+    /// What to do with the server of a client, just before it starts. Set once; later calls
+    /// are ignored.
+    pub fn set_on_start(&self, f: Box<dyn Fn(SocketAddr) + Send + Sync>) {
+        let _ = self.on_start.set(f);
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Option<Current>> {
@@ -153,13 +162,19 @@ impl TunnelSlot {
             if let Some(f) = self.on_stop.get() {
                 f();
             }
-            tracing::info!(server = %old.server, "tunnel client stopped");
+            // The server's address only at debug level, like every other address.
+            tracing::info!("tunnel client stopped");
+            tracing::debug!(server = %old.server, "the stopped tunnel client's server");
         }
         if let Some(params) = params {
             let server = params.server;
+            if let Some(f) = self.on_start.get() {
+                f(server);
+            }
             let client = (self.start)(params, Arc::clone(&self.counters));
             *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(Current { client, server });
-            tracing::info!(%server, "tunnel client started");
+            tracing::info!("tunnel client started");
+            tracing::debug!(%server, "the started tunnel client's server");
         }
     }
 
@@ -358,6 +373,71 @@ mod tests {
         assert!(!s.has_client() && !s.is_up());
         s.clear();
         assert_eq!(log.dropped.load(Ordering::SeqCst), 1, "nothing left to drop");
+    }
+
+    /// A tracing subscriber that records each event's level and text (message and fields).
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Text<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Text<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            let mut text = String::new();
+            e.record(&mut Text(&mut text));
+            self.0.lock().expect("lock").push((*e.metadata().level(), text));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_servers_address_is_logged_at_debug_level_only() {
+        let cap = Capture::default();
+        let _guard = tracing::subscriber::set_default(cap.clone());
+        let log = Arc::new(Log::default());
+        let s = slot(&log, true, Duration::from_millis(1));
+        s.set(Some(params(4433))).await;
+        s.set(None).await;
+        let events = cap.0.lock().expect("lock").clone();
+        let has_server = |t: &String| t.contains("203.0.113.9");
+        assert!(events.iter().any(|(l, t)| *l == tracing::Level::INFO && t.contains("tunnel client started")), "{events:?}");
+        assert!(events.iter().any(|(l, t)| *l == tracing::Level::INFO && t.contains("tunnel client stopped")), "{events:?}");
+        assert!(!events.iter().any(|(l, t)| *l < tracing::Level::DEBUG && has_server(t)), "{events:?}");
+        assert_eq!(events.iter().filter(|(l, t)| *l == tracing::Level::DEBUG && has_server(t)).count(), 2, "{events:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_start_gets_each_new_clients_server_before_it_starts() {
+        let log = Arc::new(Log::default());
+        let s = slot(&log, true, Duration::from_millis(1));
+        let seen: Arc<Mutex<Vec<(u16, usize)>>> = Arc::default();
+        let (seen2, log2) = (Arc::clone(&seen), Arc::clone(&log));
+        s.set_on_start(Box::new(move |server| {
+            seen2.lock().expect("lock").push((server.port(), log2.started.load(Ordering::SeqCst)));
+        }));
+        s.set(Some(params(1))).await;
+        s.set(None).await;
+        s.set(Some(params(2))).await;
+        s.set(Some(params(3))).await;
+        // With the number of clients started before it: the hook runs first.
+        assert_eq!(*seen.lock().expect("lock"), vec![(1, 0), (2, 1), (3, 2)]);
+        s.set_on_start(Box::new(|_| panic!("a second hook must be ignored")));
+        s.set(Some(params(4))).await;
     }
 
     #[test]

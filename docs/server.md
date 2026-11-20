@@ -1,9 +1,9 @@
 # LinkFuse server
 
 The LinkFuse server runs on your own Linux machine, for example a free Oracle Cloud A1 VM. The
-PC sends its traffic to the server through an encrypted tunnel over UDP port 443. The tunnel can
-use all of the PC's connections at once. The server sends the traffic on to the internet and
-sends the answers back.
+PC sends its traffic to the server through an encrypted tunnel over UDP port 443. The tunnel
+uses the PC's best connection and moves to another when it fails. The server sends the traffic
+on to the internet and sends the answers back.
 
 What it does and does not do:
 
@@ -24,9 +24,10 @@ systemd, nftables and iptables should work too.
 - **Any Linux VPS** works if it has KVM (or another full virtual machine, so it can make a TUN
   device), a public IPv4 address, and UDP port 443 open in its provider's firewall. Some
   container-based VPS plans (OpenVZ, LXC) can't make a TUN device.
-- **A PC at another place** (a friend's or family's house) works too, if its internet provider
-  gives it a public IPv4 address (not carrier-grade NAT: the router's WAN address must be the
-  same as the address that sites see), and the router forwards UDP port 443 to it.
+- **A Linux PC (with systemd) at another place** (a friend's or family's house) works too, if
+  its internet provider gives it a public IPv4 address (not carrier-grade NAT: the router's WAN
+  address must be the same as the address that sites see), and the router forwards UDP port
+  443 to it.
 - LinkFuse takes the server's address as an IPv4 address and port (`ip:port`), not a host
   name. If the server's public address changes (common on home lines), enter the new address
   in LinkFuse again.
@@ -145,7 +146,9 @@ sudo bash scripts/server-install.sh
 It rebuilds and reinstalls the server and restarts it. The key and the config are kept.
 
 If the VM's internet interface changes, run the script again too. It removes the iptables
-rules for the old interface and writes them for the new one.
+rules for the old interface and writes them for the new one. If the script stops with an error
+after that, the server's port stays closed until the script runs to its end: fix the cause and
+run it again.
 
 ## Uninstall
 

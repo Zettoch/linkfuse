@@ -52,8 +52,10 @@ fn classify(mode: Ipv6Mode, pkt: &[u8], v6_usable: impl FnOnce() -> bool) -> Inb
     }
 }
 
-/// Where a captured packet goes when the splitter doesn't take it: IPv6 always, IPv4 without
-/// the tunnel. Refused packets get their answer on `replies`. `false` once the stack is gone.
+/// Where a captured packet goes. With the tunnel, the splitter takes IPv4, and IPv6 to a
+/// public encrypted DNS service is refused like IPv4 (while the rules list domains). The rest
+/// (IPv6, and IPv4 without the tunnel) goes on as before. Refused packets get their answer on
+/// `replies`. `false` once the stack is gone.
 async fn captured(
     pkt: &[u8],
     v6_mode: Ipv6Mode,
@@ -62,10 +64,13 @@ async fn captured(
     stack: &mpsc::Sender<Vec<u8>>,
     replies: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
-    if let Some(dispatch) = dispatch
-        && !v6block::is_ipv6(pkt)
-    {
-        return dispatch.ipv4(pkt, Instant::now()).await;
+    if let Some(dispatch) = dispatch {
+        if !v6block::is_ipv6(pkt) {
+            return dispatch.ipv4(pkt, Instant::now()).await;
+        }
+        if dispatch.refuse_v6_doh(pkt) {
+            return true;
+        }
     }
     if classify(v6_mode, pkt, || table.has_usable_v6()) == Inbound::Refuse {
         // Refused here; this packet never reaches the stack or a real link.
@@ -171,6 +176,14 @@ struct TunnelPath {
     front: Arc<DnsFront>,
 }
 
+/// The IPv4 address of a server (an IPv6 one never reaches the splitter).
+fn v4_of(server: SocketAddr) -> Option<std::net::Ipv4Addr> {
+    match server {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
 /// Starts the program lookup thread (the real one is `LookupQueue::start`).
 type StartLookups = fn(OwnerFn, mpsc::Sender<(FlowKey, Option<String>)>) -> std::io::Result<LookupQueue>;
 
@@ -191,10 +204,9 @@ async fn start_tunnel(
     tasks: &mut Tasks,
     start_lookups: StartLookups,
 ) -> Result<TunnelPath, String> {
-    let server = match setup.params.as_ref().map(|p| p.server) {
-        Some(SocketAddr::V4(a)) => Some(*a.ip()),
-        _ => None,
-    };
+    // Always direct: the configured server (also while the mode is Off), then each new
+    // client's server (see `set_on_start` below).
+    let server = setup.server.or(setup.params.as_ref().map(|p| p.server)).and_then(v4_of);
     // One channel for every client the slot runs, so the downstream task stays.
     let (down_tx, down_rx) = mpsc::channel(PIPE_DEPTH);
     let start_table = Arc::clone(table);
@@ -241,6 +253,15 @@ async fn start_tunnel(
             tracing::debug!(forgotten, "tunnel client stopped: its flows decide again");
         }));
     }
+    {
+        // A new client's server goes direct from now on (a new server, or the mode was Off).
+        let splitter = Arc::clone(&splitter);
+        slot.set_on_start(Box::new(move |server| datapath::lock(&splitter).set_server(v4_of(server))));
+    }
+    tasks.spawn(
+        "passing on the tunnel's packets",
+        datapath::downstream(down_rx, tunnel_dns, Arc::clone(&splitter), sys.address, adapter.clone()),
+    );
     let dispatch = Arc::new(Dispatch {
         splitter,
         tunnel: slot.clone(),
@@ -249,7 +270,6 @@ async fn start_tunnel(
         dns: dns_tx,
         lookups,
     });
-    tasks.spawn("passing on the tunnel's packets", datapath::downstream(down_rx, tunnel_dns, adapter.clone()));
     let state = {
         let slot = Arc::clone(&slot);
         move || slot.state()
@@ -510,6 +530,9 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
 mod tests {
     use super::*;
     use etherparse::{PacketBuilder, PacketBuilderStep, TcpHeader};
+    use linkfuse_core::config::{TunnelConfig, TunnelMode};
+    use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
+    use std::net::Ipv4Addr;
 
     const APP: [u8; 16] = [0xfd, 0x4c, 0x69, 0x6e, 0x6b, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const SITE: [u8; 16] = [0x20, 0x01, 0x48, 0x60, 0x48, 0x2b, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e];
@@ -521,8 +544,108 @@ mod tests {
     }
 
     fn off_setup() -> TunnelSetup {
-        let rules = linkfuse_core::tunnel_rules::TunnelRules::default();
-        TunnelSetup { params: None, rules: Arc::new(linkfuse_core::tunnel_rules::LiveRules::new(rules)), day_bytes: None }
+        setup_with(TunnelMode::Off, &[], None)
+    }
+
+    /// A setup without a client (as with the mode Off at start), with these rules and server.
+    fn setup_with(mode: TunnelMode, domains: &[&str], server: Option<SocketAddr>) -> TunnelSetup {
+        let rules = TunnelRules::new(&TunnelConfig {
+            mode,
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            ..TunnelConfig::default()
+        });
+        TunnelSetup { params: None, server, rules: Arc::new(LiveRules::new(rules)), day_bytes: None }
+    }
+
+    fn params(server: &str) -> TunnelParams {
+        TunnelParams {
+            server: server.parse().expect("addr"),
+            server_key: linkfuse_wire::keys::PublicKey([7; 32]),
+            keypair: linkfuse_wire::keys::StaticKeypair::generate(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_configured_server_goes_direct_from_the_start_and_then_each_new_clients_server() {
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let sys = SystemConfig::default();
+        let (stack, _stack_rx) = mpsc::channel(8);
+        let (adapter, _adapter_rx) = mpsc::channel(8);
+        let mut tasks = Tasks::default();
+        // Paired, but the mode is Off at start: no client, the server is still known.
+        let setup = setup_with(TunnelMode::Off, &[], Some("203.0.113.9:443".parse().expect("addr")));
+        let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+            .await
+            .expect("starts");
+        let server = || datapath::lock(&path.dispatch.splitter).server();
+        assert_eq!(server(), Some(Ipv4Addr::new(203, 0, 113, 9)));
+        // Off -> on: the client's server.
+        path.slot.set(Some(params("203.0.113.9:443"))).await;
+        assert_eq!(server(), Some(Ipv4Addr::new(203, 0, 113, 9)));
+        // A new server takes the old one's place.
+        path.slot.set(Some(params("198.51.100.20:8443"))).await;
+        assert_eq!(server(), Some(Ipv4Addr::new(198, 51, 100, 20)));
+        // Mode Off again: the last server stays direct.
+        path.slot.set(None).await;
+        assert_eq!(server(), Some(Ipv4Addr::new(198, 51, 100, 20)));
+        path.slot.clear();
+    }
+
+    /// An IPv6 packet from the adapter's address to `dst`.
+    fn v6_to(dst: Ipv6Addr, port: u16, udp: bool) -> Vec<u8> {
+        let mut v = Vec::new();
+        let b = PacketBuilder::ipv6(APP, dst.octets(), 64);
+        if udp {
+            b.udp(50_001, port).write(&mut v, &[1, 2]).expect("build");
+        } else {
+            b.tcp(50_000, port, 1_000, 64_240).ack(1).write(&mut v, &[1]).expect("build");
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn ipv6_encrypted_dns_is_refused_like_ipv4_while_the_rules_list_domains() {
+        let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
+        let quad9: Ipv6Addr = "2620:fe::fe".parse().expect("ip");
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let sys = SystemConfig::default();
+        for (mode, domains, refused) in [
+            (TunnelMode::All, &["example.com"][..], true),
+            (TunnelMode::AllExcept, &["example.com"][..], true),
+            (TunnelMode::Off, &["example.com"][..], false),
+            (TunnelMode::All, &[][..], false),
+        ] {
+            let (stack, mut stack_rx) = mpsc::channel(8);
+            let (adapter, mut adapter_rx) = mpsc::channel(8);
+            let mut tasks = Tasks::default();
+            let setup = setup_with(mode, domains, None);
+            let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+                .await
+                .expect("starts");
+            let d = Some(&*path.dispatch);
+            let why = format!("{mode:?} {domains:?}");
+            // TCP (to DoH on 443, and DoT on 853): a reset, never the stack.
+            for (ip, port) in [(cloudflare, 443), (quad9, 853)] {
+                assert!(captured(&v6_to(ip, port, false), Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+                if refused {
+                    let reset = adapter_rx.try_recv().expect("a reset");
+                    assert!(v6block::is_ipv6(&reset), "{why}");
+                    assert!(stack_rx.try_recv().is_err(), "{why}");
+                } else {
+                    assert!(stack_rx.try_recv().is_ok(), "{why}: untouched");
+                    assert!(adapter_rx.try_recv().is_err(), "{why}");
+                }
+            }
+            // UDP (DNS over QUIC, HTTP/3): dropped, no answer.
+            assert!(captured(&v6_to(cloudflare, 443, true), Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+            assert_eq!(stack_rx.try_recv().is_ok(), !refused, "{why}");
+            assert!(adapter_rx.try_recv().is_err(), "{why}: no ICMP");
+            // Other addresses and ports go on as before.
+            for pkt in [v6_to(Ipv6Addr::from(SITE), 443, false), v6_to(cloudflare, 53, true)] {
+                assert!(captured(&pkt, Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+                assert!(stack_rx.try_recv().is_ok(), "{why}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -575,5 +698,196 @@ mod tests {
         assert_eq!(classify(Ipv6Mode::Block, &v6_tcp(|b| b.syn()), || true), Inbound::Refuse);
         assert_eq!(classify(Ipv6Mode::Block, &v6_tcp(|b| b.ack(1)), || true), Inbound::Refuse);
         assert_eq!(classify(Ipv6Mode::Pass, &v6_tcp(|b| b.syn()), || false), Inbound::Stack);
+    }
+
+    // ---- audit 2, tester ----
+
+    /// `pkt` (IPv6) with an extension header of 8 bytes put in front of its payload: a
+    /// hop-by-hop options header (next header 0), or a fragment header (next header 44) of the
+    /// first fragment (offset 0, more fragments).
+    fn with_v6_extension(pkt: &[u8], fragment: bool) -> Vec<u8> {
+        let proto = pkt[6];
+        let mut p = pkt[..40].to_vec();
+        let ext: [u8; 8] = if fragment { [proto, 0, 0x00, 0x01, 0, 0, 0, 7] } else { [proto, 0, 1, 4, 0, 0, 0, 0] };
+        p.extend_from_slice(&ext);
+        p.extend_from_slice(&pkt[40..]);
+        p[6] = if fragment { 44 } else { 0 };
+        let len = u16::from_be_bytes([p[4], p[5]]) + 8;
+        p[4..6].copy_from_slice(&len.to_be_bytes());
+        p
+    }
+
+    /// Runs `pkt` through `captured` with a started tunnel in `mode` with `domains`. Returns
+    /// (reached the stack, a reset came back).
+    async fn captured_v6(mode: TunnelMode, domains: &[&str], pkt: &[u8]) -> (bool, bool) {
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let sys = SystemConfig::default();
+        let (stack, mut stack_rx) = mpsc::channel(8);
+        let (adapter, mut adapter_rx) = mpsc::channel(8);
+        let mut tasks = Tasks::default();
+        let path = start_tunnel(setup_with(mode, domains, None), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+            .await
+            .expect("starts");
+        assert!(captured(pkt, Ipv6Mode::Route, &table, Some(&*path.dispatch), &stack, &adapter).await);
+        path.slot.clear();
+        (stack_rx.try_recv().is_ok(), adapter_rx.try_recv().is_ok())
+    }
+
+    #[tokio::test]
+    async fn ipv6_encrypted_dns_is_refused_for_each_public_service_and_both_ports_and_protocols() {
+        let services = [
+            "2001:4860:4860::8888",
+            "2001:4860:4860::8844",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001",
+            "2620:fe::fe",
+            "2620:fe::9",
+            "2620:119:35::35",
+            "2620:119:53::53",
+            // An IPv4 service in IPv6 clothes is still the same service.
+            "::ffff:1.1.1.1",
+            "::ffff:8.8.8.8",
+        ];
+        for service in services {
+            let ip: Ipv6Addr = service.parse().expect("ip");
+            for port in [443u16, 853] {
+                for udp in [false, true] {
+                    let (stack, reset) = captured_v6(TunnelMode::All, &["example.com"], &v6_to(ip, port, udp)).await;
+                    assert!(!stack, "{service} port {port} udp {udp}: must not reach the stack");
+                    assert_eq!(reset, !udp, "{service} port {port} udp {udp}: TCP gets a reset, UDP none");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_to_other_ports_and_other_addresses_is_untouched_and_so_is_mode_off_or_no_domains() {
+        let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
+        let near_miss: Ipv6Addr = "2606:4700:4700::1114".parse().expect("ip");
+        let neighbour: Ipv6Addr = "2606:4700:4700::1110".parse().expect("ip");
+        // Other ports on a DoH address (ordinary DNS, a web server's other port), and other
+        // addresses on 443 / 853, including ones next to a DoH address.
+        for (ip, port, udp) in [
+            (cloudflare, 80, false),
+            (cloudflare, 53, false),
+            (cloudflare, 53, true),
+            (cloudflare, 442, false),
+            (cloudflare, 444, true),
+            (cloudflare, 8443, false),
+            (cloudflare, 784, true),
+            (near_miss, 443, false),
+            (neighbour, 853, true),
+            (Ipv6Addr::from(SITE), 443, false),
+            (Ipv6Addr::from(SITE), 853, true),
+            ("2001:db8::1".parse().expect("ip"), 443, false),
+        ] {
+            let (stack, reset) = captured_v6(TunnelMode::All, &["example.com"], &v6_to(ip, port, udp)).await;
+            assert!(stack && !reset, "{ip} {port} udp {udp}: untouched");
+        }
+        // Mode Off, and no domains in any mode: untouched, TCP and UDP.
+        for (mode, domains) in [(TunnelMode::Off, &["example.com"][..]), (TunnelMode::All, &[][..]), (TunnelMode::OnlyListed, &[][..])] {
+            for udp in [false, true] {
+                let (stack, reset) = captured_v6(mode, domains, &v6_to(cloudflare, 443, udp)).await;
+                assert!(stack && !reset, "{mode:?} {domains:?} udp {udp}");
+            }
+        }
+        // Only listed with domains is a mode that is not Off: refused.
+        let (stack, _) = captured_v6(TunnelMode::OnlyListed, &["example.com"], &v6_to(cloudflare, 443, false)).await;
+        assert!(!stack);
+    }
+
+    #[tokio::test]
+    async fn ipv6_encrypted_dns_behind_an_extension_header_is_refused_too() {
+        let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
+        for udp in [false, true] {
+            let (stack, _) = captured_v6(TunnelMode::All, &["example.com"], &with_v6_extension(&v6_to(cloudflare, 443, udp), false)).await;
+            assert!(!stack, "hop-by-hop header, udp {udp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_encrypted_dns_in_a_first_fragment_is_refused_too() {
+        // A first fragment carries the ports. If this reaches the stack, a program can reach a
+        // DoH resolver over IPv6 by fragmenting its first packet.
+        let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
+        let (stack, _) = captured_v6(TunnelMode::All, &["example.com"], &with_v6_extension(&v6_to(cloudflare, 443, true), true)).await;
+        assert!(!stack, "UDP in a first fragment reached the stack");
+        // TCP too, on both ports; dropped without a reset.
+        for port in [443, 853] {
+            let pkt = with_v6_extension(&v6_to(cloudflare, port, false), true);
+            assert_eq!(captured_v6(TunnelMode::AllExcept, &["example.com"], &pkt).await, (false, false), "TCP {port}");
+        }
+        // Mode Off or no domains: untouched.
+        let pkt = with_v6_extension(&v6_to(cloudflare, 443, true), true);
+        assert_eq!(captured_v6(TunnelMode::Off, &["example.com"], &pkt).await, (true, false));
+        assert_eq!(captured_v6(TunnelMode::All, &[], &pkt).await, (true, false));
+    }
+
+    /// `pkt` (with a fragment header from [`with_v6_extension`]) as a later fragment: offset
+    /// one 8-byte unit, more fragments. What follows the header is no transport header.
+    fn as_later_fragment(pkt: &[u8]) -> Vec<u8> {
+        let mut p = pkt.to_vec();
+        p[42..44].copy_from_slice(&((1u16 << 3) | 1).to_be_bytes());
+        p
+    }
+
+    #[tokio::test]
+    async fn a_later_ipv6_fragment_to_an_encrypted_dns_address_is_dropped() {
+        for service in ["2606:4700:4700::1111", "2620:fe::fe", "2001:4860:4860::8888"] {
+            let ip: Ipv6Addr = service.parse().expect("ip");
+            for udp in [false, true] {
+                // The port in the bytes doesn't matter: a later fragment has none.
+                for port in [443, 53, 9] {
+                    let pkt = as_later_fragment(&with_v6_extension(&v6_to(ip, port, udp), true));
+                    let got = captured_v6(TunnelMode::All, &["example.com"], &pkt).await;
+                    assert_eq!(got, (false, false), "{service} udp {udp} {port}");
+                }
+            }
+        }
+        // Mode Off or no domains: untouched.
+        let pkt = as_later_fragment(&with_v6_extension(&v6_to("2606:4700:4700::1111".parse().expect("ip"), 443, true), true));
+        assert_eq!(captured_v6(TunnelMode::Off, &["example.com"], &pkt).await, (true, false));
+        assert_eq!(captured_v6(TunnelMode::All, &[], &pkt).await, (true, false));
+    }
+
+    #[tokio::test]
+    async fn fragmented_ipv6_to_other_addresses_or_ports_is_untouched() {
+        let cloudflare: Ipv6Addr = "2606:4700:4700::1111".parse().expect("ip");
+        let site = Ipv6Addr::from(SITE);
+        let cases = [
+            // Another address: first and later fragments, any port.
+            with_v6_extension(&v6_to(site, 443, true), true),
+            with_v6_extension(&v6_to(site, 853, false), true),
+            as_later_fragment(&with_v6_extension(&v6_to(site, 443, true), true)),
+            // The service's address, but a first fragment to another port (plain DNS).
+            with_v6_extension(&v6_to(cloudflare, 53, true), true),
+        ];
+        for (i, pkt) in cases.iter().enumerate() {
+            let (stack, reset) = captured_v6(TunnelMode::All, &["example.com"], pkt).await;
+            assert!(stack && !reset, "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_stays_direct_when_the_slot_changes_servers_over_and_over() {
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let sys = SystemConfig::default();
+        let (stack, _stack_rx) = mpsc::channel(8);
+        let (adapter, _adapter_rx) = mpsc::channel(8);
+        let mut tasks = Tasks::default();
+        let path = start_tunnel(setup_with(TunnelMode::All, &[], None), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+            .await
+            .expect("starts");
+        let server = || datapath::lock(&path.dispatch.splitter).server();
+        assert_eq!(server(), None, "unpaired: nothing is known");
+        for i in 1..=5u8 {
+            let want = format!("203.0.113.{i}:443");
+            path.slot.set(Some(params(&want))).await;
+            assert_eq!(server().map(|a| a.to_string()), Some(format!("203.0.113.{i}")), "server {i}");
+        }
+        // An IPv6 server never reaches the splitter: nothing to keep direct for IPv4.
+        path.slot.set(Some(params("[2001:db8::1]:443"))).await;
+        assert_eq!(server(), None);
+        path.slot.clear();
     }
 }

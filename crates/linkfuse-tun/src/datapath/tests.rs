@@ -143,6 +143,13 @@ fn splitter(rules: Arc<LiveRules>, up: Arc<AtomicBool>) -> Splitter {
     )
 }
 
+/// A shared splitter in mode All with the tunnel up: every new flow from the adapter's address
+/// to a public address goes through the tunnel.
+fn tunnel_splitter() -> Arc<Mutex<Splitter>> {
+    let r = Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[])));
+    Arc::new(Mutex::new(splitter(r, Arc::new(AtomicBool::new(true)))))
+}
+
 /// A dispatcher with fake ends.
 struct Rig {
     dispatch: Dispatch,
@@ -193,6 +200,7 @@ fn setup() -> TunnelSetup {
             server_key: linkfuse_wire::keys::PublicKey([7; 32]),
             keypair: linkfuse_wire::keys::StaticKeypair::generate(),
         }),
+        server: Some(SocketAddr::from((SERVER, 443))),
         rules: Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))),
         day_bytes: None,
     }
@@ -568,7 +576,10 @@ async fn downstream_sends_own_dns_replies_to_the_waiters_and_the_rest_to_the_ada
     let dns = Arc::new(TunnelDns::new(fake.clone()));
     let (down_tx, down_rx) = mpsc::channel(8);
     let (adapter_tx, mut adapter) = mpsc::channel(8);
-    let task = tokio::spawn(downstream(down_rx, dns.clone(), adapter_tx));
+    let s = tunnel_splitter();
+    let to_site = syn(40_020, SITE, 443);
+    assert_eq!(lock(&s).route(&to_site, Instant::now()), crate::splitter::Verdict::Tunnel);
+    let task = tokio::spawn(downstream(down_rx, dns.clone(), s, APP_IP, adapter_tx));
 
     let q = dns_query(9, "example.com", None);
     let asking = {
@@ -580,7 +591,7 @@ async fn downstream_sends_own_dns_replies_to_the_waiters_and_the_rest_to_the_ada
     let (to, _) = udp_question_to(&out, Ipv4Addr::new(1, 1, 1, 1)).expect("a question from 198.18.0.2");
     let answer = dns_answer(&q, 1);
     down_tx.send(udp_from(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53), to, &answer)).await.expect("send");
-    let site = reply_to(&syn(40_020, SITE, 443), |b| b.syn().ack(1));
+    let site = reply_to(&to_site, |b| b.syn().ack(1));
     down_tx.send(site.clone()).await.expect("send");
 
     assert_eq!(asking.await.expect("task").expect("answer"), answer);
@@ -1496,39 +1507,196 @@ async fn tunnel_dns_ignores_fragments_ipv6_and_junk_and_an_aborted_question_free
 
 // ---- downstream ----
 
-#[tokio::test]
-async fn downstream_only_diverts_udp_for_198_18_0_2_that_a_waiter_wants() {
+/// Runs `packets` through [`downstream`] with `s` and returns what reached the adapter.
+async fn through_downstream(s: Arc<Mutex<Splitter>>, packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let dns = Arc::new(TunnelDns::new(Arc::new(FakeTunnel::default())));
-    let (down_tx, down_rx) = mpsc::channel(16);
-    let (adapter_tx, mut adapter) = mpsc::channel(16);
-    let task = tokio::spawn(downstream(down_rx, dns, adapter_tx));
-    let src = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
-    let to_adapter = [
-        udp_from(src, SocketAddrV4::new(APP_IP, 4000), &[1, 2]),
-        udp_from(src, SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 3), 4000), &[1]),
-        reply_to(&syn(4001, SITE, 443), |b| b.syn().ack(1)),
-        vec![0x45, 0, 0],
-        vec![0x45; 19],
-        vec![0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ];
-    for p in &to_adapter {
+    let (down_tx, down_rx) = mpsc::channel(packets.len().max(1));
+    let (adapter_tx, mut adapter) = mpsc::channel(packets.len().max(1));
+    let task = tokio::spawn(downstream(down_rx, dns, s, APP_IP, adapter_tx));
+    for p in packets {
         down_tx.send(p.clone()).await.expect("send");
     }
-    // For 198.18.0.2 with nobody waiting (UDP, TCP, junk with that address): not the adapter's.
-    down_tx.send(udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 4000), &[1, 2])).await.expect("send");
-    let mut tcp_to_dns = tcp(1, ADAPTER_DNS, 2, |b| b.syn());
-    tcp_to_dns[12..16].copy_from_slice(&[1, 1, 1, 1]);
-    down_tx.send(tcp_to_dns).await.expect("send");
-    let mut short = vec![0x45u8; 20];
-    short[16..20].copy_from_slice(&ADAPTER_DNS.octets());
-    down_tx.send(short).await.expect("send");
     drop(down_tx);
     task.await.expect("ends with its input");
     let mut got = Vec::new();
     while let Ok(p) = adapter.try_recv() {
         got.push(p);
     }
-    assert_eq!(got, to_adapter, "in order, nothing else");
+    got
+}
+
+/// A UDP packet from `src` to the adapter's address port `port`.
+fn udp_back(src: SocketAddrV4, port: u16) -> Vec<u8> {
+    udp_from(src, SocketAddrV4::new(APP_IP, port), &[1, 2])
+}
+
+#[tokio::test]
+async fn downstream_passes_only_replies_on_tunnel_flows() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out_udp = udp(4000, SITE, 443);
+    let out_tcp = syn(4001, SITE, 443);
+    for p in [&out_udp, &out_tcp] {
+        assert_eq!(lock(&s).route(p, now), crate::splitter::Verdict::Tunnel);
+    }
+    let replies = [udp_back(SocketAddrV4::new(SITE, 443), 4000), reply_to(&out_tcp, |b| b.syn().ack(1))];
+    let src = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
+    let mut dropped = vec![
+        // Not replies: other ports or addresses than the flows'.
+        udp_back(src, 4000),
+        udp_back(SocketAddrV4::new(SITE, 444), 4000),
+        udp_back(SocketAddrV4::new(SITE, 443), 4999),
+        // To another address than the adapter's.
+        udp_from(SocketAddrV4::new(SITE, 443), SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 3), 4000), &[1]),
+        // Junk and IPv6.
+        vec![0x45, 0, 0],
+        vec![0x45; 19],
+        vec![0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        Vec::new(),
+    ];
+    // A reply with bytes after its total length.
+    let mut padded = replies[0].clone();
+    padded.extend_from_slice(&[0; 4]);
+    dropped.push(padded);
+    let mut packets = replies.to_vec();
+    packets.extend(dropped);
+    // For 198.18.0.2 with nobody waiting (UDP, TCP, junk with that address): not the adapter's.
+    packets.push(udp_from(src, SocketAddrV4::new(ADAPTER_DNS, 4000), &[1, 2]));
+    let mut tcp_to_dns = tcp(1, ADAPTER_DNS, 2, |b| b.syn());
+    tcp_to_dns[12..16].copy_from_slice(&[1, 1, 1, 1]);
+    packets.push(tcp_to_dns);
+    let mut short = vec![0x45u8; 20];
+    short[16..20].copy_from_slice(&ADAPTER_DNS.octets());
+    packets.push(short);
+    assert_eq!(through_downstream(s, &packets).await, replies.to_vec(), "only the replies, in order");
+}
+
+#[tokio::test]
+async fn unsolicited_syn_from_the_tunnel_is_dropped() {
+    let s = tunnel_splitter();
+    // A new connection from outside to any port of the adapter's address, with or without
+    // a tunnel flow of the program to the same site.
+    assert_eq!(lock(&s).route(&syn(4010, SITE, 443), Instant::now()), crate::splitter::Verdict::Tunnel);
+    let mut from_outside = Vec::new();
+    for port in [445u16, 3389, 4011] {
+        let mut v = Vec::new();
+        PacketBuilder::ipv4(SITE.octets(), APP_IP.octets(), 64).tcp(443, port, 1, 64_240).syn().write(&mut v, &[]).expect("build");
+        from_outside.push(v);
+    }
+    assert!(through_downstream(s, &from_outside).await.is_empty());
+}
+
+#[tokio::test]
+async fn ipv6_from_the_tunnel_is_dropped() {
+    let s = tunnel_splitter();
+    let ula = [0xfd, 0x4c, 0x69, 0x6e, 0x6b, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut tcp6 = Vec::new();
+    PacketBuilder::ipv6([0x20; 16], ula, 64).tcp(443, 50_000, 1, 64_240).syn().write(&mut tcp6, &[]).expect("build");
+    let mut udp6 = Vec::new();
+    PacketBuilder::ipv6([0x20; 16], ula, 64).udp(443, 50_000).write(&mut udp6, &[1, 2]).expect("build");
+    assert!(through_downstream(s, &[tcp6, udp6]).await.is_empty());
+}
+
+#[tokio::test]
+async fn reply_on_a_tunnel_flow_passes() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = syn(4020, SITE, 443);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    let replies = [reply_to(&out, |b| b.syn().ack(1)), reply_to(&out, |b| b.ack(1)), reply_to(&out, |b| b.ack(1).fin())];
+    assert_eq!(through_downstream(s.clone(), &replies).await, replies.to_vec());
+    // Once the tunnel's flows are forgotten (it went down), their replies are dropped too.
+    lock(&s).forget_tunnel_flows();
+    assert!(through_downstream(s, &replies).await.is_empty());
+}
+
+#[tokio::test]
+async fn reply_for_a_direct_flow_from_the_tunnel_is_dropped() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    // To the server, and to a private address: direct.
+    let to_server = syn(4030, SERVER, 443);
+    let to_lan = udp(4031, Ipv4Addr::new(192, 168, 1, 10), 53);
+    for p in [&to_server, &to_lan] {
+        assert_eq!(lock(&s).route(p, now), crate::splitter::Verdict::Stack);
+    }
+    let replies = [reply_to(&to_server, |b| b.syn().ack(1)), udp_back(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 53), 4031)];
+    assert!(through_downstream(s, &replies).await.is_empty());
+}
+
+/// An ICMP error of `icmp_type`/`code` from `router` to the adapter's address, quoting `pkt`
+/// (its header and first 8 bytes, as routers do).
+fn icmp_error(router: Ipv4Addr, icmp_type: u8, code: u8, pkt: &[u8]) -> Vec<u8> {
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    let mut v = Vec::new();
+    PacketBuilder::ipv4(router.octets(), APP_IP.octets(), 64)
+        .icmpv4_raw(icmp_type, code, [0, 0, 5, 0x78])
+        .write(&mut v, &pkt[..ihl + 8])
+        .expect("build");
+    v
+}
+
+#[tokio::test]
+async fn icmp_errors_about_a_tunnel_flow_pass_and_others_are_dropped() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = udp(4040, SITE, 443);
+    let direct = udp(4041, Ipv4Addr::new(192, 168, 1, 10), 443);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    assert_eq!(lock(&s).route(&direct, now), crate::splitter::Verdict::Stack);
+    let router = Ipv4Addr::new(203, 0, 113, 1);
+    // Fragmentation needed (the path MTU), port unreachable, time exceeded, parameter problem.
+    let errors = [icmp_error(router, 3, 4, &out), icmp_error(SITE, 3, 3, &out), icmp_error(router, 11, 0, &out), icmp_error(router, 12, 0, &out)];
+    let unknown = udp(4042, SITE, 443);
+    let mut ping = Vec::new();
+    PacketBuilder::ipv4(SITE.octets(), APP_IP.octets(), 64).icmpv4_echo_reply(1, 1).write(&mut ping, &[0; 8]).expect("build");
+    let dropped = [
+        icmp_error(router, 3, 4, &direct),
+        icmp_error(router, 3, 4, &unknown),
+        // A redirect is not an error about the flow.
+        icmp_error(router, 5, 1, &out),
+        ping,
+        // A quote cut short (no ports).
+        {
+            let mut v = Vec::new();
+            PacketBuilder::ipv4(router.octets(), APP_IP.octets(), 64).icmpv4_raw(3, 4, [0; 4]).write(&mut v, &out[..22]).expect("build");
+            v
+        },
+    ];
+    let mut packets = errors.to_vec();
+    packets.extend(dropped);
+    assert_eq!(through_downstream(s, &packets).await, errors.to_vec());
+}
+
+/// `pkt` as a fragment: `more` sets the more-fragments flag, `offset` is in 8-byte units.
+fn as_fragment(pkt: &[u8], id: u16, more: bool, offset: u16) -> Vec<u8> {
+    let mut p = pkt.to_vec();
+    let len = p.len() as u16;
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p[4..6].copy_from_slice(&id.to_be_bytes());
+    let v = (if more { 0x2000 } else { 0 }) | offset;
+    p[6..8].copy_from_slice(&v.to_be_bytes());
+    p
+}
+
+#[tokio::test]
+async fn fragments_of_a_reply_pass_after_their_first_fragment() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = udp(4050, SITE, 4500);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    let whole = udp_from(SocketAddrV4::new(SITE, 4500), SocketAddrV4::new(APP_IP, 4050), &[9; 40]);
+    let first = as_fragment(&whole, 7, true, 0);
+    let rest = as_fragment(&whole[..28], 7, false, 6);
+    let other_id = as_fragment(&whole[..28], 8, false, 6);
+    // A later fragment before (or without) its first one is dropped.
+    assert_eq!(through_downstream(s.clone(), &[rest.clone(), other_id.clone()]).await, Vec::<Vec<u8>>::new());
+    assert_eq!(through_downstream(s.clone(), &[first.clone(), rest.clone(), other_id]).await, vec![first.clone(), rest.clone()]);
+    // A fragment of a datagram for a direct flow, or of a flow that was forgotten, is dropped.
+    lock(&s).forget_tunnel_flows();
+    assert!(through_downstream(s.clone(), std::slice::from_ref(&rest)).await.is_empty());
+    assert!(through_downstream(s.clone(), &[first, rest]).await.is_empty());
+    assert!(lock(&s).reply_fragments_len() <= crate::splitter::FRAGMENTS_MAX);
 }
 
 #[tokio::test]
@@ -1536,10 +1704,40 @@ async fn downstream_ends_when_the_adapter_writer_is_gone() {
     let dns = Arc::new(TunnelDns::new(Arc::new(FakeTunnel::default())));
     let (down_tx, down_rx) = mpsc::channel(16);
     let (adapter_tx, adapter) = mpsc::channel(16);
-    let task = tokio::spawn(downstream(down_rx, dns, adapter_tx));
+    let s = tunnel_splitter();
+    let out = udp(4002, SITE, 443);
+    assert_eq!(lock(&s).route(&out, Instant::now()), crate::splitter::Verdict::Tunnel);
+    let task = tokio::spawn(downstream(down_rx, dns, s, APP_IP, adapter_tx));
     drop(adapter);
-    down_tx.send(udp(4002, SITE, 443)).await.expect("send");
+    down_tx.send(udp_back(SocketAddrV4::new(SITE, 443), 4002)).await.expect("send");
     tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends").expect("task");
+}
+
+#[test]
+fn dropped_packets_from_the_tunnel_are_logged_at_most_every_ten_seconds() {
+    let mut log = DropLog::default();
+    let t0 = Instant::now();
+    assert_eq!(log.note(t0), Some(1), "the first at once");
+    for i in 1..1000u64 {
+        assert_eq!(log.note(t0 + Duration::from_millis(i)), None);
+    }
+    assert_eq!(log.note(t0 + DROP_LOG_EVERY - Duration::from_millis(1)), None);
+    assert_eq!(log.note(t0 + DROP_LOG_EVERY), Some(1001), "every drop counted");
+    assert_eq!(log.note(t0 + DROP_LOG_EVERY + Duration::from_secs(1)), None);
+    assert_eq!(log.note(t0 + DROP_LOG_EVERY * 2), Some(2));
+}
+
+#[test]
+fn from_tunnel_sorts_by_address_before_looking_at_flows() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let to_dns = udp_from(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53), SocketAddrV4::new(ADAPTER_DNS, 4000), &[1]);
+    assert_eq!(from_tunnel(&to_dns, APP_IP, &s, now), FromTunnel::OwnDns);
+    assert_eq!(from_tunnel(&udp_back(SocketAddrV4::new(SITE, 443), 4000), APP_IP, &s, now), FromTunnel::Drop);
+    assert_eq!(lock(&s).route(&udp(4000, SITE, 443), now), crate::splitter::Verdict::Tunnel);
+    assert_eq!(from_tunnel(&udp_back(SocketAddrV4::new(SITE, 443), 4000), APP_IP, &s, now), FromTunnel::Adapter);
+    // The same reply, but the adapter has another address.
+    assert_eq!(from_tunnel(&udp_back(SocketAddrV4::new(SITE, 443), 4000), Ipv4Addr::new(198, 18, 0, 5), &s, now), FromTunnel::Drop);
 }
 
 // ---- writer note ----
@@ -1773,4 +1971,127 @@ async fn a_flow_and_a_socket_question_for_the_same_socket_share_one_table_read()
     let _ = answers.recv().await;
     let _ = answers.recv().await;
     assert_eq!(gate.entered.load(Ordering::SeqCst), 2, "flow 1 once, socket 2 once for both questions");
+}
+
+// ---- audit 2, tester: what a hostile server can send to the adapter ----
+
+/// `pkt` with `extra` bytes of IP options added (a multiple of 4), the header length and the
+/// total length changed to match.
+fn with_ip_options(pkt: &[u8], extra: usize) -> Vec<u8> {
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    let mut p = pkt[..ihl].to_vec();
+    p.extend(std::iter::repeat_n(1u8, extra)); // NOP options
+    p.extend_from_slice(&pkt[ihl..]);
+    p[0] = 0x40 | ((ihl + extra) / 4) as u8;
+    let len = p.len() as u16;
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p
+}
+
+#[tokio::test]
+async fn replies_with_ip_options_pass_and_lying_lengths_do_not() {
+    let s = tunnel_splitter();
+    let out = udp(4100, SITE, 443);
+    assert_eq!(lock(&s).route(&out, Instant::now()), crate::splitter::Verdict::Tunnel);
+    let back = udp_back(SocketAddrV4::new(SITE, 443), 4100);
+    let with_options = with_ip_options(&back, 8);
+    // Total length shorter than the buffer (trailing bytes), longer than the buffer, and
+    // cut to less than the header.
+    let mut trailing = back.clone();
+    trailing.push(0);
+    let mut longer = back.clone();
+    let l = (back.len() as u16 + 1).to_be_bytes();
+    longer[2..4].copy_from_slice(&l);
+    let mut tiny = back.clone();
+    tiny[2..4].copy_from_slice(&19u16.to_be_bytes());
+    let mut ihl_too_big = back.clone();
+    ihl_too_big[0] = 0x4f;
+    let mut ttl0 = back.clone();
+    ttl0[8] = 0;
+    ttl0[10..12].copy_from_slice(&[0xff, 0xff]);
+    let got = through_downstream(s, &[with_options.clone(), trailing, longer, tiny, ihl_too_big, ttl0.clone()]).await;
+    assert_eq!(got, vec![with_options, ttl0], "only well-formed packets; TTL and checksum are Windows' job");
+}
+
+#[tokio::test]
+async fn other_addresses_in_the_tunnels_range_and_broadcast_never_reach_the_adapter() {
+    let s = tunnel_splitter();
+    assert_eq!(lock(&s).route(&udp(4110, SITE, 443), Instant::now()), crate::splitter::Verdict::Tunnel);
+    // Same source and ports as a real reply, but another destination address.
+    let mut packets = Vec::new();
+    for dst in [
+        Ipv4Addr::new(198, 18, 0, 0),
+        Ipv4Addr::new(198, 18, 0, 3),
+        Ipv4Addr::new(198, 18, 0, 255),
+        Ipv4Addr::new(198, 19, 255, 255),
+        Ipv4Addr::new(255, 255, 255, 255),
+        Ipv4Addr::new(224, 0, 0, 251),
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+        SITE,
+    ] {
+        packets.push(udp_from(SocketAddrV4::new(SITE, 443), SocketAddrV4::new(dst, 4110), &[1, 2]));
+    }
+    assert!(through_downstream(s, &packets).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_packet_that_looks_like_a_program_s_own_send_does_not_come_back_from_the_tunnel() {
+    // Swapped direction and a Direct flow's tuple, and a ping to the adapter.
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = udp(4120, SITE, 443);
+    let direct = tcp(4121, Ipv4Addr::new(192, 168, 1, 10), 80, |b| b.syn());
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    assert_eq!(lock(&s).route(&direct, now), crate::splitter::Verdict::Stack);
+    let mut echo_request = Vec::new();
+    PacketBuilder::ipv4(SITE.octets(), APP_IP.octets(), 64).icmpv4_echo_request(1, 1).write(&mut echo_request, &[0; 8]).expect("build");
+    let mut echo_reply = Vec::new();
+    PacketBuilder::ipv4(SITE.octets(), APP_IP.octets(), 64).icmpv4_echo_reply(1, 1).write(&mut echo_reply, &[0; 8]).expect("build");
+    let dropped = [
+        // The program's own packet as sent (source = the adapter's address).
+        out.clone(),
+        direct.clone(),
+        // The reply to a direct flow.
+        reply_to(&direct, |b| b.syn().ack(1)),
+        echo_request,
+        echo_reply,
+    ];
+    assert!(through_downstream(s, &dropped).await.is_empty());
+}
+
+#[tokio::test]
+async fn replies_stop_when_the_state_watch_forgets_the_tunnel_flows() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = syn(4130, SITE, 443);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    let reply = reply_to(&out, |b| b.syn().ack(1));
+    assert_eq!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await, vec![reply.clone()]);
+    let mut watch = StateWatch::default();
+    let up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 };
+    watch.on_state(&up, &s);
+    assert_eq!(watch.on_state(&TunnelState::Unavailable { since: now }, &s), Some(Change::Unavailable(1)));
+    assert!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await.is_empty(), "unavailable: no replies");
+    // The tunnel is back and the program connects again: the same reply is valid again.
+    watch.on_state(&up, &s);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    assert_eq!(through_downstream(s, std::slice::from_ref(&reply)).await, vec![reply]);
+}
+
+#[tokio::test]
+async fn a_flood_of_replies_and_junk_in_one_stream_keeps_the_order_of_the_replies() {
+    let s = tunnel_splitter();
+    let now = Instant::now();
+    let out = udp(4140, SITE, 443);
+    assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
+    let mut packets = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..300u16 {
+        let good = udp_from(SocketAddrV4::new(SITE, 443), SocketAddrV4::new(APP_IP, 4140), &i.to_be_bytes());
+        packets.push(udp_back(SocketAddrV4::new(SITE, 443), 5000 + i));
+        packets.push(good.clone());
+        expected.push(good);
+    }
+    assert_eq!(through_downstream(s, &packets).await, expected);
 }

@@ -138,9 +138,10 @@ pub(crate) fn prepare(
     }
     match load_params(cfg, key_path) {
         Ok(params) => {
+            let server = Some(params.server);
             let params = (cfg.effective_mode() != TunnelMode::Off).then_some(params);
             let rules = Arc::new(LiveRules::new(rules_for(cfg)));
-            (Some(TunnelSetup { params, rules, day_bytes: Some(day_bytes) }), None)
+            (Some(TunnelSetup { params, server, rules, day_bytes: Some(day_bytes) }), None)
         }
         Err(why) => (None, Some(format!("the tunnel can't start: {why}. Running without the tunnel"))),
     }
@@ -549,6 +550,8 @@ mod tests {
         let setup = setup.expect("set up anyway: MTU and DNS stay ready for a later mode change");
         assert!(setup.params.is_none(), "no client while Off");
         assert_eq!(setup.rules.get().mode(), TunnelMode::Off);
+        // The server goes direct also while the mode is Off.
+        assert_eq!(setup.server, Some("203.0.113.9:443".parse().expect("addr")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

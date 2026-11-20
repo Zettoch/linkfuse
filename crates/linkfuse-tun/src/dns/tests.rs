@@ -631,8 +631,8 @@ fn domain_table_ttl_is_clamped_and_bounded() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().expect("runtime");
     rt.block_on(async {
         let t = DomainTable::new();
-        let a = Ipv4Addr::new(1, 2, 3, 4);
-        let b = Ipv4Addr::new(1, 2, 3, 5);
+        let a = Ipv4Addr::new(203, 0, 113, 4);
+        let b = Ipv4Addr::new(203, 0, 113, 5);
         t.record(a, "Short.Example.", Duration::from_secs(1));
         t.record(b, "long.example", Duration::from_secs(86_400));
         assert_eq!(names_of(&t, a), ["short.example"]);
@@ -2052,4 +2052,321 @@ async fn many_old_kept_names_survive_a_mixed_flood_with_refreshes() {
     for i in 0..kept {
         assert!(!t.lookup(Ipv4Addr::from(0x0a00_0000 + i)).is_empty(), "kept name {i} was evicted");
     }
+}
+
+// ======================================================================================
+// Audit 2: listed names live an hour (L5), local names stay direct (I1).
+// ======================================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_listed_name_with_a_short_ttl_still_maps_after_ten_minutes() {
+    let s = bank_setup();
+    s.direct.set(Behaviour::Answer(vec![Rec::A("ibank.klikbca.com", BANK_IP, 60)]));
+    s.service.answer(&query(1, "ibank.klikbca.com", TYPE_A), &link(), None).await;
+    s.tunnel.set(Behaviour::Answer(vec![Rec::A("example.com", CDN_SG, 60)]));
+    s.service.answer(&query(2, "example.com", TYPE_A), &link(), None).await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(names_of(&s.table, BANK_IP), ["ibank.klikbca.com"], "listed: kept past its TTL");
+    assert!(s.table.lookup(CDN_SG).is_empty(), "not listed: gone after its TTL");
+    // Kept for DOMAIN_TTL_MAX in all.
+    tokio::time::advance(DOMAIN_TTL_MAX - Duration::from_secs(601)).await;
+    assert!(!s.table.lookup(BANK_IP).is_empty());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(s.table.lookup(BANK_IP).is_empty(), "at most DOMAIN_TTL_MAX");
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_names_live_domain_ttl_max_whatever_their_ttl_and_eviction_still_protects_them() {
+    let keep = |n: &str| n == "klikbca.com";
+    let t = DomainTable::new();
+    t.record_with(BANK_IP, "klikbca.com", Duration::from_secs(1), &keep);
+    t.record_with(BANK_IP, "other.example", Duration::from_secs(1), &keep);
+    tokio::time::advance(DOMAIN_TTL_MIN + Duration::from_secs(1)).await;
+    assert_eq!(names_of(&t, BANK_IP), ["klikbca.com"]);
+    // A flood of other names for the same address doesn't push it out.
+    for i in 0..3 * NAMES_PER_IP {
+        t.record_with(BANK_IP, &format!("evil{i}.example"), Duration::from_secs(600), &keep);
+    }
+    assert!(names_of(&t, BANK_IP).contains(&"klikbca.com".to_string()));
+    tokio::time::advance(DOMAIN_TTL_MAX).await;
+    assert!(t.lookup(BANK_IP).is_empty());
+}
+
+const TYPE_PTR: u16 = 12;
+
+#[tokio::test(start_paused = true)]
+async fn local_network_names_always_go_to_the_links_dns() {
+    let local = [
+        ("printer", TYPE_A),
+        ("nas.local", TYPE_A),
+        ("router.lan", TYPE_A),
+        ("hub.home.arpa", TYPE_A),
+        ("app.corp.internal", TYPE_A),
+        ("lan", TYPE_A),
+        ("5.0.0.10.in-addr.arpa", TYPE_PTR),
+        ("10.in-addr.arpa", TYPE_PTR),
+        ("1.0.16.172.in-addr.arpa", TYPE_PTR),
+        ("1.0.31.172.in-addr.arpa", TYPE_PTR),
+        ("1.1.168.192.in-addr.arpa", TYPE_PTR),
+        ("1.1.254.169.in-addr.arpa", TYPE_PTR),
+        ("1.0.64.100.in-addr.arpa", TYPE_PTR),
+        ("1.0.127.100.in-addr.arpa", TYPE_PTR),
+    ];
+    let public = [
+        ("example.com", TYPE_A),
+        ("local.example.com", TYPE_A),
+        ("mylan.example", TYPE_A),
+        ("1.0.15.172.in-addr.arpa", TYPE_PTR),
+        ("1.0.32.172.in-addr.arpa", TYPE_PTR),
+        ("1.1.169.192.in-addr.arpa", TYPE_PTR),
+        ("1.0.128.100.in-addr.arpa", TYPE_PTR),
+        ("1.0.63.100.in-addr.arpa", TYPE_PTR),
+        ("1.1.1.1.in-addr.arpa", TYPE_PTR),
+        ("172.in-addr.arpa", TYPE_PTR),
+    ];
+    for mode in [TunnelMode::All, TunnelMode::AllExcept, TunnelMode::OnlyListed] {
+        // Even when listed for the tunnel (Only listed with *.local).
+        let s = setup(mode, &["*.local", "example.com", "*.example.com"]);
+        for (i, (name, qtype)) in local.iter().enumerate() {
+            s.service.answer(&query(i as u16, name, *qtype), &link(), None).await;
+            assert!(s.tunnel.calls().is_empty(), "{mode:?} {name}: never through the tunnel");
+            assert_eq!(s.direct.calls().len(), i + 1, "{mode:?} {name}: the link's DNS");
+        }
+    }
+    // The other names still go through the tunnel in mode All.
+    let s = setup(TunnelMode::All, &[]);
+    for (i, (name, qtype)) in public.iter().enumerate() {
+        s.service.answer(&query(i as u16, name, *qtype), &link(), None).await;
+        assert_eq!(s.tunnel.calls().len(), i + 1, "{name}: through the tunnel");
+    }
+    assert!(s.direct.calls().is_empty());
+}
+
+#[test]
+fn local_names_by_kind() {
+    for name in ["printer", "nas.local", "local", "a.b.lan", "home.arpa", "x.home.arpa", "svc.internal", "4.3.2.10.in-addr.arpa"] {
+        assert!(is_local_name(name), "{name}");
+    }
+    for name in ["", "example.com", "notlocal", "xlocal.com", "local.com", "home.arpa.example", "x.in-addr.arpa", "in-addr.arpa", "1.2.3.4.ip6.arpa"] {
+        // "notlocal" is one label: local.
+        assert_eq!(is_local_name(name), name == "notlocal", "{name}");
+    }
+}
+
+// ---- audit 2, tester ----
+
+#[tokio::test(start_paused = true)]
+async fn local_names_go_to_the_links_dns_whatever_the_case_the_tunnel_state_or_the_query_type() {
+    // Case is folded before the check (the wire has no trailing dot, only labels).
+    let names = ["PRINTER", "Nas.Local", "Router.LAN", "HUB.HOME.ARPA", "Svc.Internal", "5.0.0.10.IN-ADDR.ARPA", "1.0.17.172.in-addr.arpa", "9.9.168.192.in-addr.arpa"];
+    for up in [true, false] {
+        for mode in [TunnelMode::All, TunnelMode::AllExcept, TunnelMode::OnlyListed, TunnelMode::Off] {
+            let s = setup(mode, &["*.local", "*.lan"]);
+            s.up.store(up, Ordering::Relaxed);
+            for (i, name) in names.iter().enumerate() {
+                for qtype in [TYPE_A, TYPE_AAAA, TYPE_PTR] {
+                    s.service.answer(&query(i as u16, name, qtype), &link(), None).await;
+                }
+            }
+            assert!(s.tunnel.calls().is_empty(), "{mode:?} up={up}: a local name reached the tunnel");
+            assert!(!s.direct.calls().is_empty(), "{mode:?} up={up}");
+        }
+    }
+}
+
+#[test]
+fn local_name_boundaries() {
+    // Inside.
+    for name in [
+        "a",
+        "x",
+        "a.local",
+        "a.b.c.local",
+        "a.lan",
+        "a.home.arpa",
+        "a.internal",
+        "10.in-addr.arpa",
+        "0.10.in-addr.arpa",
+        "255.255.255.10.in-addr.arpa",
+        "16.172.in-addr.arpa",
+        "31.172.in-addr.arpa",
+        "1.31.172.in-addr.arpa",
+        "168.192.in-addr.arpa",
+        "254.169.in-addr.arpa",
+        "64.100.in-addr.arpa",
+        "127.100.in-addr.arpa",
+    ] {
+        assert!(is_local_name(name), "{name} is local");
+    }
+    // Just outside, or only look-alikes. None of these are the local network.
+    for name in [
+        "internal.example",
+        "local.example.com",
+        "lan.example.com",
+        "home.arpa.example.com",
+        "a.xlocal.com",
+        "a.local.com",
+        "a.localx",
+        "a.lan2",
+        "a.arpa",
+        "arpa.home",
+        "15.172.in-addr.arpa",
+        "32.172.in-addr.arpa",
+        "0.172.in-addr.arpa",
+        "172.in-addr.arpa",
+        "192.in-addr.arpa",
+        "167.192.in-addr.arpa",
+        "169.192.in-addr.arpa",
+        "168.169.in-addr.arpa",
+        "253.169.in-addr.arpa",
+        "255.169.in-addr.arpa",
+        "63.100.in-addr.arpa",
+        "128.100.in-addr.arpa",
+        "100.in-addr.arpa",
+        "1.in-addr.arpa",
+        "11.in-addr.arpa",
+        "9.in-addr.arpa",
+        "in-addr.arpa",
+        "10.in-addr.arpa.example.com",
+        "10.in-addr.arpa.x",
+        "10.ip6.arpa",
+        "a.b.ip6.arpa",
+        "..",
+        "a..b",
+        ".",
+    ] {
+        assert!(!is_local_name(name), "{name} is not local");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn near_miss_names_follow_the_normal_rules() {
+    let s = setup(TunnelMode::All, &[]);
+    let names = ["internal.example", "local.example.com", "lan.example.com", "32.172.in-addr.arpa", "15.172.in-addr.arpa", "128.100.in-addr.arpa", "63.100.in-addr.arpa"];
+    for (i, name) in names.iter().enumerate() {
+        let qtype = if name.ends_with("arpa") { TYPE_PTR } else { TYPE_A };
+        s.service.answer(&query(i as u16, name, qtype), &link(), None).await;
+        assert_eq!(s.tunnel.calls().len(), i + 1, "{name}: through the tunnel in mode All");
+    }
+    assert!(s.direct.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listed_name_is_kept_until_just_before_an_hour_and_an_unlisted_one_goes_with_its_ttl() {
+    let s = bank_setup();
+    // TTL below the minimum, at the minimum, and above the maximum.
+    let listed = ["h0.klikbca.com", "h1.klikbca.com", "h2.klikbca.com"];
+    let unlisted = ["h0.example.org", "h1.example.org", "h2.example.org"];
+    for (i, ttl) in [1u32, 30, 99_999].into_iter().enumerate() {
+        s.direct.set(Behaviour::Answer(vec![Rec::A(listed[i], Ipv4Addr::new(103, 28, 0, 20 + i as u8), ttl)]));
+        s.service.answer(&query(i as u16, listed[i], TYPE_A), &link(), None).await;
+    }
+    for (i, ttl) in [1u32, 30, 99_999].into_iter().enumerate() {
+        s.tunnel.set(Behaviour::Answer(vec![Rec::A(unlisted[i], Ipv4Addr::new(104, 16, 0, 20 + i as u8), ttl)]));
+        s.service.answer(&query(10 + i as u16, unlisted[i], TYPE_A), &link(), None).await;
+    }
+    tokio::time::advance(DOMAIN_TTL_MAX - Duration::from_secs(1)).await;
+    for i in 0..3u8 {
+        assert!(!s.table.lookup(Ipv4Addr::new(103, 28, 0, 20 + i)).is_empty(), "listed {i} after 3599 s");
+    }
+    // Unlisted: 1 and 30 s are lifted to 30 s; 99999 is cut to an hour, so it is still there.
+    assert!(s.table.lookup(Ipv4Addr::new(104, 16, 0, 20)).is_empty());
+    assert!(s.table.lookup(Ipv4Addr::new(104, 16, 0, 21)).is_empty());
+    assert!(!s.table.lookup(Ipv4Addr::new(104, 16, 0, 22)).is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for i in 0..3u8 {
+        assert!(s.table.lookup(Ipv4Addr::new(103, 28, 0, 20 + i)).is_empty(), "listed {i} after an hour");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listed_names_outlive_a_flood_of_unlisted_names_that_fills_the_table() {
+    let s = bank_setup();
+    s.direct.set(Behaviour::Answer(vec![Rec::A("a.klikbca.com", BANK_IP, 60)]));
+    s.service.answer(&query(1, "a.klikbca.com", TYPE_A), &link(), None).await;
+    // More unlisted answers than the table holds, each for another address.
+    let keep = |n: &str| n.ends_with("klikbca.com");
+    for i in 0..(DOMAIN_TABLE_MAX as u32 * 2) {
+        s.table.record_with(Ipv4Addr::from(0x6800_0000 + i), "x.example.org", Duration::from_secs(3600), &keep);
+    }
+    assert!(s.table.len() <= DOMAIN_TABLE_MAX);
+    assert_eq!(names_of(&s.table, BANK_IP), ["a.klikbca.com"], "still there under pressure");
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(names_of(&s.table, BANK_IP), ["a.klikbca.com"], "and after ten minutes");
+}
+
+// ---- fix round 0: loopback and IPv6 local reverse zones ----
+
+/// The `ip6.arpa` name of `ip` (32 hex digits, backwards).
+fn ip6_arpa(ip: &str) -> String {
+    let ip: Ipv6Addr = ip.parse().expect("ip");
+    let hex: String = ip.octets().iter().map(|b| format!("{b:02x}")).collect();
+    let mut labels: Vec<String> = hex.chars().rev().map(|c| c.to_string()).collect();
+    labels.push("ip6.arpa".into());
+    labels.join(".")
+}
+
+#[test]
+fn loopback_and_ipv6_local_reverse_zones_are_local() {
+    let local = [
+        "1.0.0.127.in-addr.arpa".to_string(),
+        "127.in-addr.arpa".into(),
+        "9.9.255.127.in-addr.arpa".into(),
+        ip6_arpa("::1"),
+        ip6_arpa("fe80::1"),
+        ip6_arpa("febf:ffff::1"),
+        ip6_arpa("fc00::1"),
+        ip6_arpa("fd12:3456::1"),
+        // Zones given by just enough digits.
+        "8.e.f.ip6.arpa".into(),
+        "b.e.f.ip6.arpa".into(),
+        "c.f.ip6.arpa".into(),
+        "d.f.ip6.arpa".into(),
+        "0.0.c.f.ip6.arpa".into(),
+    ];
+    for name in &local {
+        assert!(is_local_name(name), "{name}");
+    }
+    // Next to them, but not local.
+    let mut not_one = ip6_arpa("::1");
+    not_one.replace_range(0..1, "2"); // ::2
+    let near = [
+        "1.0.0.126.in-addr.arpa".to_string(),
+        "1.0.0.128.in-addr.arpa".into(),
+        not_one,
+        ip6_arpa("::"),
+        ip6_arpa("::1:0"),
+        ip6_arpa("2001:db8::1"),
+        ip6_arpa("fec0::1"),
+        ip6_arpa("fe7f::1"),
+        ip6_arpa("fb00::1"),
+        ip6_arpa("fe00::1"),
+        // ::1 with a digit missing, or one too many.
+        ip6_arpa("::1").replacen("1.0.", "1.", 1),
+        format!("0.{}", ip6_arpa("::1")),
+        // Not enough digits to tell, or not digits.
+        "e.f.ip6.arpa".into(),
+        "f.ip6.arpa".into(),
+        "1.ip6.arpa".into(),
+        "x.c.f.ip6.arpa".into(),
+        "10.c.f.ip6.arpa".into(),
+        "c.f.ip6.arpa.example".into(),
+        "ip6.arpa".into(),
+    ];
+    for name in &near {
+        assert!(!is_local_name(name), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_and_ipv6_local_reverse_lookups_go_to_the_links_dns() {
+    let s = setup(TunnelMode::All, &[]);
+    let names = ["1.0.0.127.in-addr.arpa".to_string(), ip6_arpa("::1"), ip6_arpa("fe80::1"), ip6_arpa("fd00::5")];
+    for (i, name) in names.iter().enumerate() {
+        s.service.answer(&query(i as u16, name, TYPE_PTR), &link(), None).await;
+    }
+    assert!(s.tunnel.calls().is_empty());
+    assert_eq!(s.direct.calls().len(), names.len());
+    s.service.answer(&query(9, &ip6_arpa("2001:db8::1"), TYPE_PTR), &link(), None).await;
+    assert_eq!(s.tunnel.calls().len(), 1, "a public address's reverse lookup goes through the tunnel");
 }

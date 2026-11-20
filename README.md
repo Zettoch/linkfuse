@@ -86,10 +86,10 @@ dark look (the colours of its icon), with short animations.
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
   daily data caps and *Mobile data* (Backup only / When full / Always), the tunnel,
-  notifications and start when I log in. Changes collect in a bar at the bottom: *Save* writes only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping
-  your comments and every other setting, after checking the result is valid (the previous file
-  is kept as `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes
-  them.
+  notifications and start when I log in. Changes collect in a bar at the bottom: *Save* writes
+  only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your comments and every
+  other setting, after checking the result is valid (the previous file is kept as
+  `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes them.
   The **Tunnel** card pairs this PC with your own server: it shows this PC's public key (with
   *Copy*) and takes the server's address and key, checked like `linkfuse server pair` checks
   them. Pairing is saved at once. Then the mode (*Off / All / Only listed / All except listed*)
@@ -139,10 +139,11 @@ settings file. Only one LinkFuse window runs at a time: opening it again (for ex
 desktop shortcut while it sits in the tray) brings the running one to the front.
 
 **Start when you log in:** switch it on under *Settings → App* (or in the tray menu). LinkFuse
-then starts in the tray (no window) in whole-system mode after you log in, without a UAC prompt; if the network
-isn't ready yet it keeps trying for 3 minutes. This creates a Windows scheduled task named
-`LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest privileges, for your account
-only. Because that task runs LinkFuse as administrator, the option is offered only for a copy
+then starts in the tray (no window) in whole-system mode after you log in, without a UAC
+prompt; if the network isn't ready yet it keeps trying for 3 minutes. This creates a Windows
+scheduled task named `LinkFuse` that runs `linkfuse-gui.exe --tray` with the highest
+privileges, for your account only. Because that task runs LinkFuse as administrator, the
+option is offered only for a copy
 in Program Files (admin-only); for a copy anywhere else, a program running as you could replace
 it and gain administrator rights at your next login. Switch it off to remove the task.
 
@@ -167,9 +168,9 @@ short steps instead of the screens. LinkFuse doesn't start until you press *Fini
    setup says so, and you can switch one off. *Check again* looks once more, for example after
    you plug in a phone.
 2. **Daily data caps**: *Mobile data* (Backup only by default), and a cap for each connection
-   you kept on. Connections that Windows marks as metered, or that look like phone USB tethering, are pointed
-   out. LinkFuse only suggests: nothing gets a cap unless you switch it on (see
-   [Mobile data](#mobile-data-daily-caps-and-data-saver)).
+   you kept on. Connections that Windows marks as metered, or that look like phone USB
+   tethering, are pointed out. LinkFuse only suggests: nothing gets a cap unless you switch it
+   on (see [Mobile data](#mobile-data-daily-caps-and-data-saver)).
 3. **Start when you log in**: yes or no. It is offered only for a copy in Program Files that runs
    as administrator (see *Start when you log in* above); otherwise the setup says why and skips
    it.
@@ -205,13 +206,14 @@ linkfuse server pair     # pair this PC with your own tunnel server
 linkfuse tunnel status   # the tunnel's settings and this PC's public key
 ```
 
-`server pair` makes this PC's tunnel key the first time and prints its public key. Paste that
-key into the server (its install script asks for it). Then type the server's address (`ip` or
-`ip:port`; the port is 443 if left out) and paste the server's public key. LinkFuse checks both
-and saves them in the config file. The first pairing also sets the tunnel mode to
-`all_except`, with the suggested banking and government domains going direct. The tunnel
-starts with the next whole-system run. Ctrl+C stops pairing with nothing saved in the config
-file (the PC's key file may already be made).
+`server pair` makes this PC's tunnel key the first time and prints its public key. Give that
+key to the server with `sudo linkfuse-server set-client <key>`, then `sudo systemctl restart
+linkfuse-server` (see [docs/server.md](docs/server.md#pair-the-pc)). Then type the server's
+address (`ip` or `ip:port`; the port is 443 if left out) and paste the server's public key.
+LinkFuse checks both and saves them in the config file. The first pairing also sets the tunnel
+mode to `all_except`, with the suggested banking and government domains going direct. The
+tunnel starts with the next whole-system run. Ctrl+C stops pairing with nothing saved in the
+config file (the PC's key file may already be made).
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
 your user account (see [The key](#the-key)). If the file can't be read, LinkFuse says so and
@@ -455,9 +457,10 @@ proxy mode never uses it.
 
 The PC and the server each make a key pair and keep only the other's public key. Pair once,
 under *Settings → Tunnel* or with `linkfuse server pair` (see [Usage](#usage-console-app)):
-give the server this PC's public key (`sudo linkfuse-server set-client <key>`), then enter the
-server's address and paste its public key here. The first pairing sets the mode to *All except
-listed*, with the suggested banking and government sites going direct.
+give the server this PC's public key (`sudo linkfuse-server set-client <key>`, then `sudo
+systemctl restart linkfuse-server`; see [docs/server.md](docs/server.md#pair-the-pc)), then
+enter the server's address and paste its public key here. The first pairing sets the mode to
+*All except listed*, with the suggested banking and government sites going direct.
 
 ### Which connections use it
 
@@ -482,8 +485,9 @@ listed*, with the suggested banking and government sites going direct.
 - **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
   `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),
-  multicast and the reserved ranges above `224.0.0.0`, the server's own address, and LinkFuse's
-  own connections (health checks, the tunnel itself). The server refuses the same ranges.
+  multicast and the reserved ranges above `224.0.0.0`, the server's own address (kept up
+  to date when you change the server or switch the mode on), and LinkFuse's own connections
+  (health checks, the tunnel itself). The server refuses the same ranges.
 
 **DNS.** While the tunnel is set up, LinkFuse answers DNS for its adapter itself, so it knows
 which name each address was looked up as. Names that go through the tunnel are looked up at
@@ -491,9 +495,13 @@ which name each address was looked up as. Names that go through the tunnel are l
 servers of the link that carries them. Most programs look names up through Windows, and then
 LinkFuse can't tell which program asked: those lookups follow the Sites list only. So when you
 list an app, also list the sites it uses, or its lookups may go the other way. While the mode
-isn't Off and the Sites list has entries, the names and addresses of well-known encrypted DNS
-services (DNS over HTTPS and TLS) are refused, so browsers fall back to Windows' DNS and the
-Sites list keeps working.
+isn't Off and the Sites list has entries, the names and addresses (IPv4 and IPv6) of
+well-known encrypted DNS services (DNS over HTTPS and TLS) are refused, so browsers fall back
+to Windows' DNS and the Sites list keeps working. Names of the local network (a printer's
+one-label name, `.local`, `.lan`, `.home.arpa`, `.internal`, reverse lookups of private,
+loopback and IPv6 local addresses) are always looked up at the link's own DNS servers. A
+listed name is remembered for an hour after each lookup, so programs that keep using an
+address for a long time still get the listed way.
 
 **When the server can't be reached** (no answer for 5 seconds on every link, or the handshake
 fails), new connections go direct, exactly as without the tunnel. LinkFuse keeps trying in the
@@ -509,11 +517,16 @@ The usage history keeps that total under the name `(LinkFuse tunnel)`.
 ### The key
 
 This PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows
-(DPAPI) for your Windows user account. It is never in the config file. Other user accounts
-can't decrypt it, and neither can a copy on another PC (with a roaming profile, your account
-may also read it on other PCs). But any program that runs as you can ask Windows to decrypt
-it: DPAPI doesn't protect against malware running under your account. If the file can't be
-read, `linkfuse server pair --new-key` makes a new key (see [Usage](#usage-console-app)).
+(DPAPI) for your Windows user account. It is never in the config file. Other standard accounts
+can't decrypt it; an administrator on this PC can act as you while you're logged on. A copy on
+another PC can't be decrypted either (with a roaming profile, your account may also read it on
+other PCs). But any program that runs as you can ask Windows to decrypt it: DPAPI doesn't
+protect against malware running under your account. If the file can't be read, `linkfuse
+server pair --new-key` makes a new key (see [Usage](#usage-console-app)).
+
+The key file is saved with a hard link, so a key that is already there is never overwritten.
+That needs `%APPDATA%` on an NTFS drive: on FAT32, exFAT and some network drives, saving the
+key fails with a message that says so.
 
 LinkFuse runs as administrator. If you start it with *another* administrator account (a
 standard user typing an admin's password), it uses that account's `%APPDATA%`: its own settings
@@ -580,11 +593,32 @@ way.
   adapter); one left behind by a crash is cleared at the next start of whole-system mode. The
   metric goes with the adapter. While the tunnel's mode isn't off and its rules list domains,
   LinkFuse also refuses connections to well-known encrypted DNS services (DNS over HTTPS and
-  TLS), so browsers fall back to the system's DNS.
+  TLS), over IPv4 and IPv6, so browsers fall back to the system's DNS. Names of the local
+  network (one-label names, `.local`, `.lan`, `.home.arpa`, `.internal`, and reverse lookups
+  of private and loopback addresses: 10/8, 127/8, 172.16/12, 192.168/16, 169.254/16,
+  100.64/10, and IPv6 ::1, fe80::/10, fc00::/7) are always asked of the connection's own DNS
+  server, never through the tunnel, so the server doesn't learn them. Encrypted DNS split into
+  IPv6 fragments is refused too.
 - **The tunnel** uses Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s, as WireGuard does) from the
   `snow` library, with new keys every 2 minutes and a check against replayed packets. No
   cryptography of our own. Each side keeps only the other's public key; the PC's private key is
   encrypted for your Windows user (see [The key](#the-key)).
+- **What the server can send to this PC.** Only replies on connections that went through the
+  tunnel reach Windows, and ICMP errors about them (such as "fragmentation needed"). LinkFuse
+  drops everything else that comes out of the tunnel: new connections from outside, IPv6,
+  malformed packets. So even a server in the wrong hands can't reach this PC's services, as
+  your home router keeps the internet out.
+- **Who decides where the tunnel goes.** The server's address and key are in
+  `linkfuse.toml`, which any program running as you can change, and such a program can also
+  read or replace the key file (DPAPI doesn't stop it, see [The key](#the-key)). So it could
+  send your tunnelled traffic, from every app, to a server of its own. Keep programs you don't
+  trust off your account. A pairing record that only an administrator can change is planned.
+- **The tunnel is not a privacy guarantee for every address.** One address can serve several
+  names, and a listed name wins (see [Which connections use it](#which-connections-use-it)).
+  In *All except listed*, a connection to an address that was also looked up as a listed name
+  goes direct, with your own IP address. Whoever controls the DNS of a name under a listed
+  domain (for example `*.go.id`) can point it at any address and so pull connections to that
+  address out of the tunnel.
 - **The server's exposure**: one UDP port (443), and nothing else. It stays silent to any packet
   that doesn't carry a valid check made with its public key (`mac1`, as in WireGuard), so a port
   scan sees nothing, and only the one paired PC can finish a handshake. It never forwards to
@@ -642,3 +676,12 @@ Planned:
   needs a credit card or a debit card that works like one). Until then, use a download manager
   with multi-part downloads to get the combined speed for big files.
 - Android app (VpnService + Wi-Fi + cellular)
+
+After 0.6:
+
+- A pairing record that only an administrator can change (in the registry or
+  `%ProgramData%`), checked at each start, so a program running as you can't point the tunnel
+  at another server.
+- Find `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup instead of the
+  environment variables, which a program running as you can set for programs you later start
+  as administrator.

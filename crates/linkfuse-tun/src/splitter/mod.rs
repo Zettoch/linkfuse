@@ -4,7 +4,8 @@
 //! The adapter reader hands every captured IPv4 packet to [`Splitter::route`]. The first packet
 //! of a flow (protocol + source + destination) decides its route, with [`decide`]:
 //! 1. the built-in direct list ([`linkfuse_wire::NEVER_TUNNELLED`], the list the server
-//!    refuses, plus the adapter's own range and the tunnel server) always goes direct;
+//!    refuses, plus the adapter's own range and the tunnel server, kept current with
+//!    [`Splitter::set_server`]) always goes direct;
 //! 2. while the tunnel is not up, new flows go direct (fail-open);
 //! 3. otherwise the rules decide, by the program and every name its address was looked up as
 //!    (a listed name wins). In All except with an app list, a flow whose program is unknown
@@ -29,9 +30,13 @@
 //!
 //! The caller forwards [`ipv4_packet`] (the packet without trailing bytes) and calls
 //! [`Splitter::sweep`] every 5 to 10 seconds. IPv6 is not handled here.
+//!
+//! Packets that come out of the tunnel reach the program only if [`Splitter::is_tunnel_reply`]
+//! says so: a reply on a live tunnel flow, or an ICMP error about one. The server could send
+//! anything; this keeps it as closed as the home router keeps the internet.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,10 +48,15 @@ use crate::dns::{ADAPTER_DNS, is_doh_endpoint};
 use crate::flows::in_net;
 use linkfuse_wire::NEVER_TUNNELLED;
 
+/// The IP protocol number of ICMP.
+pub const ICMP: u8 = 1;
 /// The IP protocol number of TCP.
 pub const TCP: u8 = 6;
 /// The IP protocol number of UDP.
 pub const UDP: u8 = 17;
+/// The ICMP errors that can be about a flow: destination unreachable (with "fragmentation
+/// needed", for the path MTU), time exceeded, and parameter problem.
+const ICMP_ERRORS: [u8; 3] = [3, 11, 12];
 
 /// Most flows remembered. The least recently seen one makes room.
 pub const FLOW_TABLE_MAX: usize = 65_536;
@@ -203,6 +213,36 @@ fn parse(pkt: &[u8]) -> Option<(Parsed, Option<FragKey>, usize)> {
     Some((parsed, first_fragment, v4.len))
 }
 
+/// The flow an ICMP error is about: the TCP or UDP packet it quotes (its header and first 8
+/// bytes), as the program sent it. `None` for anything else: another ICMP type, a fragment, a
+/// quote that is not a whole first fragment of TCP or UDP, or one not sent from the address
+/// the error goes to.
+fn icmp_error_flow(pkt: &[u8]) -> Option<FlowKey> {
+    let outer = parse_v4(pkt)?;
+    if outer.proto != ICMP || outer.more_fragments || outer.offset != 0 {
+        return None;
+    }
+    // Type, code, checksum and 4 unused bytes, then the quote.
+    if !ICMP_ERRORS.contains(outer.payload.first()?) {
+        return None;
+    }
+    let quote = outer.payload.get(8..)?;
+    let first = *quote.first()?;
+    let ihl = usize::from(first & 0x0f) * 4;
+    if first >> 4 != 4 || ihl < 20 {
+        return None;
+    }
+    let be = |at: usize| quote.get(at..at + 2).and_then(|b| <[u8; 2]>::try_from(b).ok()).map(u16::from_be_bytes);
+    let addr = |at: usize| quote.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(Ipv4Addr::from);
+    let proto = *quote.get(9)?;
+    let (src, dst) = (addr(12)?, addr(16)?);
+    if (proto != TCP && proto != UDP) || be(6)? & 0x1fff != 0 || src != outer.dst {
+        return None;
+    }
+    let (sport, dport) = (be(ihl)?, be(ihl + 2)?);
+    Some(FlowKey { proto, src: SocketAddrV4::new(src, sport), dst: SocketAddrV4::new(dst, dport) })
+}
+
 impl FlowKey {
     /// The flow of an IPv4 TCP or UDP packet, and its TCP flags. `None` for anything else: not
     /// IPv4, malformed, another protocol, or a fragment other than the first (no ports).
@@ -263,12 +303,14 @@ pub fn decide(
 
 /// Whether a new flow to `dst` must be refused because it goes to a public encrypted DNS
 /// service (while the mode is not off and the rules have domains), so that the program falls
-/// back to the system's DNS. TCP gets a reset, UDP (QUIC, DNS over QUIC) is dropped.
-pub fn refuse_doh(rules: &TunnelRules, dst: SocketAddrV4, proto: u8) -> bool {
+/// back to the system's DNS. TCP gets a reset, UDP (QUIC, DNS over QUIC) is dropped. The same
+/// for IPv4 and IPv6.
+pub fn refuse_doh(rules: &TunnelRules, dst: impl Into<SocketAddr>, proto: u8) -> bool {
+    let dst = dst.into();
     (proto == TCP || proto == UDP)
         && rules.mode() != TunnelMode::Off
         && rules.has_domains()
-        && is_doh_endpoint((*dst.ip()).into(), dst.port())
+        && is_doh_endpoint(dst.ip(), dst.port())
 }
 
 /// Whether finding the program could change a new flow's route (see the module docs).
@@ -439,6 +481,12 @@ impl FlowTable {
         seen(&mut self.lru, &mut self.next, key, flow, now);
     }
 
+    /// Whether `key` (as the program sent it) is a live flow that goes through the tunnel.
+    /// Changes nothing.
+    pub fn is_tunnel(&self, key: FlowKey, now: Instant) -> bool {
+        self.flows.get(&key).is_some_and(|f| f.route == Route::Tunnel && !f.expired(key.proto, self.udp_idle, now))
+    }
+
     /// Forgets every flow that goes through the tunnel; returns how many.
     pub fn forget_tunnel_flows(&mut self) -> usize {
         let before = self.flows.len();
@@ -475,6 +523,62 @@ struct FragKey {
     src: Ipv4Addr,
     dst: Ipv4Addr,
     id: u16,
+}
+
+/// Fragmented datagrams and the flow of each, for their later fragments (which carry no
+/// ports). Each is remembered for [`FRAGMENT_TTL`]; at most [`FRAGMENTS_MAX`] (the oldest
+/// makes room, and expired ones are the oldest): O(log n) per first fragment.
+#[derive(Debug, Default)]
+struct FragmentTable {
+    /// The flow, when the first fragment was seen, and its key in `order`.
+    by_key: HashMap<FragKey, (FlowKey, Instant, u64)>,
+    /// The remembered datagrams, oldest first.
+    order: BTreeMap<u64, FragKey>,
+    next: u64,
+}
+
+impl FragmentTable {
+    fn remember(&mut self, frag: FragKey, key: FlowKey, now: Instant) {
+        if let Some((_, _, old)) = self.by_key.remove(&frag) {
+            self.order.remove(&old);
+        }
+        while self.by_key.len() >= FRAGMENTS_MAX {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            self.by_key.remove(&oldest);
+        }
+        let seq = self.next;
+        self.next += 1;
+        self.by_key.insert(frag, (key, now, seq));
+        self.order.insert(seq, frag);
+    }
+
+    /// The flow of a datagram whose first fragment was seen less than [`FRAGMENT_TTL`] ago.
+    /// An expired one is forgotten.
+    fn flow_of(&mut self, frag: FragKey, now: Instant) -> Option<FlowKey> {
+        let &(key, seen, seq) = self.by_key.get(&frag)?;
+        if now.saturating_duration_since(seen) >= FRAGMENT_TTL {
+            self.by_key.remove(&frag);
+            self.order.remove(&seq);
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Forgets the expired datagrams.
+    fn sweep(&mut self, now: Instant) {
+        let order = &mut self.order;
+        self.by_key.retain(|_, (_, seen, seq)| {
+            let keep = now.saturating_duration_since(*seen) < FRAGMENT_TTL;
+            if !keep {
+                order.remove(seq);
+            }
+            keep
+        });
+    }
+
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
 }
 
 /// What the splitter tells the adapter reader to do with a packet.
@@ -520,10 +624,11 @@ pub type NamesOf = Box<dyn Fn(Ipv4Addr) -> Vec<Arc<str>> + Send + Sync>;
 /// Whether the tunnel is up now.
 pub type TunnelIsUp = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// The fixed settings of a [`Splitter`].
+/// The settings of a [`Splitter`].
 #[derive(Debug, Clone, Copy)]
 pub struct SplitterConfig {
-    /// The tunnel server's address: always direct.
+    /// The tunnel server's address: always direct. It can change later
+    /// ([`Splitter::set_server`]).
     pub server: Option<Ipv4Addr>,
     /// The adapter's own subnet: always direct.
     pub own_net: (Ipv4Addr, u8),
@@ -542,12 +647,11 @@ pub struct Splitter {
     flows: FlowTable,
     pending: HashMap<FlowKey, Pending>,
     pending_bytes: usize,
-    /// Fragmented datagrams: their flow, when the first fragment was seen, and its key in
-    /// `fragment_order`.
-    fragments: HashMap<FragKey, (FlowKey, Instant, u64)>,
-    /// The remembered datagrams, oldest first.
-    fragment_order: BTreeMap<u64, FragKey>,
-    fragment_next: u64,
+    /// Fragmented datagrams the programs sent.
+    fragments: FragmentTable,
+    /// Fragmented replies that came out of the tunnel, with the tunnel flow (as the program
+    /// sent it) each belongs to.
+    reply_fragments: FragmentTable,
 }
 
 impl std::fmt::Debug for Splitter {
@@ -569,10 +673,26 @@ impl Splitter {
             flows: FlowTable::new(config.udp_idle),
             pending: HashMap::new(),
             pending_bytes: 0,
-            fragments: HashMap::new(),
-            fragment_order: BTreeMap::new(),
-            fragment_next: 0,
+            fragments: FragmentTable::default(),
+            reply_fragments: FragmentTable::default(),
         }
+    }
+
+    /// The tunnel server's address, which always goes direct, is now `server` (a new server,
+    /// or the first one: the mode was Off at start). New flows to the old one follow the rules;
+    /// flows already decided keep their route.
+    pub fn set_server(&mut self, server: Option<Ipv4Addr>) {
+        self.config.server = server;
+    }
+
+    /// The tunnel server's address that goes direct.
+    pub fn server(&self) -> Option<Ipv4Addr> {
+        self.config.server
+    }
+
+    /// The rules in force now.
+    pub fn rules(&self) -> Arc<TunnelRules> {
+        self.rules.get()
     }
 
     /// The way of one packet that a program sent (captured on the adapter).
@@ -592,7 +712,7 @@ impl Splitter {
             return Verdict::Dns;
         }
         if let Some(frag) = first_fragment {
-            self.remember_fragment(frag, key, now);
+            self.fragments.remember(frag, key, now);
         }
         if self.pending.contains_key(&key) {
             return self.hold(key, pkt);
@@ -661,12 +781,7 @@ impl Splitter {
     }
 
     fn route_fragment(&mut self, frag: FragKey, pkt: &[u8], now: Instant) -> Verdict {
-        let Some(&(key, seen, seq)) = self.fragments.get(&frag) else { return Verdict::Stack };
-        if now.saturating_duration_since(seen) >= FRAGMENT_TTL {
-            self.fragments.remove(&frag);
-            self.fragment_order.remove(&seq);
-            return Verdict::Stack;
-        }
+        let Some(key) = self.fragments.flow_of(frag, now) else { return Verdict::Stack };
         if self.pending.contains_key(&key) {
             return self.hold(key, pkt);
         }
@@ -674,22 +789,6 @@ impl Splitter {
             Some(route) => verdict(route),
             None => Verdict::Stack,
         }
-    }
-
-    /// Remembers the flow of a fragmented datagram. When full, the oldest goes (expired ones
-    /// are the oldest): O(log n) per first fragment.
-    fn remember_fragment(&mut self, frag: FragKey, key: FlowKey, now: Instant) {
-        if let Some((_, _, old)) = self.fragments.remove(&frag) {
-            self.fragment_order.remove(&old);
-        }
-        while self.fragments.len() >= FRAGMENTS_MAX {
-            let Some((_, oldest)) = self.fragment_order.pop_first() else { break };
-            self.fragments.remove(&oldest);
-        }
-        let seq = self.fragment_next;
-        self.fragment_next += 1;
-        self.fragments.insert(frag, (key, now, seq));
-        self.fragment_order.insert(seq, frag);
     }
 
     /// The program of a waiting flow is known (`app`: its file name, `None` if it couldn't be
@@ -742,6 +841,36 @@ impl Splitter {
         }
     }
 
+    /// Whether a well-formed IPv4 packet that came out of the tunnel may go on to the program:
+    /// - a TCP or UDP reply on a live flow that goes through the tunnel (its addresses and
+    ///   ports swapped);
+    /// - a later fragment of such a reply, when its first fragment passed less than
+    ///   [`FRAGMENT_TTL`] ago (a later fragment that comes before the first is dropped);
+    /// - an ICMP error (destination unreachable, time exceeded, parameter problem) about a
+    ///   packet of such a flow.
+    ///
+    /// Anything else was not asked for (a new connection from outside, another protocol, a
+    /// reply for a direct flow), and the caller drops it. Changes only the reply fragments.
+    pub fn is_tunnel_reply(&mut self, pkt: &[u8], now: Instant) -> bool {
+        let Some((parsed, first_fragment, _)) = parse(pkt) else { return false };
+        match parsed {
+            Parsed::Flow(key, _) => {
+                let flow = key.reversed();
+                if !self.flows.is_tunnel(flow, now) {
+                    return false;
+                }
+                if let Some(frag) = first_fragment {
+                    self.reply_fragments.remember(frag, flow, now);
+                }
+                true
+            }
+            Parsed::Fragment(frag) => {
+                self.reply_fragments.flow_of(frag, now).is_some_and(|flow| self.flows.is_tunnel(flow, now))
+            }
+            Parsed::Other => icmp_error_flow(pkt).is_some_and(|flow| self.flows.is_tunnel(flow, now)),
+        }
+    }
+
     /// Forgets every flow that goes through the tunnel (call it when the tunnel becomes
     /// unavailable): their next packet is decided again. Returns how many. Waiting flows are
     /// left alone: they are decided with the tunnel state at their answer.
@@ -761,14 +890,8 @@ impl Splitter {
     /// seconds so idle flows don't hold memory until the table is full.
     pub fn sweep(&mut self, now: Instant) {
         self.flows.sweep(now);
-        let order = &mut self.fragment_order;
-        self.fragments.retain(|_, (_, seen, seq)| {
-            let keep = now.saturating_duration_since(*seen) < FRAGMENT_TTL;
-            if !keep {
-                order.remove(seq);
-            }
-            keep
-        });
+        self.fragments.sweep(now);
+        self.reply_fragments.sweep(now);
     }
 
     pub fn flows(&self) -> &FlowTable {
@@ -788,6 +911,11 @@ impl Splitter {
     /// How many fragmented datagrams are remembered.
     pub fn fragments_len(&self) -> usize {
         self.fragments.len()
+    }
+
+    /// How many fragmented replies from the tunnel are remembered.
+    pub fn reply_fragments_len(&self) -> usize {
+        self.reply_fragments.len()
     }
 }
 

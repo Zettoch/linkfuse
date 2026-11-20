@@ -115,7 +115,7 @@ mod tests {
         let own = key(3);
         assert!(check_server_key(&"A".repeat(1_000_000), &own).is_err());
         assert!(check_server_address(&"9".repeat(1_000_000)).is_err());
-        for odd in ["\u{feff}1.2.3.4", "1.2.3.4\u{200b}", "\u{ff11}.2.3.4", "1.2.3.4\0"] {
+        for odd in ["\u{feff}203.0.113.4", "203.0.113.4\u{200b}", "\u{ff12}03.0.113.4", "203.0.113.4\0"] {
             assert!(check_server_address(odd).is_err(), "{odd:?}");
         }
     }

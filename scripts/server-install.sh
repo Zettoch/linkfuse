@@ -296,10 +296,15 @@ chown root:root -- "${IPT_SCRIPT}.new"
 chmod 0600 -- "${IPT_SCRIPT}.new"
 # The old helper's rules may name another internet interface (the VM's changed), and the new
 # helper would not find them. Remove them with the old helper first (only a root-owned file
-# written by this script). The service adds the new rules when it starts.
+# written by this script). The service adds the new rules when it restarts below. If this
+# script stops in between, the port stays closed (it fails closed) until the script is run
+# again: the new helper is then in place, and the restart adds its rules. Moving the removal
+# down to the restart would mean keeping the old helper in a second file until then, which an
+# interrupted run could leave behind.
 if [ -f "${IPT_SCRIPT}" ] && [ ! -L "${IPT_SCRIPT}" ] &&
     [ "$(stat -c '%u' -- "${IPT_SCRIPT}")" = "0" ] &&
     ! cmp -s -- "${IPT_SCRIPT}" "${IPT_SCRIPT}.new"; then
+    say "Removing the old iptables rules. If this script stops before it ends, run it again."
     sh "${IPT_SCRIPT}" remove ||
         say "Warning: could not remove the old iptables rules. Check them with: sudo iptables -S"
 fi

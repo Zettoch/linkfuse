@@ -675,8 +675,8 @@ mod tests {
     fn pairing_form_validates_like_the_cli() {
         let own = key(3);
         let server = key(4).to_base64();
-        let addresses = ["203.0.113.7", " 203.0.113.7:51820 ", "", "  ", "server.example.com", "2001:db8::1", "1.2.3.4:0",
-            "0.0.0.0", "1.2.3", "1.2.3.4:65536"];
+        let addresses = ["203.0.113.7", " 203.0.113.7:51820 ", "", "  ", "server.example.com", "2001:db8::1", "203.0.113.4:0",
+            "0.0.0.0", "1.2.3", "203.0.113.4:65536"];
         let keys = [server.clone(), format!("  {server}\r\n"), server[..40].to_string(), String::new(), own.to_base64(),
             format!("!{}", &server[1..]), "not a key".into()];
         for a in addresses {
@@ -810,12 +810,12 @@ mod tests {
         let good = key(4).to_base64();
         let shown = |a: &str| check_pairing(a, &good, &own).expect_err(a).address.expect("address error");
         assert_eq!(shown("0.0.0.0:443"), "Not a normal unicast IPv4 address (0.0.0.0:443).");
-        assert_eq!(shown("1.2.3.4:0"), "Port 0 is not allowed (1.2.3.4:0).");
+        assert_eq!(shown("203.0.113.4:0"), "Port 0 is not allowed (203.0.113.4:0).");
         assert_eq!(
             shown("[2001:db8::1]:443"),
             "The tunnel only works over IPv4; use the server's IPv4 address ([2001:db8::1]:443)."
         );
-        for a in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "1.2.3.4:0", "::1", "[2001:db8::1]:443"] {
+        for a in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "203.0.113.4:0", "::1", "[2001:db8::1]:443"] {
             let msg = shown(a);
             assert!(!msg.to_lowercase().contains("tunnel.server"), "{a}: {msg}");
             // The CLI keeps its text, key and all.
@@ -873,7 +873,7 @@ mod tests {
         let e = check_pairing("", "", &own).expect_err("both empty");
         assert_eq!((e.address.as_deref(), e.key.as_deref()), (Some("No address given."), Some("No key given.")));
         // Refused addresses: IPv6, unspecified, multicast, broadcast, port 0.
-        for bad in ["[2001:db8::1]:443", "2001:db8::1", "::1", "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "1.2.3.4:0"] {
+        for bad in ["[2001:db8::1]:443", "2001:db8::1", "::1", "0.0.0.0", "0.0.0.0:443", "224.0.0.1", "255.255.255.255", "203.0.113.4:0"] {
             let e = check_pairing(bad, &good_key, &own).expect_err(bad);
             let msg = e.address.unwrap_or_else(|| panic!("{bad} should be refused"));
             assert!(msg.ends_with('.') && msg.chars().next().is_some_and(char::is_uppercase), "{bad}: {msg}");

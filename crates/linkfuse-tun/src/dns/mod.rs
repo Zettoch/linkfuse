@@ -6,9 +6,11 @@
 //! that address can be matched to a domain rule.
 //!
 //! Where a question goes:
-//! - mode off, the tunnel not up, or a name or asking program that the rules keep direct: the
-//!   DNS servers of the link that carries the question (as Windows would ask them), sent from
-//!   that link's address. A link without DNS servers asks 1.1.1.1 over that link.
+//! - mode off, the tunnel not up, a name or asking program that the rules keep direct, or a
+//!   name of the local network ([`is_local_name`]: one label, `.local`, `.lan`, `.home.arpa`,
+//!   `.internal`, the reverse zones of private and local ranges): the DNS servers of the link
+//!   that carries the question (as Windows would ask them), sent from that link's address. A
+//!   link without DNS servers asks 1.1.1.1 over that link.
 //! - every other question: 1.1.1.1, then 8.8.8.8, through the tunnel, so the answers fit the
 //!   server's location. If both fail, the link's DNS servers are asked, so DNS keeps working
 //!   when the tunnel breaks (fail-open). The whole answer takes at most [`ANSWER_BUDGET`].
@@ -80,7 +82,8 @@ pub const UPSTREAM_EDNS_MAX: u16 = 1232;
 /// Shortest time an address is kept in the domain table, even if its TTL is shorter (programs
 /// often connect a bit after the TTL ran out).
 pub const DOMAIN_TTL_MIN: Duration = Duration::from_secs(30);
-/// Longest time an address is kept in the domain table.
+/// Longest time an address is kept in the domain table, and how long a listed name is kept
+/// (whatever its TTL).
 pub const DOMAIN_TTL_MAX: Duration = Duration::from_secs(3600);
 
 /// Longest CNAME chain followed in an answer.
@@ -149,12 +152,72 @@ const DOH_V6: [Ipv6Addr; 18] = [
 /// While the rules have domains, programs' connections there should be refused so that they
 /// fall back to the system's DNS. LinkFuse's own DNS questions use port 53 and don't count.
 pub fn is_doh_endpoint(ip: IpAddr, port: u16) -> bool {
-    if port != 443 && port != 853 {
-        return false;
-    }
+    (port == 443 || port == 853) && is_doh_address(ip)
+}
+
+/// Whether `ip` is an address of a well-known public DoH or DNS-over-TLS service (any port).
+pub fn is_doh_address(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => DOH_V4.contains(&v4),
         IpAddr::V6(v6) => DOH_V6.contains(&v6),
+    }
+}
+
+/// Name endings that only the local network knows (RFC 6762, RFC 8375, and the common
+/// home-router and company ones).
+const LOCAL_SUFFIXES: [&str; 4] = ["local", "lan", "home.arpa", "internal"];
+
+/// Whether a name (lower-case, no trailing dot) belongs to the local network: one label (a
+/// printer, a NAS), a [`LOCAL_SUFFIXES`] ending, or the reverse zone of a local range:
+/// `in-addr.arpa` for 10/8, 127/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, and
+/// `ip6.arpa` for ::1, fe80::/10 and fc00::/7 ([`is_local_ip6_zone`]). Such questions always
+/// go to the link's own DNS: the tunnel's resolver can't answer them, and they would tell the
+/// server about the home network.
+pub fn is_local_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if !name.contains('.') {
+        return true;
+    }
+    if LOCAL_SUFFIXES.iter().any(|s| name == *s || name.strip_suffix(s).is_some_and(|before| before.ends_with('.'))) {
+        return true;
+    }
+    if let Some(reversed) = name.strip_suffix(".ip6.arpa") {
+        return is_local_ip6_zone(reversed);
+    }
+    let Some(reversed) = name.strip_suffix(".in-addr.arpa") else { return false };
+    // The labels are the address backwards: the last one is its first byte.
+    let mut bytes = reversed.rsplit('.').map(|label| label.parse::<u8>().ok());
+    let Some(Some(first)) = bytes.next() else { return false };
+    let second = bytes.next().flatten();
+    match (first, second) {
+        (10 | 127, _) => true,
+        (172, Some(b)) => (16..=31).contains(&b),
+        (192, Some(168)) | (169, Some(254)) => true,
+        (100, Some(b)) => (64..=127).contains(&b),
+        _ => false,
+    }
+}
+
+/// Whether the labels before `ip6.arpa` (hex digits, the address backwards) name a local
+/// IPv6 address or range: `::1` (all 32 digits), or a zone inside fe80::/10 (link-local) or
+/// fc00::/7 (unique local), given by enough digits to tell.
+fn is_local_ip6_zone(reversed: &str) -> bool {
+    let mut nibbles = Vec::with_capacity(32);
+    for label in reversed.rsplit('.') {
+        let mut chars = label.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else { return false };
+        let Some(n) = c.to_digit(16) else { return false };
+        if nibbles.len() == 32 {
+            return false;
+        }
+        nibbles.push(n);
+    }
+    match nibbles.as_slice() {
+        [0xf, 0xc | 0xd, ..] | [0xf, 0xe, 0x8..=0xb, ..] => true,
+        [zeros @ .., 1] => nibbles.len() == 32 && zeros.iter().all(|n| *n == 0),
+        _ => false,
     }
 }
 
@@ -373,7 +436,10 @@ impl DomainTable {
     }
 
     /// Notes that `ip` is an address of `name`, for `ttl` (kept at least [`DOMAIN_TTL_MIN`],
-    /// at most [`DOMAIN_TTL_MAX`]). A name already held for `ip` gets the new expiry. A new
+    /// at most [`DOMAIN_TTL_MAX`]). A name that `keep` wants kept (a listed name) is kept for
+    /// [`DOMAIN_TTL_MAX`] whatever its TTL: some programs (Java, connection pools, banking
+    /// clients) keep using an address long after its TTL, and their new connections must still
+    /// get the listed treatment. A name already held for `ip` gets the new expiry. A new
     /// name always gets in. When `ip` already has [`NAMES_PER_IP`] names, or the table holds
     /// [`DOMAIN_TABLE_MAX`] names, one makes room: an expired name first, then the oldest
     /// recorded name for which `keep` is false, and only if `keep` is true for all of them the
@@ -385,8 +451,8 @@ impl DomainTable {
             return;
         }
         let now = Instant::now();
-        let expires = now + ttl.clamp(DOMAIN_TTL_MIN, DOMAIN_TTL_MAX);
         let kept = keep(&name);
+        let expires = now + if kept { DOMAIN_TTL_MAX } else { ttl.clamp(DOMAIN_TTL_MIN, DOMAIN_TTL_MAX) };
         let mut names = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let names = &mut *names;
         let recorded = names.next;
@@ -542,7 +608,8 @@ impl DnsService {
         if !off && rules.has_domains() && name.as_deref().is_some_and(is_refused_name) {
             return wire::error_reply(query, Some(q.end), rcode::NXDOMAIN);
         }
-        let via = if off || !(self.tunnel_up)() || !rules.wants_tunnel(app, name.as_deref()) {
+        let local = name.as_deref().is_some_and(is_local_name);
+        let via = if off || local || !(self.tunnel_up)() || !rules.wants_tunnel(app, name.as_deref()) {
             Via::Direct
         } else {
             Via::Tunnel

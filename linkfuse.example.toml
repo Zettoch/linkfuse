@@ -125,11 +125,15 @@ enabled = true
 # Domain names, like "klikbca.com" (that name only), or "*.go.id" (every name below go.id, but
 # not go.id itself). Letters a-z, digits and '-'; write international names in their xn-- form.
 # Case doesn't matter. At most 256.
-# To cover a site and its subdomains, list both forms, as the suggestions do. Pairing suggests:
-# "klikbca.com", "*.klikbca.com", "bca.co.id", "*.bca.co.id", "bri.co.id", "*.bri.co.id",
-# "bankmandiri.co.id", "*.bankmandiri.co.id", "bni.co.id", "*.bni.co.id", "*.go.id".
+# To cover a site and its subdomains, list both forms, as the suggestions do for each bank.
+# "*.go.id" alone is enough for the government sites, which all sit below go.id. Pairing
+# suggests: "klikbca.com", "*.klikbca.com", "bca.co.id", "*.bca.co.id", "bri.co.id",
+# "*.bri.co.id", "bankmandiri.co.id", "*.bankmandiri.co.id", "bni.co.id", "*.bni.co.id",
+# "*.go.id".
+# Names of the local network (one label, .local, .lan, .home.arpa, .internal) are always
+# looked up at the link's own DNS, whatever the lists say.
 # domains = []
 # Programs by file name only (no folder), ending in .exe, like "discord.exe". Case doesn't
-# matter. At most 256. Pairing adds the settings above (mode, server, server_key and, the first
-# time, domains) below this one.
+# matter. At most 256.
+# Pairing writes mode, server, server_key (and, the first time, domains) after this line.
 apps = []

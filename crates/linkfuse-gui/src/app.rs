@@ -100,14 +100,19 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
     let restart_needed = needs_restart(&form.edit, &form.saved);
     let was_on = form.saved.notifications;
     let before = form.saved.clone();
+    // The server and key stay as the file has them: only pairing changes them.
     let result = match path {
-        Some(p) => settings::save(p, &form.edit),
+        Some(p) => settings::save_keeping_pairing(p, &form.edit),
         None => Err(anyhow::anyhow!("%APPDATA% is not set")),
     };
     form.message_at = Instant::now();
     let mut commands = Vec::new();
     form.message = Some(match result {
         Ok(cfg) => {
+            // A pairing made elsewhere since the form was read (`linkfuse server pair`) is
+            // taken over; the tunnel then restarts with it below.
+            form.edit.tunnel_server = cfg.tunnel.server;
+            form.edit.tunnel_server_key.clone_from(&cfg.tunnel.server_key);
             form.saved = form.edit.clone();
             let on = form.saved.notifications;
             commands.push(Command::SetNotifications { on, announce: on && !was_on });
@@ -1418,28 +1423,41 @@ mod tests {
         cmds.iter().filter(|c| matches!(c, Command::Restart { .. })).count()
     }
 
+    const OTHER_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
     #[test]
-    fn a_server_or_key_edit_in_the_form_restarts_only_the_tunnel() {
-        let (dir, path, mut f) = saved_form("tunnel-server", paired_settings(TunnelMode::All));
-        f.edit.tunnel_server = Some("198.51.100.5:8443".parse().expect("addr"));
-        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
-        let sent = tunnel_commands(&cmds);
-        assert_eq!(sent.len(), 1, "{cmds:?}");
-        assert_eq!(sent[0].0, "restart tunnel");
-        assert_eq!(sent[0].1.server, Some("198.51.100.5:8443".parse().expect("addr")));
-        assert_eq!(restarts_of(&cmds), 0);
-        // A new key text: also a tunnel restart.
-        f.edit.tunnel_server_key = Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into());
-        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
-        assert_eq!(tunnel_commands(&cmds).iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"]);
-        // Both a server edit and a mode edit: the restart carries both (it re-reads everything).
-        f.edit.tunnel_server = Some("198.51.100.6:443".parse().expect("addr"));
+    fn a_save_never_undoes_a_pairing_made_elsewhere() {
+        // The file is paired to A and the form loaded; then `linkfuse server pair` pairs the
+        // file to B. A save of the form (a mode change) keeps B.
+        let (dir, path, mut f) = saved_form("tunnel-repaired", paired_settings(TunnelMode::All));
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        settings::save_pairing(&path, b, OTHER_KEY).expect("paired again");
         f.edit.tunnel_mode = TunnelMode::OnlyListed;
         let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        assert_eq!((file.server, file.server_key.as_deref()), (Some(b), Some(OTHER_KEY)), "the file keeps B");
+        assert_eq!(file.mode, TunnelMode::OnlyListed, "the mode change is saved");
+        // The form now holds B too, and the running tunnel moves to B (one command).
+        assert_eq!((f.saved.tunnel_server, f.edit.tunnel_server), (Some(b), Some(b)));
+        assert_eq!(f.saved.tunnel_server_key.as_deref(), Some(OTHER_KEY));
         let sent = tunnel_commands(&cmds);
-        assert_eq!(sent.iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"], "one command, not two: {cmds:?}");
-        assert_eq!(sent[0].1.mode, TunnelMode::OnlyListed);
-        assert!(!needs_restart(&f.edit, &f.saved));
+        assert_eq!(sent.iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"], "{cmds:?}");
+        assert_eq!((sent[0].1.server, sent[0].1.mode), (Some(b), TunnelMode::OnlyListed));
+        assert_eq!(restarts_of(&cmds), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_form_cannot_change_the_server_or_key_only_pairing_can() {
+        let (dir, path, mut f) = saved_form("tunnel-server", paired_settings(TunnelMode::All));
+        let before = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        f.edit.tunnel_server = Some("198.51.100.5:8443".parse().expect("addr"));
+        f.edit.tunnel_server_key = Some(OTHER_KEY.into());
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let after = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        assert_eq!((after.server, after.server_key), (before.server, before.server_key));
+        assert!(tunnel_commands(&cmds).is_empty(), "nothing changed: {cmds:?}");
+        assert_eq!(f.edit, f.saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

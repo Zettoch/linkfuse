@@ -3,7 +3,7 @@ use super::lookup::*;
 use super::*;
 use crate::dns::wire::{self, FLAG_QR, FLAG_TC, rcode};
 use crate::dns::{DirectUpstream, DnsService, DomainTable, LinkDns, TunnelUpstream, UpstreamFuture};
-use crate::splitter::{FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE};
+use crate::splitter::{FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE, TUNNEL_DOWN_GRACE};
 use etherparse::{NetSlice, PacketBuilder, PacketBuilderStep, SlicedPacket, TcpHeader, TransportSlice};
 use linkfuse_core::config::{SystemConfig, TunnelConfig, TunnelMode};
 use linkfuse_core::procinfo::Proto;
@@ -155,6 +155,7 @@ struct Rig {
     dispatch: Dispatch,
     tunnel: Arc<FakeTunnel>,
     up: Arc<AtomicBool>,
+    rules: Arc<LiveRules>,
     stack: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Receiver<Vec<u8>>,
     dns: mpsc::Receiver<Vec<u8>>,
@@ -169,15 +170,34 @@ impl Rig {
         let (stack_tx, stack) = mpsc::channel(64);
         let (replies_tx, replies) = mpsc::channel(64);
         let (dns_tx, dns) = mpsc::channel(64);
+        let rules = Arc::new(LiveRules::new(r));
         let dispatch = Dispatch {
-            splitter: Arc::new(Mutex::new(splitter(Arc::new(LiveRules::new(r)), up.clone()))),
+            splitter: Arc::new(Mutex::new(splitter(rules.clone(), up.clone()))),
+            rules: rules.clone(),
             tunnel: tunnel.clone(),
             stack: stack_tx,
             replies: replies_tx,
             dns: dns_tx,
             lookups,
         };
-        Rig { dispatch, tunnel, up, stack, replies, dns, _lookup_rx: lookup_rx }
+        Rig { dispatch, tunnel, up, rules, stack, replies, dns, _lookup_rx: lookup_rx }
+    }
+
+    /// The tunnel goes down (`false`) or comes back (`true`): the splitter's view and the
+    /// tunnel's sends together, as with the real slot.
+    fn tunnel_up(&self, up: bool) {
+        self.up.store(up, Ordering::Relaxed);
+        self.tunnel.down.store(!up, Ordering::Relaxed);
+    }
+
+    /// The packets that reached the stack since the last call.
+    fn stack_got(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.stack.try_recv().ok()).collect()
+    }
+
+    /// The packets sent back to the adapter (resets) since the last call.
+    fn resets(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.replies.try_recv().ok()).collect()
     }
 
     /// With a lookup queue that is always full.
@@ -283,7 +303,8 @@ async fn a_packet_that_meets_a_tunnel_gone_down_goes_to_the_stack_and_its_flow_i
     assert!(rig.dispatch.ipv4(&first, now).await);
     assert_eq!(rig.tunnel.sent().len(), 1, "decided: tunnel");
 
-    // The tunnel went down between the decision and this packet (the splitter still says Tunnel).
+    // The tunnel went down between the decision and this packet (the splitter still says
+    // Tunnel). No reply came yet: nothing to keep, so it is decided again at once.
     rig.tunnel.down.store(true, Ordering::Relaxed);
     assert!(rig.dispatch.ipv4(&first, now).await);
     assert_eq!(rig.stack.try_recv().expect("fail-open"), first);
@@ -294,6 +315,284 @@ async fn a_packet_that_meets_a_tunnel_gone_down_goes_to_the_stack_and_its_flow_i
     assert!(rig.dispatch.ipv4(&first, now).await);
     assert_eq!(rig.stack.try_recv().expect("direct"), first);
     assert_eq!(rig.tunnel.sent().len(), 1);
+}
+
+// ---- the tunnel down for a while ----
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// A rig in mode All with a TCP connection through the tunnel that the site has answered.
+/// Returns the rig, the connection's SYN and a data packet of it.
+async fn rig_with_tunnel_connection(t0: Instant) -> (Rig, Vec<u8>, Vec<u8>) {
+    let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    let open = syn(40_100, SITE, 443);
+    assert!(rig.dispatch.ipv4(&open, t0).await);
+    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1)), t0);
+    assert_eq!(rig.tunnel.sent(), vec![open.clone()]);
+    let data = tcp(40_100, SITE, 443, |b| b.ack(1).psh());
+    (rig, open, data)
+}
+
+#[tokio::test]
+async fn a_short_outage_keeps_a_tunnel_connection_and_it_goes_on_after() {
+    let t0 = Instant::now();
+    let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
+    let mut timers = Housekeeping::new(t0);
+    rig.tunnel_up(false);
+    for at in [secs(1), secs(5), secs(20), secs(29)] {
+        assert!(timers.tick(&rig.dispatch.splitter, t0 + at).is_empty());
+        assert!(rig.dispatch.ipv4(&data, t0 + at).await);
+    }
+    assert!(rig.stack_got().is_empty(), "dropped while down: the stack never saw it, so no reset");
+    assert!(rig.resets().is_empty());
+    assert_eq!(rig.tunnel.sent(), vec![open.clone()]);
+    // A late reply from the server still reaches the program.
+    let late = reply_to(&open, |b| b.ack(1));
+    assert_eq!(from_tunnel(&late, APP_IP, &rig.dispatch.splitter, t0 + secs(29)), FromTunnel::Adapter);
+
+    // Back within the grace: the same connection goes on through the tunnel.
+    rig.tunnel_up(true);
+    let back = t0 + Duration::from_millis(29_500);
+    timers.tick(&rig.dispatch.splitter, back);
+    assert!(rig.dispatch.ipv4(&data, back).await);
+    assert_eq!(rig.tunnel.sent(), vec![open, data]);
+    assert!(rig.stack_got().is_empty());
+}
+
+#[tokio::test]
+async fn a_long_outage_ends_a_tunnel_connection_and_its_next_packet_goes_to_the_stack() {
+    let t0 = Instant::now();
+    let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
+    let mut timers = Housekeeping::new(t0);
+    rig.tunnel_up(false);
+    timers.tick(&rig.dispatch.splitter, t0);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(10)).await);
+    assert!(rig.stack_got().is_empty(), "still waiting");
+    timers.tick(&rig.dispatch.splitter, t0 + TUNNEL_DOWN_GRACE);
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty(), "forgotten after 30 s");
+    // Its next packet is decided again: to the stack, which resets it; the program reconnects.
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(31)).await);
+    assert_eq!(rig.stack_got(), vec![data.clone()]);
+    // It stays direct, also once the tunnel is back.
+    rig.tunnel_up(true);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(40)).await);
+    assert_eq!(rig.stack_got(), vec![data]);
+    assert_eq!(rig.tunnel.sent(), vec![open]);
+}
+
+#[tokio::test]
+async fn a_long_outage_ends_a_tunnel_connection_even_between_timer_ticks() {
+    let t0 = Instant::now();
+    let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
+    rig.tunnel_up(false);
+    assert!(rig.dispatch.ipv4(&data, t0).await);
+    assert!(rig.stack_got().is_empty());
+    assert!(rig.dispatch.ipv4(&data, t0 + TUNNEL_DOWN_GRACE).await);
+    assert_eq!(rig.stack_got(), vec![data]);
+}
+
+#[tokio::test]
+async fn a_new_connection_while_the_tunnel_is_down_goes_direct_at_once() {
+    let t0 = Instant::now();
+    let (mut rig, open, _) = rig_with_tunnel_connection(t0).await;
+    rig.tunnel_up(false);
+    let new = syn(40_120, SITE, 443);
+    assert!(rig.dispatch.ipv4(&new, t0 + secs(1)).await);
+    assert_eq!(rig.stack_got(), vec![new.clone()]);
+    // It stays direct when the tunnel is back.
+    rig.tunnel_up(true);
+    let more = tcp(40_120, SITE, 443, |b| b.ack(1));
+    assert!(rig.dispatch.ipv4(&more, t0 + secs(2)).await);
+    assert_eq!(rig.stack_got(), vec![more]);
+    assert_eq!(rig.tunnel.sent(), vec![open]);
+}
+
+/// A tunnel client that is always up and records what it is sent.
+struct UpClient(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl crate::tunnel::SlotClient for UpClient {
+    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
+        self.0.lock().expect("lock").push(pkt.to_vec());
+        Ok(())
+    }
+    fn is_up(&self) -> bool {
+        true
+    }
+    fn state(&self) -> TunnelState {
+        TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 }
+    }
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn shutdown(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+}
+
+/// A dispatcher on a real tunnel slot (with fake clients that are up at once), tied to the
+/// splitter as whole-system mode ties them ([`follow_slot`]).
+struct SlotRig {
+    dispatch: Dispatch,
+    slot: Arc<TunnelSlot>,
+    rules: Arc<LiveRules>,
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    stack: mpsc::Receiver<Vec<u8>>,
+    _replies: mpsc::Receiver<Vec<u8>>,
+    _dns: mpsc::Receiver<Vec<u8>>,
+    _lookup_rx: std::sync::mpsc::Receiver<Ask>,
+}
+
+impl SlotRig {
+    async fn new(mode: TunnelMode) -> SlotRig {
+        let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let client_sent = sent.clone();
+        let start: crate::tunnel::StartClient = Box::new(move |_, _| Box::new(UpClient(client_sent.clone())));
+        let slot = Arc::new(TunnelSlot::new(start, Arc::default()));
+        let rules = Arc::new(LiveRules::new(rules(mode, &[], &[])));
+        let up = slot.clone();
+        let s = Splitter::new(
+            rules.clone(),
+            Box::new(|_| Vec::new()),
+            Box::new(move || up.is_up()),
+            SplitterConfig { server: Some(SERVER), own_net: OWN_NET, udp_idle: secs(60) },
+        );
+        let splitter = Arc::new(Mutex::new(s));
+        follow_slot(&slot, &splitter);
+        let (stack_tx, stack) = mpsc::channel(64);
+        let (replies_tx, _replies) = mpsc::channel(64);
+        let (dns_tx, _dns) = mpsc::channel(64);
+        let (lookups, _lookup_rx) = LookupQueue::unanswered();
+        let dispatch = Dispatch { splitter, rules: rules.clone(), tunnel: slot.clone(), stack: stack_tx, replies: replies_tx, dns: dns_tx, lookups };
+        slot.set(Some(params(SERVER))).await;
+        SlotRig { dispatch, slot, rules, sent, stack, _replies, _dns, _lookup_rx }
+    }
+
+    fn stack_got(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.stack.try_recv().ok()).collect()
+    }
+
+    fn sent(&self) -> Vec<Vec<u8>> {
+        self.sent.lock().expect("lock").clone()
+    }
+}
+
+fn params(server: Ipv4Addr) -> TunnelParams {
+    TunnelParams {
+        server: SocketAddr::from((server, 443)),
+        server_key: linkfuse_wire::keys::PublicKey([7; 32]),
+        keypair: linkfuse_wire::keys::StaticKeypair::generate(),
+    }
+}
+
+/// A TCP connection and a UDP flow through the tunnel, both answered. Returns their next
+/// packets.
+async fn answered_tunnel_flows(rig: &mut SlotRig, t0: Instant) -> (Vec<u8>, Vec<u8>) {
+    let open = syn(40_200, SITE, 443);
+    let quic = udp(40_201, SITE, 443);
+    for p in [&open, &quic] {
+        assert!(rig.dispatch.ipv4(p, t0).await);
+    }
+    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1)), t0);
+    rig.dispatch.note_written(&udp_back(SocketAddrV4::new(SITE, 443), 40_201), t0);
+    assert_eq!(rig.sent(), vec![open, quic.clone()]);
+    (tcp(40_200, SITE, 443, |b| b.ack(1).psh()), quic)
+}
+
+#[tokio::test]
+async fn mode_off_ends_the_tunnel_flows_at_once() {
+    let t0 = Instant::now();
+    let mut rig = SlotRig::new(TunnelMode::All).await;
+    let (data, quic) = answered_tunnel_flows(&mut rig, t0).await;
+    // The engine swaps the rules, then stops the client.
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.slot.set(None).await;
+    for p in [&data, &quic] {
+        assert!(rig.dispatch.ipv4(p, t0 + secs(1)).await);
+    }
+    assert_eq!(rig.stack_got(), vec![data, quic], "no wait: there is no tunnel to come back");
+    assert_eq!(rig.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_new_server_ends_the_tunnel_flows_at_once() {
+    let t0 = Instant::now();
+    let mut rig = SlotRig::new(TunnelMode::All).await;
+    let (data, quic) = answered_tunnel_flows(&mut rig, t0).await;
+    rig.slot.set(Some(params(Ipv4Addr::new(198, 51, 100, 20)))).await;
+    assert!(rig.slot.is_up(), "the new client is up");
+    for p in [&data, &quic] {
+        assert!(rig.dispatch.ipv4(p, t0 + secs(1)).await);
+    }
+    // The connection's next packet is not a SYN: direct (the stack resets it). The UDP flow is
+    // decided again: through the new server.
+    assert_eq!(rig.stack_got(), vec![data]);
+    assert_eq!(rig.sent().last(), Some(&quic));
+}
+
+// ---- mode Off: past the splitter ----
+
+#[tokio::test]
+async fn mode_off_sends_tcp_past_the_splitter_and_on_later_keeps_it_direct() {
+    let t0 = Instant::now();
+    let mut rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    let open = syn(40_300, SITE, 443);
+    let data = tcp(40_300, SITE, 443, |b| b.ack(1).psh());
+    assert!(rig.dispatch.ipv4(&open, t0).await);
+    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1)), t0);
+    assert!(rig.dispatch.ipv4(&data, t0).await);
+    assert_eq!(rig.stack_got(), vec![open, data.clone()]);
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty(), "the splitter never saw them");
+
+    // Mode on with the connection still running: it stays direct.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    for _ in 0..2 {
+        assert!(rig.dispatch.ipv4(&data, t0 + secs(1)).await);
+        assert_eq!(rig.stack_got(), vec![data.clone()]);
+    }
+    assert!(rig.tunnel.sent().is_empty());
+    // A new connection uses the tunnel.
+    let new = syn(40_301, SITE, 443);
+    assert!(rig.dispatch.ipv4(&new, t0 + secs(1)).await);
+    assert_eq!(rig.tunnel.sent(), vec![new]);
+}
+
+#[tokio::test]
+async fn mode_off_keeps_udp_in_the_splitter_so_a_running_flow_stays_direct() {
+    let t0 = Instant::now();
+    let mut rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    let call = udp(40_310, SITE, 3478);
+    assert!(rig.dispatch.ipv4(&call, t0).await);
+    assert_eq!(rig.stack_got(), vec![call.clone()]);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert!(rig.dispatch.ipv4(&call, t0 + secs(1)).await);
+    assert_eq!(rig.stack_got(), vec![call], "a call running before stays direct");
+    assert!(rig.tunnel.sent().is_empty());
+    // DNS questions to the adapter still reach the DNS service in mode Off.
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    let q = udp_from(SocketAddrV4::new(APP_IP, 5353), SocketAddrV4::new(ADAPTER_DNS, 53), &dns_query(1, "example.com", None));
+    assert!(rig.dispatch.ipv4(&q, t0).await);
+    assert_eq!(rig.dns.try_recv().expect("queued"), q);
+}
+
+#[test]
+fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
+    let rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    let mut ping = Vec::new();
+    PacketBuilder::ipv4(APP_IP.octets(), SITE.octets(), 64).icmpv4_echo_request(1, 1).write(&mut ping, &[0; 8]).expect("build");
+    let mut v6 = Vec::new();
+    PacketBuilder::ipv6([0x20; 16], [0x20; 16], 64).tcp(1, 2, 3, 4).write(&mut v6, &[]).expect("build");
+    assert!(rig.dispatch.skips_splitter(&syn(1, SITE, 443)));
+    assert!(rig.dispatch.skips_splitter(&reply_to(&syn(1, SITE, 443), |b| b.ack(1))));
+    assert!(rig.dispatch.skips_splitter(&ping));
+    assert!(!rig.dispatch.skips_splitter(&udp(1, SITE, 443)));
+    assert!(!rig.dispatch.skips_splitter(&v6));
+    assert!(!rig.dispatch.skips_splitter(&[0x45, 0, 0]), "too short: the splitter drops it");
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        rig.rules.replace(rules(mode, &[], &[]));
+        assert!(!rig.dispatch.skips_splitter(&syn(1, SITE, 443)), "{mode:?}");
+    }
 }
 
 #[tokio::test]
@@ -534,36 +833,37 @@ fn timers_release_late_flows_and_sweep_every_few_seconds() {
 }
 
 #[test]
-fn an_unavailable_tunnel_forgets_its_flows_once() {
+fn an_unavailable_tunnel_is_logged_once_and_its_flows_wait() {
     let up = Arc::new(AtomicBool::new(true));
-    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up));
+    let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up.clone()));
     let t0 = Instant::now();
     let mut watch = StateWatch::default();
     let tunnel_up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 20 };
-    assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
-    assert_eq!(watch.on_state(&tunnel_up, &s), Some(Change::Up("Ethernet".into())));
-    assert_eq!(watch.on_state(&tunnel_up, &s), None, "logged once");
+    assert_eq!(watch.on_state(&TunnelState::Connecting), None);
+    assert_eq!(watch.on_state(&tunnel_up), Some(Change::Up("Ethernet".into())));
+    assert_eq!(watch.on_state(&tunnel_up), None, "logged once");
 
     lock(&s).route(&syn(40_013, SITE, 443), t0);
     assert_eq!(lock(&s).flows().len(), 1);
     let down = TunnelState::Unavailable { since: t0 };
-    assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
-    assert!(lock(&s).flows().is_empty(), "tunnel flows forgotten");
+    up.store(false, Ordering::Relaxed);
+    assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
+    assert_eq!(lock(&s).flows().len(), 1, "the tunnel flow waits for the tunnel");
 
-    // Still unavailable: nothing more is forgotten.
+    // Still unavailable: logged once.
     lock(&s).route(&syn(40_014, SITE, 443), t0);
-    assert_eq!(watch.on_state(&down, &s), None);
-    assert_eq!(lock(&s).flows().len(), 1);
+    assert_eq!(watch.on_state(&down), None);
+    assert_eq!(lock(&s).flows().len(), 2);
 
-    // Back up on another path, then down again: forgotten again.
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
-    assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+    // Back up on another path, then down again: logged again.
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
 
     // The client was replaced (no client for a moment): the new one's first state is logged,
     // even on the same path as before.
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
     watch.forget();
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }, &s), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
 }
 
 // ---- downstream ----
@@ -1828,7 +2128,7 @@ impl tracing::Subscriber for Capture {
 }
 
 #[test]
-fn the_state_watch_logs_each_change_once_and_forgets_once_per_unavailable_transition() {
+fn the_state_watch_logs_each_change_once() {
     let cap = Capture::default();
     tracing::subscriber::with_default(cap.clone(), || {
         let rules1 = Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[])));
@@ -1837,23 +2137,23 @@ fn the_state_watch_logs_each_change_once_and_forgets_once_per_unavailable_transi
         let mut watch = StateWatch::default();
         let up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 };
         let down = TunnelState::Unavailable { since: t0 };
-        // Unavailable straight away (never up): forgets once.
+        // Unavailable straight away (never up): logged once.
         lock(&s).route(&syn(43_000, SITE, 443), t0);
-        assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
-        assert_eq!(watch.on_state(&down, &s), None);
-        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
-        assert_eq!(watch.on_state(&down, &s), None);
+        assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
+        assert_eq!(watch.on_state(&down), None);
+        assert_eq!(watch.on_state(&TunnelState::Connecting), None);
+        assert_eq!(watch.on_state(&down), None);
         // Up logs once; the same path again is silent; Connecting then Up on the same path too.
-        assert_eq!(watch.on_state(&up, &s), Some(Change::Up("Ethernet".into())));
+        assert_eq!(watch.on_state(&up), Some(Change::Up("Ethernet".into())));
         let slower = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 90 };
-        assert_eq!(watch.on_state(&slower, &s), None, "rtt alone is not a change");
-        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
-        assert_eq!(watch.on_state(&up, &s), None);
-        // Up -> Connecting -> Unavailable forgets (tunnel flows existed).
+        assert_eq!(watch.on_state(&slower), None, "rtt alone is not a change");
+        assert_eq!(watch.on_state(&TunnelState::Connecting), None);
+        assert_eq!(watch.on_state(&up), None);
+        // Up -> Connecting -> Unavailable is logged; the watch forgets no flow.
         lock(&s).route(&syn(43_001, SITE, 443), t0);
-        assert_eq!(watch.on_state(&TunnelState::Connecting, &s), None);
-        assert_eq!(lock(&s).flows().len(), 1, "Connecting forgets nothing");
-        assert_eq!(watch.on_state(&down, &s), Some(Change::Unavailable(1)));
+        assert_eq!(watch.on_state(&TunnelState::Connecting), None);
+        assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
+        assert_eq!(lock(&s).flows().len(), 2, "the flows wait for the tunnel");
     });
     let log = cap.0.lock().expect("lock").clone();
     assert_eq!(log.iter().filter(|m| m.contains("tunnel up")).count(), 1, "{log:?}");
@@ -1884,9 +2184,11 @@ async fn run_splitter_decides_a_waiting_flow_after_the_wait() {
 }
 
 #[tokio::test]
-async fn run_splitter_forgets_tunnel_flows_when_the_state_turns_unavailable() {
+async fn run_splitter_keeps_tunnel_flows_when_the_state_turns_unavailable() {
+    // They wait for the tunnel; only a down time of TUNNEL_DOWN_GRACE ends them (the timer
+    // tests above cover that with a test clock).
     let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
-    let Rig { dispatch, .. } = rig;
+    let Rig { dispatch, up, .. } = rig;
     let dispatch = Arc::new(dispatch);
     let (_answers_tx, answers) = mpsc::channel(1);
     let unavailable = Arc::new(AtomicBool::new(false));
@@ -1897,15 +2199,9 @@ async fn run_splitter_forgets_tunnel_flows_when_the_state_turns_unavailable() {
     assert!(dispatch.ipv4(&syn(44_001, SITE, 443), Instant::now()).await);
     assert_eq!(lock(&dispatch.splitter).flows().len(), 1);
     unavailable.store(true, Ordering::Relaxed);
-    let mut gone = false;
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if lock(&dispatch.splitter).flows().is_empty() {
-            gone = true;
-            break;
-        }
-    }
-    assert!(gone, "forgotten within a few ticks");
+    up.store(false, Ordering::Relaxed);
+    tokio::time::sleep(TICK * 5).await;
+    assert_eq!(lock(&dispatch.splitter).flows().len(), 1, "still there after a few ticks");
     task.abort();
 }
 
@@ -2083,20 +2379,26 @@ async fn a_packet_that_looks_like_a_program_s_own_send_does_not_come_back_from_t
 }
 
 #[tokio::test]
-async fn replies_stop_when_the_state_watch_forgets_the_tunnel_flows() {
-    let s = tunnel_splitter();
+async fn replies_pass_while_the_tunnel_flows_wait_and_stop_once_the_grace_is_over() {
+    let up = Arc::new(AtomicBool::new(true));
+    let s = Arc::new(Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up.clone())));
     let now = Instant::now();
     let out = syn(4130, SITE, 443);
     assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
     let reply = reply_to(&out, |b| b.syn().ack(1));
     assert_eq!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await, vec![reply.clone()]);
     let mut watch = StateWatch::default();
-    let up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 };
-    watch.on_state(&up, &s);
-    assert_eq!(watch.on_state(&TunnelState::Unavailable { since: now }, &s), Some(Change::Unavailable(1)));
-    assert!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await.is_empty(), "unavailable: no replies");
+    let mut timers = Housekeeping::new(now);
+    watch.on_state(&TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 });
+    up.store(false, Ordering::Relaxed);
+    assert_eq!(watch.on_state(&TunnelState::Unavailable { since: now }), Some(Change::Unavailable));
+    timers.tick(&s, now);
+    // A late reply that was on its way still reaches the program while the flow waits.
+    assert_eq!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await, vec![reply.clone()]);
+    timers.tick(&s, now + TUNNEL_DOWN_GRACE);
+    assert!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await.is_empty(), "forgotten: no replies");
     // The tunnel is back and the program connects again: the same reply is valid again.
-    watch.on_state(&up, &s);
+    up.store(true, Ordering::Relaxed);
     assert_eq!(lock(&s).route(&out, now), crate::splitter::Verdict::Tunnel);
     assert_eq!(through_downstream(s, std::slice::from_ref(&reply)).await, vec![reply]);
 }

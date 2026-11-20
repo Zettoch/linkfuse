@@ -2,18 +2,23 @@
 //! together, kept here so they can be tested without the virtual adapter.
 //!
 //! - The adapter reader hands each captured IPv4 packet to [`Dispatch::ipv4`]: the splitter
-//!   picks the stack, the tunnel, the DNS queue, a reset, or a wait for the program.
-//! - The adapter writer calls [`note_written`] for each packet, so the splitter sees replies
-//!   (from the stack and from the tunnel) and knows when a TCP flow is closed.
+//!   picks the stack, the tunnel, the DNS queue, a reset, or a wait for the program. While the
+//!   tunnel is down, packets of its flows are dropped for a while ([`Splitter::tunnel_refused`]).
+//! - The adapter writer calls [`Dispatch::note_written`] for each packet, so the splitter sees
+//!   replies (from the stack and from the tunnel) and knows when a TCP flow is closed.
+//! - While the tunnel mode is Off, only UDP takes the splitter's lock (see
+//!   [`Dispatch::skips_splitter`]).
 //! - [`downstream`] takes the tunnel's packets: those for 198.18.0.2 are LinkFuse's own DNS
 //!   answers ([`TunnelDns`]). Of the rest, only replies on the tunnel's flows (and ICMP errors
 //!   about them) go to the adapter ([`Splitter::is_tunnel_reply`]); everything else is dropped,
 //!   so the server can't reach Windows with anything it did not ask for.
 //! - [`run_splitter`] applies the lookup thread's answers, the splitter's timers
-//!   ([`Housekeeping`]) and the tunnel's state ([`StateWatch`]).
+//!   ([`Housekeeping`], which also ends the tunnel's flows after a long outage) and logs the
+//!   tunnel's state ([`StateWatch`]).
 //!
 //! All of them reach the tunnel client through the [`TunnelSlot`], which can be empty (tunnel
-//! mode Off) and gets a new client when the server or key change.
+//! mode Off) and gets a new client when the server or key change ([`follow_slot`]: the old
+//! client's flows end at once then).
 
 mod dnsfront;
 mod lookup;
@@ -23,13 +28,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use linkfuse_core::config::SystemConfig;
+use linkfuse_core::config::{SystemConfig, TunnelMode};
 use linkfuse_core::tunnel_rules::LiveRules;
 use tokio::sync::mpsc;
 
 use crate::dns::{ADAPTER_DNS, is_doh_address, is_doh_endpoint};
 use crate::flows::in_net;
-use crate::splitter::{FlowKey, Released, Route, Splitter, TCP, Verdict, ipv4_packet, refuse_doh};
+use crate::splitter::{FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, refuse_doh};
 use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
 
 pub(crate) use self::dnsfront::{DNS_QUEUE, DNS_WORKERS, DnsFront, TunnelDns, dns_pool, link_dns};
@@ -40,7 +45,7 @@ pub(crate) use self::lookup::{ANSWERS_QUEUE, LookupQueue, OwnerFn};
 ///
 /// With a setup, the adapter's MTU is at most 1420 and LinkFuse is its DNS server for as long
 /// as whole-system mode runs, even while no client runs. So the tunnel can be switched on and
-/// off later without a restart (`SystemMode::tunnel`).
+/// off later without a restart, through the slot that `SystemMode::tunnel` returns.
 pub struct TunnelSetup {
     /// `None`: no client at first (tunnel mode Off); one can be started later.
     pub params: Option<TunnelParams>,
@@ -131,6 +136,8 @@ pub(crate) fn lock(splitter: &Mutex<Splitter>) -> MutexGuard<'_, Splitter> {
 /// Where captured IPv4 packets go. The splitter's lock is never held across an `.await`.
 pub(crate) struct Dispatch {
     pub(crate) splitter: Arc<Mutex<Splitter>>,
+    /// The splitter's rules, read without its lock (is the mode Off?).
+    pub(crate) rules: Arc<LiveRules>,
     pub(crate) tunnel: Arc<dyn TunnelSend>,
     /// To the TCP/IP stack (waits when it is behind, like before).
     pub(crate) stack: mpsc::Sender<Vec<u8>>,
@@ -152,10 +159,13 @@ impl Dispatch {
     pub(crate) async fn ipv4(&self, raw: &[u8], now: Instant) -> bool {
         // Without trailing bytes; a malformed packet is dropped by the splitter.
         let pkt = ipv4_packet(raw).unwrap_or(raw);
+        if self.skips_splitter(pkt) {
+            return self.to_stack(pkt).await;
+        }
         let verdict = lock(&self.splitter).route(pkt, now);
         match verdict {
             Verdict::Stack => return self.to_stack(pkt).await,
-            Verdict::Tunnel => return self.to_tunnel(pkt).await,
+            Verdict::Tunnel => return self.to_tunnel(pkt, now).await,
             Verdict::Dns => {
                 // Full: dropped; Windows asks again.
                 let _ = self.dns.try_send(pkt.to_vec());
@@ -170,13 +180,36 @@ impl Dispatch {
                     // No room to ask: decide now without the program.
                     let released = lock(&self.splitter).resolve_app(key, None, now);
                     if let Some(released) = released {
-                        return self.release(released).await;
+                        return self.release(released, now).await;
                     }
                 }
             }
             Verdict::Drop | Verdict::Held => {}
         }
         true
+    }
+
+    /// Whether this IPv4 packet (from the adapter or to it) goes past the splitter: while the
+    /// tunnel mode is Off, everything but UDP. The splitter would send it to the stack anyway,
+    /// so this saves its lock on every packet.
+    ///
+    /// TCP is safe to skip: when the mode is set on later, a running connection's next packet
+    /// is not a bare SYN, so the splitter keeps it direct. UDP is not skipped: it has no such
+    /// mark, so a running UDP flow (a call, a game) must already be known as direct, or it
+    /// would move into the tunnel mid-way. UDP to 198.18.0.2 port 53 must reach the DNS
+    /// service too.
+    pub(crate) fn skips_splitter(&self, pkt: &[u8]) -> bool {
+        pkt.first().is_some_and(|b| b >> 4 == 4)
+            && pkt.get(9).is_some_and(|&proto| proto != UDP)
+            && self.rules.get().mode() == TunnelMode::Off
+    }
+
+    /// Lets the splitter see a packet the adapter writer sends to a program (see
+    /// [`note_written`]), unless it goes past the splitter ([`Dispatch::skips_splitter`]).
+    pub(crate) fn note_written(&self, pkt: &[u8], now: Instant) {
+        if !self.skips_splitter(pkt) {
+            note_written(&self.splitter, pkt, now);
+        }
     }
 
     /// Refuses a captured IPv6 packet to a public encrypted DNS service, as the splitter does
@@ -223,16 +256,16 @@ impl Dispatch {
     pub(crate) async fn apply_answer(&self, key: FlowKey, app: Option<&str>, now: Instant) -> bool {
         let released = lock(&self.splitter).resolve_app(key, app, now);
         match released {
-            Some(released) => self.release(released).await,
+            Some(released) => self.release(released, now).await,
             None => true,
         }
     }
 
     /// Sends the held packets of a decided flow, in order.
-    pub(crate) async fn release(&self, released: Released) -> bool {
+    pub(crate) async fn release(&self, released: Released, now: Instant) -> bool {
         for pkt in &released.packets {
             let alive = match released.route {
-                Route::Tunnel => self.to_tunnel(pkt).await,
+                Route::Tunnel => self.to_tunnel(pkt, now).await,
                 Route::Direct => self.to_stack(pkt).await,
             };
             if !alive {
@@ -246,21 +279,21 @@ impl Dispatch {
         self.stack.send(pkt.to_vec()).await.is_ok()
     }
 
-    /// Into the tunnel. If it went down since the flow was decided, the flow is forgotten (its
-    /// next packet is decided again) and this packet goes to the stack: fail-open.
-    async fn to_tunnel(&self, pkt: &[u8]) -> bool {
-        match self.tunnel.send(pkt) {
-            Ok(()) => true,
-            Err(TunnelDown) => {
-                lock(&self.splitter).forget_flow(pkt);
-                self.to_stack(pkt).await
-            }
+    /// Into the tunnel. If it is down, the splitter says whether the flow waits for it (this
+    /// packet is dropped) or is decided again (this packet goes to the stack: fail-open). See
+    /// [`Splitter::tunnel_refused`].
+    async fn to_tunnel(&self, pkt: &[u8], now: Instant) -> bool {
+        let Err(TunnelDown) = self.tunnel.send(pkt) else { return true };
+        let verdict = lock(&self.splitter).tunnel_refused(pkt, now);
+        match verdict {
+            Verdict::Stack => self.to_stack(pkt).await,
+            _ => true,
         }
     }
 }
 
 /// Lets the splitter see a packet the adapter writer sends to a program (from the stack or the
-/// tunnel). Only IPv4 counts.
+/// tunnel). Only IPv4 counts. The adapter writer uses [`Dispatch::note_written`].
 pub(crate) fn note_written(splitter: &Mutex<Splitter>, pkt: &[u8], now: Instant) {
     if pkt.first().is_some_and(|b| b >> 4 == 4) {
         lock(splitter).note_reply(pkt, now);
@@ -359,8 +392,8 @@ pub(crate) async fn downstream(
     }
 }
 
-/// The splitter's timers: late program answers every tick, a full sweep every
-/// [`SWEEP_EVERY`].
+/// The splitter's timers: late program answers and the tunnel's state every tick, a full sweep
+/// every [`SWEEP_EVERY`].
 #[derive(Debug)]
 pub(crate) struct Housekeeping {
     next_sweep: Instant,
@@ -371,9 +404,15 @@ impl Housekeeping {
         Housekeeping { next_sweep: now + SWEEP_EVERY }
     }
 
-    /// One tick: the flows that waited too long for their program, decided without it.
+    /// One tick: the flows that waited too long for their program, decided without it. Also
+    /// ends the tunnel's flows once it has been down for [`TUNNEL_DOWN_GRACE`]
+    /// ([`Splitter::watch_tunnel`]).
     pub(crate) fn tick(&mut self, splitter: &Mutex<Splitter>, now: Instant) -> Vec<Released> {
         let mut s = lock(splitter);
+        if let Some(forgotten) = s.watch_tunnel(now) {
+            let grace_s = TUNNEL_DOWN_GRACE.as_secs();
+            tracing::info!(forgotten, grace_s, "the tunnel is still down: its connections reconnect directly");
+        }
         let late = s.expire_pending(now);
         if now >= self.next_sweep {
             s.sweep(now);
@@ -383,17 +422,18 @@ impl Housekeeping {
     }
 }
 
-/// A change of the tunnel's state that the splitter acts on.
+/// A change of the tunnel's state, logged once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Change {
     /// Up, on this path (a new one, or after being down).
     Up(String),
-    /// Unavailable: this many tunnel flows were forgotten.
-    Unavailable(usize),
+    /// Unavailable.
+    Unavailable,
 }
 
-/// Follows the tunnel's state. On a change to unavailable it makes the splitter forget the
-/// tunnel's flows (new connections go direct); each change is logged once.
+/// Follows the tunnel's state and logs each change once. While the tunnel is unavailable, new
+/// connections go direct and the connections in it wait for it (the splitter and
+/// [`Housekeeping`] see to that).
 #[derive(Debug, Default)]
 pub(crate) struct StateWatch {
     /// The path while up; `Some(None)` while unavailable; `None` before up or down was seen.
@@ -401,7 +441,7 @@ pub(crate) struct StateWatch {
 }
 
 impl StateWatch {
-    pub(crate) fn on_state(&mut self, state: &TunnelState, splitter: &Mutex<Splitter>) -> Option<Change> {
+    pub(crate) fn on_state(&mut self, state: &TunnelState) -> Option<Change> {
         match state {
             TunnelState::Connecting => None,
             TunnelState::Up { path, .. } => {
@@ -417,9 +457,9 @@ impl StateWatch {
                     return None;
                 }
                 self.last = Some(None);
-                let forgotten = lock(splitter).forget_tunnel_flows();
-                tracing::info!(forgotten, "tunnel unavailable: new connections go direct");
-                Some(Change::Unavailable(forgotten))
+                let grace_s = TUNNEL_DOWN_GRACE.as_secs();
+                tracing::info!(grace_s, "tunnel unavailable: new connections go direct; connections in it wait for it");
+                Some(Change::Unavailable)
             }
         }
     }
@@ -428,6 +468,28 @@ impl StateWatch {
     /// first state is logged. The slot made the splitter forget the tunnel's flows already.
     pub(crate) fn forget(&mut self) {
         self.last = None;
+    }
+}
+
+/// Ties the splitter to the tunnel slot. A client that stops (the mode set to Off, a new server
+/// or key) ends its flows at once: their next packet is decided again (there is no tunnel to
+/// wait for). A new client's server goes direct from then on (a new server, or the mode was
+/// Off).
+pub(crate) fn follow_slot(slot: &TunnelSlot, splitter: &Arc<Mutex<Splitter>>) {
+    let on_stop = Arc::clone(splitter);
+    slot.set_on_stop(Box::new(move || {
+        let forgotten = lock(&on_stop).forget_tunnel_flows();
+        tracing::debug!(forgotten, "tunnel client stopped: its flows decide again");
+    }));
+    let on_start = Arc::clone(splitter);
+    slot.set_on_start(Box::new(move |server| lock(&on_start).set_server(v4_of(server))));
+}
+
+/// The IPv4 address of a server (an IPv6 one never reaches the splitter).
+pub(crate) fn v4_of(server: std::net::SocketAddr) -> Option<Ipv4Addr> {
+    match server {
+        std::net::SocketAddr::V4(a) => Some(*a.ip()),
+        std::net::SocketAddr::V6(_) => None,
     }
 }
 
@@ -453,13 +515,14 @@ pub(crate) async fn run_splitter(
             _ = tick.tick() => {
                 match state() {
                     Some(s) => {
-                        watch.on_state(&s, &dispatch.splitter);
+                        watch.on_state(&s);
                     }
                     None => watch.forget(),
                 }
-                let late = timers.tick(&dispatch.splitter, Instant::now());
+                let now = Instant::now();
+                let late = timers.tick(&dispatch.splitter, now);
                 for released in late {
-                    if !dispatch.release(released).await {
+                    if !dispatch.release(released, now).await {
                         return;
                     }
                 }

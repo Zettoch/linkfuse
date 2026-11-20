@@ -241,8 +241,10 @@ impl Engine {
             }
         }
 
-        // The key and rules are read at every start, so a restart (by the watchdog or for new
-        // settings) picks up a new pairing.
+        // The key file is read again at every start. The server and rules come from `config`,
+        // the settings this start was given. The window reads the file again for every start
+        // (its watchdog's too), so a restart there picks up a new pairing. The CLI's watchdog
+        // restarts with the settings read at launch: there only a new key is picked up.
         let (setup, why) = tunnel::prepare(&config.tunnel, system, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
         if let Some(why) = why {
             tracing::warn!("{why}");

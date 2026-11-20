@@ -448,7 +448,8 @@ public IP address. When the link drops, the connection dies, and the app has to 
 Through the tunnel, every site sees the server's address instead. The tunnel runs over your best
 working link (one without a daily cap, if one works) and moves to another link within about 2
 seconds when that one fails. Connections inside it keep going: a download, a call or a game
-carries on over the phone while the home line is down.
+carries on over the phone while the home line is down. If no link reaches the server at all,
+they wait up to 30 seconds for it (see *When the server can't be reached* below).
 
 To set up the server, see [docs/server.md](docs/server.md). The tunnel carries IPv4 only, and
 proxy mode never uses it.
@@ -481,7 +482,9 @@ enter the server's address and paste its public key here. The first pairing sets
   up as is listed, **the listed name wins**: *Only listed* sends the connection through the
   tunnel, *All except listed* sends it direct.
 - Changing the mode or the lists applies to new connections at once, without a restart.
-  Connections already open keep their way.
+  Connections already open keep their way, with one exception: setting the mode to **Off**
+  closes the connections in the tunnel, and their apps reconnect directly (pairing with another
+  server does the same).
 - **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
   `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),
@@ -504,8 +507,10 @@ link's own DNS servers. A listed name is remembered for an hour after each looku
 programs that keep using an address for a long time still get the listed way.
 
 **When the server can't be reached** (no answer for 5 seconds on every link, or the handshake
-fails), new connections go direct, exactly as without the tunnel. LinkFuse keeps trying in the
-background (at least every 30 seconds) and uses the tunnel again once the server answers. The
+fails), new connections go direct, exactly as without the tunnel. Connections already in the
+tunnel wait up to 30 seconds for the server to come back, and then carry on; after that they
+close, and their apps reconnect directly. LinkFuse keeps trying in the background (at least
+every 30 seconds) and uses the tunnel again once the server answers. The
 Overview says "Tunnel unavailable: using your connections directly", and a notification says so
 once. DNS keeps working too.
 

@@ -164,27 +164,70 @@ pub(crate) async fn run<N: Net>(
         out: Vec::with_capacity(MAX_DATAGRAM),
         plain: Vec::with_capacity(MAX_DATAGRAM),
     };
+    let mut turns = Turns::default();
     loop {
         let now = Instant::now();
         c.shared.note_wake();
         c.on_timers(now);
         let wake = c.next_wake(now);
-        // All three are cancel-safe: a lost race loses nothing.
-        tokio::select! {
-            biased;
-            msg = in_rx.recv() => {
-                // The client holds a sender, so the channel never closes.
+        match turns.next(&mut in_rx, &mut up, wake).await {
+            // The client holds a sender, so the channel never closes.
+            Event::Inbound(msg) => {
                 if let Some(msg) = msg {
                     c.on_inbound(msg);
                 }
             }
-            packet = up.recv() => match packet {
-                Some(packet) => c.on_up(&packet),
-                // The handle is gone.
-                None => return,
-            },
-            () = tokio::time::sleep_until(wake) => {}
+            Event::Up(Some(packet)) => c.on_up(&packet),
+            // The handle is gone.
+            Event::Up(None) => return,
+            Event::Timer => {}
         }
+    }
+}
+
+/// What the client loop handles next.
+#[derive(Debug, PartialEq, Eq)]
+enum Event<I> {
+    /// From the reader tasks (`None`: the channel closed).
+    Inbound(Option<I>),
+    /// A packet to send into the tunnel (`None`: the handle is gone).
+    Up(Option<Vec<u8>>),
+    /// The wake-up time came.
+    Timer,
+}
+
+/// Takes turns between what comes from the server and what goes to it: when both wait, they
+/// alternate. So a heavy download can't hold back the uploads (its TCP ACKs among them), nor
+/// the other way round. The timers run at every pass of the loop, whichever side wins here.
+#[derive(Debug, Default)]
+struct Turns {
+    up_first: bool,
+}
+
+impl Turns {
+    async fn next<I>(&mut self, inbound: &mut mpsc::Receiver<I>, up: &mut mpsc::Receiver<Vec<u8>>, wake: Instant) -> Event<I> {
+        // All three are cancel-safe: a lost race loses nothing.
+        let event = if self.up_first {
+            tokio::select! {
+                biased;
+                packet = up.recv() => Event::Up(packet),
+                msg = inbound.recv() => Event::Inbound(msg),
+                () = tokio::time::sleep_until(wake) => Event::Timer,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                msg = inbound.recv() => Event::Inbound(msg),
+                packet = up.recv() => Event::Up(packet),
+                () = tokio::time::sleep_until(wake) => Event::Timer,
+            }
+        };
+        match event {
+            Event::Inbound(_) => self.up_first = true,
+            Event::Up(_) => self.up_first = false,
+            Event::Timer => {}
+        }
+        event
     }
 }
 
@@ -288,7 +331,7 @@ impl<N: Net> Client<N> {
             }
         }
 
-        if matches!(self.shared.get(), TunnelState::Up { .. })
+        if self.shared.is_up()
             && self
                 .last_valid
                 .is_none_or(|t| now.saturating_duration_since(t) >= UNAVAILABLE_AFTER)
@@ -340,7 +383,7 @@ impl<N: Net> Client<N> {
         }
         // Only while up, and only a deadline still to come: once passed (unavailable), it would
         // wake the loop every millisecond.
-        if matches!(self.shared.get(), TunnelState::Up { .. })
+        if self.shared.is_up()
             && let Some(t) = self.last_valid.map(|t| t + UNAVAILABLE_AFTER).filter(|&t| t > now)
         {
             at(t);
@@ -521,7 +564,7 @@ impl<N: Net> Client<N> {
         info!(link = %self.paths[i].link.name, "the tunnel now uses this path");
         self.need_path_active(now);
         self.send_path_active(i, now);
-        if matches!(self.shared.get(), TunnelState::Up { .. }) {
+        if self.shared.is_up() {
             self.set_up();
         }
     }
@@ -646,7 +689,7 @@ impl<N: Net> Client<N> {
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
         // A failed rekey while the session still works changes nothing yet.
         let working = self.sessions.is_some()
-            && matches!(self.shared.get(), TunnelState::Up { .. })
+            && self.shared.is_up()
             && self.paths.iter().any(|p| p.usable(now));
         if !working {
             self.set_unavailable(now);
@@ -766,7 +809,7 @@ impl<N: Net> Client<N> {
             }
             Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp => {}
         }
-        let up = matches!(self.shared.get(), TunnelState::Up { .. });
+        let up = self.shared.is_up();
         if !up || (kind == Kind::Keepalive && Some(self.paths[i].link.id) == self.active) {
             self.set_up();
         }
@@ -835,4 +878,62 @@ fn fallback_order(a: &Link, b: &Link) -> std::cmp::Ordering {
         .cmp(&class(b))
         .then_with(|| b.weight().cmp(&a.weight()))
         .then_with(|| rtt(a).total_cmp(&rtt(b)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up_packets(events: &[Event<u32>]) -> Vec<u8> {
+        events.iter().filter_map(|e| if let Event::Up(Some(p)) = e { p.first().copied() } else { None }).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uploads_take_turns_with_a_continuous_download() {
+        let (in_tx, mut in_rx) = mpsc::channel(256);
+        let (up_tx, mut up_rx) = mpsc::channel(256);
+        // A download that never lets up: the inbound queue is full at every turn.
+        for i in 0..200u32 {
+            in_tx.try_send(i).expect("room");
+        }
+        for i in 0..5u8 {
+            up_tx.try_send(vec![i]).expect("room");
+        }
+        let wake = Instant::now() + Duration::from_secs(1);
+        let mut turns = Turns::default();
+        let mut events = Vec::new();
+        for _ in 0..10 {
+            events.push(turns.next(&mut in_rx, &mut up_rx, wake).await);
+        }
+        assert_eq!(up_packets(&events), [0, 1, 2, 3, 4], "every upload within 10 turns, in order: {events:?}");
+        assert_eq!(events[0], Event::Inbound(Some(0)));
+        assert_eq!(events[1], Event::Up(Some(vec![0])), "an upload right after one download message");
+        // No uploads left: the download goes on without waiting.
+        for i in 5..20u32 {
+            assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Inbound(Some(i)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heavy_upload_lets_downloads_through_and_the_timer_fires_when_both_are_idle() {
+        let (in_tx, mut in_rx) = mpsc::channel(8);
+        let (up_tx, mut up_rx) = mpsc::channel(256);
+        for i in 0..100u8 {
+            up_tx.try_send(vec![i]).expect("room");
+        }
+        in_tx.try_send(7u32).expect("room");
+        let wake = Instant::now() + Duration::from_millis(10);
+        let mut turns = Turns { up_first: true };
+        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Up(Some(vec![0])));
+        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Inbound(Some(7)));
+        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Up(Some(vec![1])));
+        // Both idle: the timer.
+        let (_idle_in_tx, mut idle_in) = mpsc::channel::<u32>(1);
+        let (_idle_up_tx, mut idle_up) = mpsc::channel(1);
+        assert_eq!(turns.next(&mut idle_in, &mut idle_up, wake).await, Event::Timer);
+        // The handle is gone: said so.
+        let (gone_tx, mut gone_rx) = mpsc::channel(1);
+        drop(gone_tx);
+        assert_eq!(turns.next(&mut idle_in, &mut gone_rx, wake).await, Event::Up(None));
+    }
 }

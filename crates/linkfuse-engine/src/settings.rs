@@ -416,6 +416,25 @@ pub fn save(path: &Path, s: &Settings) -> Result<Config> {
     Config::from_toml(&text).context("re-reading the saved config")
 }
 
+/// [`save`] for a settings form: the tunnel's server and key come from the file as it is now,
+/// not from `s`. Only pairing changes them, and pairing saves at once, so a form loaded before
+/// a pairing made elsewhere (`linkfuse server pair`) can't undo it. With no file, there is no
+/// pairing. Returns the new config.
+pub fn save_keeping_pairing(path: &Path, s: &Settings) -> Result<Config> {
+    let existing = read(path)?;
+    let mut s = s.clone();
+    let paired = match &existing {
+        Some(text) => Settings::from_config(&Config::from_toml(text).with_context(|| format!("reading {}", path.display()))?),
+        None => Settings::from_config(&Config::default()),
+    };
+    s.tunnel_server = paired.tunnel_server;
+    s.tunnel_server_key = paired.tunnel_server_key;
+    let original = existing.clone().unwrap_or_else(|| format!("{NEW_FILE_HEADER}\n"));
+    let text = apply(&original, &s)?;
+    write(path, existing.as_deref(), &text)?;
+    Config::from_toml(&text).context("re-reading the saved config")
+}
+
 /// Write the config file atomically (temp file + rename), keeping `previous` (the file as it was
 /// read; `None` if there was none) as `.bak`. Both are written by [`safe_write::write_atomic`],
 /// which never follows a link: the folder is one that programs running as you can change.
@@ -628,6 +647,29 @@ mod tests {
         let cfg = save_pairing(&path, server(), OTHER_KEY).expect("save again");
         assert_eq!(cfg.tunnel.server_key.as_deref(), Some(OTHER_KEY));
         assert!(std::fs::read_to_string(path.with_extension("toml.bak")).expect("bak").contains(KEY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_keeping_pairing_takes_the_server_and_key_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-keep-pair-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        // No file: no pairing, whatever the settings say.
+        let mut s = wanted();
+        s.tunnel_server = Some(server());
+        s.tunnel_server_key = Some(KEY.into());
+        let cfg = save_keeping_pairing(&path, &s).expect("save");
+        assert_eq!((cfg.tunnel.server, cfg.tunnel.server_key), (None, None));
+        // Paired in the file (elsewhere): kept, and the other settings are saved.
+        save_pairing(&path, server(), OTHER_KEY).expect("paired");
+        s.tunnel_server = None;
+        s.tunnel_server_key = Some(KEY.into());
+        s.game_enabled = !s.game_enabled;
+        let cfg = save_keeping_pairing(&path, &s).expect("save");
+        assert_eq!((cfg.tunnel.server, cfg.tunnel.server_key.as_deref()), (Some(server()), Some(OTHER_KEY)));
+        assert_eq!(cfg.game.enabled, s.game_enabled);
+        assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).expect("read")).expect("valid").tunnel, cfg.tunnel);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

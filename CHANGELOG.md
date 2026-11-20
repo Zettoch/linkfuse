@@ -27,7 +27,9 @@ The release waits for the live tests on a real server (see `docs/roadmap.md`).
   the Sites list has entries, well-known encrypted DNS services are refused so browsers use
   Windows' DNS.
 - **Fail-open**: when the server can't be reached, new connections go direct, as without the
-  tunnel, and LinkFuse keeps trying. The Overview and a notification say so.
+  tunnel, and LinkFuse keeps trying. The Overview and a notification say so. Connections
+  already in the tunnel wait up to 30 s for the server to come back, then close so their apps
+  reconnect directly. Setting the mode to Off, or another server, closes them at once.
 - **Pairing**: `linkfuse server pair` and *Settings → Tunnel* (this PC's public key with *Copy*,
   the server's address and key, the mode and the lists); `linkfuse tunnel status`. This PC's key
   is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted for your Windows user (DPAPI);

@@ -2066,6 +2066,152 @@ fn the_server_is_direct_after_the_mode_goes_from_off_to_all() {
     assert_eq!(rig.route(&syn(53_005, SERVER, 443), now), Verdict::Tunnel);
 }
 
+// ---- the tunnel down for a while ----
+
+/// A rig in mode All with a TCP tunnel flow 60000 -> SITE:443 that the site has answered.
+fn rig_with_answered_tunnel_flow(now: Instant) -> (Rig, Vec<u8>) {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let open = syn(60_000, SITE, 443);
+    assert_eq!(rig.route(&open, now), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&open, |b| b.syn().ack(1)), now);
+    (rig, ack(60_000, SITE, 443))
+}
+
+#[test]
+fn a_tunnel_flow_waits_for_a_tunnel_that_comes_back_within_the_grace() {
+    let t0 = Instant::now();
+    let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
+    let back = reply_to(&data, |b| b.ack(1));
+    rig.up.store(false, Ordering::Relaxed);
+    for secs in [0, 1, 10, 29] {
+        let at = t0 + Duration::from_secs(secs);
+        assert_eq!(rig.route(&data, at), Verdict::Tunnel, "the route stays");
+        assert_eq!(rig.splitter.tunnel_refused(&data, at), Verdict::Drop, "{secs} s: dropped, kept");
+        assert_eq!(rig.splitter.watch_tunnel(at), None, "{secs} s");
+    }
+    assert!(rig.splitter.flows().is_tunnel(key_of(&data), t0 + Duration::from_secs(29)));
+    assert!(rig.splitter.is_tunnel_reply(&back, t0 + Duration::from_secs(29)), "its replies still pass");
+    // Back up: the flow goes on through the tunnel, and a later outage gets a fresh grace.
+    rig.up.store(true, Ordering::Relaxed);
+    let up_at = t0 + Duration::from_millis(29_500);
+    assert_eq!(rig.splitter.watch_tunnel(up_at), None);
+    assert_eq!(rig.route(&data, up_at), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    let t1 = t0 + Duration::from_secs(100);
+    assert_eq!(rig.splitter.tunnel_refused(&data, t1), Verdict::Drop);
+    assert_eq!(rig.splitter.tunnel_refused(&data, t1 + Duration::from_secs(29)), Verdict::Drop);
+}
+
+#[test]
+fn a_tunnel_flow_down_for_the_whole_grace_is_forgotten_and_decided_again() {
+    let t0 = Instant::now();
+    let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.tunnel_refused(&data, t0), Verdict::Drop);
+    let late = t0 + TUNNEL_DOWN_GRACE;
+    assert_eq!(rig.splitter.tunnel_refused(&data, late), Verdict::Stack, "the stack resets it");
+    assert!(!rig.splitter.flows().is_tunnel(key_of(&data), late), "forgotten");
+    // Its next packet is decided again: direct, and it stays direct when the tunnel is back.
+    assert_eq!(rig.route(&data, late), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&data, late), Verdict::Stack);
+    assert_eq!(TUNNEL_DOWN_GRACE, Duration::from_secs(30));
+}
+
+#[test]
+fn the_grace_counts_from_when_the_tunnel_was_first_seen_down() {
+    let t0 = Instant::now();
+    let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
+    rig.up.store(false, Ordering::Relaxed);
+    // The timers see it down first; the flow's first packet comes 25 s later.
+    assert_eq!(rig.splitter.watch_tunnel(t0), None);
+    assert_eq!(rig.splitter.tunnel_refused(&data, t0 + Duration::from_secs(25)), Verdict::Drop);
+    assert_eq!(rig.splitter.tunnel_refused(&data, t0 + Duration::from_secs(30)), Verdict::Stack);
+}
+
+#[test]
+fn the_timers_forget_the_tunnel_flows_once_when_the_grace_is_over() {
+    let t0 = Instant::now();
+    let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
+    assert_eq!(rig.route(&udp(60_001, SITE, 443), t0), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(60_002, SITE, 443), t0), Verdict::Stack, "new flows go direct at once");
+    assert_eq!(rig.splitter.watch_tunnel(t0), None);
+    assert_eq!(rig.splitter.watch_tunnel(t0 + TUNNEL_DOWN_GRACE - Duration::from_millis(1)), None);
+    assert_eq!(rig.splitter.flows().len(), 3);
+    assert_eq!(rig.splitter.watch_tunnel(t0 + TUNNEL_DOWN_GRACE), Some(2), "both tunnel flows");
+    assert_eq!(rig.splitter.flows().len(), 1, "the direct flow stays");
+    assert_eq!(rig.splitter.watch_tunnel(t0 + TUNNEL_DOWN_GRACE * 2), None, "once per outage");
+    assert!(!rig.splitter.is_tunnel_reply(&reply_to(&data, |b| b.ack(1)), t0 + TUNNEL_DOWN_GRACE));
+    // Up, then down again: a new outage, a new grace.
+    rig.up.store(true, Ordering::Relaxed);
+    let t1 = t0 + Duration::from_secs(120);
+    assert_eq!(rig.splitter.watch_tunnel(t1), None);
+    assert_eq!(rig.route(&syn(60_003, SITE, 443), t1), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.watch_tunnel(t1), None);
+    assert_eq!(rig.splitter.watch_tunnel(t1 + TUNNEL_DOWN_GRACE), Some(1));
+}
+
+#[test]
+fn a_tunnel_flow_that_never_had_a_reply_is_decided_again_at_once() {
+    // Nothing runs in it yet: its program's next try (a SYN again) goes direct, not 30 s later.
+    let t0 = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let open = syn(60_010, SITE, 443);
+    let quic = udp(60_011, SITE, 443);
+    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&quic, t0), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.tunnel_refused(&open, t0), Verdict::Stack);
+    assert_eq!(rig.splitter.tunnel_refused(&quic, t0), Verdict::Stack);
+    assert!(rig.splitter.flows().is_empty());
+    assert_eq!(rig.route(&open, t0 + Duration::from_secs(1)), Verdict::Stack, "the SYN again: direct");
+}
+
+#[test]
+fn a_udp_tunnel_flow_with_replies_waits_too() {
+    let t0 = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let out = udp(60_020, SITE, 443);
+    assert_eq!(rig.route(&out, t0), Verdict::Tunnel);
+    rig.splitter.note_reply(&raw_between(5, UDP, SITE, app_ip(), &udp_header(443, 60_020, 8)), t0);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.tunnel_refused(&out, t0 + Duration::from_secs(5)), Verdict::Drop);
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&out, t0 + Duration::from_secs(6)), Verdict::Tunnel);
+}
+
+#[test]
+fn a_later_fragment_of_a_waiting_tunnel_flow_is_dropped_too() {
+    let t0 = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let whole = udp(60_030, SITE, 4500);
+    let first = as_fragment(&whole, 9, true, 0);
+    let rest = as_fragment(&whole[..28], 9, false, 6);
+    assert_eq!(rig.route(&first, t0), Verdict::Tunnel);
+    rig.splitter.note_reply(&raw_between(5, UDP, SITE, app_ip(), &udp_header(4500, 60_030, 8)), t0);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&rest, t0), Verdict::Tunnel);
+    assert_eq!(rig.splitter.tunnel_refused(&rest, t0), Verdict::Drop);
+    assert_eq!(rig.splitter.tunnel_refused(&rest, t0 + TUNNEL_DOWN_GRACE), Verdict::Stack);
+    // A packet the splitter knows nothing about goes to the stack, as before.
+    assert_eq!(rig.splitter.tunnel_refused(&[0x45, 0, 0], t0), Verdict::Stack);
+}
+
+#[test]
+fn the_waiting_flows_stay_within_the_flow_table_bound() {
+    // Kept flows are ordinary entries: the least recently seen one still makes room.
+    let t0 = Instant::now();
+    let mut table = FlowTable::with_max(4, UDP_IDLE);
+    for port in 0..10u16 {
+        let key = key_of(&udp(61_000 + port, SITE, 443));
+        table.insert(key, Route::Tunnel, TcpFlags::default(), t0);
+        table.note_reply(key.reversed(), TcpFlags::default(), t0);
+        assert!(table.len() <= 4);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 3000, rng_seed: proptest::test_runner::RngSeed::Fixed(29), ..ProptestConfig::default() })]
 

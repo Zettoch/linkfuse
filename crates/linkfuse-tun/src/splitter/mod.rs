@@ -15,11 +15,17 @@
 //! those as the inner source); any other source goes direct.
 //!
 //! Later packets follow the stored route ([`FlowTable`]), so a flow never moves between the
-//! tunnel and the stack. A rule change applies to new flows only. When the tunnel becomes
-//! unavailable, [`Splitter::forget_tunnel_flows`] makes its flows decide again (direct): for
-//! TCP the stack then resets the connection and the program reconnects at once. Only a bare
-//! SYN, or the first packet of a UDP flow, starts a fresh decision: any other TCP packet of an
-//! unknown flow (expired or forgotten) goes direct, so it can't move into the tunnel mid-stream.
+//! tunnel and the stack. A rule change applies to new flows only. Only a bare SYN, or the first
+//! packet of a UDP flow, starts a fresh decision: any other TCP packet of an unknown flow
+//! (expired or forgotten) goes direct, so it can't move into the tunnel mid-stream.
+//!
+//! When the tunnel goes down, its flows wait for it ([`Splitter::tunnel_refused`]): their
+//! packets are dropped, as on a link that lost them, and they go on when the tunnel is back.
+//! After [`TUNNEL_DOWN_GRACE`] they are forgotten ([`Splitter::watch_tunnel`]): their next
+//! packet is decided again (direct), for TCP the stack then resets the connection and the
+//! program reconnects at once. A flow that never had a reply has nothing to keep and is decided
+//! again at once. When the tunnel client is stopped (mode Off, a new server),
+//! [`Splitter::forget_tunnel_flows`] forgets them at once: there is no tunnel to wait for.
 //!
 //! Finding a flow's program is slow (a blocking system call). It is asked only when it can
 //! change the route: mode Only listed or All except, an app list with entries, and no listed
@@ -84,6 +90,10 @@ pub const PENDING_PACKETS_MAX: usize = 8;
 pub const PENDING_BYTES_MAX: usize = 4 * 1024 * 1024;
 /// The longest a flow waits for its program. Then it is decided without it.
 pub const PENDING_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the tunnel's flows wait for a tunnel that went down. Then they are forgotten and
+/// their programs reconnect directly.
+pub const TUNNEL_DOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// How long the flow of a fragmented datagram is remembered, for its later fragments.
 pub const FRAGMENT_TTL: Duration = Duration::from_secs(5);
@@ -352,6 +362,8 @@ struct Flow {
     /// When `seq` was last given.
     sequenced: Instant,
     end: TcpEnd,
+    /// A reply came back (something runs in the flow).
+    replied: bool,
 }
 
 impl Flow {
@@ -461,7 +473,7 @@ impl FlowTable {
         let seq = self.next;
         self.next += 1;
         let end = TcpEnd { fin_out: flags.fin, rst_out: flags.rst, ..TcpEnd::default() };
-        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end });
+        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end, replied: false });
         self.lru.insert(seq, key);
     }
 
@@ -478,6 +490,7 @@ impl FlowTable {
             flow.end.fin_in |= flags.fin;
             flow.end.rst_in |= flags.rst;
         }
+        flow.replied = true;
         seen(&mut self.lru, &mut self.next, key, flow, now);
     }
 
@@ -485,6 +498,12 @@ impl FlowTable {
     /// Changes nothing.
     pub fn is_tunnel(&self, key: FlowKey, now: Instant) -> bool {
         self.flows.get(&key).is_some_and(|f| f.route == Route::Tunnel && !f.expired(key.proto, self.udp_idle, now))
+    }
+
+    /// Whether `key` is a live tunnel flow that had a reply: worth keeping while the tunnel is
+    /// down. Changes nothing.
+    fn is_answered_tunnel(&self, key: FlowKey, now: Instant) -> bool {
+        self.flows.get(&key).is_some_and(|f| f.replied) && self.is_tunnel(key, now)
     }
 
     /// Forgets every flow that goes through the tunnel; returns how many.
@@ -652,6 +671,16 @@ pub struct Splitter {
     /// Fragmented replies that came out of the tunnel, with the tunnel flow (as the program
     /// sent it) each belongs to.
     reply_fragments: FragmentTable,
+    /// While the tunnel is down: since when (first seen), and whether its flows were forgotten
+    /// after the grace.
+    down: Option<Outage>,
+}
+
+/// The tunnel is down (see [`Splitter::watch_tunnel`]).
+#[derive(Debug, Clone, Copy)]
+struct Outage {
+    since: Instant,
+    flows_forgotten: bool,
 }
 
 impl std::fmt::Debug for Splitter {
@@ -675,7 +704,28 @@ impl Splitter {
             pending_bytes: 0,
             fragments: FragmentTable::default(),
             reply_fragments: FragmentTable::default(),
+            down: None,
         }
+    }
+
+    /// Whether the tunnel is up now. Notes when it was first seen down.
+    fn tunnel_is_up(&mut self, now: Instant) -> bool {
+        let up = (self.tunnel_up)();
+        self.note_tunnel(up, now);
+        up
+    }
+
+    fn note_tunnel(&mut self, up: bool, now: Instant) {
+        if up {
+            self.down = None;
+        } else if self.down.is_none() {
+            self.down = Some(Outage { since: now, flows_forgotten: false });
+        }
+    }
+
+    /// Whether the tunnel has been down for [`TUNNEL_DOWN_GRACE`] or longer.
+    fn grace_over(&self, now: Instant) -> bool {
+        self.down.is_some_and(|d| now.saturating_duration_since(d.since) >= TUNNEL_DOWN_GRACE)
     }
 
     /// The tunnel server's address, which always goes direct, is now `server` (a new server,
@@ -750,7 +800,7 @@ impl Splitter {
         }
         let SplitterConfig { server, own_net, .. } = self.config;
         let dst = *key.dst.ip();
-        let up = (self.tunnel_up)();
+        let up = self.tunnel_is_up(now);
         // Already direct without names or program: no slow lookups.
         let settled = builtin_direct(dst, server, own_net) || !up || !in_net(*key.src.ip(), own_net.0, own_net.1);
         let names = if settled { Vec::new() } else { (self.names_of)(dst) };
@@ -799,7 +849,7 @@ impl Splitter {
         let pending = self.pending.remove(&key)?;
         self.pending_bytes = self.pending_bytes.saturating_sub(pending.bytes);
         let rules = self.rules.get();
-        let up = (self.tunnel_up)();
+        let up = self.tunnel_is_up(now);
         let names = if up { (self.names_of)(*key.dst.ip()) } else { Vec::new() };
         let route = self.choose(&rules, key, app, &names, up);
         let mut first = true;
@@ -871,18 +921,49 @@ impl Splitter {
         }
     }
 
-    /// Forgets every flow that goes through the tunnel (call it when the tunnel becomes
-    /// unavailable): their next packet is decided again. Returns how many. Waiting flows are
-    /// left alone: they are decided with the tunnel state at their answer.
+    /// Forgets every flow that goes through the tunnel (call it when the tunnel client stops:
+    /// mode Off, a new server): their next packet is decided again. Returns how many. Waiting
+    /// flows are left alone: they are decided with the tunnel state at their answer.
     pub fn forget_tunnel_flows(&mut self) -> usize {
         self.flows.forget_tunnel_flows()
     }
 
-    /// Forgets the flow of this packet (the tunnel refused a packet the splitter had sent
-    /// there): its next packet is decided again.
-    pub fn forget_flow(&mut self, pkt: &[u8]) {
-        if let Some((key, _)) = FlowKey::from_ipv4(pkt) {
-            self.flows.remove(&key);
+    /// The tunnel refused this packet, which the splitter had sent there: the tunnel is down.
+    /// - [`Verdict::Drop`]: the flow had a reply and the tunnel has been down for less than
+    ///   [`TUNNEL_DOWN_GRACE`]. The flow is kept and this packet is lost, as on a link that
+    ///   lost it; the program sends it again.
+    /// - [`Verdict::Stack`]: the flow is forgotten (the grace is over, or nothing ran in it
+    ///   yet) and this packet goes to the stack: fail-open. For TCP, the stack resets a
+    ///   connection it doesn't know, and the program reconnects; its next try is decided again.
+    pub fn tunnel_refused(&mut self, pkt: &[u8], now: Instant) -> Verdict {
+        self.note_tunnel(false, now);
+        let key = match parse(pkt) {
+            Some((Parsed::Flow(key, _), _, _)) => Some(key),
+            Some((Parsed::Fragment(frag), _, _)) => self.fragments.flow_of(frag, now),
+            _ => None,
+        };
+        let Some(key) = key else { return Verdict::Stack };
+        if self.flows.is_answered_tunnel(key, now) && !self.grace_over(now) {
+            return Verdict::Drop;
+        }
+        self.flows.remove(&key);
+        Verdict::Stack
+    }
+
+    /// Follows the tunnel's state; call it every tick (100 ms or so). Once the tunnel has been
+    /// down for [`TUNNEL_DOWN_GRACE`], its flows are forgotten, once per outage: their next
+    /// packets are decided again. Returns how many were forgotten then.
+    pub fn watch_tunnel(&mut self, now: Instant) -> Option<usize> {
+        self.tunnel_is_up(now);
+        if !self.grace_over(now) {
+            return None;
+        }
+        match &mut self.down {
+            Some(d) if !d.flows_forgotten => {
+                d.flows_forgotten = true;
+                Some(self.flows.forget_tunnel_flows())
+            }
+            _ => None,
         }
     }
 

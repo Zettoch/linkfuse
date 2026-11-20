@@ -1,8 +1,9 @@
 # Server smoke test in Docker
 
 This test installs the LinkFuse server the way docs/server.md says, in Docker, and sends real
-tunnel traffic through it. Use it before you set up a real server. It changes nothing on your
-PC or network: the containers talk only on their own Docker network, and no port is published.
+tunnel traffic through it. Use it before you set up a real server. It does not touch your PC's
+network or your files: the containers talk only on their own Docker network, and no port is
+published. A few things stay in Docker after a run; see "What stays after a run".
 
 ## Run it
 
@@ -45,7 +46,8 @@ Layer A, the install:
   new privileges, a seccomp filter and its own mount namespace;
 - UDP 443 listens; the nftables table and the iptables rules exist; `lf0` has 10.66.0.1/30
   and MTU 1420; the route to 198.18.0.0/30 uses `lf0`;
-- `systemd-analyze security` (the score is in the results);
+- `systemd-analyze security` gives at most 2.0 (the score is in the results);
+- the sysctl files hold only keys local to the container, before and after the install;
 - `systemctl stop` removes `lf0`, the nftables table and the iptables rules;
 - a broken config, or one that others could change, gives exit 78 and no restart loop;
 - a second run of the script updates in place;
@@ -80,19 +82,31 @@ Layer B, the tunnel:
 - Speed: there is no throughput test.
 - The kernel is Docker's (on Windows, WSL2's), not Ubuntu's.
 
-## Cache volumes
+## What stays after a run
 
-These Docker volumes stay after a run, so the next run is faster:
+The run removes its containers, its network and its two images at the end. These stay:
 
-- `linkfuse-smoke-cargo`, `linkfuse-smoke-rustup`, `linkfuse-smoke-target` (the server's Rust
-  and build);
-- `linkfuse-smoke-client-cargo`, `linkfuse-smoke-client-target` (the test client's build).
+- The cache volumes, so the next run is faster: `linkfuse-smoke-cargo`,
+  `linkfuse-smoke-rustup`, `linkfuse-smoke-target` (the server's Rust and build), and
+  `linkfuse-smoke-client-cargo`, `linkfuse-smoke-client-target` (the test client's build).
+  Delete them with:
 
-Delete them with:
+  ```bash
+  docker volume rm linkfuse-smoke-cargo linkfuse-smoke-rustup linkfuse-smoke-target \
+      linkfuse-smoke-client-cargo linkfuse-smoke-client-target
+  ```
 
-```bash
-docker volume rm linkfuse-smoke-cargo linkfuse-smoke-rustup linkfuse-smoke-target \
-    linkfuse-smoke-client-cargo linkfuse-smoke-client-target
-```
+- The pulled images `ubuntu:26.04` and `rust:1.99.1-bookworm`, and Docker's build cache
+  (`docker builder prune` deletes the cache).
+- The logs folder (`--out`, or the temp folder that the run prints).
+- Kernel modules that nftables, iptables and the TUN device load on demand (for example
+  `nf_tables`, `nft_masq`, `tun`, `xt_conntrack`). They stay loaded in Docker's Linux VM
+  until it restarts (on Windows: `wsl --shutdown`, or restart Docker Desktop's VM).
 
-The run removes its containers, its network and its two images at the end.
+The server container is privileged and shares that kernel with all containers (and, on
+Windows, with all WSL distros). So it must not change global kernel settings. Its image turns
+off every sysctl file (`kernel.sysrq`, `kernel.pid_max`, `vm.max_map_count` and so on); only
+settings that are local to the container's network stay (`net.ipv4.ip_forward`, the reverse
+path filter). It also turns off the units for binfmt, kernel modules and the clock. Check A16
+reads a list of global settings from a plain container before and after the run, and fails
+when one changed.

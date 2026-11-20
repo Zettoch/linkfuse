@@ -128,8 +128,25 @@ if [ "${FRESH}" = 1 ]; then
     docker volume rm "${VOLUMES[@]}" >/dev/null 2>&1 || true
 fi
 trap teardown EXIT
-# Says where the script stopped when a command fails (only where failures stop it).
-trap '[[ $- == *e* ]] && echo "run.sh: a command failed at line ${LINENO}" >&2' ERR
+# A command that fails where failures stop the script means the test could not run: say
+# where, and exit 2 (not the command's own code, which could look like a failed check).
+set -E
+trap '[[ $- == *e* ]] && { echo "run.sh: a command failed at line ${LINENO}" >&2; exit 2; }' ERR
+
+# Kernel settings that are global, not per container. The server container is privileged, so
+# its systemd could change them for every container and WSL distro (see Dockerfile.server).
+# They are read from a plain container before and after the run, and must not change.
+readonly GLOBAL_SYSCTLS="kernel/sysrq kernel/printk kernel/kptr_restrict kernel/pid_max
+    kernel/core_pattern kernel/yama/ptrace_scope vm/max_map_count vm/mmap_min_addr
+    fs/protected_regular fs/protected_fifos fs/file-max fs/nr_open"
+global_sysctls() {
+    # shellcheck disable=SC2086 # one argument per key
+    docker run --rm ubuntu:26.04 sh -c \
+        'for k in "$@"; do printf "%s=%s\n" "$k" "$(cat "/proc/sys/$k" 2>/dev/null || echo -)"; done' \
+        sh ${GLOBAL_SYSCTLS}
+}
+GLOBAL_BEFORE="$(global_sysctls)"
+printf '%s\n' "${GLOBAL_BEFORE}" >"${OUT}/global-sysctls-before.txt"
 
 # The source as the user has it (tracked and new files, not ignored ones), as a tar stream.
 source_tar() {
@@ -170,7 +187,17 @@ case "${state}" in
     running | degraded) ;;
     *) die "systemd did not start in the server container (state: ${state:-none})." ;;
 esac
-record A0 PASS "systemd is PID 1" "$(sx 'echo "PID 1: $(ps -p 1 -o comm=)"; echo "state: $(systemctl is-system-running)"; systemctl --failed --no-legend --plain | cut -d" " -f1; ls -l /dev/net/tun')"
+expect A0 "systemd is PID 1" '
+p="$(ps -p 1 -o comm=)"; echo "PID 1: ${p}; state: $(systemctl is-system-running);"
+echo "failed units: $(systemctl --failed --no-legend --plain | cut -d" " -f1 | tr "\n" " ");"
+ls -l /dev/net/tun
+[ "${p}" = systemd ] && [ -c /dev/net/tun ]'
+
+# What systemd-sysctl applies: only per-network-namespace keys (see Dockerfile.server).
+expect A0b "sysctl.d holds only per-namespace keys at boot" '
+c="$(/usr/lib/systemd/systemd-sysctl --cat-config | grep -v "^#" | grep . | sed "s/ *=.*//")"
+echo "keys: $(echo "${c}" | tr "\n" " ")"
+! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter"'
 
 # The source, as user ubuntu's own folder (the mount points of the cache volumes are root's).
 sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
@@ -239,6 +266,12 @@ echo " ip_forward=1;"
 getent passwd linkfuse | cut -d: -f1,6,7
 [ "$(getent passwd linkfuse | cut -d: -f7)" = /usr/sbin/nologin ]
 [ "$(ls /etc/linkfuse | tr "\n" " ")" = "iptables.sh nftables.conf server.key server.toml " ]'
+
+expect A2b "after the install, sysctl.d still holds only per-namespace keys" '
+c="$(/usr/lib/systemd/systemd-sysctl --cat-config | grep -v "^#" | grep . | sed "s/ *=.*//")"
+echo "keys: $(echo "${c}" | tr "\n" " ")"
+echo "${c}" | grep -qx "net\.ipv4\.ip_forward"
+! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter|net\.ipv4\.ip_forward"'
 
 expect A3 "unit is enabled, not started yet" '
 e="$(systemctl is-enabled linkfuse-server)"; a="$(systemctl is-active linkfuse-server)"
@@ -333,8 +366,10 @@ r="$(ip -4 route show 198.18.0.0/30)"; echo "${r}"; echo "${r}" | grep -q "dev l
 
 score="$(sx 'systemd-analyze security linkfuse-server --no-pager' 2>&1 | tail -n 1 || true)"
 sx 'systemd-analyze security linkfuse-server --no-pager' >"${OUT}/systemd-analyze-security.txt" 2>&1 || true
-if printf '%s' "${score}" | grep -q 'Overall exposure level'; then
-    record A10 PASS "systemd-analyze security" "${score}"
+exposure="$(printf '%s' "${score}" | sed -n 's/.*Overall exposure level for linkfuse-server.service: \([0-9.]*\).*/\1/p')"
+# The unit scores 1.6 today; anything above 2.0 means hardening was lost.
+if [ -n "${exposure}" ] && awk -v e="${exposure}" 'BEGIN { exit !(e <= 2.0) }'; then
+    record A10 PASS "systemd-analyze security (at most 2.0)" "${score}"
 else
     record A10 FAIL "systemd-analyze security" "${score}"
 fi
@@ -530,7 +565,10 @@ echo "lf0, nft table and 3 iptables rules are back"'
 client_test B2 udp
 
 log "Uninstall, with the commands from docs/server.md."
-uninstall="$(awk '/^## Uninstall/{f=1} f' "${REPO}/docs/server.md" | awk '/^```bash/{c=1; next} /^```/{c=0} c')"
+# The code blocks of the "Uninstall" section, up to the next "## " heading.
+uninstall="$(awk '/^## /{f = ($0 ~ /^## Uninstall/)} f' "${REPO}/docs/server.md" |
+    awk '/^```bash/{c=1; next} /^```/{c=0} c')"
+[ -n "${uninstall}" ] || die "no uninstall commands found in docs/server.md."
 printf '%s\n' "${uninstall}" >"${OUT}/uninstall-commands.txt"
 set +e
 docker exec "${SERVER}" runuser -l ubuntu -c "set -e; ${uninstall}" >"${OUT}/uninstall.log" 2>&1
@@ -550,6 +588,14 @@ nft list table ip linkfuse >/dev/null 2>&1 && left=\"\${left} nft-table\"
 systemctl cat linkfuse-server >/dev/null 2>&1 && left=\"\${left} unit-loaded\"
 echo \"$(printf '%s' "${uninstall}" | grep -c .) commands ran; ip_forward=\$(sysctl -n net.ipv4.ip_forward); left over:\${left:- nothing}\"
 [ -z \"\${left}\" ]"
+
+GLOBAL_AFTER="$(global_sysctls)"
+printf '%s\n' "${GLOBAL_AFTER}" >"${OUT}/global-sysctls-after.txt"
+if [ "${GLOBAL_BEFORE}" = "${GLOBAL_AFTER}" ]; then
+    record A16 PASS "global kernel settings unchanged" "${GLOBAL_AFTER}"
+else
+    record A16 FAIL "global kernel settings unchanged" "$(diff "${OUT}/global-sysctls-before.txt" "${OUT}/global-sysctls-after.txt" | grep '^[<>]' || true)"
+fi
 
 # ===========================================================================================
 pass="$(cut -f2 "${RESULTS}" | grep -c '^PASS' || true)"

@@ -37,7 +37,9 @@ systemd, nftables and iptables should work too.
 To try the install script, the service and a real tunnel without a VM, run the Docker smoke
 test on a PC with Docker: `bash tests/docker/server-smoke/run.sh`. It installs the server in
 an Ubuntu container the way this page says, and sends test traffic through it. It does not
-replace a test on the real VM: it runs on amd64, with no real internet and no Oracle firewall.
+touch your PC's network or your files; Docker keeps some volumes, images and loaded kernel
+modules afterwards (the README lists them). It does not replace a test on the real VM: it runs
+on amd64, with no real internet and no Oracle firewall.
 See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md).
 
 ## Install

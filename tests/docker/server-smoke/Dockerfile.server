@@ -38,5 +38,10 @@ RUN systemctl mask getty.target console-getty.service systemd-firstboot.service 
         proc-sys-fs-binfmt_misc.mount systemd-modules-load.service \
         systemd-timesyncd.service
 
+# The masks above only stop systemd-sysctl. init.sh also makes every /proc/sys folder except
+# net read-only before systemd starts, so nothing in the container can write a global kernel
+# setting (systemd itself raises fs.nr_open and fs.file-max at boot when it can).
+COPY init.sh /usr/local/sbin/smoke-init
+
 STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
+CMD ["/bin/sh", "/usr/local/sbin/smoke-init"]

@@ -108,6 +108,7 @@ if [ ! -x "${CARGO_BIN}/rustup" ]; then
     say "Installing Rust for ${BUILD_USER} with the official installer (rustup.rs)..."
     # Download the official installer over HTTPS to a file, check that the whole download
     # worked and that it is a shell script, then run it.
+    # shellcheck disable=SC2016 # the inner bash expands these, not this script
     as_builder bash -c '
         set -euo pipefail
         dir="$(mktemp -d)"
@@ -127,6 +128,7 @@ fi
 
 say "Building linkfuse-server (this takes a few minutes the first time)..."
 # "+stable": stable Rust even if the user set another default toolchain.
+# shellcheck disable=SC2016 # $1 is the inner bash's argument (the source folder)
 as_builder bash -c 'cd -- "$1" && cargo +stable build --release --locked -p linkfuse-server' \
     _ "${REPO_DIR}"
 

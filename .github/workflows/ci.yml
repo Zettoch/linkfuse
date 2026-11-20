@@ -2,9 +2,10 @@
 # - checks (Windows): clippy, the tests, cargo-deny and cargo-audit for the whole workspace
 #   (the same checks as docs/release-checklist.md, step 1).
 # - server-linux (Linux): the parts only Linux builds or runs. Clippy and the tests of
-#   linkfuse-server and linkfuse-wire (file modes and owners, link refusal, the daemon's code), clippy
-#   for the server on 64-bit ARM, cargo-deny for the server's Linux dependencies, and a syntax
-#   check of scripts/server-install.sh. No test there needs root: all run as the runner's user.
+#   linkfuse-server and linkfuse-wire, which cover file modes and owners, link refusal and the
+#   daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
+#   dependencies; bash -n and shellcheck on scripts/server-install.sh, and shellcheck on the
+#   smoke test's scripts. No test there needs root: all run as the runner's user.
 #
 # Kept small on purpose, because a private repository has a monthly allowance of Actions
 # minutes (Windows minutes count double, Linux minutes once): it runs only for pull requests and
@@ -115,3 +116,9 @@ jobs:
 
       - name: Install script syntax
         run: bash -n scripts/server-install.sh
+
+      - name: Shell scripts (shellcheck)
+        # shellcheck comes with the ubuntu-24.04 runner image.
+        run: |
+          shellcheck --version
+          shellcheck scripts/server-install.sh tests/docker/server-smoke/run.sh tests/docker/server-smoke/init.sh

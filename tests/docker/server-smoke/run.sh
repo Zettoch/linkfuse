@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # the single-quoted check snippets run in the containers' bash
 # Smoke test of the LinkFuse tunnel server in Docker. See README.md in this folder.
 #
 #   bash tests/docker/server-smoke/run.sh [--fresh] [--keep] [--out <folder>]
@@ -103,6 +104,7 @@ stop_timer() {
 
 sx() { docker exec "${SERVER}" bash -c "$1"; }
 
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap below (SC2317 in shellcheck 0.9)
 teardown() {
     local code=$?
     if [ "${KEEP}" = 1 ]; then
@@ -164,7 +166,11 @@ docker network create --subnet "${SUBNET}" --gateway "${GATEWAY}" \
     --opt com.docker.network.driver.mtu=9000 "${NET}" >/dev/null
 
 # systemd as PID 1: needs --privileged (cgroups, mounts for the unit's sandbox, /dev/net/tun).
+# ip_forward starts at 0, as on a fresh VM. Docker sets it again at every start, so after the
+# reboot (A15b) only systemd-sysctl can have turned it on. A new network namespace would
+# otherwise copy the 1 of Docker's own.
 docker run -d --name "${SERVER}" --hostname "${SERVER}" --privileged --cgroupns=private \
+    --sysctl net.ipv4.ip_forward=0 \
     --tmpfs /run --tmpfs /run/lock \
     --network "${NET}" --ip "${SERVER_IP}" \
     -v linkfuse-smoke-cargo:/home/ubuntu/.cargo \
@@ -198,6 +204,24 @@ expect A0b "sysctl.d holds only per-namespace keys at boot" '
 c="$(/usr/lib/systemd/systemd-sysctl --cat-config | grep -v "^#" | grep . | sed "s/ *=.*//")"
 echo "keys: $(echo "${c}" | tr "\n" " ")"
 ! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter"'
+
+# init.sh made every /proc/sys folder but net read-only before systemd started.
+expect A0c "/proc/sys is read-only except net; ip_forward starts at 0" '
+ro=""; bad=""
+for d in /proc/sys/*; do
+    n="${d##*/}"
+    o="$(findmnt -no OPTIONS --mountpoint "${d}" | cut -d, -f1)"
+    if [ "${n}" = net ]; then
+        { [ -z "${o}" ] && [ -w /proc/sys/net/ipv4/ip_forward ]; } || bad="${bad} net"
+    elif [ "${o}" = ro ]; then
+        ro="${ro} ${n}"
+    else
+        bad="${bad} ${n}"
+    fi
+done
+f="$(cat /proc/sys/net/ipv4/ip_forward)"
+echo "read-only:${ro}; net writable; not as expected:${bad:- none}; ip_forward=${f}"
+[ -z "${bad}" ] && [ -n "${ro}" ] && [ "${f}" = 0 ]'
 
 # The source, as user ubuntu's own folder (the mount points of the cache volumes are root's).
 sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
@@ -270,7 +294,7 @@ getent passwd linkfuse | cut -d: -f1,6,7
 expect A2b "after the install, sysctl.d still holds only per-namespace keys" '
 c="$(/usr/lib/systemd/systemd-sysctl --cat-config | grep -v "^#" | grep . | sed "s/ *=.*//")"
 echo "keys: $(echo "${c}" | tr "\n" " ")"
-echo "${c}" | grep -qx "net\.ipv4\.ip_forward"
+echo "${c}" | grep -qx "net\.ipv4\.ip_forward" || { echo "net.ipv4.ip_forward is missing"; exit 1; }
 ! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter|net\.ipv4\.ip_forward"'
 
 expect A3 "unit is enabled, not started yet" '
@@ -562,6 +586,14 @@ ip -o -4 addr show dev lf0 | grep -q "10.66.0.1/30"
 nft list table ip linkfuse >/dev/null
 [ "$(iptables -S | grep -c "lf0\|dport 443")" = 3 ]
 echo "lf0, nft table and 3 iptables rules are back"'
+# Docker started the new network namespace with ip_forward=0 (A0c), so a 1 now comes from
+# systemd-sysctl and the install script's 90-linkfuse.conf.
+start_fwd="$(docker inspect -f '{{index .HostConfig.Sysctls "net.ipv4.ip_forward"}}' "${SERVER}")"
+expect A15b "systemd-sysctl turns on ip_forward at boot" "start=${start_fwd}"'
+f="$(cat /proc/sys/net/ipv4/ip_forward)"
+a="$(systemctl is-active systemd-sysctl)"; r="$(systemctl show -p Result --value systemd-sysctl)"
+echo "ip_forward at start (docker): ${start}; after boot: ${f}; systemd-sysctl ${a} (${r})"
+[ "${start}" = 0 ] && [ "${f}" = 1 ] && [ "${a}" = active ] && [ "${r}" = success ]'
 client_test B2 udp
 
 log "Uninstall, with the commands from docs/server.md."

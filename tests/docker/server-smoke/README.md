@@ -48,10 +48,13 @@ Layer A, the install:
   and MTU 1420; the route to 198.18.0.0/30 uses `lf0`;
 - `systemd-analyze security` gives at most 2.0 (the score is in the results);
 - the sysctl files hold only keys local to the container, before and after the install;
+- `/proc/sys` is read-only except `net`, and `net.ipv4.ip_forward` starts at 0, as on a fresh
+  VM;
 - `systemctl stop` removes `lf0`, the nftables table and the iptables rules;
 - a broken config, or one that others could change, gives exit 78 and no restart loop;
 - a second run of the script updates in place;
-- after a restart of the container (a reboot), the service starts by itself;
+- after a restart of the container (a reboot), the service starts by itself, and
+  systemd-sysctl turns `net.ipv4.ip_forward` on again (Docker starts it at 0 at every start);
 - the uninstall commands from docs/server.md leave nothing behind.
 
 Before the server starts, the test adds the iptables rules of Oracle's Ubuntu images (reject
@@ -107,6 +110,10 @@ The server container is privileged and shares that kernel with all containers (a
 Windows, with all WSL distros). So it must not change global kernel settings. Its image turns
 off every sysctl file (`kernel.sysrq`, `kernel.pid_max`, `vm.max_map_count` and so on); only
 settings that are local to the container's network stay (`net.ipv4.ip_forward`, the reverse
-path filter). It also turns off the units for binfmt, kernel modules and the clock. Check A16
-reads a list of global settings from a plain container before and after the run, and fails
-when one changed.
+path filter). Its first program, `init.sh`, makes every folder in `/proc/sys` except `net`
+read-only before systemd starts, so nothing in the container can write a global setting
+(systemd itself raises `fs.nr_open` and `fs.file-max` when it can). The image also turns off
+the units for binfmt, kernel modules and the clock. Check A16 reads a list of global settings
+from a plain container before and after the run, and fails when one changed. It compares only
+the keys on its list, and only within one run: a change made before the run (for example by
+an older version of this test) stays until Docker's VM restarts, and A16 cannot see it.

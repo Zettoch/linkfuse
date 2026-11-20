@@ -1,0 +1,19 @@
+# The "VM" for the server smoke test: Ubuntu 26.04 with systemd as PID 1.
+# Only what a fresh cloud image already has (systemd, sudo, curl, ca-certificates), so the
+# install script's own package step runs for real. The user "ubuntu" has passwordless sudo,
+# as on Oracle's Ubuntu images.
+FROM ubuntu:26.04
+
+ENV container=docker
+RUN apt-get update -q \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+        systemd systemd-sysv dbus sudo curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf 'ubuntu ALL=(ALL) NOPASSWD:ALL\n' >/etc/sudoers.d/90-cloud-init-users \
+    && chmod 0440 /etc/sudoers.d/90-cloud-init-users \
+    && systemctl mask getty.target console-getty.service systemd-firstboot.service \
+        systemd-udevd.service systemd-udev-trigger.service systemd-resolved.service \
+        systemd-networkd.service systemd-networkd-wait-online.service 2>/dev/null || true
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

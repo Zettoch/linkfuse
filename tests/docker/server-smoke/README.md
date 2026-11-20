@@ -1,0 +1,98 @@
+# Server smoke test in Docker
+
+This test installs the LinkFuse server the way docs/server.md says, in Docker, and sends real
+tunnel traffic through it. Use it before you set up a real server. It changes nothing on your
+PC or network: the containers talk only on their own Docker network, and no port is published.
+
+## Run it
+
+You need Docker (Docker Desktop on Windows works) and git. From the source folder:
+
+```bash
+bash tests/docker/server-smoke/run.sh
+```
+
+On Windows, run it in Git Bash. It takes a few minutes the first time (it installs Rust and
+builds the server), and less than two minutes after that. At the end it prints a PASS/FAIL line
+for each check and the folder with the logs. The exit code is 0 when every check passed.
+
+Options:
+
+- `--fresh` deletes the cache volumes first, so the install really installs Rust.
+- `--keep` leaves the containers running, to look inside.
+- `--out <folder>` puts the logs and results there.
+
+## What it does
+
+Three containers on the Docker network `linkfuse-smoke` (203.0.113.0/24, a documentation
+range, so the server treats it as the internet; MTU 9000, as on Oracle's network cards):
+
+- `linkfuse-smoke-server`: Ubuntu 26.04 with systemd, like a fresh cloud VM. It has only
+  systemd, sudo, curl and ca-certificates, so the install script installs the rest itself. The
+  source is copied in as the user `ubuntu`, who runs `sudo bash scripts/server-install.sh`.
+- `linkfuse-smoke-target`: the "internet". It echoes UDP and TCP on port 7, answers ping, and
+  records every packet it sees. It also owns 10.0.0.1, 192.168.1.1, 169.254.169.254,
+  172.16.0.1 and 100.64.0.1, and the server routes them to it, like a cloud VM that can reach
+  its metadata service and private networks.
+- `linkfuse-smoke-client`: runs `crates/linkfuse-server/examples/smoke_client.rs`, a small
+  tunnel client. It does the same handshake as the PC and sends hand-made IPv4 packets.
+
+Layer A, the install:
+
+- the script's output, the files in `/etc/linkfuse` and their owners and modes;
+- the service waits for the PC's key (exit 78, no restart loop);
+- after `set-client` and a restart it runs as `linkfuse` with only CAP_NET_BIND_SERVICE, no
+  new privileges, a seccomp filter and its own mount namespace;
+- UDP 443 listens; the nftables table and the iptables rules exist; `lf0` has 10.66.0.1/30
+  and MTU 1420; the route to 198.18.0.0/30 uses `lf0`;
+- `systemd-analyze security` (the score is in the results);
+- `systemctl stop` removes `lf0`, the nftables table and the iptables rules;
+- a broken config, or one that others could change, gives exit 78 and no restart loop;
+- a second run of the script updates in place;
+- after a restart of the container (a reboot), the service starts by itself;
+- the uninstall commands from docs/server.md leave nothing behind.
+
+Before the server starts, the test adds the iptables rules of Oracle's Ubuntu images (reject
+everything but SSH), so Layer B also shows that the script's own rules open the way.
+
+Layer B, the tunnel:
+
+1. the handshake works and a keep-alive comes back on the same path;
+2. UDP to the target comes back through the server's NAT;
+3. ping to the target comes back;
+4. a packet with a source outside 198.18.0.0/30 gets nothing back and never reaches `lf0`;
+5. packets to never-tunnelled addresses (metadata, private, loopback, multicast) get nothing
+   back, never reach `lf0`, and the target sees none of them;
+6. a second path (another client port) works, and `PathActive` moves the answers to it;
+7. garbage, an init with a bad mac1 and an init from an unknown key get no answer, and the
+   server keeps working;
+8. after `systemctl restart`, the client does the handshake again and traffic flows (the gap is
+   in the results);
+9. the TCP MSS is clamped to 1380 in both directions.
+
+## What it cannot check
+
+- The real internet: no WAN, no real NAT or packet loss between the PC and the server.
+- ARM: Docker runs the amd64 image. Oracle's A1 VMs are arm64.
+- Oracle's Security List (the cloud firewall), and Oracle's own image.
+- The Windows app: the client is a test client, not LinkFuse. Phone tethering and real links
+  are not used.
+- Speed: there is no throughput test.
+- The kernel is Docker's (on Windows, WSL2's), not Ubuntu's.
+
+## Cache volumes
+
+These Docker volumes stay after a run, so the next run is faster:
+
+- `linkfuse-smoke-cargo`, `linkfuse-smoke-rustup`, `linkfuse-smoke-target` (the server's Rust
+  and build);
+- `linkfuse-smoke-client-cargo`, `linkfuse-smoke-client-target` (the test client's build).
+
+Delete them with:
+
+```bash
+docker volume rm linkfuse-smoke-cargo linkfuse-smoke-rustup linkfuse-smoke-target \
+    linkfuse-smoke-client-cargo linkfuse-smoke-client-target
+```
+
+The run removes its containers, its network and its two images at the end.

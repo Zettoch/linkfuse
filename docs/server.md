@@ -32,6 +32,14 @@ systemd, nftables and iptables should work too.
   name. If the server's public address changes (common on home lines), enter the new address
   in LinkFuse again.
 
+## Test the install before a real server
+
+To try the install script, the service and a real tunnel without a VM, run the Docker smoke
+test on a PC with Docker: `bash tests/docker/server-smoke/run.sh`. It installs the server in
+an Ubuntu container the way this page says, and sends test traffic through it. It does not
+replace a test on the real VM: it runs on amd64, with no real internet and no Oracle firewall.
+See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md).
+
 ## Install
 
 1. Make the VM. In Oracle Cloud, pick an Ubuntu image and the shape VM.Standard.A1.Flex.

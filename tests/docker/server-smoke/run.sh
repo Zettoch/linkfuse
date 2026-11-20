@@ -1,0 +1,563 @@
+#!/usr/bin/env bash
+# Smoke test of the LinkFuse tunnel server in Docker. See README.md in this folder.
+#
+#   bash tests/docker/server-smoke/run.sh [--fresh] [--keep] [--out <folder>]
+#
+# Layer A installs the server with scripts/server-install.sh in an Ubuntu 26.04 container that
+# runs systemd, and checks the install, the service and the uninstall. Layer B runs a real
+# tunnel from a Linux client container to an "internet" target container through it.
+#
+# --fresh  deletes the cache volumes first (Rust, crates and builds), so the first install
+#          really installs Rust.
+# --keep   leaves the containers running at the end, for a look inside. Remove them with a
+#          second run, or: docker rm -f linkfuse-smoke-server linkfuse-smoke-target
+#          linkfuse-smoke-client; docker network rm linkfuse-smoke
+# --out    where the logs and results go (default: a new temp folder).
+#
+# Exit code: 0 when every check passed, 1 when one failed, 2 when the test could not run.
+
+set -euo pipefail
+
+# Git Bash on Windows would turn container paths such as /etc/linkfuse into Windows paths.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd -- "${HERE}/../../.." && pwd)"
+# Paths given to docker itself must be native ones (C:/... in Git Bash).
+HERE_DOCKER="${HERE}"
+if command -v cygpath >/dev/null 2>&1; then
+    HERE_DOCKER="$(cygpath -m "${HERE}")"
+fi
+
+readonly NET="linkfuse-smoke"
+readonly SUBNET="203.0.113.0/24"
+readonly GATEWAY="203.0.113.1"
+readonly SERVER_IP="203.0.113.10"
+readonly TARGET_IP="203.0.113.20"
+readonly CLIENT_IP="203.0.113.30"
+readonly SERVER="linkfuse-smoke-server"
+readonly TARGET="linkfuse-smoke-target"
+readonly CLIENT="linkfuse-smoke-client"
+readonly BUILDER="linkfuse-smoke-builder"
+readonly SERVER_IMG="linkfuse-smoke-server-img"
+readonly TARGET_IMG="linkfuse-smoke-target-img"
+readonly RUST_IMG="rust:1.99.1-bookworm"
+readonly VOLUMES=(linkfuse-smoke-cargo linkfuse-smoke-rustup linkfuse-smoke-target
+    linkfuse-smoke-client-cargo linkfuse-smoke-client-target)
+readonly SMOKE_CLIENT="/target/release/examples/smoke_client"
+# Addresses the cloud would let the VM reach (metadata, private networks). The target owns
+# them and the server routes them to it, so a leak through the tunnel would be seen there.
+readonly LEAK_ADDRS=(10.0.0.1 192.168.1.1 169.254.169.254 172.16.0.1 100.64.0.1)
+
+FRESH=0
+KEEP=0
+OUT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fresh) FRESH=1 ;;
+        --keep) KEEP=1 ;;
+        --out) OUT="${2:?--out needs a folder}"; shift ;;
+        *) echo "usage: bash run.sh [--fresh] [--keep] [--out <folder>]" >&2; exit 2 ;;
+    esac
+    shift
+done
+if [ -z "${OUT}" ]; then
+    OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-smoke.XXXXXX")"
+fi
+mkdir -p -- "${OUT}"
+RESULTS="${OUT}/results.tsv"
+TIMINGS="${OUT}/timings.tsv"
+: >"${RESULTS}"
+: >"${TIMINGS}"
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
+
+# record <id> <PASS|FAIL|SKIP> <check> <evidence>
+record() {
+    local evidence
+    evidence="$(printf '%s' "$4" | tr '\t\r\n' '  ' | sed 's/  */ /g' | cut -c1-400)"
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${evidence}" >>"${RESULTS}"
+    printf '  %-4s %-4s %s: %s\n' "$1" "$2" "$3" "${evidence}"
+}
+
+# expect <id> <check> <bash snippet run as root in the server>: PASS when it exits 0.
+expect() {
+    local out
+    if out="$(docker exec "${SERVER}" bash -c "$3" 2>&1)"; then
+        record "$1" PASS "$2" "${out}"
+    else
+        record "$1" FAIL "$2" "${out}"
+    fi
+}
+
+now_ms() { date +%s%3N; }
+TIMER=0
+start_timer() { TIMER="$(now_ms)"; }
+stop_timer() {
+    local ms=$(($(now_ms) - TIMER))
+    printf '%s\t%s\n' "$1" "${ms}" >>"${TIMINGS}"
+    log "$1: ${ms} ms"
+}
+
+sx() { docker exec "${SERVER}" bash -c "$1"; }
+
+teardown() {
+    local code=$?
+    if [ "${KEEP}" = 1 ]; then
+        log "--keep: containers left running."
+    else
+        docker rm -f "${SERVER}" "${TARGET}" "${CLIENT}" "${BUILDER}" >/dev/null 2>&1 || true
+        docker network rm "${NET}" >/dev/null 2>&1 || true
+        docker image rm "${SERVER_IMG}" "${TARGET_IMG}" >/dev/null 2>&1 || true
+    fi
+    log "Logs and results: ${OUT}"
+    exit "${code}"
+}
+
+command -v docker >/dev/null || die "docker is not installed."
+command -v git >/dev/null || die "git is not installed."
+docker info >/dev/null 2>&1 || die "Docker is not running."
+
+# Leftovers of an earlier run.
+docker rm -f "${SERVER}" "${TARGET}" "${CLIENT}" "${BUILDER}" >/dev/null 2>&1 || true
+docker network rm "${NET}" >/dev/null 2>&1 || true
+if [ "${FRESH}" = 1 ]; then
+    log "Deleting the cache volumes (--fresh)."
+    docker volume rm "${VOLUMES[@]}" >/dev/null 2>&1 || true
+fi
+trap teardown EXIT
+# Says where the script stopped when a command fails (only where failures stop it).
+trap '[[ $- == *e* ]] && echo "run.sh: a command failed at line ${LINENO}" >&2' ERR
+
+# The source as the user has it (tracked and new files, not ignored ones), as a tar stream.
+source_tar() {
+    (cd -- "${REPO}" && git ls-files -z -co --exclude-standard | tar --null -T - -cf -)
+}
+
+# ===========================================================================================
+log "Setup: images, network, containers."
+start_timer
+docker build -q -t "${SERVER_IMG}" -f "${HERE_DOCKER}/Dockerfile.server" "${HERE_DOCKER}" >/dev/null
+docker build -q -t "${TARGET_IMG}" -f "${HERE_DOCKER}/Dockerfile.target" "${HERE_DOCKER}" >/dev/null
+docker image inspect "${RUST_IMG}" >/dev/null 2>&1 || docker pull -q "${RUST_IMG}" >/dev/null
+# MTU 9000, as on Oracle's VNICs: the MSS clamp must still give 1380.
+docker network create --subnet "${SUBNET}" --gateway "${GATEWAY}" \
+    --opt com.docker.network.driver.mtu=9000 "${NET}" >/dev/null
+
+# systemd as PID 1: needs --privileged (cgroups, mounts for the unit's sandbox, /dev/net/tun).
+docker run -d --name "${SERVER}" --hostname "${SERVER}" --privileged --cgroupns=private \
+    --tmpfs /run --tmpfs /run/lock \
+    --network "${NET}" --ip "${SERVER_IP}" \
+    -v linkfuse-smoke-cargo:/home/ubuntu/.cargo \
+    -v linkfuse-smoke-rustup:/home/ubuntu/.rustup \
+    -v linkfuse-smoke-target:/home/ubuntu/linkfuse/target \
+    "${SERVER_IMG}" >/dev/null
+docker run -d --name "${TARGET}" --hostname "${TARGET}" --cap-add NET_ADMIN --cap-add NET_RAW \
+    --network "${NET}" --ip "${TARGET_IP}" "${TARGET_IMG}" >/dev/null
+for a in "${LEAK_ADDRS[@]}"; do
+    docker exec "${TARGET}" ip addr add "${a}/32" dev eth0
+done
+
+state=""
+for _ in $(seq 1 60); do
+    state="$(docker exec "${SERVER}" systemctl is-system-running 2>/dev/null || true)"
+    case "${state}" in running | degraded) break ;; esac
+    sleep 1
+done
+case "${state}" in
+    running | degraded) ;;
+    *) die "systemd did not start in the server container (state: ${state:-none})." ;;
+esac
+record A0 PASS "systemd is PID 1" "$(sx 'echo "PID 1: $(ps -p 1 -o comm=)"; echo "state: $(systemctl is-system-running)"; systemctl --failed --no-legend --plain | cut -d" " -f1; ls -l /dev/net/tun')"
+
+# The source, as user ubuntu's own folder (the mount points of the cache volumes are root's).
+sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
+source_tar | docker exec -i "${SERVER}" runuser -u ubuntu -- tar -xf - -C /home/ubuntu/linkfuse
+stop_timer "setup"
+
+# The client: built in the Rust image, run in a container of the same image.
+log "Building the smoke client."
+start_timer
+source_tar | docker run --rm -i --name "${BUILDER}" \
+    -v linkfuse-smoke-client-cargo:/usr/local/cargo/registry \
+    -v linkfuse-smoke-client-target:/target -e CARGO_TARGET_DIR=/target \
+    "${RUST_IMG}" sh -c 'mkdir -p /src && tar -xf - -C /src && cd /src &&
+        cargo build -q --release --locked -p linkfuse-server --example smoke_client' \
+    >"${OUT}/client-build.log" 2>&1 || die "the smoke client did not build: see ${OUT}/client-build.log"
+docker run -d --name "${CLIENT}" --hostname "${CLIENT}" --network "${NET}" --ip "${CLIENT_IP}" \
+    -v linkfuse-smoke-client-target:/target:ro "${RUST_IMG}" sleep infinity >/dev/null
+CLIENT_KEY="$(docker exec "${CLIENT}" "${SMOKE_CLIENT}" genkey /root/client.key)"
+stop_timer "client build"
+
+# ===========================================================================================
+log "Layer A: install."
+start_timer
+set +e
+docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+    >"${OUT}/install-1.log" 2>&1
+code=$?
+set -e
+stop_timer "install 1"
+tail_out="$(tail -n 12 "${OUT}/install-1.log")"
+if [ "${code}" = 0 ] &&
+    grep -q "^The server's public key (enter it in LinkFuse on the PC):$" "${OUT}/install-1.log" &&
+    grep -Eq '^[A-Za-z0-9+/]{43}=$' "${OUT}/install-1.log" &&
+    grep -q '^Next: enter this key in LinkFuse on the PC' "${OUT}/install-1.log" &&
+    grep -q '^  sudo linkfuse-server set-client <the PC' "${OUT}/install-1.log" &&
+    grep -q '^Reminder: in the Oracle Cloud console' "${OUT}/install-1.log"; then
+    record A1 PASS "install script ends with the documented output" "exit 0; $(grep -E '^(Installing|Updating) (packages|Rust)' "${OUT}/install-1.log" | tr '\n' ';') last lines: ${tail_out}"
+else
+    record A1 FAIL "install script ends with the documented output" "exit ${code}; ${tail_out}"
+    die "the install failed: see ${OUT}/install-1.log"
+fi
+if grep -q '^Warning: the iptables FORWARD chain does not end in DROP' "${OUT}/install-1.log"; then
+    record A1b PASS "FORWARD warning on an open FORWARD chain" "Docker's FORWARD policy is ACCEPT; the script warned"
+else
+    record A1b FAIL "FORWARD warning on an open FORWARD chain" "no warning"
+fi
+SERVER_KEY="$(sx 'linkfuse-server public-key' | tail -n 1)"
+
+expect A2 "/etc/linkfuse and file modes and owners" '
+set -e
+want="root:linkfuse 750 /etc/linkfuse
+root:linkfuse 640 /etc/linkfuse/server.toml
+linkfuse:linkfuse 600 /etc/linkfuse/server.key
+root:root 600 /etc/linkfuse/nftables.conf
+root:root 600 /etc/linkfuse/iptables.sh
+root:root 755 /usr/local/bin/linkfuse-server
+root:root 644 /etc/systemd/system/linkfuse-server.service
+root:root 644 /etc/sysctl.d/90-linkfuse.conf"
+got="$(stat -c "%U:%G %a %n" /etc/linkfuse /etc/linkfuse/server.toml /etc/linkfuse/server.key \
+    /etc/linkfuse/nftables.conf /etc/linkfuse/iptables.sh /usr/local/bin/linkfuse-server \
+    /etc/systemd/system/linkfuse-server.service /etc/sysctl.d/90-linkfuse.conf)"
+echo "${got}" | tr "\n" ";"
+[ "${got}" = "${want}" ]
+[ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
+echo " ip_forward=1;"
+getent passwd linkfuse | cut -d: -f1,6,7
+[ "$(getent passwd linkfuse | cut -d: -f7)" = /usr/sbin/nologin ]
+[ "$(ls /etc/linkfuse | tr "\n" " ")" = "iptables.sh nftables.conf server.key server.toml " ]'
+
+expect A3 "unit is enabled, not started yet" '
+e="$(systemctl is-enabled linkfuse-server)"; a="$(systemctl is-active linkfuse-server)"
+echo "is-enabled=${e} is-active=${a}"; [ "${e}" = enabled ] && [ "${a}" = inactive ]'
+
+expect A4 "service waits for the PC key (exit 78, no restart loop)" '
+systemctl start linkfuse-server
+sleep 6
+s="$(systemctl show linkfuse-server -p ActiveState,Result,ExecMainStatus,NRestarts | tr "\n" " ")"
+echo "${s}"
+journalctl -u linkfuse-server -o cat --no-pager | grep "no PC key" | tail -n 1
+echo "leftovers: lf0=$(ip link show lf0 >/dev/null 2>&1 && echo yes || echo no) nft=$(nft list table ip linkfuse >/dev/null 2>&1 && echo yes || echo no) ipt=$(iptables -S | grep -c "lf0\|dport 443")"
+systemctl reset-failed linkfuse-server
+for want in ActiveState=failed ExecMainStatus=78 NRestarts=0; do echo " ${s} " | grep -q " ${want} " || exit 1; done
+! ip link show lf0 >/dev/null 2>&1 && ! nft list table ip linkfuse >/dev/null 2>&1 &&
+    [ "$(iptables -S | grep -c "lf0\|dport 443")" = 0 ]'
+
+# Oracle's Ubuntu images reject everything but SSH (from their /etc/iptables/rules.v4). With the
+# same rules here, Layer B shows that the script's iptables rules really open the way.
+sx 'set -e
+iptables -A INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT
+iptables -A INPUT -p icmp -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -p udp --sport 123 -j ACCEPT
+iptables -A INPUT -p tcp -m state --state NEW -m tcp --dport 22 -j ACCEPT
+iptables -A INPUT -j REJECT --reject-with icmp-host-prohibited
+iptables -A FORWARD -j REJECT --reject-with icmp-host-prohibited
+iptables -S >/root/iptables-oracle.txt'
+# Test routes: the cloud's private and metadata addresses lead to the target.
+for a in "${LEAK_ADDRS[@]}"; do
+    sx "ip route add ${a}/32 via ${TARGET_IP} dev eth0"
+done
+
+log "Pairing and starting the server."
+expect A5 "set-client + restart: the service is active" "
+set -e
+linkfuse-server set-client '${CLIENT_KEY}'
+systemctl restart linkfuse-server
+sleep 3
+s=\"\$(systemctl show linkfuse-server -p ActiveState,SubState,NRestarts | tr '\n' ' ')\"
+echo \"\${s}\"
+[ \"\$(systemctl is-active linkfuse-server)\" = active ]
+case \"\${s}\" in *NRestarts=0*) ;; *) exit 1 ;; esac
+pid=\"\$(systemctl show -p MainPID --value linkfuse-server)\"
+echo \"user=\$(ps -o user= -p \"\${pid}\") \$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/\${pid}/status | tr '\t\n' '= ')\"
+[ \"\$(ps -o user= -p \"\${pid}\")\" = linkfuse ]
+[ \"\$(grep '^CapEff' /proc/\${pid}/status | cut -f2)\" = 0000000000000400 ]
+[ \"\$(grep '^CapBnd' /proc/\${pid}/status | cut -f2)\" = 0000000000000400 ]
+# The unit's sandbox is in force: no new privileges, a seccomp filter, its own mount namespace.
+echo \"\$(grep -E '^(NoNewPrivs|Seccomp):' /proc/\${pid}/status | tr '\t\n' '= ') own-mount-ns=\$([ \"\$(readlink /proc/\${pid}/ns/mnt)\" != \"\$(readlink /proc/1/ns/mnt)\" ] && echo yes || echo no)\"
+[ \"\$(grep '^NoNewPrivs' /proc/\${pid}/status | cut -f2)\" = 1 ]
+[ \"\$(grep '^Seccomp:' /proc/\${pid}/status | cut -f2)\" = 2 ]
+[ \"\$(readlink /proc/\${pid}/ns/mnt)\" != \"\$(readlink /proc/1/ns/mnt)\" ]"
+
+expect A6 "UDP 443 listens" '
+s="$(ss -Hulnp "sport = :443")"; echo "${s}"
+echo "${s}" | grep -q "0.0.0.0:443" && echo "${s}" | grep -q linkfuse-server'
+
+expect A7 "nft table ip linkfuse and the iptables rules exist" '
+set -e
+t="$(nft list table ip linkfuse)"
+echo "${t}" | grep -q "masquerade"
+echo "${t}" | grep -q "tcp option maxseg size set rt mtu"
+echo "${t}" | grep -q "169.254.0.0/16"
+echo "nft: $(echo "${t}" | grep -c .) lines, has masquerade, MSS clamp, blocked set;"
+r="$(iptables -S)"
+for want in "-A INPUT -p udp -m udp --dport 443 -j ACCEPT" \
+    "-A FORWARD -s 198.18.0.0/30 -i lf0 -o eth0 -j ACCEPT" \
+    "-A FORWARD -d 198.18.0.0/30 -i eth0 -o lf0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"; do
+    n="$(printf "%s\n" "${r}" | grep -cxF -- "${want}")"
+    echo "[${n}x] ${want};"
+    [ "${n}" = 1 ]
+done
+# Inserted before the REJECT rules of the Oracle-like firewall.
+iptables -S INPUT | sed -n 2p | grep -q "dport 443"
+iptables -S FORWARD | sed -n 2,3p | grep -c lf0 | grep -qx 2
+echo "inserted before the REJECT rules"'
+
+expect A8 "lf0: 10.66.0.1/30, MTU 1420, owned by linkfuse" '
+set -e
+a="$(ip -o -4 addr show dev lf0)"; l="$(ip -d link show lf0)"
+echo "${a}" | awk "{print \$2, \$4}"
+echo "${l}" | grep -oE "(^| )(mtu [0-9]+|state [A-Z]+|user [a-z]+ group [a-z]+)" | tr "\n" " "
+echo "${a}" | grep -q "inet 10.66.0.1/30"
+echo "${l}" | grep -qE "(^| )mtu 1420 "
+echo "${l}" | grep -q "user linkfuse group linkfuse"
+echo "${l}" | grep -q "UP"
+echo "; IPv6 on lf0 (not asserted): $(ip -6 -o addr show dev lf0 | awk "{print \$4}" | tr "\n" " ")"'
+
+expect A9 "route 198.18.0.0/30 dev lf0" '
+r="$(ip -4 route show 198.18.0.0/30)"; echo "${r}"; echo "${r}" | grep -q "dev lf0"'
+
+score="$(sx 'systemd-analyze security linkfuse-server --no-pager' 2>&1 | tail -n 1 || true)"
+sx 'systemd-analyze security linkfuse-server --no-pager' >"${OUT}/systemd-analyze-security.txt" 2>&1 || true
+if printf '%s' "${score}" | grep -q 'Overall exposure level'; then
+    record A10 PASS "systemd-analyze security" "${score}"
+else
+    record A10 FAIL "systemd-analyze security" "${score}"
+fi
+
+# ===========================================================================================
+log "Layer B: a real tunnel."
+
+# client_test <id prefix> <test>: runs one smoke client test and records its lines.
+client_test() {
+    local prefix="$1" test="$2" out code line status rest
+    set +e
+    out="$(docker exec "${CLIENT}" "${SMOKE_CLIENT}" "${test}" --server "${SERVER_IP}:443" \
+        --server-key "${SERVER_KEY}" --key-file /root/client.key --target "${TARGET_IP}" 2>&1)"
+    code=$?
+    set -e
+    printf '%s\n' "${out}" >>"${OUT}/client.log"
+    while IFS= read -r line; do
+        status="${line%% *}"
+        rest="${line#* }"
+        case "${status}" in
+            PASS | FAIL) record "${prefix}" "${status}" "${rest%%: *}" "${rest#*: }" ;;
+            INFO) printf '       %s\n' "${line}" ;;
+            *) [ -n "${line}" ] && printf '       %s\n' "${line}" ;;
+        esac
+    done <<<"${out}"
+    if [ "${code}" -ne 0 ] && ! grep -q '^FAIL' <<<"${out}"; then
+        record "${prefix}" FAIL "${test}" "the client exited with ${code}"
+    fi
+}
+
+rx() { sx 'cat /sys/class/net/lf0/statistics/rx_packets'; }
+
+start_timer
+client_test B1 handshake
+client_test B2 udp
+client_test B3 icmp
+before="$(rx)"
+client_test B4 bad-source
+delta=$(($(rx) - before))
+# The only packet the server may write to lf0 is the good echo at the end of the test.
+if [ "${delta}" = 1 ]; then
+    record B4 PASS "server wrote nothing from a bad source to lf0" "lf0 rx_packets +${delta} (the one good echo)"
+else
+    record B4 FAIL "server wrote nothing from a bad source to lf0" "lf0 rx_packets +${delta}, expected +1"
+fi
+before="$(rx)"
+client_test B5 blocked
+delta=$(($(rx) - before))
+if [ "${delta}" = 1 ]; then
+    record B5 PASS "server wrote nothing to a never-tunnelled address to lf0" "lf0 rx_packets +${delta} (the one good echo)"
+else
+    record B5 FAIL "server wrote nothing to a never-tunnelled address to lf0" "lf0 rx_packets +${delta}, expected +1"
+fi
+client_test B6 paths
+client_test B7 garbage
+client_test B9 mss
+
+# What the target saw. The capture must hold the good echo (it works), and nothing of tests 4
+# and 5.
+capture() { docker exec "${TARGET}" tcpdump -r /tmp/target.pcap -n "$@" 2>/dev/null || true; }
+good="$(capture "udp port 40002" | grep -c . || true)"
+leaks="$(capture "udp port 47004 or udp port 47005 or (icmp and icmp[4:2] = 0x4c47) or dst host 10.0.0.1 or dst host 192.168.1.1 or dst host 169.254.169.254 or dst host 172.16.0.1 or dst host 100.64.0.1")"
+if [ "${good}" -ge 1 ] && [ -z "${leaks}" ]; then
+    record B5 PASS "the target saw nothing of tests 4 and 5" "capture has the good echo (${good} packets of port 40002) and 0 packets to ports 47004/47005 or to ${LEAK_ADDRS[*]}"
+else
+    record B5 FAIL "the target saw nothing of tests 4 and 5" "good echo packets: ${good}; leaked: ${leaks}"
+fi
+# The capture file is written as packets come; give the last ones a moment.
+syn=""
+for _ in 1 2 3 4 5; do
+    syn="$(capture -v "tcp dst port 7 and tcp[tcpflags] & tcp-syn != 0" | tr '\n' ' ')"
+    [ -n "${syn}" ] && break
+    sleep 1
+done
+mss="$(printf '%s' "${syn}" | grep -o 'mss [0-9]*' | head -n 1 | cut -d' ' -f2 || true)"
+if [ -n "${mss}" ] && [ "${mss}" -le 1380 ]; then
+    record B9 PASS "mss clamp (to the target)" "SYN sent with MSS 1460 arrived with MSS ${mss}: ${syn}"
+else
+    record B9 FAIL "mss clamp (to the target)" "SYN at the target: ${syn:-not seen}"
+fi
+stop_timer "layer B tests 1-7, 9"
+
+log "Test 8: restart the server while the client sends."
+: >"${OUT}/restart.log"
+docker exec "${CLIENT}" "${SMOKE_CLIENT}" restart --server "${SERVER_IP}:443" \
+    --server-key "${SERVER_KEY}" --key-file /root/client.key --target "${TARGET_IP}" \
+    >"${OUT}/restart.log" 2>&1 &
+restart_pid=$!
+for _ in $(seq 1 100); do
+    grep -q 'INFO READY' "${OUT}/restart.log" && break
+    sleep 0.1
+done
+start_timer
+sx 'systemctl restart linkfuse-server'
+stop_timer "systemctl restart"
+set +e
+wait "${restart_pid}"
+set -e
+cat "${OUT}/restart.log" >>"${OUT}/client.log"
+while IFS= read -r line; do
+    status="${line%% *}"
+    rest="${line#* }"
+    case "${status}" in
+        PASS | FAIL) record B8 "${status}" "${rest%%: *}" "${rest#*: }; systemctl restart took $(tail -n 1 "${TIMINGS}" | cut -f2) ms" ;;
+        *) printf '       %s\n' "${line}" ;;
+    esac
+done <"${OUT}/restart.log"
+grep -q '^\(PASS\|FAIL\)' "${OUT}/restart.log" || record B8 FAIL "restart" "the client printed no result"
+
+# ===========================================================================================
+log "Layer A: stop, broken config, second install, uninstall."
+
+expect A11 "systemctl stop removes lf0, the nft table and the iptables rules" '
+systemctl stop linkfuse-server
+lf0=$(ip link show lf0 >/dev/null 2>&1 && echo yes || echo no)
+nft=$(nft list table ip linkfuse >/dev/null 2>&1 && echo yes || echo no)
+ipt=$(iptables -S | grep -c "lf0\|dport 443")
+echo "after stop: lf0=${lf0} nft-table=${nft} iptables-rules=${ipt}; other rules kept: $(iptables -S | diff -q - <(grep -v "lf0\|dport 443" /root/iptables-oracle.txt) >/dev/null && echo yes || echo no)"
+[ "${lf0}" = no ] && [ "${nft}" = no ] && [ "${ipt}" = 0 ] &&
+    iptables -S | diff -q - <(grep -v "lf0\|dport 443" /root/iptables-oracle.txt) >/dev/null'
+
+expect A12 "broken config: exit 78, no restart loop" '
+cp -p /etc/linkfuse/server.toml /root/server.toml.good
+printf "\nthis is = not [valid toml\n" >>/etc/linkfuse/server.toml
+systemctl start linkfuse-server
+sleep 7
+s="$(systemctl show linkfuse-server -p ActiveState,ExecMainStatus,NRestarts | tr "\n" " ")"
+echo "${s}"
+journalctl -u linkfuse-server -o cat --no-pager -n 3 | grep linkfuse-server: | tail -n 1
+cp -p /root/server.toml.good /etc/linkfuse/server.toml
+systemctl reset-failed linkfuse-server
+for want in ActiveState=failed ExecMainStatus=78 NRestarts=0; do echo " ${s} " | grep -q " ${want} " || exit 1; done
+! ip link show lf0 >/dev/null 2>&1'
+
+expect A12b "config that others could change: exit 78" '
+chmod 0666 /etc/linkfuse/server.toml
+systemctl start linkfuse-server
+sleep 4
+s="$(systemctl show linkfuse-server -p ActiveState,ExecMainStatus,NRestarts | tr "\n" " ")"
+echo "${s}"
+journalctl -u linkfuse-server -o cat --no-pager -n 3 | grep linkfuse-server: | tail -n 1
+chmod 0640 /etc/linkfuse/server.toml
+systemctl reset-failed linkfuse-server
+for want in ActiveState=failed ExecMainStatus=78 NRestarts=0; do echo " ${s} " | grep -q " ${want} " || exit 1; done'
+
+before="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
+log "Running the install script a second time."
+start_timer
+set +e
+docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+    >"${OUT}/install-2.log" 2>&1
+code=$?
+set -e
+stop_timer "install 2"
+sleep 2
+after="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
+same_files="$(diff <(printf '%s\n' "${before}" | head -n 2) <(printf '%s\n' "${after}" | head -n 2) >/dev/null && echo yes || echo no)"
+new_bin="$([ "$(printf '%s\n' "${before}" | tail -n 1)" != "$(printf '%s\n' "${after}" | tail -n 1)" ] && echo yes || echo no)"
+active="$(sx 'systemctl is-active linkfuse-server' || true)"
+dups="$(sx 'iptables -S | grep -c "lf0\|dport 443"' || true)"
+if [ "${code}" = 0 ] && grep -q '^The server is running' "${OUT}/install-2.log" &&
+    grep -q '^Updating Rust' "${OUT}/install-2.log" &&
+    [ "${same_files}" = yes ] && [ "${new_bin}" = yes ] && [ "${active}" = active ] && [ "${dups}" = 3 ]; then
+    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running'; key and config unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
+else
+    record A13 FAIL "second install run updates in place" "exit ${code}; key+config same=${same_files}; binary replaced=${new_bin}; service=${active}; iptables rules=${dups}; $(tail -n 5 "${OUT}/install-2.log")"
+fi
+if grep -q '^Warning: the iptables FORWARD chain' "${OUT}/install-2.log"; then
+    record A13b FAIL "no FORWARD warning when FORWARD ends in REJECT" "the script warned"
+else
+    record A13b PASS "no FORWARD warning when FORWARD ends in REJECT" "no warning with the Oracle-like rules"
+fi
+client_test B1 handshake
+
+log "Reboot: restart the server container."
+start_timer
+docker restart -t 30 "${SERVER}" >/dev/null
+state=""
+for _ in $(seq 1 60); do
+    state="$(docker exec "${SERVER}" systemctl is-system-running 2>/dev/null || true)"
+    case "${state}" in running | degraded) break ;; esac
+    sleep 1
+done
+stop_timer "reboot"
+expect A15 "the service starts at boot" '
+set -e
+s="$(systemctl show linkfuse-server -p ActiveState,NRestarts | tr "\n" " ")"; echo "${s}"
+[ "$(systemctl is-active linkfuse-server)" = active ]
+ip -o -4 addr show dev lf0 | grep -q "10.66.0.1/30"
+nft list table ip linkfuse >/dev/null
+[ "$(iptables -S | grep -c "lf0\|dport 443")" = 3 ]
+echo "lf0, nft table and 3 iptables rules are back"'
+client_test B2 udp
+
+log "Uninstall, with the commands from docs/server.md."
+uninstall="$(awk '/^## Uninstall/{f=1} f' "${REPO}/docs/server.md" | awk '/^```bash/{c=1; next} /^```/{c=0} c')"
+printf '%s\n' "${uninstall}" >"${OUT}/uninstall-commands.txt"
+set +e
+docker exec "${SERVER}" runuser -l ubuntu -c "set -e; ${uninstall}" >"${OUT}/uninstall.log" 2>&1
+code=$?
+set -e
+expect A14 "documented uninstall steps" "
+[ ${code} = 0 ] || { echo 'the commands failed (exit ${code})'; exit 1; }
+left=''
+for f in /etc/systemd/system/linkfuse-server.service /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf /etc/linkfuse /etc/systemd/system/multi-user.target.wants/linkfuse-server.service; do
+    [ -e \"\${f}\" ] && left=\"\${left} \${f}\"
+done
+id linkfuse >/dev/null 2>&1 && left=\"\${left} user-linkfuse\"
+ip link show lf0 >/dev/null 2>&1 && left=\"\${left} lf0\"
+nft list table ip linkfuse >/dev/null 2>&1 && left=\"\${left} nft-table\"
+[ \"\$(iptables -S | grep -c 'lf0\|dport 443')\" = 0 ] || left=\"\${left} iptables-rules\"
+[ -z \"\$(ss -Hulnp 'sport = :443')\" ] || left=\"\${left} udp-443\"
+systemctl cat linkfuse-server >/dev/null 2>&1 && left=\"\${left} unit-loaded\"
+echo \"$(printf '%s' "${uninstall}" | grep -c .) commands ran; ip_forward=\$(sysctl -n net.ipv4.ip_forward); left over:\${left:- nothing}\"
+[ -z \"\${left}\" ]"
+
+# ===========================================================================================
+pass="$(cut -f2 "${RESULTS}" | grep -c '^PASS' || true)"
+fail="$(cut -f2 "${RESULTS}" | grep -c '^FAIL' || true)"
+skip="$(cut -f2 "${RESULTS}" | grep -c '^SKIP' || true)"
+log "Result: ${pass} PASS, ${fail} FAIL, ${skip} SKIP."
+if [ "${fail}" != 0 ]; then
+    grep $'\tFAIL\t' "${RESULTS}" | sed 's/^/  /'
+    exit 1
+fi
+exit 0

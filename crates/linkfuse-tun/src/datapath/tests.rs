@@ -3,7 +3,7 @@ use super::lookup::*;
 use super::*;
 use crate::dns::wire::{self, FLAG_QR, FLAG_TC, rcode};
 use crate::dns::{DirectUpstream, DnsService, DomainTable, LinkDns, TunnelUpstream, UpstreamFuture};
-use crate::splitter::{FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE, TUNNEL_DOWN_GRACE};
+use crate::splitter::{FORGOTTEN_TCP_TTL, FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE, TUNNEL_DOWN_GRACE};
 use etherparse::{NetSlice, PacketBuilder, PacketBuilderStep, SlicedPacket, TcpHeader, TransportSlice};
 use linkfuse_core::config::{SystemConfig, TunnelConfig, TunnelMode};
 use linkfuse_core::procinfo::Proto;
@@ -171,8 +171,10 @@ impl Rig {
         let (replies_tx, replies) = mpsc::channel(64);
         let (dns_tx, dns) = mpsc::channel(64);
         let rules = Arc::new(LiveRules::new(r));
+        let s = splitter(rules.clone(), up.clone());
         let dispatch = Dispatch {
-            splitter: Arc::new(Mutex::new(splitter(rules.clone(), up.clone()))),
+            forgotten_tcp: s.forgotten_tcp_count(),
+            splitter: Arc::new(Mutex::new(s)),
             rules: rules.clone(),
             tunnel: tunnel.clone(),
             stack: stack_tx,
@@ -324,15 +326,30 @@ fn secs(n: u64) -> Duration {
 }
 
 /// A rig in mode All with a TCP connection through the tunnel that the site has answered.
-/// Returns the rig, the connection's SYN and a data packet of it.
+/// Returns the rig, the connection's SYN and a data packet of it (acknowledging the site's
+/// SYN, sequence number 5: ACK 6).
 async fn rig_with_tunnel_connection(t0: Instant) -> (Rig, Vec<u8>, Vec<u8>) {
     let rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
     let open = syn(40_100, SITE, 443);
     assert!(rig.dispatch.ipv4(&open, t0).await);
-    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1)), t0);
+    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1_001)), t0);
     assert_eq!(rig.tunnel.sent(), vec![open.clone()]);
-    let data = tcp(40_100, SITE, 443, |b| b.ack(1).psh());
+    let data = tcp(40_100, SITE, 443, |b| b.ack(6).psh());
     (rig, open, data)
+}
+
+/// Checks that `reply` is a bare TCP reset that answers `pkt` (addresses and ports swapped).
+/// Returns its sequence number, and its acknowledgment number if it has the ACK flag.
+fn reset_for(pkt: &[u8], reply: &[u8]) -> (u32, Option<u32>) {
+    let s = SlicedPacket::from_ip(reply).expect("parse");
+    let Some(NetSlice::Ipv4(ip)) = &s.net else { panic!("IPv4") };
+    let Some(TransportSlice::Tcp(t)) = &s.transport else { panic!("TCP") };
+    let key = key_of(pkt);
+    assert_eq!((ip.header().source_addr(), ip.header().destination_addr()), (*key.dst.ip(), *key.src.ip()));
+    assert_eq!((t.source_port(), t.destination_port()), (key.dst.port(), key.src.port()));
+    assert!(t.rst() && !t.syn() && !t.fin() && !t.psh(), "a bare reset");
+    assert!(t.payload().is_empty());
+    (t.sequence_number(), t.ack().then(|| t.acknowledgment_number()))
 }
 
 #[tokio::test]
@@ -362,7 +379,7 @@ async fn a_short_outage_keeps_a_tunnel_connection_and_it_goes_on_after() {
 }
 
 #[tokio::test]
-async fn a_long_outage_ends_a_tunnel_connection_and_its_next_packet_goes_to_the_stack() {
+async fn a_long_outage_ends_a_tunnel_connection_with_a_reset_on_its_next_packet() {
     let t0 = Instant::now();
     let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
     let mut timers = Housekeeping::new(t0);
@@ -370,15 +387,21 @@ async fn a_long_outage_ends_a_tunnel_connection_and_its_next_packet_goes_to_the_
     timers.tick(&rig.dispatch.splitter, t0);
     assert!(rig.dispatch.ipv4(&data, t0 + secs(10)).await);
     assert!(rig.stack_got().is_empty(), "still waiting");
+    assert!(rig.resets().is_empty());
     timers.tick(&rig.dispatch.splitter, t0 + TUNNEL_DOWN_GRACE);
     assert!(lock(&rig.dispatch.splitter).flows().is_empty(), "forgotten after 30 s");
-    // Its next packet is decided again: to the stack, which resets it; the program reconnects.
+    // Its next packet gets a reset (RFC 793: its ACK as our sequence number); the program
+    // reconnects. The stack, which would drop it silently, never sees it.
     assert!(rig.dispatch.ipv4(&data, t0 + secs(31)).await);
-    assert_eq!(rig.stack_got(), vec![data.clone()]);
-    // It stays direct, also once the tunnel is back.
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(reset_for(&data, &resets[0]), (6, None));
+    assert!(rig.stack_got().is_empty());
+    // Also once the tunnel is back: never into the tunnel, never to the stack.
     rig.tunnel_up(true);
     assert!(rig.dispatch.ipv4(&data, t0 + secs(40)).await);
-    assert_eq!(rig.stack_got(), vec![data]);
+    assert_eq!(rig.resets().len(), 1);
+    assert!(rig.stack_got().is_empty());
     assert_eq!(rig.tunnel.sent(), vec![open]);
 }
 
@@ -388,9 +411,69 @@ async fn a_long_outage_ends_a_tunnel_connection_even_between_timer_ticks() {
     let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
     rig.tunnel_up(false);
     assert!(rig.dispatch.ipv4(&data, t0).await);
-    assert!(rig.stack_got().is_empty());
+    assert!(rig.stack_got().is_empty() && rig.resets().is_empty());
     assert!(rig.dispatch.ipv4(&data, t0 + TUNNEL_DOWN_GRACE).await);
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(reset_for(&data, &resets[0]), (6, None));
+    assert!(rig.stack_got().is_empty());
+}
+
+#[tokio::test]
+async fn a_segment_without_ack_gets_a_reset_that_acknowledges_it() {
+    let t0 = Instant::now();
+    let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
+    let mut timers = Housekeeping::new(t0);
+    rig.tunnel_up(false);
+    timers.tick(&rig.dispatch.splitter, t0);
+    timers.tick(&rig.dispatch.splitter, t0 + TUNNEL_DOWN_GRACE);
+    // Sequence 1000 with 2 bytes of data: RST+ACK, sequence 0, ACK 1002. A FIN counts 1 more.
+    let bare = tcp(40_100, SITE, 443, |b| b.psh());
+    let fin = tcp(40_100, SITE, 443, |b| b.fin());
+    for (pkt, ack) in [(&bare, 1_002), (&fin, 1_003)] {
+        assert!(rig.dispatch.ipv4(pkt, t0 + secs(31)).await);
+        let resets = rig.resets();
+        assert_eq!(resets.len(), 1);
+        assert_eq!(reset_for(pkt, &resets[0]), (0, Some(ack)));
+    }
+    assert!(rig.stack_got().is_empty() && rig.tunnel.sent().len() == 1);
+}
+
+#[tokio::test]
+async fn after_the_reset_a_new_syn_on_the_same_ports_goes_direct_while_the_tunnel_is_down() {
+    let t0 = Instant::now();
+    let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
+    let mut timers = Housekeeping::new(t0);
+    rig.tunnel_up(false);
+    timers.tick(&rig.dispatch.splitter, t0);
+    timers.tick(&rig.dispatch.splitter, t0 + TUNNEL_DOWN_GRACE);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(31)).await);
+    assert_eq!(rig.resets().len(), 1);
+    // The program reconnects from the same port.
+    assert!(rig.dispatch.ipv4(&open, t0 + secs(32)).await);
+    assert_eq!(rig.stack_got(), vec![open.clone()]);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(32)).await);
+    assert_eq!(rig.stack_got(), vec![data.clone()], "the new connection's packets: direct");
+    assert!(rig.resets().is_empty());
+    // It stays direct when the tunnel is back.
+    rig.tunnel_up(true);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(40)).await);
     assert_eq!(rig.stack_got(), vec![data]);
+    assert_eq!(rig.tunnel.sent(), vec![open]);
+}
+
+#[tokio::test]
+async fn tcp_that_never_went_through_the_tunnel_still_goes_to_the_stack() {
+    let t0 = Instant::now();
+    let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
+    let mut timers = Housekeeping::new(t0);
+    rig.tunnel_up(false);
+    timers.tick(&rig.dispatch.splitter, t0);
+    timers.tick(&rig.dispatch.splitter, t0 + TUNNEL_DOWN_GRACE);
+    let other = tcp(40_101, SITE, 443, |b| b.ack(6).psh());
+    assert!(rig.dispatch.ipv4(&other, t0 + secs(31)).await);
+    assert_eq!(rig.stack_got(), vec![other]);
+    assert!(rig.resets().is_empty());
 }
 
 #[tokio::test]
@@ -439,7 +522,7 @@ struct SlotRig {
     rules: Arc<LiveRules>,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
     stack: mpsc::Receiver<Vec<u8>>,
-    _replies: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Receiver<Vec<u8>>,
     _dns: mpsc::Receiver<Vec<u8>>,
     _lookup_rx: std::sync::mpsc::Receiver<Ask>,
 }
@@ -458,19 +541,34 @@ impl SlotRig {
             Box::new(move || up.is_up()),
             SplitterConfig { server: Some(SERVER), own_net: OWN_NET, udp_idle: secs(60) },
         );
+        let forgotten_tcp = s.forgotten_tcp_count();
         let splitter = Arc::new(Mutex::new(s));
         follow_slot(&slot, &splitter);
         let (stack_tx, stack) = mpsc::channel(64);
-        let (replies_tx, _replies) = mpsc::channel(64);
+        let (replies_tx, replies) = mpsc::channel(64);
         let (dns_tx, _dns) = mpsc::channel(64);
         let (lookups, _lookup_rx) = LookupQueue::unanswered();
-        let dispatch = Dispatch { splitter, rules: rules.clone(), tunnel: slot.clone(), stack: stack_tx, replies: replies_tx, dns: dns_tx, lookups };
+        let dispatch = Dispatch {
+            splitter,
+            rules: rules.clone(),
+            forgotten_tcp,
+            tunnel: slot.clone(),
+            stack: stack_tx,
+            replies: replies_tx,
+            dns: dns_tx,
+            lookups,
+        };
         slot.set(Some(params(SERVER))).await;
-        SlotRig { dispatch, slot, rules, sent, stack, _replies, _dns, _lookup_rx }
+        SlotRig { dispatch, slot, rules, sent, stack, replies, _dns, _lookup_rx }
     }
 
     fn stack_got(&mut self) -> Vec<Vec<u8>> {
         std::iter::from_fn(|| self.stack.try_recv().ok()).collect()
+    }
+
+    /// The packets sent back to the adapter (resets) since the last call.
+    fn resets(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.replies.try_recv().ok()).collect()
     }
 
     fn sent(&self) -> Vec<Vec<u8>> {
@@ -494,10 +592,10 @@ async fn answered_tunnel_flows(rig: &mut SlotRig, t0: Instant) -> (Vec<u8>, Vec<
     for p in [&open, &quic] {
         assert!(rig.dispatch.ipv4(p, t0).await);
     }
-    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1)), t0);
+    rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1_001)), t0);
     rig.dispatch.note_written(&udp_back(SocketAddrV4::new(SITE, 443), 40_201), t0);
     assert_eq!(rig.sent(), vec![open, quic.clone()]);
-    (tcp(40_200, SITE, 443, |b| b.ack(1).psh()), quic)
+    (tcp(40_200, SITE, 443, |b| b.ack(6).psh()), quic)
 }
 
 #[tokio::test]
@@ -508,11 +606,25 @@ async fn mode_off_ends_the_tunnel_flows_at_once() {
     // The engine swaps the rules, then stops the client.
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     rig.slot.set(None).await;
+    // In mode Off TCP usually goes past the splitter; not while a forgotten connection may
+    // still send.
+    assert!(!rig.dispatch.skips_splitter(&data));
     for p in [&data, &quic] {
         assert!(rig.dispatch.ipv4(p, t0 + secs(1)).await);
     }
-    assert_eq!(rig.stack_got(), vec![data, quic], "no wait: there is no tunnel to come back");
+    // No wait: there is no tunnel to come back. The connection gets a reset, the UDP flow goes
+    // direct.
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(reset_for(&data, &resets[0]), (6, None));
+    assert_eq!(rig.stack_got(), vec![quic]);
     assert_eq!(rig.sent().len(), 2);
+    // Once the record expired (the slot forgot the flows on the real clock), TCP goes past the
+    // splitter again.
+    lock(&rig.dispatch.splitter).sweep(Instant::now() + FORGOTTEN_TCP_TTL - secs(10));
+    assert!(!rig.dispatch.skips_splitter(&data));
+    lock(&rig.dispatch.splitter).sweep(Instant::now() + FORGOTTEN_TCP_TTL);
+    assert!(rig.dispatch.skips_splitter(&data));
 }
 
 #[tokio::test]
@@ -525,10 +637,14 @@ async fn a_new_server_ends_the_tunnel_flows_at_once() {
     for p in [&data, &quic] {
         assert!(rig.dispatch.ipv4(p, t0 + secs(1)).await);
     }
-    // The connection's next packet is not a SYN: direct (the stack resets it). The UDP flow is
-    // decided again: through the new server.
-    assert_eq!(rig.stack_got(), vec![data]);
+    // The connection's next packet is not a SYN: a reset, and the program reconnects. The UDP
+    // flow is decided again: through the new server.
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(reset_for(&data, &resets[0]), (6, None));
+    assert!(rig.stack_got().is_empty());
     assert_eq!(rig.sent().last(), Some(&quic));
+    assert_eq!(rig.sent().len(), 3);
 }
 
 // ---- mode Off: past the splitter ----
@@ -593,6 +709,18 @@ fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
         rig.rules.replace(rules(mode, &[], &[]));
         assert!(!rig.dispatch.skips_splitter(&syn(1, SITE, 443)), "{mode:?}");
     }
+    // While a forgotten tunnel connection may still send, TCP goes through the splitter (for
+    // its reset); other protocols still go past it.
+    let t0 = Instant::now();
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(lock(&rig.dispatch.splitter).route(&syn(2, SITE, 443), t0), crate::splitter::Verdict::Tunnel);
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    assert!(!rig.dispatch.skips_splitter(&syn(1, SITE, 443)));
+    assert!(!rig.dispatch.skips_splitter(&reply_to(&syn(1, SITE, 443), |b| b.ack(1))));
+    assert!(rig.dispatch.skips_splitter(&ping));
+    lock(&rig.dispatch.splitter).sweep(t0 + FORGOTTEN_TCP_TTL);
+    assert!(rig.dispatch.skips_splitter(&syn(1, SITE, 443)));
 }
 
 #[tokio::test]
@@ -1437,24 +1565,34 @@ async fn every_verdict_goes_where_it_should_and_forwarded_packets_are_cut() {
 }
 
 #[tokio::test]
-async fn a_tcp_packet_meeting_a_down_tunnel_goes_to_the_stack_and_the_flow_is_decided_again() {
+async fn a_tcp_packet_meeting_a_down_tunnel_gets_a_reset_and_a_new_syn_is_decided_again() {
     let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
     let now = Instant::now();
     let open = syn(41_010, SITE, 443);
     assert!(rig.dispatch.ipv4(&open, now).await);
     assert_eq!(rig.tunnel.sent().len(), 1);
     rig.tunnel.down.store(true, Ordering::Relaxed);
-    let data = tcp(41_010, SITE, 443, |b| b.ack(1));
+    // No reply was seen: nothing to wait for. The connection can't move to the stack mid-way.
+    let data = tcp(41_010, SITE, 443, |b| b.ack(77_777));
     assert!(rig.dispatch.ipv4(&data, now).await);
-    assert_eq!(rig.stack.try_recv().expect("fail-open"), data);
+    assert_eq!(reset_for(&data, &rig.replies.try_recv().expect("a reset")), (77_777, None));
+    assert!(rig.stack.try_recv().is_err());
     assert!(lock(&rig.dispatch.splitter).flows().is_empty());
     // Tunnel back: a mid-connection packet of a forgotten TCP flow is not tunnelled again (only
     // a SYN starts a tunnel flow); a new SYN is decided afresh.
     rig.tunnel.down.store(false, Ordering::Relaxed);
     assert!(rig.dispatch.ipv4(&data, now).await);
     assert_eq!(rig.tunnel.sent().len(), 1);
+    assert!(rig.replies.try_recv().is_ok(), "another reset");
     assert!(rig.dispatch.ipv4(&syn(41_011, SITE, 443), now).await);
     assert_eq!(rig.tunnel.sent().len(), 2);
+    // The SYN that meets a down tunnel still goes to the stack (fail-open), without a reset.
+    let retry = syn(41_012, SITE, 443);
+    assert!(rig.dispatch.ipv4(&retry, now).await);
+    rig.tunnel.down.store(true, Ordering::Relaxed);
+    assert!(rig.dispatch.ipv4(&retry, now).await);
+    assert_eq!(rig.stack.try_recv().expect("fail-open"), retry);
+    assert!(rig.replies.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1906,7 +2044,7 @@ async fn reply_on_a_tunnel_flow_passes() {
     let replies = [reply_to(&out, |b| b.syn().ack(1)), reply_to(&out, |b| b.ack(1)), reply_to(&out, |b| b.ack(1).fin())];
     assert_eq!(through_downstream(s.clone(), &replies).await, replies.to_vec());
     // Once the tunnel's flows are forgotten (it went down), their replies are dropped too.
-    lock(&s).forget_tunnel_flows();
+    lock(&s).forget_tunnel_flows(now);
     assert!(through_downstream(s, &replies).await.is_empty());
 }
 
@@ -1993,7 +2131,7 @@ async fn fragments_of_a_reply_pass_after_their_first_fragment() {
     assert_eq!(through_downstream(s.clone(), &[rest.clone(), other_id.clone()]).await, Vec::<Vec<u8>>::new());
     assert_eq!(through_downstream(s.clone(), &[first.clone(), rest.clone(), other_id]).await, vec![first.clone(), rest.clone()]);
     // A fragment of a datagram for a direct flow, or of a flow that was forgotten, is dropped.
-    lock(&s).forget_tunnel_flows();
+    lock(&s).forget_tunnel_flows(now);
     assert!(through_downstream(s.clone(), std::slice::from_ref(&rest)).await.is_empty());
     assert!(through_downstream(s.clone(), &[first, rest]).await.is_empty());
     assert!(lock(&s).reply_fragments_len() <= crate::splitter::FRAGMENTS_MAX);
@@ -2461,4 +2599,276 @@ async fn a_flood_of_replies_and_junk_in_one_stream_keeps_the_order_of_the_replie
         expected.push(good);
     }
     assert_eq!(through_downstream(s, &packets).await, expected);
+}
+
+// ---- forgotten tunnel connections: adversarial checks (tester) ----
+
+/// RST packets built by LinkFuse must be complete, valid packets (RFC 793 rules, valid IPv4 and
+/// TCP checksums) or the program's TCP stack ignores them.
+fn assert_valid_reset(reply: &[u8], want_seq: u32, want_ack: Option<u32>) {
+    assert_eq!(reply.len(), 40, "IPv4 + TCP headers only: {reply:?}");
+    assert_eq!(reply[0], 0x45, "IPv4, no options");
+    assert_eq!(usize::from(u16::from_be_bytes([reply[2], reply[3]])), reply.len(), "total length");
+    assert_eq!(ones_complement(&[&reply[..20]]), 0, "IPv4 header checksum");
+    assert_eq!(reply[9], 6, "TCP");
+    assert!(reply[8] > 0, "TTL");
+    let seg = &reply[20..];
+    let pseudo = [&reply[12..16], &reply[16..20], &[0, 6], &(seg.len() as u16).to_be_bytes()].concat();
+    assert_eq!(ones_complement(&[&pseudo, seg]), 0, "TCP checksum");
+    assert_eq!(seg[12] >> 4, 5, "no TCP options");
+    let flags = seg[13];
+    assert_eq!(flags, if want_ack.is_some() { 0x14 } else { 0x04 }, "RST (+ACK), no other flag");
+    assert_eq!(u32::from_be_bytes([seg[4], seg[5], seg[6], seg[7]]), want_seq, "SEQ");
+    assert_eq!(u32::from_be_bytes([seg[8], seg[9], seg[10], seg[11]]), want_ack.unwrap_or(0), "ACK");
+    assert_eq!(u16::from_be_bytes([seg[14], seg[15]]), 0, "window");
+    assert_eq!(&seg[18..20], &[0, 0], "urgent pointer");
+}
+
+/// A segment of the connection that `rig_with_tunnel_connection` opens (port 40100), with
+/// `payload`.
+fn seg_with(payload: &[u8], seq: u32, flags: impl FnOnce(PacketBuilderStep<TcpHeader>) -> PacketBuilderStep<TcpHeader>) -> Vec<u8> {
+    let mut v = Vec::new();
+    flags(PacketBuilder::ipv4(APP_IP.octets(), SITE.octets(), 64).tcp(40_100, 443, seq, 64_240)).write(&mut v, payload).expect("build");
+    v
+}
+
+#[tokio::test]
+async fn every_reset_is_a_valid_packet_with_the_right_sequence_and_ack_numbers() {
+    let t0 = Instant::now();
+    let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    let big = [9u8; 1400];
+    let mut with_trailing = seg_with(&[1, 2], 7_000, |b| b.psh());
+    with_trailing.extend_from_slice(&[0xee; 6]);
+    let with_tcp_options = {
+        let mut v = Vec::new();
+        PacketBuilder::ipv4(APP_IP.octets(), SITE.octets(), 64)
+            .tcp(40_100, 443, 9_000, 64_240)
+            .options_raw(&[1, 1, 1, 1, 1, 1, 1, 1])
+            .expect("options")
+            .write(&mut v, &[5; 5])
+            .expect("build");
+        v
+    };
+    let cases: Vec<(&str, Vec<u8>, u32, Option<u32>)> = vec![
+        ("ACK set, big payload, ACK max", seg_with(&big, 1, |b| b.ack(u32::MAX)), u32::MAX, None),
+        ("ACK set to 0", seg_with(&[1], 1, |b| b.ack(0)), 0, None),
+        ("FIN+ACK", seg_with(&[], 1, |b| b.fin().ack(4_242)), 4_242, None),
+        ("URG PSH ECE CWR with ACK: still a bare reset", seg_with(&[1], 5, |b| b.ack(77).urg(1).psh().ece().cwr()), 77, None),
+        ("no ACK, nothing", seg_with(&[], 1_000, |b| b), 0, Some(1_000)),
+        ("no ACK, 1400 bytes", seg_with(&big, 1_000, |b| b), 0, Some(2_400)),
+        ("no ACK, FIN with 3 bytes, sequence wraps", seg_with(&[1, 2, 3], u32::MAX - 1, |b| b.fin()), 0, Some(2)),
+        ("no ACK, TCP options do not count as data", with_tcp_options, 0, Some(9_005)),
+        ("no ACK, trailing bytes outside the IP length do not count", with_trailing, 0, Some(7_002)),
+        ("ACK set, IP options", with_ip_options(&seg_with(&[1, 2, 3], 5, |b| b.ack(31_337)), 4), 31_337, None),
+        ("no ACK, IP options", with_ip_options(&seg_with(&[1, 2, 3], 5, |b| b), 8), 0, Some(8)),
+    ];
+    for (name, pkt, seq, ack) in &cases {
+        assert!(rig.dispatch.ipv4(pkt, t0 + secs(1)).await, "{name}");
+        let resets = rig.resets();
+        assert_eq!(resets.len(), 1, "{name}: exactly one reset per segment");
+        assert_valid_reset(&resets[0], *seq, *ack);
+        // Addresses and ports swapped.
+        assert_eq!(&resets[0][12..16], &SITE.octets(), "{name}");
+        assert_eq!(&resets[0][16..20], &APP_IP.octets(), "{name}");
+        assert_eq!(u16::from_be_bytes([resets[0][20], resets[0][21]]), 443, "{name}");
+        assert_eq!(u16::from_be_bytes([resets[0][22], resets[0][23]]), 40_100, "{name}");
+        assert!(rig.stack_got().is_empty(), "{name}: the segment is dropped, not given to the stack");
+    }
+    assert_eq!(rig.tunnel.sent().len(), 1, "only the SYN went to the tunnel");
+}
+
+#[tokio::test]
+async fn the_program_gets_one_reset_per_segment_and_a_remote_party_gets_none() {
+    let t0 = Instant::now();
+    let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    // Ten segments, ten resets: never more per segment.
+    for _ in 0..10 {
+        assert!(rig.dispatch.ipv4(&data, t0 + secs(1)).await);
+    }
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 10);
+    // Feeding LinkFuse's own reset back as if the adapter had captured it (it never does) gets
+    // no answer: a reset is never answered with a reset, so two resets can't ping-pong.
+    for r in &resets {
+        assert!(rig.dispatch.ipv4(r, t0 + secs(1)).await);
+    }
+    assert!(rig.resets().is_empty(), "no reset for a reset");
+    rig.stack_got();
+    // Packets from the remote side (what a remote party controls) never make a reset: through
+    // the tunnel's downstream path, and as written to the adapter.
+    let remote = [
+        reply_to(&open, |b| b.ack(1_003)),
+        reply_to(&open, |b| b.syn().ack(1_001)),
+        reply_to(&open, |b| b.fin().ack(1_003)),
+        reply_to(&open, |b| b.psh().ack(1_003)),
+    ];
+    assert!(through_downstream(rig.dispatch.splitter.clone(), &remote).await.is_empty(), "replies on a forgotten connection are dropped");
+    for p in &remote {
+        rig.dispatch.note_written(p, t0 + secs(2));
+    }
+    assert!(rig.resets().is_empty(), "nothing the remote side sends makes a reset");
+    assert_eq!(lock(&rig.dispatch.splitter).forgotten_tcp_len(), 1, "and it doesn't revive or clear the record");
+    // The program's own reset makes none either, and ends the record.
+    let rst = seg_with(&[], 1_001, |b| b.rst().ack(6));
+    assert!(rig.dispatch.ipv4(&rst, t0 + secs(3)).await);
+    assert_eq!(rig.stack_got(), vec![rst], "the program's reset goes to the stack");
+    assert!(rig.resets().is_empty());
+    assert_eq!(lock(&rig.dispatch.splitter).forgotten_tcp_len(), 0);
+}
+
+#[tokio::test]
+async fn a_full_reset_queue_never_blocks_the_reader_and_the_next_segment_gets_one() {
+    let t0 = Instant::now();
+    let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    let (tx, mut rx) = mpsc::channel(1);
+    rig.dispatch.replies = tx;
+    for _ in 0..5 {
+        let done = tokio::time::timeout(Duration::from_secs(5), rig.dispatch.ipv4(&data, t0 + secs(1))).await;
+        assert_eq!(done, Ok(true), "the reader must not wait for the adapter writer");
+    }
+    assert!(rx.try_recv().is_ok(), "one reset queued");
+    assert!(rx.try_recv().is_err(), "the rest were dropped (full queue)");
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(2)).await);
+    assert!(rx.try_recv().is_ok(), "a later segment gets a reset again");
+    assert!(rig.stack_got().is_empty());
+    // A writer that is gone is not an error either.
+    drop(rx);
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(3)).await);
+}
+
+#[tokio::test]
+async fn ipv6_is_untouched_by_the_record() {
+    let t0 = Instant::now();
+    let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    let mut v6 = Vec::new();
+    PacketBuilder::ipv6([0x20; 16], [0x30; 16], 64).tcp(40_100, 443, 1, 100).ack(6).write(&mut v6, &[1]).expect("build");
+    assert_eq!(lock(&rig.dispatch.splitter).route(&v6, t0), crate::splitter::Verdict::Stack);
+    assert!(rig.dispatch.ipv4(&v6, t0).await);
+    assert!(rig.resets().is_empty(), "no IPv4 reset for IPv6");
+    assert_eq!(rig.stack_got(), vec![v6]);
+    assert_eq!(lock(&rig.dispatch.splitter).forgotten_tcp_len(), 1, "the record is not touched");
+}
+
+#[tokio::test]
+async fn no_false_resets_for_live_tunnel_flows_direct_flows_and_flows_decided_again() {
+    let t0 = Instant::now();
+    let mut rig = Rig::full_lookups(rules(TunnelMode::All, &[], &[]));
+    // A: a tunnel connection that will be forgotten. B: a tunnel connection that reconnects.
+    // C: a direct connection (the server's address is direct).
+    let a = syn(40_400, SITE, 443);
+    let b = syn(40_401, SITE, 443);
+    let c = syn(40_402, SERVER, 443);
+    for p in [&a, &b, &c] {
+        assert!(rig.dispatch.ipv4(p, t0).await);
+    }
+    assert_eq!(rig.tunnel.sent(), vec![a.clone(), b.clone()]);
+    assert_eq!(rig.stack_got(), vec![c.clone()]);
+    for p in [&a, &b, &c] {
+        rig.dispatch.note_written(&reply_to(p, |x| x.syn().ack(1_001)), t0);
+    }
+    let data = |sport: u16, dst: Ipv4Addr| tcp(sport, dst, 443, |x| x.ack(6).psh());
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    // B reconnects with a bare SYN: a new flow, decided again (the tunnel is up).
+    assert!(rig.dispatch.ipv4(&b, t0 + secs(1)).await);
+    assert_eq!(rig.tunnel.sent().len(), 3);
+    // A gets a reset; B (decided again) and C (direct) get none, in any order.
+    for (sport, dst) in [(40_400, SITE), (40_401, SITE), (40_402, SERVER), (40_401, SITE), (40_400, SITE)] {
+        assert!(rig.dispatch.ipv4(&data(sport, dst), t0 + secs(2)).await);
+    }
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 2, "only A's two segments");
+    for r in &resets {
+        assert_eq!(u16::from_be_bytes([r[22], r[23]]), 40_400, "a reset for A only");
+    }
+    assert_eq!(rig.stack_got(), vec![data(40_402, SERVER)], "C's segment goes to the stack");
+    assert_eq!(rig.tunnel.sent().len(), 5, "B's two segments went to the tunnel");
+    // A second outage cycle: B is forgotten now, and gets its reset; C still gets none.
+    rig.tunnel_up(false);
+    let mut timers = Housekeeping::new(t0 + secs(10));
+    timers.tick(&rig.dispatch.splitter, t0 + secs(10));
+    timers.tick(&rig.dispatch.splitter, t0 + secs(10) + TUNNEL_DOWN_GRACE);
+    for (sport, dst) in [(40_401, SITE), (40_402, SERVER)] {
+        assert!(rig.dispatch.ipv4(&data(sport, dst), t0 + secs(50)).await);
+    }
+    let resets = rig.resets();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(u16::from_be_bytes([resets[0][22], resets[0][23]]), 40_401);
+    assert_eq!(rig.stack_got(), vec![data(40_402, SERVER)]);
+}
+
+#[tokio::test]
+async fn a_forgotten_connection_is_reset_until_300_s_after_it_was_forgotten_not_after_its_last_packet() {
+    let t0 = Instant::now();
+    let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
+    // The connection idles for 100 s, then is forgotten.
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0 + secs(100));
+    for at in [100, 399] {
+        assert!(rig.dispatch.ipv4(&data, t0 + secs(at)).await);
+        assert_eq!(rig.resets().len(), 1, "at {at} s");
+        assert!(rig.stack_got().is_empty(), "at {at} s");
+    }
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(400)).await);
+    assert!(rig.resets().is_empty(), "300 s after it was forgotten: no more resets");
+    assert_eq!(rig.stack_got(), vec![data], "as before the fix: to the stack");
+}
+
+#[tokio::test]
+async fn a_first_fragment_of_a_forgotten_connection_is_dropped_quietly_and_so_is_the_rest() {
+    let t0 = Instant::now();
+    let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
+    let whole = seg_with(&[1, 2], 1_000, |b| b.ack(6));
+    let first = as_fragment(&whole, 21, true, 0);
+    let rest = as_fragment(&whole[..28], 21, false, 3);
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    assert!(rig.dispatch.ipv4(&first, t0).await);
+    assert!(rig.dispatch.ipv4(&rest, t0).await);
+    assert!(rig.stack_got().is_empty(), "neither fragment reaches the stack (it would drop the connection silently anyway)");
+    let resets = rig.resets();
+    assert!(resets.len() <= 1, "at most one reset, and only for a fragment that carries a TCP header");
+    for r in resets {
+        assert_valid_reset(&r, 6, None);
+    }
+    assert_eq!(rig.tunnel.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn mode_off_resets_each_tunnel_connection_once_per_segment_and_then_skips_the_splitter_again() {
+    let t0 = Instant::now();
+    let mut rig = SlotRig::new(TunnelMode::All).await;
+    // Three answered tunnel connections.
+    let ports = [40_500u16, 40_501, 40_502];
+    for p in ports {
+        let open = syn(p, SITE, 443);
+        assert!(rig.dispatch.ipv4(&open, t0).await);
+        rig.dispatch.note_written(&reply_to(&open, |b| b.syn().ack(1_001)), t0);
+    }
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.slot.set(None).await;
+    let data = |p: u16| tcp(p, SITE, 443, |b| b.ack(6).psh());
+    // A direct TCP connection that was never tunnelled: its segment goes through the splitter
+    // while the record is not empty, is stored direct and goes to the stack, no reset.
+    let direct = tcp(40_599, SITE, 443, |b| b.ack(9).psh());
+    assert!(!rig.dispatch.skips_splitter(&direct));
+    assert!(rig.dispatch.ipv4(&direct, t0 + secs(1)).await);
+    assert_eq!(rig.stack_got(), vec![direct.clone()]);
+    assert!(rig.resets().is_empty());
+    // Each tunnel connection gets a reset for its next segment; reconnecting (a bare SYN) ends
+    // the record entry. TCP skips the splitter again only when the last one is gone.
+    for (i, p) in ports.iter().enumerate() {
+        assert!(!rig.dispatch.skips_splitter(&data(*p)), "{i}: still remembered");
+        assert!(rig.dispatch.ipv4(&data(*p), t0 + secs(2)).await);
+        assert_eq!(rig.resets().len(), 1, "{i}");
+        let open = syn(*p, SITE, 443);
+        assert!(rig.dispatch.ipv4(&open, t0 + secs(3)).await);
+        assert_eq!(rig.stack_got(), vec![open], "{i}: Off: direct");
+    }
+    assert!(rig.dispatch.skips_splitter(&data(ports[0])), "the record is empty: TCP skips the splitter again");
+    assert!(rig.dispatch.ipv4(&data(ports[0]), t0 + secs(4)).await);
+    assert_eq!(rig.stack_got(), vec![data(ports[0])]);
+    assert!(rig.resets().is_empty());
+    assert_eq!(rig.sent().len(), 3, "nothing but the three SYNs went through the tunnel");
 }

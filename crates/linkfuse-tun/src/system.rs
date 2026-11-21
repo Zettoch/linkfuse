@@ -219,6 +219,7 @@ async fn start_tunnel(
     });
 
     let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE);
+    let forgotten_tcp = splitter.forgotten_tcp_count();
     let splitter = Arc::new(Mutex::new(splitter));
     datapath::follow_slot(&slot, &splitter);
     tasks.spawn(
@@ -228,6 +229,7 @@ async fn start_tunnel(
     let dispatch = Arc::new(Dispatch {
         splitter,
         rules,
+        forgotten_tcp,
         tunnel: slot.clone(),
         stack: stack.clone(),
         replies: adapter.clone(),

@@ -3,7 +3,8 @@
 //!
 //! - The adapter reader hands each captured IPv4 packet to [`Dispatch::ipv4`]: the splitter
 //!   picks the stack, the tunnel, the DNS queue, a reset, or a wait for the program. While the
-//!   tunnel is down, packets of its flows are dropped for a while ([`Splitter::tunnel_refused`]).
+//!   tunnel is down, packets of its flows are dropped for a while ([`Splitter::tunnel_refused`]);
+//!   then its TCP connections get a reset on their next packet, so their programs reconnect.
 //! - The adapter writer calls [`Dispatch::note_written`] for each packet, so the splitter sees
 //!   replies (from the stack and from the tunnel) and knows when a TCP flow is closed.
 //! - While the tunnel mode is Off, only UDP takes the splitter's lock (see
@@ -24,7 +25,7 @@ mod dnsfront;
 mod lookup;
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -138,6 +139,9 @@ pub(crate) struct Dispatch {
     pub(crate) splitter: Arc<Mutex<Splitter>>,
     /// The splitter's rules, read without its lock (is the mode Off?).
     pub(crate) rules: Arc<LiveRules>,
+    /// How many forgotten connections of the tunnel the splitter remembers, read without its
+    /// lock ([`Splitter::forgotten_tcp_count`] of `splitter`).
+    pub(crate) forgotten_tcp: Arc<AtomicUsize>,
     pub(crate) tunnel: Arc<dyn TunnelSend>,
     /// To the TCP/IP stack (waits when it is behind, like before).
     pub(crate) stack: mpsc::Sender<Vec<u8>>,
@@ -170,11 +174,7 @@ impl Dispatch {
                 // Full: dropped; Windows asks again.
                 let _ = self.dns.try_send(pkt.to_vec());
             }
-            Verdict::RefuseTcp => {
-                if let Some(reset) = crate::v6block::reject_v4_tcp(pkt) {
-                    let _ = self.replies.try_send(reset);
-                }
-            }
+            Verdict::RefuseTcp => self.reset(pkt),
             Verdict::NeedApp(key) => {
                 if !self.lookups.ask_flow(key) {
                     // No room to ask: decide now without the program.
@@ -197,11 +197,20 @@ impl Dispatch {
     /// is not a bare SYN, so the splitter keeps it direct. UDP is not skipped: it has no such
     /// mark, so a running UDP flow (a call, a game) must already be known as direct, or it
     /// would move into the tunnel mid-way. UDP to 198.18.0.2 port 53 must reach the DNS
-    /// service too.
+    /// service too. TCP is not skipped either while the splitter remembers connections of the
+    /// tunnel that were forgotten (the mode was just set to Off): they get a reset.
     pub(crate) fn skips_splitter(&self, pkt: &[u8]) -> bool {
         pkt.first().is_some_and(|b| b >> 4 == 4)
-            && pkt.get(9).is_some_and(|&proto| proto != UDP)
+            && pkt.get(9).is_some_and(|&proto| proto != UDP && (proto != TCP || self.forgotten_tcp.load(Ordering::Relaxed) == 0))
             && self.rules.get().mode() == TunnelMode::Off
+    }
+
+    /// Answers a TCP packet with a reset (to the adapter writer; dropped if it is full: the
+    /// program's next packet gets one). Nothing for a reset or a broadcast.
+    fn reset(&self, pkt: &[u8]) {
+        if let Some(reset) = crate::v6block::reject_v4_tcp(pkt) {
+            let _ = self.replies.try_send(reset);
+        }
     }
 
     /// Lets the splitter see a packet the adapter writer sends to a program (see
@@ -280,13 +289,17 @@ impl Dispatch {
     }
 
     /// Into the tunnel. If it is down, the splitter says whether the flow waits for it (this
-    /// packet is dropped) or is decided again (this packet goes to the stack: fail-open). See
-    /// [`Splitter::tunnel_refused`].
+    /// packet is dropped), is decided again (this packet goes to the stack: fail-open), or is a
+    /// TCP connection that ends (this packet gets a reset). See [`Splitter::tunnel_refused`].
     async fn to_tunnel(&self, pkt: &[u8], now: Instant) -> bool {
         let Err(TunnelDown) = self.tunnel.send(pkt) else { return true };
         let verdict = lock(&self.splitter).tunnel_refused(pkt, now);
         match verdict {
             Verdict::Stack => self.to_stack(pkt).await,
+            Verdict::RefuseTcp => {
+                self.reset(pkt);
+                true
+            }
             _ => true,
         }
     }
@@ -477,14 +490,14 @@ impl StateWatch {
 }
 
 /// Ties the splitter to the tunnel slot. A client that stops (the mode set to Off, a new server
-/// or key) ends its flows at once: their next packet is decided again (there is no tunnel to
-/// wait for). A new client's server goes direct from then on (a new server, or the mode was
-/// Off).
+/// or key) ends its flows at once, as there is no tunnel to wait for: a UDP flow's next packet
+/// is decided again, a TCP connection's next packet gets a reset. A new client's server goes
+/// direct from then on (a new server, or the mode was Off).
 pub(crate) fn follow_slot(slot: &TunnelSlot, splitter: &Arc<Mutex<Splitter>>) {
     let on_stop = Arc::clone(splitter);
     slot.set_on_stop(Box::new(move || {
-        let forgotten = lock(&on_stop).forget_tunnel_flows();
-        tracing::debug!(forgotten, "tunnel client stopped: its flows decide again");
+        let forgotten = lock(&on_stop).forget_tunnel_flows(Instant::now());
+        tracing::debug!(forgotten, "tunnel client stopped: its flows end");
     }));
     let on_start = Arc::clone(splitter);
     slot.set_on_start(Box::new(move |server| lock(&on_start).set_server(v4_of(server))));

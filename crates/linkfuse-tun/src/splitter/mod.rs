@@ -17,15 +17,19 @@
 //! Later packets follow the stored route ([`FlowTable`]), so a flow never moves between the
 //! tunnel and the stack. A rule change applies to new flows only. Only a bare SYN, or the first
 //! packet of a UDP flow, starts a fresh decision: any other TCP packet of an unknown flow
-//! (expired or forgotten) goes direct, so it can't move into the tunnel mid-stream.
+//! (expired or forgotten) goes direct, so it can't move into the tunnel mid-stream, unless it
+//! belongs to a forgotten connection of the tunnel (below).
 //!
 //! When the tunnel goes down, its flows wait for it ([`Splitter::tunnel_refused`]): their
 //! packets are dropped, as on a link that lost them, and they go on when the tunnel is back.
-//! After [`TUNNEL_DOWN_GRACE`] they are forgotten ([`Splitter::watch_tunnel`]): their next
-//! packet is decided again (direct), for TCP the stack then resets the connection and the
-//! program reconnects at once. A flow that never had a reply has nothing to keep and is decided
-//! again at once. When the tunnel client is stopped (mode Off, a new server),
-//! [`Splitter::forget_tunnel_flows`] forgets them at once: there is no tunnel to wait for.
+//! After [`TUNNEL_DOWN_GRACE`] they are forgotten ([`Splitter::watch_tunnel`]). A UDP flow's
+//! next packet is decided again (direct). A TCP connection can't move mid-way, and the stack
+//! would drop its packets without a word (it doesn't know the connection), so its program's
+//! next segment gets a reset ([`Verdict::RefuseTcp`]) and the program reconnects at once:
+//! forgotten connections are remembered for [`FORGOTTEN_TCP_TTL`] (see [`FlowTable`]). A flow
+//! that never had a reply has nothing to keep and is forgotten at once. When the tunnel client
+//! is stopped (mode Off, a new server), [`Splitter::forget_tunnel_flows`] forgets them at once:
+//! there is no tunnel to wait for.
 //!
 //! Finding a flow's program is slow (a blocking system call). It is asked only when it can
 //! change the route: mode Only listed or All except, an app list with entries, and no listed
@@ -42,8 +46,10 @@
 //! anything; this keeps it as closed as the home router keeps the internet.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use linkfuse_core::config::TunnelMode;
@@ -100,6 +106,12 @@ pub const FRAGMENT_TTL: Duration = Duration::from_secs(5);
 /// Most fragmented datagrams remembered.
 pub const FRAGMENTS_MAX: usize = 1024;
 
+/// How long a TCP connection of the tunnel that was forgotten while still open is remembered,
+/// so that its program's next segments get a reset. A program that only waits for data may
+/// send nothing for a while (curl's keepalive comes after 60 s idle). As many are remembered
+/// as the flow table holds flows.
+pub const FORGOTTEN_TCP_TTL: Duration = Duration::from_secs(300);
+
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -126,6 +138,13 @@ pub struct TcpFlags {
     pub ack: bool,
     pub fin: bool,
     pub rst: bool,
+}
+
+impl TcpFlags {
+    /// A bare SYN (no ACK, no RST): the only TCP packet that opens a connection.
+    fn opens(&self) -> bool {
+        self.syn && !self.ack && !self.rst
+    }
 }
 
 /// The parts of an IPv4 header that are used here.
@@ -389,6 +408,11 @@ impl Flow {
 /// A flow's place in the least-recently-seen order is refreshed at most once a second, so a
 /// busy flow costs one map update per second, not one per packet. Eviction may therefore be off
 /// by up to a second; idle expiry is exact (it uses the last packet's time).
+///
+/// A TCP connection of the tunnel that is forgotten while still open (the tunnel's flows are
+/// forgotten, or it makes room) is remembered for [`FORGOTTEN_TCP_TTL`], as many as the table
+/// holds flows ([`FlowTable::was_forgotten`]). The stack doesn't know it, so it would drop its
+/// packets without a word and the program would wait for its own timeout: it gets a reset.
 #[derive(Debug)]
 pub struct FlowTable {
     flows: HashMap<FlowKey, Flow>,
@@ -398,6 +422,18 @@ pub struct FlowTable {
     max: usize,
     udp_idle: Duration,
     last_sweep: Option<Instant>,
+    /// Open TCP connections of the tunnel that were forgotten.
+    forgotten: Recent<FlowKey, ()>,
+    /// How many `forgotten` holds, for readers without the splitter's lock.
+    forgotten_count: Arc<AtomicUsize>,
+}
+
+/// Remembers `key` in `forgotten` if its flow, now forgotten, is an open TCP connection of the
+/// tunnel.
+fn note_forgotten(forgotten: &mut Recent<FlowKey, ()>, key: FlowKey, flow: &Flow, now: Instant) {
+    if key.proto == TCP && flow.route == Route::Tunnel && !flow.end.ended() {
+        forgotten.remember(key, (), now);
+    }
 }
 
 /// Marks `flow` as seen now, and moves it to the back of `lru` if its place there is more than
@@ -419,7 +455,22 @@ impl FlowTable {
     }
 
     pub fn with_max(max: usize, udp_idle: Duration) -> Self {
-        Self { flows: HashMap::new(), lru: BTreeMap::new(), next: 0, max: max.max(1), udp_idle, last_sweep: None }
+        let max = max.max(1);
+        Self {
+            flows: HashMap::new(),
+            lru: BTreeMap::new(),
+            next: 0,
+            max,
+            udp_idle,
+            last_sweep: None,
+            forgotten: Recent::new(FORGOTTEN_TCP_TTL, max),
+            forgotten_count: Arc::default(),
+        }
+    }
+
+    /// Publishes how many forgotten connections are remembered (see `forgotten_count`).
+    fn count_forgotten(&self) {
+        self.forgotten_count.store(self.forgotten.len(), Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {
@@ -467,8 +518,11 @@ impl FlowTable {
             }
             while self.flows.len() >= self.max {
                 let Some((_, oldest)) = self.lru.pop_first() else { break };
-                self.flows.remove(&oldest);
+                if let Some(flow) = self.flows.remove(&oldest) {
+                    note_forgotten(&mut self.forgotten, oldest, &flow, now);
+                }
             }
+            self.count_forgotten();
         }
         let seq = self.next;
         self.next += 1;
@@ -506,21 +560,63 @@ impl FlowTable {
         self.flows.get(&key).is_some_and(|f| f.replied) && self.is_tunnel(key, now)
     }
 
-    /// Forgets every flow that goes through the tunnel; returns how many.
-    pub fn forget_tunnel_flows(&mut self) -> usize {
+    /// How many open TCP connections of the tunnel that were forgotten are remembered.
+    pub fn forgotten_len(&self) -> usize {
+        self.forgotten.len()
+    }
+
+    /// The shared count of [`FlowTable::forgotten_len`], readable without the splitter's lock.
+    pub fn forgotten_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.forgotten_count)
+    }
+
+    /// Whether `key` is an open TCP connection of the tunnel that was forgotten less than
+    /// [`FORGOTTEN_TCP_TTL`] ago. An expired one is forgotten for good.
+    pub fn was_forgotten(&mut self, key: FlowKey, now: Instant) -> bool {
+        if key.proto != TCP || self.forgotten.is_empty() {
+            return false;
+        }
+        let found = self.forgotten.get(key, now).is_some();
+        self.count_forgotten();
+        found
+    }
+
+    /// Forgets that `key` was an open connection of the tunnel (it ended, or a new one starts on
+    /// its ports).
+    pub fn clear_forgotten(&mut self, key: FlowKey) {
+        if !self.forgotten.is_empty() {
+            self.forgotten.remove(&key);
+            self.count_forgotten();
+        }
+    }
+
+    /// Forgets the flow `key`, remembering it if it is an open TCP connection of the tunnel.
+    fn forget(&mut self, key: FlowKey, now: Instant) {
+        if let Some(flow) = self.flows.remove(&key) {
+            self.lru.remove(&flow.seq);
+            note_forgotten(&mut self.forgotten, key, &flow, now);
+            self.count_forgotten();
+        }
+    }
+
+    /// Forgets every flow that goes through the tunnel, remembering its open TCP connections;
+    /// returns how many flows.
+    pub fn forget_tunnel_flows(&mut self, now: Instant) -> usize {
         let before = self.flows.len();
-        let lru = &mut self.lru;
-        self.flows.retain(|_, flow| {
+        let (lru, forgotten) = (&mut self.lru, &mut self.forgotten);
+        self.flows.retain(|key, flow| {
             let keep = flow.route != Route::Tunnel;
             if !keep {
                 lru.remove(&flow.seq);
+                note_forgotten(forgotten, *key, flow, now);
             }
             keep
         });
+        self.count_forgotten();
         before - self.flows.len()
     }
 
-    /// Forgets every expired flow (looks at all of them).
+    /// Forgets every expired flow and forgotten connection (looks at all of them).
     pub fn sweep(&mut self, now: Instant) {
         let udp_idle = self.udp_idle;
         let lru = &mut self.lru;
@@ -532,6 +628,8 @@ impl FlowTable {
             keep
         });
         self.last_sweep = Some(now);
+        self.forgotten.sweep(now);
+        self.count_forgotten();
     }
 }
 
@@ -544,50 +642,57 @@ struct FragKey {
     id: u16,
 }
 
-/// Fragmented datagrams and the flow of each, for their later fragments (which carry no
-/// ports). Each is remembered for [`FRAGMENT_TTL`]; at most [`FRAGMENTS_MAX`] (the oldest
-/// makes room, and expired ones are the oldest): O(log n) per first fragment.
-#[derive(Debug, Default)]
-struct FragmentTable {
-    /// The flow, when the first fragment was seen, and its key in `order`.
-    by_key: HashMap<FragKey, (FlowKey, Instant, u64)>,
-    /// The remembered datagrams, oldest first.
-    order: BTreeMap<u64, FragKey>,
+/// Keys remembered for a while, each with a value: each for `ttl` after it was remembered, at
+/// most `max` (the oldest makes room, and expired ones are the oldest). O(log n) per new key.
+#[derive(Debug)]
+struct Recent<K, V> {
+    /// The value, when it was remembered, and its key in `order`.
+    by_key: HashMap<K, (V, Instant, u64)>,
+    /// The remembered keys, oldest first.
+    order: BTreeMap<u64, K>,
     next: u64,
+    ttl: Duration,
+    max: usize,
 }
 
-impl FragmentTable {
-    fn remember(&mut self, frag: FragKey, key: FlowKey, now: Instant) {
-        if let Some((_, _, old)) = self.by_key.remove(&frag) {
-            self.order.remove(&old);
-        }
-        while self.by_key.len() >= FRAGMENTS_MAX {
+impl<K: Copy + Eq + Hash, V: Copy> Recent<K, V> {
+    fn new(ttl: Duration, max: usize) -> Self {
+        Self { by_key: HashMap::new(), order: BTreeMap::new(), next: 0, ttl, max: max.max(1) }
+    }
+
+    fn remember(&mut self, key: K, value: V, now: Instant) {
+        self.remove(&key);
+        while self.by_key.len() >= self.max {
             let Some((_, oldest)) = self.order.pop_first() else { break };
             self.by_key.remove(&oldest);
         }
         let seq = self.next;
         self.next += 1;
-        self.by_key.insert(frag, (key, now, seq));
-        self.order.insert(seq, frag);
+        self.by_key.insert(key, (value, now, seq));
+        self.order.insert(seq, key);
     }
 
-    /// The flow of a datagram whose first fragment was seen less than [`FRAGMENT_TTL`] ago.
-    /// An expired one is forgotten.
-    fn flow_of(&mut self, frag: FragKey, now: Instant) -> Option<FlowKey> {
-        let &(key, seen, seq) = self.by_key.get(&frag)?;
-        if now.saturating_duration_since(seen) >= FRAGMENT_TTL {
-            self.by_key.remove(&frag);
-            self.order.remove(&seq);
+    /// The value of a key remembered less than `ttl` ago. An expired one is forgotten.
+    fn get(&mut self, key: K, now: Instant) -> Option<V> {
+        let &(value, seen, _) = self.by_key.get(&key)?;
+        if now.saturating_duration_since(seen) >= self.ttl {
+            self.remove(&key);
             return None;
         }
-        Some(key)
+        Some(value)
     }
 
-    /// Forgets the expired datagrams.
+    fn remove(&mut self, key: &K) {
+        if let Some((_, _, seq)) = self.by_key.remove(key) {
+            self.order.remove(&seq);
+        }
+    }
+
+    /// Forgets the expired keys.
     fn sweep(&mut self, now: Instant) {
-        let order = &mut self.order;
+        let (order, ttl) = (&mut self.order, self.ttl);
         self.by_key.retain(|_, (_, seen, seq)| {
-            let keep = now.saturating_duration_since(*seen) < FRAGMENT_TTL;
+            let keep = now.saturating_duration_since(*seen) < ttl;
             if !keep {
                 order.remove(seq);
             }
@@ -598,6 +703,18 @@ impl FragmentTable {
     fn len(&self) -> usize {
         self.by_key.len()
     }
+
+    fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+}
+
+/// Fragmented datagrams and the flow of each, for their later fragments (which carry no
+/// ports). Each is remembered for [`FRAGMENT_TTL`]; at most [`FRAGMENTS_MAX`].
+type FragmentTable = Recent<FragKey, FlowKey>;
+
+fn fragment_table() -> FragmentTable {
+    Recent::new(FRAGMENT_TTL, FRAGMENTS_MAX)
 }
 
 /// What the splitter tells the adapter reader to do with a packet.
@@ -609,7 +726,8 @@ pub enum Verdict {
     Tunnel,
     /// A question to the adapter's DNS server (UDP to [`ADAPTER_DNS`] port 53).
     Dns,
-    /// A TCP connection to an encrypted DNS service: answer with a reset.
+    /// Answer this TCP packet with a reset, and drop it: a connection to an encrypted DNS
+    /// service, or a connection of the tunnel that was forgotten while open.
     RefuseTcp,
     /// Drop it (malformed, refused UDP, or more than a waiting flow may hold).
     Drop,
@@ -702,8 +820,8 @@ impl Splitter {
             flows: FlowTable::new(config.udp_idle),
             pending: HashMap::new(),
             pending_bytes: 0,
-            fragments: FragmentTable::default(),
-            reply_fragments: FragmentTable::default(),
+            fragments: fragment_table(),
+            reply_fragments: fragment_table(),
             down: None,
         }
     }
@@ -791,12 +909,22 @@ impl Splitter {
         // Only a bare SYN opens a TCP connection. Any other TCP packet without a flow belongs
         // to one we don't know (expired or forgotten): it goes to the stack and stays direct,
         // so a running connection never moves into the tunnel mid-stream. A reset is passed on
-        // but not stored.
-        if key.proto == TCP && (flags.rst || !flags.syn || flags.ack) {
-            if !flags.rst {
+        // but not stored. A connection of the tunnel that was forgotten while open gets a reset
+        // instead: the stack would drop its packets without a word.
+        if key.proto == TCP && !flags.opens() {
+            if self.flows.was_forgotten(key, now) {
+                if !flags.rst {
+                    return Verdict::RefuseTcp;
+                }
+                self.flows.clear_forgotten(key);
+            } else if !flags.rst {
                 self.flows.insert(key, Route::Direct, flags, now);
             }
             return Verdict::Stack;
+        }
+        if key.proto == TCP {
+            // A new connection on the ports of a forgotten one.
+            self.flows.clear_forgotten(key);
         }
         let SplitterConfig { server, own_net, .. } = self.config;
         let dst = *key.dst.ip();
@@ -831,12 +959,15 @@ impl Splitter {
     }
 
     fn route_fragment(&mut self, frag: FragKey, pkt: &[u8], now: Instant) -> Verdict {
-        let Some(key) = self.fragments.flow_of(frag, now) else { return Verdict::Stack };
+        let Some(key) = self.fragments.get(frag, now) else { return Verdict::Stack };
         if self.pending.contains_key(&key) {
             return self.hold(key, pkt);
         }
         match self.flows.outbound(key, TcpFlags::default(), now) {
             Some(route) => verdict(route),
+            // A forgotten connection of the tunnel: a later fragment has no TCP header to answer
+            // with a reset, so it is only dropped.
+            None if self.flows.was_forgotten(key, now) => Verdict::Drop,
             None => Verdict::Stack,
         }
     }
@@ -915,44 +1046,74 @@ impl Splitter {
                 true
             }
             Parsed::Fragment(frag) => {
-                self.reply_fragments.flow_of(frag, now).is_some_and(|flow| self.flows.is_tunnel(flow, now))
+                self.reply_fragments.get(frag, now).is_some_and(|flow| self.flows.is_tunnel(flow, now))
             }
             Parsed::Other => icmp_error_flow(pkt).is_some_and(|flow| self.flows.is_tunnel(flow, now)),
         }
     }
 
     /// Forgets every flow that goes through the tunnel (call it when the tunnel client stops:
-    /// mode Off, a new server): their next packet is decided again. Returns how many. Waiting
-    /// flows are left alone: they are decided with the tunnel state at their answer.
-    pub fn forget_tunnel_flows(&mut self) -> usize {
-        self.flows.forget_tunnel_flows()
+    /// mode Off, a new server). Returns how many. A UDP flow's next packet is decided again; a
+    /// TCP connection's next packet gets a reset ([`Verdict::RefuseTcp`]), so its program
+    /// reconnects (see [`FlowTable`]). Waiting flows are left alone: they are decided with the
+    /// tunnel state at their answer.
+    pub fn forget_tunnel_flows(&mut self, now: Instant) -> usize {
+        self.flows.forget_tunnel_flows(now)
+    }
+
+    /// How many open TCP connections of the tunnel that were forgotten are remembered.
+    pub fn forgotten_tcp_len(&self) -> usize {
+        self.flows.forgotten_len()
+    }
+
+    /// The same count, readable without the splitter's lock (it may lag a little). While it is
+    /// 0, no TCP packet needs the splitter for a reset.
+    pub fn forgotten_tcp_count(&self) -> Arc<AtomicUsize> {
+        self.flows.forgotten_count()
     }
 
     /// The tunnel refused this packet, which the splitter had sent there: the tunnel is down.
     /// - [`Verdict::Drop`]: the flow had a reply and the tunnel has been down for less than
     ///   [`TUNNEL_DOWN_GRACE`]. The flow is kept and this packet is lost, as on a link that
     ///   lost it; the program sends it again.
-    /// - [`Verdict::Stack`]: the flow is forgotten (the grace is over, or nothing ran in it
-    ///   yet) and this packet goes to the stack: fail-open. For TCP, the stack resets a
-    ///   connection it doesn't know, and the program reconnects; its next try is decided again.
+    /// - Otherwise the flow is forgotten (the grace is over, or nothing ran in it yet):
+    ///   - [`Verdict::Stack`] for UDP, a bare SYN (no connection yet) or the program's own
+    ///     reset: fail-open, the stack takes it (and dials a SYN directly);
+    ///   - [`Verdict::RefuseTcp`] for any other TCP packet: the connection gets a reset and its
+    ///     program reconnects (directly while the tunnel is down). The stack doesn't know the
+    ///     connection and would drop the packet without a word. A later fragment of it is
+    ///     dropped ([`Verdict::Drop`]): it has no TCP header to answer.
     pub fn tunnel_refused(&mut self, pkt: &[u8], now: Instant) -> Verdict {
         self.note_tunnel(false, now);
-        let key = match parse(pkt) {
-            Some((Parsed::Flow(key, _), _, _)) => Some(key),
-            Some((Parsed::Fragment(frag), _, _)) => self.fragments.flow_of(frag, now),
-            _ => None,
+        let (key, flags, whole) = match parse(pkt) {
+            Some((Parsed::Flow(key, flags), _, _)) => (key, flags, true),
+            Some((Parsed::Fragment(frag), _, _)) => match self.fragments.get(frag, now) {
+                Some(key) => (key, TcpFlags::default(), false),
+                None => return Verdict::Stack,
+            },
+            _ => return Verdict::Stack,
         };
-        let Some(key) = key else { return Verdict::Stack };
         if self.flows.is_answered_tunnel(key, now) && !self.grace_over(now) {
             return Verdict::Drop;
         }
-        self.flows.remove(&key);
-        Verdict::Stack
+        if key.proto == TCP && whole && (flags.opens() || flags.rst) {
+            self.flows.remove(&key);
+            self.flows.clear_forgotten(key);
+            return Verdict::Stack;
+        }
+        self.flows.forget(key, now);
+        if !self.flows.was_forgotten(key, now) {
+            Verdict::Stack
+        } else if whole {
+            Verdict::RefuseTcp
+        } else {
+            Verdict::Drop
+        }
     }
 
     /// Follows the tunnel's state; call it every tick (100 ms or so). Once the tunnel has been
-    /// down for [`TUNNEL_DOWN_GRACE`], its flows are forgotten, once per outage: their next
-    /// packets are decided again. Returns how many were forgotten then.
+    /// down for [`TUNNEL_DOWN_GRACE`], its flows are forgotten, once per outage, as with
+    /// [`Splitter::forget_tunnel_flows`]. Returns how many were forgotten then.
     pub fn watch_tunnel(&mut self, now: Instant) -> Option<usize> {
         self.tunnel_is_up(now);
         if !self.grace_over(now) {
@@ -961,14 +1122,14 @@ impl Splitter {
         match &mut self.down {
             Some(d) if !d.flows_forgotten => {
                 d.flows_forgotten = true;
-                Some(self.flows.forget_tunnel_flows())
+                Some(self.flows.forget_tunnel_flows(now))
             }
             _ => None,
         }
     }
 
-    /// Forgets expired flows and fragments (looks at all of them). Call it every 5 to 10
-    /// seconds so idle flows don't hold memory until the table is full.
+    /// Forgets expired flows, fragments and forgotten connections (looks at all of them). Call
+    /// it every 5 to 10 seconds so idle flows don't hold memory until the table is full.
     pub fn sweep(&mut self, now: Instant) {
         self.flows.sweep(now);
         self.fragments.sweep(now);

@@ -483,8 +483,9 @@ enter the server's address and paste its public key here. The first pairing sets
   tunnel, *All except listed* sends it direct.
 - Changing the mode or the lists applies to new connections at once, without a restart.
   Connections already open keep their way, with one exception: setting the mode to **Off**
-  closes the connections in the tunnel, and their apps reconnect directly (pairing with another
-  server, or a new key for this PC, does the same; saving the same pairing again keeps them).
+  closes the connections in the tunnel (each one as soon as its app sends on it), and their
+  apps reconnect directly (pairing with another server, or a new key for this PC, does the same;
+  saving the same pairing again keeps them).
 - **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
   `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),
@@ -508,8 +509,9 @@ programs that keep using an address for a long time still get the listed way.
 
 **When the server can't be reached** (no answer for 5 seconds on every link, or the handshake
 fails), new connections go direct, exactly as without the tunnel. Connections already in the
-tunnel wait up to 30 seconds for the server to come back, and then carry on; after that they
-close, and their apps reconnect directly. LinkFuse keeps trying in the background (at least
+tunnel wait up to 30 seconds for the server to come back, and then carry on. After that they
+close: LinkFuse resets each one as soon as its app sends on it, and the app reconnects
+directly. LinkFuse keeps trying in the background (at least
 every 30 seconds) and uses the tunnel again once the server answers. The
 Overview says "Tunnel unavailable: using your connections directly", and a notification says so
 once. DNS keeps working too.

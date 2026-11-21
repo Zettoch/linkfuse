@@ -108,9 +108,10 @@ pub const FRAGMENTS_MAX: usize = 1024;
 
 /// How long a TCP connection of the tunnel that was forgotten while still open is remembered,
 /// so that its program's next segments get a reset. A program that only waits for data may
-/// send nothing for a while (curl's keepalive comes after 60 s idle). As many are remembered
-/// as the flow table holds flows.
-pub const FORGOTTEN_TCP_TTL: Duration = Duration::from_secs(300);
+/// send nothing for a long while: curl's keepalive comes after 60 s idle, an idle SSH session
+/// or an IMAP IDLE client's after up to about 29 minutes. As many are remembered as the flow
+/// table holds flows.
+pub const FORGOTTEN_TCP_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -911,6 +912,19 @@ impl Splitter {
         // so a running connection never moves into the tunnel mid-stream. A reset is passed on
         // but not stored. A connection of the tunnel that was forgotten while open gets a reset
         // instead: the stack would drop its packets without a word.
+        //
+        // In mode Off, TCP reaches the splitter only while such connections are remembered
+        // (see `Dispatch::skips_splitter`). Nothing is stored then: once TCP goes past the
+        // splitter again, a stored connection's end would go unseen, and the stale entry would
+        // hold a later connection on the same ports direct.
+        if key.proto == TCP && rules.mode() == TunnelMode::Off {
+            if flags.opens() || flags.rst {
+                self.flows.clear_forgotten(key);
+            } else if self.flows.was_forgotten(key, now) {
+                return Verdict::RefuseTcp;
+            }
+            return Verdict::Stack;
+        }
         if key.proto == TCP && !flags.opens() {
             if self.flows.was_forgotten(key, now) {
                 if !flags.rst {

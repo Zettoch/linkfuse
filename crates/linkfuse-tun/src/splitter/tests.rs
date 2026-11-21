@@ -2347,7 +2347,7 @@ fn the_record_of_forgotten_connections_is_bounded_and_expires() {
     assert_eq!(t.forgotten_len(), 3);
     t.sweep(forgotten_at + FORGOTTEN_TCP_TTL);
     assert_eq!(t.forgotten_len(), 0);
-    assert_eq!(FORGOTTEN_TCP_TTL, Duration::from_secs(300));
+    assert_eq!(FORGOTTEN_TCP_TTL, Duration::from_secs(30 * 60), "an IMAP IDLE or SSH keepalive (about 29 min) still gets its reset");
     // The real table keeps as many as it holds flows.
     let mut big = FlowTable::new(UDP_IDLE);
     for i in 0..(FLOW_TABLE_MAX as u32 + 100) {
@@ -2458,7 +2458,7 @@ fn the_oldest_forgotten_connection_makes_room_and_each_ages_from_its_own_forgett
     }
     assert_eq!(t.forgotten_len(), 3, "bounded: one pushed out");
     assert!(!t.was_forgotten(keys[0], forgotten_at(3)), "the oldest entry made room");
-    // Each ends 300 s after it was forgotten, not after its last packet (0 s).
+    // Each ends FORGOTTEN_TCP_TTL after it was forgotten, not after its last packet (0 s).
     let end = |n: u64| forgotten_at(n) + FORGOTTEN_TCP_TTL;
     for n in 1..4 {
         assert!(t.was_forgotten(keys[n as usize], end(n) - Duration::from_millis(1)), "{n}");
@@ -2476,7 +2476,7 @@ fn a_reset_does_not_extend_the_record_and_a_second_forget_does_not_refresh_it() 
     assert_eq!(rig.splitter.forget_tunnel_flows(t0 + Duration::from_secs(200)), 0);
     // Resets sent late don't refresh it either.
     assert_eq!(rig.route(&data, t0 + FORGOTTEN_TCP_TTL - Duration::from_millis(1)), Verdict::RefuseTcp);
-    assert_eq!(rig.route(&data, t0 + FORGOTTEN_TCP_TTL), Verdict::Stack, "300 s after it was forgotten: expired");
+    assert_eq!(rig.route(&data, t0 + FORGOTTEN_TCP_TTL), Verdict::Stack, "FORGOTTEN_TCP_TTL after it was forgotten: expired");
     assert_eq!(rig.splitter.forgotten_tcp_len(), 0, "and removed");
 }
 
@@ -2702,5 +2702,35 @@ proptest! {
             }
             prop_assert_eq!(s.flows.forgotten.by_key.len(), s.flows.forgotten.order.len());
         }
+    }
+}
+
+#[test]
+fn in_mode_off_tcp_without_a_flow_is_never_stored() {
+    let t0 = Instant::now();
+    let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
+    // The mode goes Off: the client stops and its connection is remembered.
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.splitter.forget_tunnel_flows(t0);
+    // A direct connection opened while TCP went past the splitter, and a new one: to the stack,
+    // nothing stored (their ends would go unseen once TCP skips the splitter again).
+    assert_eq!(rig.route(&ack(60_100, SITE, 443), t0), Verdict::Stack);
+    assert_eq!(rig.route(&tcp_with(60_100, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Stack);
+    assert_eq!(rig.route(&syn(60_101, SITE, 443), t0), Verdict::Stack);
+    assert_eq!(rig.route(&ack(60_101, SITE, 443), t0), Verdict::Stack);
+    assert!(rig.splitter.flows().is_empty());
+    // The forgotten tunnel connection still gets its reset; a SYN on its ports ends the record.
+    assert_eq!(rig.route(&data, t0), Verdict::RefuseTcp);
+    assert_eq!(rig.route(&syn(60_000, SITE, 443), t0), Verdict::Stack);
+    assert_eq!(rig.splitter.forgotten_tcp_len(), 0);
+    assert!(rig.splitter.flows().is_empty());
+    // UDP is still stored in mode Off (it has no SYN to tell a running flow).
+    assert_eq!(rig.route(&udp(60_102, SITE, 443), t0), Verdict::Stack);
+    assert_eq!(rig.splitter.flows().len(), 1);
+    // Mode back on: a SYN on those ports is decided as usual.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    let later = t0 + Duration::from_secs(60);
+    for port in [60_000, 60_100, 60_101] {
+        assert_eq!(rig.route(&syn(port, SITE, 443), later), Verdict::Tunnel, "{port}");
     }
 }

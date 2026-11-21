@@ -692,6 +692,43 @@ async fn mode_off_keeps_udp_in_the_splitter_so_a_running_flow_stays_direct() {
     assert_eq!(rig.dns.try_recv().expect("queued"), q);
 }
 
+#[tokio::test]
+async fn mode_off_with_forgotten_connections_stores_no_direct_tcp() {
+    let t0 = Instant::now();
+    let mut rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    // A direct connection opened in mode Off (past the splitter).
+    let direct_open = syn(40_320, SITE, 443);
+    let direct_data = tcp(40_320, SITE, 443, |b| b.ack(1).psh());
+    let direct_fin = tcp(40_320, SITE, 443, |b| b.fin().ack(1));
+    assert!(rig.dispatch.ipv4(&direct_open, t0).await);
+    assert_eq!(rig.stack_got(), vec![direct_open.clone()]);
+    // Mode on: a tunnel connection. Then mode Off again: the client stops and forgets it.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    let tunnel_open = syn(40_321, SITE, 443);
+    assert!(rig.dispatch.ipv4(&tunnel_open, t0).await);
+    rig.dispatch.note_written(&reply_to(&tunnel_open, |b| b.syn().ack(1_001)), t0);
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    // The direct connection's packets now pass the splitter: to the stack, nothing stored.
+    assert!(!rig.dispatch.skips_splitter(&direct_data));
+    for p in [&direct_data, &direct_fin] {
+        assert!(rig.dispatch.ipv4(p, t0 + secs(1)).await);
+    }
+    assert_eq!(rig.stack_got(), vec![direct_data, direct_fin]);
+    assert!(lock(&rig.dispatch.splitter).flows().is_empty(), "no stale direct entry");
+    // The tunnel connection gets its reset.
+    let tunnel_data = tcp(40_321, SITE, 443, |b| b.ack(6).psh());
+    assert!(rig.dispatch.ipv4(&tunnel_data, t0 + secs(1)).await);
+    assert_eq!(reset_for(&tunnel_data, &rig.resets()[0]), (6, None));
+    // Mode back on after the record expired: a SYN on the direct connection's ports is decided
+    // as usual (through the tunnel), not held direct by a stale entry.
+    lock(&rig.dispatch.splitter).sweep(t0 + FORGOTTEN_TCP_TTL);
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert!(rig.dispatch.ipv4(&direct_open, t0 + FORGOTTEN_TCP_TTL).await);
+    assert_eq!(rig.tunnel.sent(), vec![tunnel_open, direct_open]);
+    assert!(rig.stack_got().is_empty());
+}
+
 #[test]
 fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
     let rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
@@ -2801,18 +2838,19 @@ async fn no_false_resets_for_live_tunnel_flows_direct_flows_and_flows_decided_ag
 }
 
 #[tokio::test]
-async fn a_forgotten_connection_is_reset_until_300_s_after_it_was_forgotten_not_after_its_last_packet() {
+async fn a_forgotten_connection_is_reset_until_30_min_after_it_was_forgotten_not_after_its_last_packet() {
     let t0 = Instant::now();
     let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
     // The connection idles for 100 s, then is forgotten.
     lock(&rig.dispatch.splitter).forget_tunnel_flows(t0 + secs(100));
-    for at in [100, 399] {
+    // An idle SSH or IMAP IDLE keepalive about 29 minutes later still gets its reset.
+    for at in [100, 100 + 29 * 60, 100 + 30 * 60 - 1] {
         assert!(rig.dispatch.ipv4(&data, t0 + secs(at)).await);
         assert_eq!(rig.resets().len(), 1, "at {at} s");
         assert!(rig.stack_got().is_empty(), "at {at} s");
     }
-    assert!(rig.dispatch.ipv4(&data, t0 + secs(400)).await);
-    assert!(rig.resets().is_empty(), "300 s after it was forgotten: no more resets");
+    assert!(rig.dispatch.ipv4(&data, t0 + secs(100 + 30 * 60)).await);
+    assert!(rig.resets().is_empty(), "30 min after it was forgotten: no more resets");
     assert_eq!(rig.stack_got(), vec![data], "as before the fix: to the stack");
 }
 

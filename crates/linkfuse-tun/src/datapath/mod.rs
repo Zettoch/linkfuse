@@ -198,7 +198,8 @@ impl Dispatch {
     /// mark, so a running UDP flow (a call, a game) must already be known as direct, or it
     /// would move into the tunnel mid-way. UDP to 198.18.0.2 port 53 must reach the DNS
     /// service too. TCP is not skipped either while the splitter remembers connections of the
-    /// tunnel that were forgotten (the mode was just set to Off): they get a reset.
+    /// tunnel that were forgotten (the mode was just set to Off): they get a reset. The
+    /// splitter stores no TCP flow in mode Off, so nothing stale is left once TCP skips it again.
     pub(crate) fn skips_splitter(&self, pkt: &[u8]) -> bool {
         pkt.first().is_some_and(|b| b >> 4 == 4)
             && pkt.get(9).is_some_and(|&proto| proto != UDP && (proto != TCP || self.forgotten_tcp.load(Ordering::Relaxed) == 0))

@@ -29,8 +29,9 @@ The release waits for the live tests on a real server (see `docs/roadmap.md`).
 - **Fail-open**: when the server can't be reached, new connections go direct, as without the
   tunnel, and LinkFuse keeps trying. The Overview and a notification say so. Connections
   already in the tunnel wait up to 30 s for the server to come back, then they close (LinkFuse
-  resets each one as soon as its app sends on it), and apps reconnect directly. Setting the mode
-  to Off, or another server, closes them the same way, without the wait.
+  resets each one as soon as its app sends on it within 30 minutes), and apps reconnect
+  directly. Setting the mode to Off, or another server, closes them the same way, without the
+  wait.
 - **Pairing**: `linkfuse server pair` and *Settings → Tunnel* (this PC's public key with *Copy*,
   the server's address and key, the mode and the lists); `linkfuse tunnel status`. This PC's key
   is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted for your Windows user (DPAPI);

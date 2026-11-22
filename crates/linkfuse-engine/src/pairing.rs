@@ -38,6 +38,13 @@ pub fn check_server_key(text: &str, own: &PublicKey) -> Result<PublicKey, String
     Ok(key)
 }
 
+/// A short, recognisable part of a public key: its first 8 base64 characters and "…". Safe
+/// for logs and messages.
+pub fn fingerprint(key: &PublicKey) -> String {
+    let text = key.to_base64();
+    format!("{}…", text.get(..8).unwrap_or(&text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +125,12 @@ mod tests {
         for odd in ["\u{feff}203.0.113.4", "203.0.113.4\u{200b}", "\u{ff12}03.0.113.4", "203.0.113.4\0"] {
             assert!(check_server_address(odd).is_err(), "{odd:?}");
         }
+    }
+
+    #[test]
+    fn a_fingerprint_is_the_first_eight_characters() {
+        let k = key(7);
+        assert_eq!(k.to_base64(), "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=");
+        assert_eq!(fingerprint(&k), "BwcHBwcH…");
     }
 }

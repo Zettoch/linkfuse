@@ -29,7 +29,8 @@
 //! forgotten connections are remembered for [`FORGOTTEN_TCP_TTL`] (see [`FlowTable`]). A flow
 //! that never had a reply has nothing to keep and is forgotten at once. When the tunnel client
 //! is stopped (mode Off, a new server), [`Splitter::forget_tunnel_flows`] forgets them at once:
-//! there is no tunnel to wait for.
+//! there is no tunnel to wait for. It forgets the direct TCP connections too: in mode Off their
+//! end would go unseen.
 //!
 //! Finding a flow's program is slow (a blocking system call). It is asked only when it can
 //! change the route: mode Only listed or All except, an app list with entries, and no listed
@@ -196,6 +197,13 @@ pub fn ipv4_packet(pkt: &[u8]) -> Option<&[u8]> {
     pkt.get(..parse_v4(pkt)?.len)
 }
 
+/// Whether the splitter can read this IPv4 packet: a well-formed IPv4 header and, for TCP and
+/// UDP (a whole datagram or a first fragment), a well-formed TCP or UDP header. The splitter
+/// drops any other packet ([`Verdict::Drop`]).
+pub fn is_readable(pkt: &[u8]) -> bool {
+    parse(pkt).is_some()
+}
+
 /// What a well-formed IPv4 packet is to the splitter.
 enum Parsed {
     /// A TCP or UDP packet with its ports (a whole datagram, or a first fragment).
@@ -221,8 +229,10 @@ fn parse(pkt: &[u8]) -> Option<(Parsed, Option<FragKey>, usize)> {
     };
     let parsed = match v4.proto {
         TCP => {
-            // A TCP header has at least 20 bytes; the flags are in byte 13.
-            if v4.payload.len() < 20 {
+            // A TCP header has at least 20 bytes, and its data offset (byte 12) says how long it
+            // is: 20 bytes or more, inside the packet. The flags are in byte 13.
+            let header = usize::from(*v4.payload.get(12)? >> 4) * 4;
+            if v4.payload.len() < 20 || header < 20 || header > v4.payload.len() {
                 return None;
             }
             let (sport, dport) = ports(v4.payload)?;
@@ -603,18 +613,35 @@ impl FlowTable {
     /// Forgets every flow that goes through the tunnel, remembering its open TCP connections;
     /// returns how many flows.
     pub fn forget_tunnel_flows(&mut self, now: Instant) -> usize {
-        let before = self.flows.len();
+        self.forget_flows(false, now)
+    }
+
+    /// [`FlowTable::forget_tunnel_flows`] when the tunnel client stops: direct TCP connections
+    /// are forgotten too (not remembered, and not counted). In mode Off, TCP goes past the
+    /// splitter, so their end would go unseen: a stale entry would keep a later connection on
+    /// the same ports direct once the mode is on again. A running one's next packet stores it
+    /// again, direct, so nothing moves.
+    pub fn forget_tunnel_and_direct_tcp_flows(&mut self, now: Instant) -> usize {
+        self.forget_flows(true, now)
+    }
+
+    fn forget_flows(&mut self, direct_tcp: bool, now: Instant) -> usize {
+        let mut tunnel = 0;
         let (lru, forgotten) = (&mut self.lru, &mut self.forgotten);
         self.flows.retain(|key, flow| {
-            let keep = flow.route != Route::Tunnel;
+            let is_tunnel = flow.route == Route::Tunnel;
+            let keep = !is_tunnel && !(direct_tcp && key.proto == TCP);
             if !keep {
                 lru.remove(&flow.seq);
+            }
+            if is_tunnel {
                 note_forgotten(forgotten, *key, flow, now);
+                tunnel += 1;
             }
             keep
         });
         self.count_forgotten();
-        before - self.flows.len()
+        tunnel
     }
 
     /// Forgets every expired flow and forgotten connection (looks at all of them).
@@ -1070,9 +1097,10 @@ impl Splitter {
     /// mode Off, a new server). Returns how many. A UDP flow's next packet is decided again; a
     /// TCP connection's next packet gets a reset ([`Verdict::RefuseTcp`]), so its program
     /// reconnects (see [`FlowTable`]). Waiting flows are left alone: they are decided with the
-    /// tunnel state at their answer.
+    /// tunnel state at their answer. Direct TCP connections are forgotten too (see
+    /// [`FlowTable::forget_tunnel_and_direct_tcp_flows`]); they are not counted.
     pub fn forget_tunnel_flows(&mut self, now: Instant) -> usize {
-        self.flows.forget_tunnel_flows(now)
+        self.flows.forget_tunnel_and_direct_tcp_flows(now)
     }
 
     /// How many open TCP connections of the tunnel that were forgotten are remembered.

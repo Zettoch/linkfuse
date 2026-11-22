@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{Config, LinkTable, TunnelConfig, TunnelMode, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
-use linkfuse_engine::pairing::{check_server_address, check_server_key};
+use linkfuse_engine::pairing::{check_server_address, check_server_key, fingerprint};
 use linkfuse_engine::{
     ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
     tunnel_key,
@@ -427,11 +427,7 @@ fn pair(cfg_path: Option<PathBuf>, new_key: bool) -> Result<()> {
             tunnel_key::old_path(&key_path).display()
         );
     }
-    println!(
-        "This PC's public key:\n\n    {}\n\nPaste it into the server: its install script asks for it (or use its \
-         set-client command).\n",
-        pair.public.to_base64()
-    );
+    println!("{}", give_key_text(&pair.public));
     let own = pair.public;
     drop(pair);
     let stdin = std::io::stdin();
@@ -503,6 +499,16 @@ fn save_pair(path: &Path, server: SocketAddr, server_key: &PublicKey) -> Result<
     settings::save_pairing(path, server, &server_key.to_base64()).with_context(|| format!("saving {}", path.display()))
 }
 
+/// What `server pair` shows first: this PC's public key and the commands that give it to the
+/// server.
+fn give_key_text(public: &PublicKey) -> String {
+    let key = public.to_base64();
+    format!(
+        "This PC's public key:\n\n    {key}\n\nOn the server, run:\n\n    sudo linkfuse-server set-client {key}\n    \
+         sudo systemctl restart linkfuse-server\n"
+    )
+}
+
 /// What `server pair` tells the user after saving.
 fn paired_text(cfg: &Config, path: &Path) -> String {
     let t = &cfg.tunnel;
@@ -553,13 +559,6 @@ fn status_text(t: &TunnelConfig, key: &KeyState) -> String {
     }
     text
 }
-
-/// A short, recognisable part of a public key: its first 8 base64 characters.
-fn fingerprint(key: &PublicKey) -> String {
-    let text = key.to_base64();
-    format!("{}…", text.get(..8).unwrap_or(&text))
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -908,6 +907,16 @@ mod extra_tests {
         let bad = status_text(&cfg.tunnel, &KeyState::Unusable("damaged".into()));
         assert!(!bad.contains(&hex) && !bad.contains(pc.private_to_base64().as_str()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn give_key_text_shows_the_server_commands() {
+        let pc = StaticKeypair::from_private([0x42; 32]).public;
+        let text = give_key_text(&pc);
+        let key = pc.to_base64();
+        assert!(text.contains(&format!("sudo linkfuse-server set-client {key}\n")), "{text}");
+        assert!(text.contains("sudo systemctl restart linkfuse-server"), "{text}");
+        assert!(!text.contains("install script"), "{text}");
     }
 
     #[test]

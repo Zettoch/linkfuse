@@ -10,7 +10,7 @@
 //!   between Off and another mode also stops or starts the client.
 //! - [`Engine::restart_tunnel`]: server or key edits. The key is read again and the client
 //!   replaced (only the client: the adapter, routes and connections stay). A client that
-//!   already uses the same server and keys keeps running.
+//!   already uses the same server and keys keeps running, unless it is unavailable.
 //!
 //! The adapter's MTU (1420) and its DNS server (LinkFuse) are set when whole-system mode
 //! starts, and only when the PC is paired then (also with the mode Off, so a later mode change
@@ -218,10 +218,14 @@ impl Engine {
     /// A new client in `slot` (the old one stops first); none when the key can't be loaded.
     /// A running client that already uses the same server, server key and key of this PC
     /// keeps running, with its connections: as when the window saves the pairing the engine
-    /// already read from the file (after `linkfuse server pair` and a restart).
+    /// already read from the file (after `linkfuse server pair` and a restart). Not when it is
+    /// unavailable: then a new client tries the server at once, instead of after the old one's
+    /// wait between tries (up to 30 s). Its connections close then, as with a new server: they
+    /// were only waiting for the server.
     async fn start_client(&self, slot: &TunnelSlot, cfg: &TunnelConfig) -> TunnelChange {
+        let unavailable = matches!(slot.state(), Some(TunnelState::Unavailable { .. }));
         match load_params(cfg, self.tunnel.key_path.as_deref()) {
-            Ok(params) if slot.runs_with(&params) => {
+            Ok(params) if !unavailable && slot.runs_with(&params) => {
                 tracing::debug!("the tunnel client already uses this server and key: it keeps running");
                 TunnelChange::Applied
             }
@@ -460,6 +464,69 @@ mod tests {
         assert_eq!(counts(), (4, 3));
         assert_eq!(e.restart_tunnel(&d).await, TunnelChange::Applied);
         assert_eq!(counts(), (4, 3), "and then it runs with it");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- tester additions (release polish: B8) ----
+
+    #[tokio::test]
+    async fn only_a_pairing_restart_replaces_an_unavailable_client_a_rules_change_does_not() {
+        // A plain Save sends `set_tunnel_rules`: the stuck client stays (and keeps its flows).
+        let dir = tmp_dir("unavailable-rules");
+        let b = paired(TunnelMode::All, &[]);
+        let (mut e, fakes) = engine(&b, Some(key_in(&dir)), tracker()).await;
+        let counts = || (fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst));
+        fakes.down.store(true, Ordering::SeqCst);
+        let listed = paired(TunnelMode::AllExcept, &["example.com"]);
+        assert_eq!(e.set_tunnel_rules(&listed).await, TunnelChange::Applied);
+        assert_eq!(e.set_tunnel_rules(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (1, 0), "rules edits never replace the client");
+        assert!(matches!(e.status().tunnel.and_then(|t| t.state), Some(TunnelState::Unavailable { .. })));
+        // Each pairing restart while it is still down is a new client (a new try at once).
+        assert_eq!(e.restart_tunnel(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (2, 1));
+        assert_eq!(e.restart_tunnel(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (3, 2));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_pairing_restart_with_the_mode_off_or_a_lost_key_starts_no_client_even_when_unavailable() {
+        let dir = tmp_dir("unavailable-off");
+        let key = key_in(&dir);
+        let b = paired(TunnelMode::All, &[]);
+        let (mut e, fakes) = engine(&b, Some(key.clone()), tracker()).await;
+        let counts = || (fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst));
+        fakes.down.store(true, Ordering::SeqCst);
+        // The key file is gone: as before, the client stops and the change says why.
+        std::fs::remove_file(&key).expect("remove key");
+        assert!(matches!(e.restart_tunnel(&b).await, TunnelChange::Unavailable(_)));
+        assert_eq!(counts(), (1, 1), "stopped, no new client");
+        // Mode Off: stays stopped.
+        assert_eq!(e.restart_tunnel(&paired(TunnelMode::Off, &[])).await, TunnelChange::Applied);
+        assert_eq!(counts(), (1, 1));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_tunnel_replaces_an_unavailable_client_even_with_the_same_pairing() {
+        // The server was down, then fixed: a Save with the same pairing reconnects at once
+        // instead of waiting for the old client's next try (up to 30 s).
+        let dir = tmp_dir("restart-unavailable");
+        let b = paired(TunnelMode::All, &[]);
+        let (mut e, fakes) = engine(&b, Some(key_in(&dir)), tracker()).await;
+        let counts = || (fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst));
+        fakes.down.store(true, Ordering::SeqCst);
+        assert!(matches!(e.status().tunnel.and_then(|t| t.state), Some(TunnelState::Unavailable { .. })));
+        assert_eq!(e.restart_tunnel(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (2, 1), "a new client");
+        // Up again: the same pairing keeps the client, as before.
+        fakes.down.store(false, Ordering::SeqCst);
+        assert_eq!(e.restart_tunnel(&b).await, TunnelChange::Applied);
+        assert_eq!(counts(), (2, 1), "kept");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }

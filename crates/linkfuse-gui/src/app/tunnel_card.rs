@@ -149,6 +149,38 @@ pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> R
     Ok(())
 }
 
+/// Add the text typed in a list's field but not added yet, as Add would, and clear the field.
+/// Spaces only, or an entry already listed: the field is just cleared. Refused: the text stays,
+/// `error` says why, and the result is false.
+fn add_pending(list: &mut Vec<String>, text: &mut String, error: &mut Option<String>, kind: ListKind) -> bool {
+    let typed = text.trim();
+    let listed = match kind {
+        ListKind::Apps => normalize_app(typed),
+        ListKind::Sites => normalize_domain(typed),
+    }
+    .is_ok_and(|entry| list.contains(&entry));
+    if typed.is_empty() || listed {
+        text.clear();
+        *error = None;
+        return true;
+    }
+    match add_entry(list, text, kind) {
+        Ok(()) => {
+            text.clear();
+            *error = None;
+            true
+        }
+        Err(e) => {
+            *error = Some(e);
+            false
+        }
+    }
+}
+
+/// What the line under this PC's public key says.
+const GIVE_KEY_TEXT: &str =
+    "On your server, run: sudo linkfuse-server set-client <this key>, then sudo systemctl restart linkfuse-server.";
+
 /// This PC's tunnel key, as the card knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum PcKey {
@@ -323,6 +355,30 @@ impl SettingsForm {
         saved.tunnel_apps = new.tunnel_apps;
         saved.tunnel_domains = new.tunnel_domains;
         Ok(cfg.tunnel)
+    }
+
+    /// Whether text was typed in the Apps or Sites field and not added yet.
+    pub(super) fn has_pending_entries(&self) -> bool {
+        !self.tunnel.new_app.trim().is_empty() || !self.tunnel.new_site.trim().is_empty()
+    }
+
+    /// On Save: add the text typed in the Apps and Sites fields but not added yet, with the
+    /// same checks as Add, so it is never dropped quietly. False if either is refused (its
+    /// field then says why, and the form must not be saved).
+    pub(super) fn add_pending_entries(&mut self) -> bool {
+        let t = &mut self.tunnel;
+        let apps = add_pending(&mut self.edit.tunnel_apps, &mut t.new_app, &mut t.app_error, ListKind::Apps);
+        let sites = add_pending(&mut self.edit.tunnel_domains, &mut t.new_site, &mut t.site_error, ListKind::Sites);
+        apps && sites
+    }
+
+    /// Discard: the text typed in the list fields goes too.
+    pub(super) fn discard_pending_entries(&mut self) {
+        let t = &mut self.tunnel;
+        t.new_app.clear();
+        t.new_site.clear();
+        t.app_error = None;
+        t.site_error = None;
     }
 }
 
@@ -545,11 +601,7 @@ fn pairing_fields(ui: &mut Ui, t: &mut TunnelForm, paired: bool) -> Option<Tunne
                 t.set_note(true, "Copied this PC's public key.".into());
             }
         });
-        ui.label(
-            RichText::new("Give it to your server: its install script asks for it (or use its set-client command).")
-                .small()
-                .color(TEXT_FAINT),
-        );
+        ui.label(RichText::new(GIVE_KEY_TEXT).small().color(TEXT_FAINT));
         if new_key_buttons(ui, &mut t.confirm_new_key) {
             action = Some(TunnelAction::NewKey);
         }
@@ -1098,6 +1150,32 @@ mod tests {
         assert_eq!((form.edit.clone(), form.saved.clone()), before, "the form still shows what the file had");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "[tunnel\nthis is not toml", "the file was not touched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_key_line_gives_the_server_commands() {
+        assert!(GIVE_KEY_TEXT.contains("sudo linkfuse-server set-client <this key>"), "{GIVE_KEY_TEXT}");
+        assert!(GIVE_KEY_TEXT.contains("sudo systemctl restart linkfuse-server"), "{GIVE_KEY_TEXT}");
+        assert!(!GIVE_KEY_TEXT.contains("install script"), "the script prints the command, it doesn't ask");
+    }
+
+    #[test]
+    fn a_full_list_refuses_typed_text_on_save() {
+        let mut form = blank_form(unpaired());
+        form.edit.tunnel_apps = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a{i}.exe")).collect();
+        form.tunnel.new_app = "one-more.exe".into();
+        assert!(!form.add_pending_entries());
+        assert_eq!(form.edit.tunnel_apps.len(), MAX_TUNNEL_ENTRIES);
+        assert!(form.tunnel.app_error.as_deref().is_some_and(|e| e.contains("full")), "{:?}", form.tunnel.app_error);
+        // An entry already in the full list is fine: nothing to add.
+        form.tunnel.new_app = "A0.exe".into();
+        assert!(form.add_pending_entries());
+        assert!(form.tunnel.new_app.is_empty() && form.tunnel.app_error.is_none());
+        // Discard clears the typed text and its message.
+        form.tunnel.new_site = "bad site".into();
+        assert!(!form.add_pending_entries() && form.tunnel.site_error.is_some());
+        form.discard_pending_entries();
+        assert!(!form.has_pending_entries() && form.tunnel.site_error.is_none());
     }
 
     #[test]

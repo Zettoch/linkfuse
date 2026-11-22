@@ -742,6 +742,9 @@ fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
     assert!(!rig.dispatch.skips_splitter(&udp(1, SITE, 443)));
     assert!(!rig.dispatch.skips_splitter(&v6));
     assert!(!rig.dispatch.skips_splitter(&[0x45, 0, 0]), "too short: the splitter drops it");
+    for bad in malformed_tcp() {
+        assert!(!rig.dispatch.skips_splitter(&bad), "malformed: the splitter drops it");
+    }
     for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
         rig.rules.replace(rules(mode, &[], &[]));
         assert!(!rig.dispatch.skips_splitter(&syn(1, SITE, 443)), "{mode:?}");
@@ -758,6 +761,133 @@ fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
     assert!(rig.dispatch.skips_splitter(&ping));
     lock(&rig.dispatch.splitter).sweep(t0 + FORGOTTEN_TCP_TTL);
     assert!(rig.dispatch.skips_splitter(&syn(1, SITE, 443)));
+}
+
+/// TCP packets with a broken IPv4 header (a total length past the end, a header length under
+/// 20 bytes, a total length shorter than the header) or a broken TCP header behind a good IPv4
+/// one (12 bytes only, a data offset under 5, a data offset past the end).
+fn malformed_tcp() -> Vec<Vec<u8>> {
+    let good = syn(40_330, SITE, 443);
+    assert_eq!(good[0], 0x45, "a 20-byte IPv4 header");
+    let mut too_long = good.clone();
+    let len = u16::try_from(good.len() + 10).expect("short");
+    too_long[2..4].copy_from_slice(&len.to_be_bytes());
+    let mut short_header = good.clone();
+    short_header[0] = 0x44;
+    let mut short_total = good.clone();
+    short_total[2..4].copy_from_slice(&12u16.to_be_bytes());
+    let mut short_tcp = good[..32].to_vec();
+    short_tcp[2..4].copy_from_slice(&32u16.to_be_bytes());
+    let mut small_offset = good.clone();
+    small_offset[32] = 0x40;
+    let mut big_offset = good;
+    big_offset[32] = 0xf0;
+    vec![too_long, short_header, short_total, short_tcp, small_offset, big_offset]
+}
+
+#[test]
+fn the_broken_tcp_headers_are_unreadable_and_a_good_one_is_readable() {
+    for (i, bad) in malformed_tcp().iter().enumerate() {
+        assert!(!crate::splitter::is_readable(bad), "case {i}");
+    }
+    assert!(crate::splitter::is_readable(&syn(40_330, SITE, 443)));
+    // A TCP header with options (data offset 6) is fine.
+    let mut opts = Vec::new();
+    PacketBuilder::ipv4(APP_IP.octets(), SITE.octets(), 64)
+        .tcp(40_332, 443, 1, 64_240)
+        .options(&[etherparse::TcpOptionElement::MaximumSegmentSize(1460)])
+        .expect("option")
+        .syn()
+        .write(&mut opts, &[])
+        .expect("build");
+    assert_eq!(opts[32] >> 4, 6);
+    assert!(crate::splitter::is_readable(&opts));
+}
+
+#[tokio::test]
+async fn mode_off_drops_a_malformed_tcp_packet_as_the_other_modes_do() {
+    let t0 = Instant::now();
+    for mode in [TunnelMode::Off, TunnelMode::All] {
+        let mut rig = Rig::full_lookups(rules(mode, &[], &[]));
+        for bad in malformed_tcp() {
+            assert!(rig.dispatch.ipv4(&bad, t0).await, "the reader goes on");
+        }
+        assert!(rig.stack_got().is_empty(), "{mode:?}: nothing reaches the stack");
+        assert!(rig.resets().is_empty(), "{mode:?}");
+        assert!(rig.tunnel.sent().is_empty(), "{mode:?}");
+        // A well-formed one still goes past the splitter in mode Off.
+        let good = syn(40_331, SITE, 443);
+        assert!(rig.dispatch.ipv4(&good, t0).await);
+        if mode == TunnelMode::Off {
+            assert_eq!(rig.stack_got(), vec![good]);
+        }
+    }
+}
+
+// ---- tester additions (release polish: B10) ----
+
+#[tokio::test]
+async fn mode_off_still_skips_the_splitter_for_padded_fragmented_and_icmp_packets_that_parse() {
+    let t0 = Instant::now();
+    let mut rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    // A driver's padding after the total length: the stack gets the packet without it.
+    let good = syn(40_350, SITE, 443);
+    let mut padded = good.clone();
+    padded.extend_from_slice(&[0; 6]);
+    assert!(rig.dispatch.skips_splitter(&padded));
+    assert!(rig.dispatch.ipv4(&padded, t0).await);
+    assert_eq!(rig.stack_got(), vec![good.clone()], "trimmed, and not dropped");
+    // A later fragment of a TCP segment: the IPv4 header is fine, so it passes.
+    let mut frag = good.clone();
+    frag[6..8].copy_from_slice(&0x0008u16.to_be_bytes());
+    assert!(rig.dispatch.skips_splitter(&frag));
+    assert!(rig.dispatch.ipv4(&frag, t0).await);
+    assert_eq!(rig.stack_got(), vec![frag]);
+    // ICMP (protocol 1) with a well-formed header.
+    let mut icmp = good;
+    icmp[9] = 1;
+    assert!(rig.dispatch.skips_splitter(&icmp));
+    // An empty buffer and one byte: the splitter's drop, no panic.
+    for tiny in [&[][..], &[0x45][..], &[0x45, 0, 0, 20][..]] {
+        assert!(!rig.dispatch.skips_splitter(tiny));
+        assert!(rig.dispatch.ipv4(tiny, t0).await);
+    }
+    assert!(rig.stack_got().is_empty() && rig.resets().is_empty());
+}
+
+#[tokio::test]
+async fn skips_splitter_refuses_malformed_packets_for_the_adapter_writer_too() {
+    // The adapter writer asks the same question for the stack's packets: a malformed packet
+    // from the stack (never made by ipstack) is noted by the splitter, not skipped, in mode Off.
+    let rig = Rig::full_lookups(rules(TunnelMode::Off, &[], &[]));
+    for bad in malformed_tcp() {
+        assert!(!rig.dispatch.skips_splitter(&bad));
+    }
+    assert!(rig.dispatch.skips_splitter(&syn(40_351, SITE, 443)));
+}
+
+#[tokio::test]
+async fn a_direct_connection_from_before_mode_off_does_not_hold_its_ports_direct_after() {
+    let t0 = Instant::now();
+    // Only listed, with empty lists: a new connection goes direct and is stored so.
+    let mut rig = SlotRig::new(TunnelMode::OnlyListed).await;
+    let open = syn(40_340, SITE, 443);
+    assert!(rig.dispatch.ipv4(&open, t0).await);
+    assert_eq!(rig.stack_got(), vec![open.clone()]);
+    // Mode Off: the client stops (its flows end). The connection then ends past the splitter:
+    // the splitter never sees its FIN.
+    rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+    rig.slot.set(None).await;
+    let fin = tcp(40_340, SITE, 443, |b| b.fin().ack(1));
+    assert!(rig.dispatch.skips_splitter(&fin));
+    assert!(rig.dispatch.ipv4(&fin, t0 + secs(1)).await);
+    assert_eq!(rig.stack_got(), vec![fin]);
+    // Mode All again: a new connection on the same ports goes through the tunnel.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    rig.slot.set(Some(params(SERVER))).await;
+    assert!(rig.dispatch.ipv4(&open, t0 + secs(2)).await);
+    assert_eq!(rig.sent(), vec![open], "decided again, not held direct by a stale entry");
+    assert!(rig.stack_got().is_empty());
 }
 
 #[tokio::test]
@@ -2888,7 +3018,7 @@ async fn mode_off_resets_each_tunnel_connection_once_per_segment_and_then_skips_
     rig.slot.set(None).await;
     let data = |p: u16| tcp(p, SITE, 443, |b| b.ack(6).psh());
     // A direct TCP connection that was never tunnelled: its segment goes through the splitter
-    // while the record is not empty, is stored direct and goes to the stack, no reset.
+    // while the record is not empty, goes to the stack (nothing is stored in mode Off), no reset.
     let direct = tcp(40_599, SITE, 443, |b| b.ack(9).psh());
     assert!(!rig.dispatch.skips_splitter(&direct));
     assert!(rig.dispatch.ipv4(&direct, t0 + secs(1)).await);

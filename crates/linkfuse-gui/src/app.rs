@@ -97,6 +97,12 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
 /// set the form's message. Returns the commands for the controller: notifications, then a
 /// restart (`restart` and running), or else the tunnel's changes (applied without a restart).
 fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase: Phase, system: bool) -> Vec<Command> {
+    form.message_at = Instant::now();
+    // Text typed in the Apps or Sites field but not added: add it now, or save nothing.
+    if !form.add_pending_entries() {
+        form.message = Some((false, NOT_ADDED_TEXT.into()));
+        return Vec::new();
+    }
     let restart_needed = needs_restart(&form.edit, &form.saved);
     let was_on = form.saved.notifications;
     let before = form.saved.clone();
@@ -105,12 +111,15 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
         Some(p) => settings::save_keeping_pairing(p, &form.edit),
         None => Err(anyhow::anyhow!("%APPDATA% is not set")),
     };
-    form.message_at = Instant::now();
     let mut commands = Vec::new();
     form.message = Some(match result {
         Ok(cfg) => {
-            // A pairing made elsewhere since the form was read (`linkfuse server pair`) is
-            // taken over; the tunnel then restarts with it below.
+            // A pairing made elsewhere since the form was read (`linkfuse server pair`, or
+            // another program) is taken over; the tunnel then restarts with it below. Say so.
+            let changed = pairing_changed(&before, &cfg.tunnel, phase == Phase::Running && system);
+            if let Some(c) = &changed {
+                tracing::warn!("{}", c.log);
+            }
             form.edit.tunnel_server = cfg.tunnel.server;
             form.edit.tunnel_server_key.clone_from(&cfg.tunnel.server_key);
             form.saved = form.edit.clone();
@@ -124,20 +133,59 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
                 Some(tunnel_card::TunnelEdit::Server) => commands.push(Command::RestartTunnel(cfg.tunnel)),
                 None => {}
             }
-            if restarting {
+            let text = if restarting {
                 commands.push(Command::Restart { system });
-                (true, "Saved. LinkFuse is restarting with the new settings.".into())
+                "Saved. LinkFuse is restarting with the new settings."
             } else if phase == Phase::Running && restart_needed {
-                (true, "Saved. The new settings apply the next time LinkFuse starts.".into())
+                "Saved. The new settings apply the next time LinkFuse starts."
             } else if phase == Phase::Running && system && tunnel.is_some() && tunnel_card::is_paired(&form.saved) {
-                (true, "Saved. New connections follow the new tunnel settings.".into())
+                "Saved. New connections follow the new tunnel settings."
             } else {
-                (true, "Saved.".into())
+                "Saved."
+            };
+            match changed {
+                Some(c) => (true, format!("{text} {}", c.message)),
+                None => (true, text.into()),
             }
         }
         Err(e) => (false, format!("Not saved: {e:#}")),
     });
     commands
+}
+
+/// The Save message when text typed in the Apps or Sites field can't be added.
+const NOT_ADDED_TEXT: &str = "Not saved: what you typed under Tunnel can't be added. See the message under the field.";
+
+/// A pairing in the settings file that is not the one the window loaded.
+struct PairingChange {
+    /// For the Save message: the new server and the key's fingerprint.
+    message: String,
+    /// For the log: the key's fingerprint only (no address in logs).
+    log: String,
+}
+
+/// Whether the file's `[tunnel]` (just saved) names another server or key than `loaded`, what
+/// the window read before. Another program (or `linkfuse server pair`) changed it in between.
+/// `live`: a running LinkFuse in whole-system mode takes the new pairing at once.
+fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool) -> Option<PairingChange> {
+    if loaded.tunnel_server == file.server && loaded.tunnel_server_key == file.server_key {
+        return None;
+    }
+    let key = file.server_key.as_deref().and_then(|k| linkfuse_engine::pairing::PublicKey::from_base64(k).ok());
+    Some(match (file.server, key) {
+        (Some(server), Some(key)) => {
+            let fp = linkfuse_engine::pairing::fingerprint(&key);
+            let then = if live { "the tunnel now uses it" } else { "LinkFuse keeps it" };
+            PairingChange {
+                message: format!("The pairing in the settings file changed to {server} (key {fp}); {then}."),
+                log: format!("the settings file was paired with another tunnel server (key {fp}) since the window read it"),
+            }
+        }
+        _ => PairingChange {
+            message: "The pairing in the settings file was removed.".into(),
+            log: "the tunnel pairing was removed from the settings file since the window read it".into(),
+        },
+    })
 }
 
 /// A finished background job on "Start when I log in": the change's result (if it was a change)
@@ -816,7 +864,8 @@ impl LinkFuseApp {
     /// The bar that slides up from the bottom while the Settings screen has unsaved changes.
     fn save_bar(&mut self, ui: &mut egui::Ui, phase: Phase) {
         let Some(form) = &self.form else { return };
-        let mut open = form.edit != form.saved;
+        // Text typed in a list field but not added counts too: Save adds it.
+        let mut open = form.edit != form.saved || form.has_pending_entries();
         let restart = phase == Phase::Running && needs_restart(&form.edit, &form.saved);
         let mut action = None;
         let frame = egui::Frame::new().fill(BG_RAISED).inner_margin(Margin::symmetric(24, 12));
@@ -844,6 +893,7 @@ impl LinkFuseApp {
             Some(None) => {
                 if let Some(form) = &mut self.form {
                     form.edit = form.saved.clone();
+                    form.discard_pending_entries();
                     form.message = None;
                 }
             }
@@ -1444,6 +1494,334 @@ mod tests {
         assert_eq!(sent.iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"], "{cmds:?}");
         assert_eq!((sent[0].1.server, sent[0].1.mode), (Some(b), TunnelMode::OnlyListed));
         assert_eq!(restarts_of(&cmds), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_says_when_the_file_was_paired_elsewhere() {
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let fp = linkfuse_engine::pairing::fingerprint(&other);
+        for (phase, system, then) in [
+            (Phase::Running, true, "the tunnel now uses it."),
+            (Phase::Running, false, "LinkFuse keeps it."),
+            (Phase::Stopped, true, "LinkFuse keeps it."),
+        ] {
+            let (dir, path, mut f) = saved_form("tunnel-told", paired_settings(TunnelMode::All));
+            settings::save_pairing(&path, b, OTHER_KEY).expect("paired again");
+            f.edit.tunnel_mode = TunnelMode::OnlyListed;
+            let _ = save_form(&mut f, Some(&path), false, phase, system);
+            let (ok, text) = f.message.clone().expect("message");
+            assert!(ok, "{text}");
+            assert!(text.starts_with("Saved."), "{text}");
+            let tail = format!("The pairing in the settings file changed to 198.51.100.5:8443 (key {fp}); {then}");
+            assert!(text.ends_with(&tail), "{phase:?} system={system}: {text}");
+            assert!(!text.contains(OTHER_KEY), "only the fingerprint: {text}");
+            // The next save has nothing new to say.
+            let _ = save_form(&mut f, Some(&path), false, phase, system);
+            assert!(!f.message.clone().expect("message").1.contains("pairing"), "{:?}", f.message);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_pairing_change_log_line_has_the_fingerprint_and_no_address() {
+        let loaded = paired_settings(TunnelMode::All);
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let mut file = TunnelConfig {
+            mode: TunnelMode::All,
+            server: Some("198.51.100.5:8443".parse().expect("addr")),
+            server_key: Some(OTHER_KEY.into()),
+            apps: Vec::new(),
+            domains: Vec::new(),
+        };
+        let c = pairing_changed(&loaded, &file, true).expect("changed");
+        assert!(c.log.contains(&linkfuse_engine::pairing::fingerprint(&other)), "{}", c.log);
+        for leak in ["198.51.100.5", "8443", OTHER_KEY] {
+            assert!(!c.log.contains(leak), "{}", c.log);
+        }
+        // Only the key changed: still told.
+        file.server = loaded.tunnel_server;
+        assert!(pairing_changed(&loaded, &file, true).is_some());
+        // Removed.
+        file.server = None;
+        file.server_key = None;
+        let c = pairing_changed(&loaded, &file, true).expect("removed");
+        assert_eq!(c.message, "The pairing in the settings file was removed.");
+        // The same pairing: nothing to tell.
+        file.server = loaded.tunnel_server;
+        file.server_key.clone_from(&loaded.tunnel_server_key);
+        assert!(pairing_changed(&loaded, &file, true).is_none());
+    }
+
+    #[test]
+    fn save_adds_text_typed_in_the_list_fields_but_not_added() {
+        let (dir, path, mut f) = saved_form("tunnel-pending", paired_settings(TunnelMode::AllExcept));
+        f.tunnel.new_app = "  Discord.EXE ".into();
+        f.tunnel.new_site = "*.SteamDB.info".into();
+        assert!(f.has_pending_entries() && f.edit == f.saved, "the save bar opens for typed text alone");
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        assert_eq!(file.apps, ["discord.exe"]);
+        assert!(file.domains.contains(&"*.steamdb.info".to_string()), "{:?}", file.domains);
+        assert!(f.tunnel.new_app.is_empty() && f.tunnel.new_site.is_empty(), "the fields are cleared");
+        assert!(!f.has_pending_entries());
+        assert_eq!(f.edit, f.saved);
+        assert_eq!(tunnel_commands(&cmds).iter().map(|c| c.0).collect::<Vec<_>>(), ["rules"], "{cmds:?}");
+
+        // Already listed, or spaces only: just cleared.
+        f.tunnel.new_app = "DISCORD.exe".into();
+        f.tunnel.new_site = "   ".into();
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert!(f.tunnel.new_app.is_empty() && f.tunnel.new_site.is_empty());
+        assert_eq!(linkfuse_core::Config::load(&path).expect("saved").tunnel.apps, ["discord.exe"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_text_in_a_list_field_that_add_would_refuse() {
+        let (dir, path, mut f) = saved_form("tunnel-pending-bad", paired_settings(TunnelMode::AllExcept));
+        let before = std::fs::read_to_string(&path).expect("read");
+        f.edit.tunnel_mode = TunnelMode::All;
+        f.tunnel.new_app = "C:\\Games\\game.exe".into();
+        f.tunnel.new_site = "example.com".into();
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert_eq!(f.message.clone(), Some((false, NOT_ADDED_TEXT.to_string())));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before, "the file is as it was");
+        assert_ne!(f.edit, f.saved, "the form is not marked saved");
+        assert_eq!(f.tunnel.new_app, "C:\\Games\\game.exe", "the refused text stays");
+        let mut list = Vec::new();
+        let want = tunnel_card::add_entry(&mut list, &f.tunnel.new_app, tunnel_card::ListKind::Apps).expect_err("refused");
+        assert_eq!(f.tunnel.app_error.as_deref(), Some(want.as_str()), "the field shows Add's message");
+        // The valid site was added to the form (not saved yet); fixing the app saves both.
+        assert_eq!(f.edit.tunnel_domains.iter().filter(|d| *d == "example.com").count(), 1);
+        f.tunnel.new_app = "game.exe".into();
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert!(f.tunnel.app_error.is_none());
+        let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        assert_eq!((file.mode, file.apps.as_slice()), (TunnelMode::All, &["game.exe".to_string()][..]));
+        assert!(file.domains.contains(&"example.com".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- tester additions (release polish: B5, B7) ----
+
+    #[test]
+    fn spaces_only_in_a_list_field_are_not_unsaved_changes_and_save_just_clears_them() {
+        let (dir, path, mut f) = saved_form("pending-spaces", paired_settings(TunnelMode::AllExcept));
+        f.tunnel.new_app = "   \t ".into();
+        f.tunnel.new_site = " ".into();
+        assert!(!f.has_pending_entries(), "the save bar stays shut for spaces");
+        assert_eq!(f.edit, f.saved);
+        // A save that something else asked for clears them and says nothing is wrong.
+        f.edit.notifications = !f.edit.notifications;
+        let cmds = save_form(&mut f, Some(&path), true, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert!(f.tunnel.new_app.is_empty() && f.tunnel.new_site.is_empty());
+        assert_eq!(restarts(&cmds), 1, "Save and restart still restarts: {cmds:?}");
+        let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+        assert!(file.apps.is_empty() && file.domains.is_empty(), "nothing was added: {file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_text_alone_opens_the_save_bar_and_discard_drops_it() {
+        let (dir, path, mut f) = saved_form("pending-discard", paired_settings(TunnelMode::AllExcept));
+        f.tunnel.new_site = "bad site".into();
+        assert!(f.has_pending_entries() && f.edit == f.saved);
+        // Save refuses; the text and the error stay for the user to fix.
+        let before = std::fs::read_to_string(&path).expect("read");
+        assert!(save_form(&mut f, Some(&path), false, Phase::Running, true).is_empty());
+        assert!(f.tunnel.site_error.is_some() && f.tunnel.app_error.is_none(), "the Sites field says why");
+        assert_eq!(f.message.clone(), Some((false, NOT_ADDED_TEXT.to_string())));
+        // Discard (as the bar does it).
+        f.edit = f.saved.clone();
+        f.discard_pending_entries();
+        f.message = None;
+        assert!(!f.has_pending_entries() && f.tunnel.site_error.is_none());
+        // A save now writes the same file content and doesn't complain.
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert_eq!(linkfuse_core::Config::load(&path).expect("valid").tunnel.domains, Vec::<String>::new());
+        assert!(!before.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_site_refuses_the_save_but_the_good_app_typed_beside_it_is_added_to_the_form() {
+        let (dir, path, mut f) = saved_form("pending-mixed", paired_settings(TunnelMode::AllExcept));
+        let before = std::fs::read_to_string(&path).expect("read");
+        f.tunnel.new_app = "Discord.exe".into();
+        f.tunnel.new_site = "1.2.3.4".into();
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before, "nothing written");
+        assert!(f.tunnel.app_error.is_none() && f.tunnel.site_error.is_some());
+        assert_eq!(f.edit.tunnel_apps, ["discord.exe"], "the valid half is in the form, unsaved");
+        assert_ne!(f.edit, f.saved);
+        // Clear the bad one: the next save has the app once, not twice.
+        f.tunnel.new_site.clear();
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert_eq!(linkfuse_core::Config::load(&path).expect("saved").tunnel.apps, ["discord.exe"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_text_already_listed_in_another_spelling_is_not_added_twice() {
+        let (dir, path, mut f) = saved_form("pending-dup", paired_settings(TunnelMode::AllExcept));
+        f.edit.tunnel_domains = vec!["*.steamdb.info".into(), "steamdb.info".into()];
+        f.edit.tunnel_apps = vec!["discord.exe".into()];
+        for (app, site) in [(" DISCORD.EXE ", "*.STEAMDB.INFO."), ("discord.exe", " SteamDB.info ")] {
+            f.tunnel.new_app = app.into();
+            f.tunnel.new_site = site.into();
+            let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+            assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{app:?} {site:?}: {:?}", f.message);
+            assert!(f.tunnel.new_app.is_empty() && f.tunnel.new_site.is_empty());
+            assert!(f.tunnel.app_error.is_none() && f.tunnel.site_error.is_none());
+            let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+            assert_eq!(file.apps, ["discord.exe"], "{app:?}");
+            assert_eq!(file.domains.len(), 2, "{site:?}: {:?}", file.domains);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_text_into_a_list_of_256_is_refused_unless_it_is_already_there() {
+        let max = linkfuse_core::config::MAX_TUNNEL_ENTRIES;
+        let full: Vec<String> = (0..max).map(|i| format!("a{i}.exe")).collect();
+        let mut base = paired_settings(TunnelMode::AllExcept);
+        base.tunnel_apps = full.clone();
+        let (dir, path, mut f) = saved_form("pending-full", base);
+        assert_eq!(f.saved.tunnel_apps.len(), max, "the file holds a full list");
+        f.tunnel.new_app = "one-more.exe".into();
+        let before = std::fs::read_to_string(&path).expect("read");
+        assert!(save_form(&mut f, Some(&path), false, Phase::Running, true).is_empty());
+        assert_eq!(f.message.clone(), Some((false, NOT_ADDED_TEXT.to_string())));
+        assert!(f.tunnel.app_error.as_deref().is_some_and(|e| e.contains("full")), "{:?}", f.tunnel.app_error);
+        assert_eq!(f.edit.tunnel_apps, full, "257th entry not added");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        // An entry that is in the list: nothing to add, and the save goes through.
+        f.tunnel.new_app = "A255.EXE".into();
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        assert!(f.tunnel.app_error.is_none());
+        assert_eq!(linkfuse_core::Config::load(&path).expect("saved").tunnel.apps.len(), max);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_text_is_added_by_save_and_restart_and_in_every_phase() {
+        for (phase, system, restart) in [(Phase::Running, true, true), (Phase::Stopped, false, false), (Phase::Running, false, false)] {
+            let (dir, path, mut f) = saved_form("pending-phases", paired_settings(TunnelMode::AllExcept));
+            f.tunnel.new_site = "example.com".into();
+            let cmds = save_form(&mut f, Some(&path), restart, phase, system);
+            assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{phase:?} {:?}", f.message);
+            let file = linkfuse_core::Config::load(&path).expect("saved").tunnel;
+            assert_eq!(file.domains, ["example.com"], "{phase:?}");
+            assert_eq!(restarts(&cmds), usize::from(phase == Phase::Running && restart), "{phase:?}: {cmds:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_save_says_so_when_the_pairing_in_the_file_was_removed_or_only_its_key_changed() {
+        // Removed.
+        let (dir, path, mut f) = saved_form("tunnel-removed", paired_settings(TunnelMode::All));
+        std::fs::write(&path, "[tunnel]\nmode = \"off\"\n").expect("unpaired file");
+        f.edit.notifications = !f.edit.notifications;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let (ok, text) = f.message.clone().expect("message");
+        assert!(ok && text.ends_with("The pairing in the settings file was removed."), "{text}");
+        assert!(!text.contains("203.0.113.9"), "no address of the old pairing: {text}");
+        assert!(f.saved.tunnel_server.is_none() && f.edit.tunnel_server.is_none());
+        assert_eq!(tunnel_commands(&cmds).iter().map(|c| c.0).collect::<Vec<_>>(), ["restart tunnel"], "{cmds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Only the server's key changed (same address): still told, with the address and key.
+        let (dir, path, mut f) = saved_form("tunnel-keyonly", paired_settings(TunnelMode::All));
+        let same: std::net::SocketAddr = "203.0.113.9:443".parse().expect("addr");
+        settings::save_pairing(&path, same, OTHER_KEY).expect("new key");
+        f.edit.notifications = !f.edit.notifications;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let (_, text) = f.message.clone().expect("message");
+        let fp = linkfuse_engine::pairing::fingerprint(&linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key"));
+        assert!(text.contains(&format!("changed to 203.0.113.9:443 (key {fp})")), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log writer that keeps what is written, for reading the log lines a test caused.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// A log subscriber that writes to `sink`, every level, without colours.
+    fn dispatch_to(sink: Captured) -> tracing::Dispatch {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt().with_writer(sink).with_max_level(tracing::Level::TRACE).with_ansi(false).finish(),
+        )
+    }
+
+    /// The log lines `run` causes on this thread.
+    ///
+    /// Tests run in parallel, and tracing keeps one interest per log line for all threads. While a
+    /// single subscriber is registered, tracing works out the interest of a line first hit on
+    /// another thread from that thread's default (none): the line is then switched off for every
+    /// thread, ours too, and its events are lost. A second registered subscriber, alive for as
+    /// long as `run` runs, makes tracing ask all registered subscribers (ours included) instead.
+    /// The same as `capture_logs` in linkfuse-tun's datapath tests.
+    fn captured_log(run: impl FnOnce()) -> String {
+        let sink = Captured::default();
+        let _second = dispatch_to(Captured::default());
+        let ours = dispatch_to(sink.clone());
+        tracing::dispatcher::with_default(&ours, run);
+        let bytes = sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        String::from_utf8(bytes).expect("utf8")
+    }
+
+    #[test]
+    fn the_warn_a_save_really_logs_has_the_fingerprint_and_never_the_address() {
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let log = captured_log(|| {
+            let (dir, path, mut f) = saved_form("tunnel-warn", paired_settings(TunnelMode::All));
+            settings::save_pairing(&path, b, OTHER_KEY).expect("paired again");
+            f.edit.notifications = !f.edit.notifications;
+            let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+        let fp = linkfuse_engine::pairing::fingerprint(&linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key"));
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains(&fp), "{log}");
+        for leak in ["198.51.100.5", "8443", OTHER_KEY, "203.0.113.9"] {
+            assert!(!log.contains(leak), "the log must not have {leak}: {log}");
+        }
+        // A save with nothing changed elsewhere logs no such warning.
+        let (dir, path, mut f) = saved_form("tunnel-nowarn", paired_settings(TunnelMode::All));
+        f.edit.notifications = !f.edit.notifications;
+        let log = captured_log(|| {
+            let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        });
+        assert!(!log.contains("WARN"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

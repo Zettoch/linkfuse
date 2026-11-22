@@ -104,11 +104,13 @@ The run removes its containers, its network and its two images at the end. These
 - The logs folder (`--out`, or the temp folder that the run prints).
 - Kernel modules that nftables, iptables and the TUN device load on demand (for example
   `nf_tables`, `nft_masq`, `tun`, `xt_conntrack`). They stay loaded in Docker's Linux VM
-  until it restarts (on Windows: `wsl --shutdown`, or restart Docker Desktop's VM).
+  until it restarts (on Windows: `wsl --shutdown`, or restart Docker Desktop's VM). On native
+  Linux there is no such VM: they load into the host's own kernel and stay until it restarts.
 
 The server container is privileged and shares that kernel with all containers (and, on
-Windows, with all WSL distros). So it must not change global kernel settings. Its image turns
-off every sysctl file (`kernel.sysrq`, `kernel.pid_max`, `vm.max_map_count` and so on); only
+Windows, with all WSL distros). On native Linux, that kernel is the host's own. So it must not
+change global kernel settings. Its image turns off every sysctl file (`kernel.sysrq`,
+`kernel.pid_max`, `vm.max_map_count` and so on); only
 settings that are local to the container's network stay (`net.ipv4.ip_forward`, the reverse
 path filter). Its first program, `init.sh`, makes every folder in `/proc/sys` except `net`
 read-only before systemd starts, so nothing in the container can write a global setting

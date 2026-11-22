@@ -355,7 +355,9 @@ struct Server {
     /// One responder for the server's lifetime: it remembers the newest handshake timestamp.
     responder: Responder,
     sessions: Option<Rotating>,
-    /// Path id to the source of the last authenticated packet on it.
+    /// Path id to the source of the last authenticated packet on it. The one table keyed by
+    /// something the peer chooses: a fixed array, one slot per path id, so it can't grow.
+    /// Nothing is keyed by source address.
     paths: [Option<SocketAddr>; 256],
     /// The path named by the last authenticated `PathActive`.
     active: Option<u8>,

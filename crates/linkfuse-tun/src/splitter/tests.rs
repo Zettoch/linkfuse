@@ -396,11 +396,11 @@ fn forget_tunnel_flows_resets_their_connections_and_decides_udp_again() {
     // The tunnel client stops (mode Off, a new server).
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.forget_tunnel_flows(now), 2);
-    assert_eq!(rig.splitter.flows().len(), 1, "direct flows stay");
+    assert_eq!(rig.splitter.flows().len(), 0, "the direct TCP connection goes too (not counted)");
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1, "only the TCP connection is remembered");
     assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::RefuseTcp, "a reset: the app reconnects");
     assert_eq!(rig.route(&udp(46_001, SITE, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&ack(46_002, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&ack(46_002, BANK, 443), now), Verdict::Stack, "stored again, direct: it doesn't move");
     // Back up: the old connection still gets a reset, new ones use the tunnel.
     rig.up.store(true, Ordering::Relaxed);
     assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::RefuseTcp);
@@ -1005,6 +1005,101 @@ fn forget_tunnel_flows_decides_udp_again_and_keeps_direct_flows() {
     rig.up.store(true, Ordering::Relaxed);
     assert_eq!(rig.route(&tun, now), Verdict::Stack);
     assert_eq!(rig.splitter.flows().len(), 2);
+}
+
+#[test]
+fn a_direct_tcp_connection_from_before_mode_off_does_not_hold_its_ports_direct() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["bank.example"]));
+    rig.name(BANK, &["bank.example"]);
+    let tun = syn(50_200, SITE, 443);
+    assert_eq!(rig.route(&syn(50_100, BANK, 443), now), Verdict::Stack, "listed: direct");
+    assert_eq!(rig.route(&syn(50_101, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&tun, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(50_102, BANK, 443), now), Verdict::Stack);
+    // Mode Off: the client stops, and the slot's on_stop forgets the flows. Only the tunnel's
+    // are counted; the direct TCP ones go too, the direct UDP one stays.
+    rig.rules.replace(rules(TunnelMode::Off, &[], &["bank.example"]));
+    assert_eq!(rig.splitter.forget_tunnel_flows(now), 1);
+    assert_eq!(rig.splitter.flows().len(), 1, "the UDP flow");
+    assert_eq!(rig.splitter.forgotten_tcp_len(), 1, "only the tunnel's connection is remembered for a reset");
+    // While Off, TCP goes past the splitter: 50_100's end is never seen. Back to All: a new
+    // connection on its ports is decided again (the tunnel), not held direct by a stale entry.
+    rig.rules.replace(rules(TunnelMode::All, &[], &[]));
+    assert_eq!(rig.route(&syn(50_100, BANK, 443), now), Verdict::Tunnel);
+    // A connection that still runs (50_101) is stored again by its next packet, direct: it
+    // doesn't move.
+    assert_eq!(rig.route(&ack(50_101, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.route(&ack(50_101, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.splitter.flows().len(), 3);
+}
+
+// ---- tester additions (release polish: B9) ----
+
+#[test]
+fn stopping_the_client_forgets_many_direct_tcp_flows_and_keeps_the_table_consistent() {
+    let now = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["bank.example"]));
+    rig.name(BANK, &["bank.example"]);
+    // 50 direct TCP flows, 5 tunnel TCP flows (one with a reply), 3 UDP.
+    for p in 0..50u16 {
+        assert_eq!(rig.route(&syn(51_000 + p, BANK, 443), now), Verdict::Stack);
+    }
+    let answered = syn(52_000, SITE, 443);
+    assert_eq!(rig.route(&answered, now), Verdict::Tunnel);
+    rig.splitter.note_reply(&reply_to(&answered, |b| b.syn().ack(1)), now);
+    for p in 1..5u16 {
+        assert_eq!(rig.route(&syn(52_000 + p, SITE, 443), now), Verdict::Tunnel);
+    }
+    for p in 0..3u16 {
+        assert_eq!(rig.route(&udp(53_000 + p, BANK, 443), now), Verdict::Stack);
+    }
+    assert_eq!(rig.splitter.flows().len(), 58);
+    // The count is the tunnel's flows only; the direct TCP ones go quietly, UDP stays.
+    assert_eq!(rig.splitter.forget_tunnel_flows(now), 5);
+    assert_eq!(rig.splitter.flows().len(), 3);
+    assert_eq!(rig.splitter.forgotten_tcp_len(), 5, "the tunnel's open connections, not the 50 direct ones");
+    assert_eq!(rig.splitter.forget_tunnel_flows(now), 0, "nothing more to forget");
+    // The answered connection gets a reset; a direct one that still runs stays direct.
+    assert_eq!(rig.route(&ack(52_000, SITE, 443), now), Verdict::RefuseTcp);
+    assert_eq!(rig.route(&ack(51_007, BANK, 443), now), Verdict::Stack);
+    assert_eq!(rig.splitter.flows().len(), 4);
+    // The table still works: sweeping and adding after the forget (its order list is intact).
+    rig.splitter.sweep(now + Duration::from_secs(60 * 60 * 24));
+    assert_eq!(rig.splitter.flows().len(), 0, "all idle flows expire");
+    assert_eq!(rig.route(&syn(54_000, SITE, 443), now + Duration::from_secs(60 * 60 * 24)), Verdict::Tunnel);
+    assert_eq!(rig.splitter.flows().len(), 1);
+}
+
+#[test]
+fn a_stale_direct_tuple_is_not_left_when_the_mode_goes_off_and_on_in_each_mode() {
+    // The tuple of a direct TCP connection whose end the splitter never saw (mode Off): every
+    // mode that tunnels decides the next SYN on it afresh.
+    for on in [TunnelMode::All, TunnelMode::AllExcept] {
+        let now = Instant::now();
+        let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &[]));
+        assert_eq!(rig.route(&syn(55_000, SITE, 443), now), Verdict::Stack, "unlisted: direct");
+        rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
+        assert_eq!(rig.splitter.forget_tunnel_flows(now), 0);
+        assert!(rig.splitter.flows().is_empty(), "{on:?}: the direct entry is gone");
+        rig.rules.replace(rules(on, &[], &[]));
+        assert_eq!(rig.route(&syn(55_000, SITE, 443), now), Verdict::Tunnel, "{on:?}");
+    }
+}
+
+#[test]
+fn the_grace_timers_still_keep_direct_tcp_flows() {
+    // `watch_tunnel` (the tunnel down for the grace) is not the client stopping: direct TCP
+    // flows stay, as before.
+    let t0 = Instant::now();
+    let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["bank.example"]));
+    rig.name(BANK, &["bank.example"]);
+    assert_eq!(rig.route(&syn(56_000, BANK, 443), t0), Verdict::Stack);
+    assert_eq!(rig.route(&syn(56_001, SITE, 443), t0), Verdict::Tunnel);
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.watch_tunnel(t0), None);
+    assert_eq!(rig.splitter.watch_tunnel(t0 + TUNNEL_DOWN_GRACE), Some(1));
+    assert_eq!(rig.splitter.flows().len(), 1, "the direct TCP flow stays");
 }
 
 #[test]

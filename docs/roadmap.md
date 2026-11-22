@@ -149,22 +149,43 @@ another link within 2 s. Spec: `docs/superpowers/specs/2026-11-13-tunnel-design.
 - **Window**: tunnel card on the Overview, the month's total through the server, tray
   *Settings ▸ Tunnel*, notifications when the tunnel is unavailable and back.
 
-### Still to do: the live tests
+### Test results
 
-On a real server (the results go here):
+Release build, whole-system mode, mode *All except listed*. The server: an Oracle Cloud A1 VM
+(Ubuntu 26.04, arm64), first with 1 OCPU, then with 2. Home "Ethernet 2" (about 450 Mbit/s)
+and the phone "Ethernet 3":
 
-- [ ] Unplug test with a running download and a UDP flow: gap under 2 s, the download carries on.
-- [ ] Phone keep-alive data over 1 hour.
-- [ ] Throughput through the tunnel: at least 150 Mbit/s (target about 300).
-- [ ] Ping direct and through the server.
-- [ ] Fail-open: stop the server; new connections go direct.
-- [ ] Server restart: the tunnel comes back by itself.
-- [ ] Sleep and wake: the tunnel comes back within seconds.
+- **Install**: `scripts/server-install.sh` worked the first time. The service waits for the
+  PC's key, as documented.
+- **Unplugging the home line** during a download (one TCP connection): the tunnel moved to the
+  phone in the same millisecond, and the download finished intact, with no gap. Plugged back:
+  the tunnel was home again 0.35 s after the link came up.
+- **Server restart** (`systemctl restart`) during a download: one pause of 2.9 s, and the
+  download finished intact.
+- **Server stopped**: about 5 s later the tunnel counted as unavailable (with a notification),
+  and new connections went direct. A download that was running got a reset at its next send
+  after the 30 s wait. Before a fix found in this test, it hung until its own timeout. Server
+  started again: the tunnel came back by itself within about 15–20 s (the retries wait up to
+  30 s).
+- **Latency** (TCP connect, best of 5): the tunnel adds about 1–5 ms.
+- **Sites**: listed sites went direct (the home line's address), the others through the
+  server. A Save applied it at once.
+- **Sleep and wake**: the tunnel was back about 4 s after the wake (first on the phone, then
+  home), and DNS on 198.18.0.2 answered.
+- **Throughput** (downloads through the tunnel): about 170 Mbit/s with 1 OCPU, about 200 Mbit/s
+  with 2 OCPU, while the home line alone gives about 450. The limit is the server's single
+  packet loop (it used about 0.75 of a core), not the VM. The goal was at least 150 (target
+  about 300).
+- Not measured: the phone's keep-alive data over an hour.
 
 ### Known limits
 
-Small things found in reviews, left as they are for 0.6:
+Small things found in reviews and in the live tests, left as they are for 0.6:
 
+- Through the tunnel, a download gets about 200 Mbit/s with a 2-OCPU Oracle A1 server (about
+  170 with 1 OCPU), even on a faster home line: the server handles each packet on its own, in
+  one loop. Batches of packets per system call, or a second worker, are for 0.7. Until then,
+  *All except listed* with large-download apps or sites listed keeps those at full speed.
 - Right after the server starts, its handshake limit can let a few extra handshakes through in
   the first 100 ms.
 - When the PC can't keep up with a fast download through the tunnel, uploads can wait behind
@@ -185,7 +206,8 @@ Small things found in reviews, left as they are for 0.6:
 
 ## After 0.6
 
-- **0.7**: bonding (one download over several links at once), on the tunnel's packet format.
+- **0.7**: bonding (one download over several links at once), on the tunnel's packet format;
+  a faster server (batches of packets per system call).
 - **0.8**: game routes through the server.
 - **1.0**: feature freeze, a full security review, documentation, release.
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).

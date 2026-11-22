@@ -7,8 +7,8 @@
 //!   then its TCP connections get a reset on their next packet, so their programs reconnect.
 //! - The adapter writer calls [`Dispatch::note_written`] for each packet, so the splitter sees
 //!   replies (from the stack and from the tunnel) and knows when a TCP flow is closed.
-//! - While the tunnel mode is Off, only UDP takes the splitter's lock (see
-//!   [`Dispatch::skips_splitter`]).
+//! - While the tunnel mode is Off, only UDP takes the splitter's lock, and TCP while the
+//!   splitter remembers forgotten connections of the tunnel (see [`Dispatch::skips_splitter`]).
 //! - [`downstream`] takes the tunnel's packets: those for 198.18.0.2 are LinkFuse's own DNS
 //!   answers ([`TunnelDns`]). Of the rest, only replies on the tunnel's flows (and ICMP errors
 //!   about them) go to the adapter ([`Splitter::is_tunnel_reply`]); everything else is dropped,
@@ -35,7 +35,9 @@ use tokio::sync::mpsc;
 
 use crate::dns::{ADAPTER_DNS, is_doh_address, is_doh_endpoint};
 use crate::flows::in_net;
-use crate::splitter::{FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, refuse_doh};
+use crate::splitter::{
+    FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, is_readable, refuse_doh,
+};
 use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
 
 pub(crate) use self::dnsfront::{DNS_QUEUE, DNS_WORKERS, DnsFront, TunnelDns, dns_pool, link_dns};
@@ -190,8 +192,10 @@ impl Dispatch {
     }
 
     /// Whether this IPv4 packet (from the adapter or to it) goes past the splitter: while the
-    /// tunnel mode is Off, everything but UDP. The splitter would send it to the stack anyway,
-    /// so this saves its lock on every packet.
+    /// tunnel mode is Off, everything but UDP, and only a packet the splitter can read: a
+    /// well-formed IPv4 header and, for TCP, a well-formed TCP header ([`is_readable`]). The
+    /// splitter would send such a packet to the stack anyway, so this saves its lock on every
+    /// packet. A malformed one goes to the splitter, which drops it, as in the other modes.
     ///
     /// TCP is safe to skip: when the mode is set on later, a running connection's next packet
     /// is not a bare SYN, so the splitter keeps it direct. UDP is not skipped: it has no such
@@ -204,6 +208,7 @@ impl Dispatch {
         pkt.first().is_some_and(|b| b >> 4 == 4)
             && pkt.get(9).is_some_and(|&proto| proto != UDP && (proto != TCP || self.forgotten_tcp.load(Ordering::Relaxed) == 0))
             && self.rules.get().mode() == TunnelMode::Off
+            && is_readable(pkt)
     }
 
     /// Answers a TCP packet with a reset (to the adapter writer; dropped if it is full: the

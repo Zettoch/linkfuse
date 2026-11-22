@@ -2,7 +2,11 @@
 
 ## 0.6.0 (unreleased)
 
-The release waits for the live tests on a real server (see `docs/roadmap.md`).
+Tested live with a server on an Oracle Cloud A1 VM (Ubuntu 26.04, arm64): unplugging the home
+line moved the tunnel with no gap, a server restart paused a download for 2.9 s, sleep and wake
+took about 4 s, and the tunnel added about 1–5 ms. The results are in `docs/roadmap.md`.
+
+To go back to 0.5, remove the `[tunnel]` section from `linkfuse.toml` first (0.5 refuses it).
 
 ### Added
 
@@ -30,15 +34,17 @@ The release waits for the live tests on a real server (see `docs/roadmap.md`).
   tunnel, and LinkFuse keeps trying. The Overview and a notification say so. Connections
   already in the tunnel wait up to 30 s for the server to come back, then they close (LinkFuse
   resets each one as soon as its app sends on it within 30 minutes), and apps reconnect
-  directly. Setting the mode to Off, or another server, closes them the same way, without the
-  wait.
+  directly. Setting the mode to Off, another server, or a new key for this PC, closes them the
+  same way, without the wait.
 - **Pairing**: `linkfuse server pair` and *Settings → Tunnel* (this PC's public key with *Copy*,
   the server's address and key, the mode and the lists); `linkfuse tunnel status`. This PC's key
   is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted for your Windows user (DPAPI);
   `server pair --new-key` replaces a key that can't be used.
 - **The window**: a tunnel card on the Overview (the link it uses, latency, this month's total
   through your server), a line on the History screen, *Settings ▸ Tunnel* in the tray menu, and
-  notifications when the tunnel becomes unavailable and when it is back.
+  notifications when the tunnel becomes unavailable and when it is back (only for an outage
+  of 5 s or more, so a short one, as after waking from sleep, says nothing). Save adds a
+  site or app that was typed but not added yet.
 
 ### Changed
 
@@ -69,6 +75,15 @@ The release waits for the live tests on a real server (see `docs/roadmap.md`).
 - The server's address is logged at debug level only.
 - The README says what a program running as you can do to the tunnel (change its server), and
   that the tunnel is not a privacy guarantee for an address that shares a listed name.
+
+### Known limits
+
+- Through the tunnel, a download gets about 200 Mbit/s with a 2-OCPU Oracle A1 server (about
+  170 with 1 OCPU), even on a faster home line: the server handles each packet on its own, in
+  one loop. *All except listed*, with large-download apps or sites listed, keeps those at full
+  speed.
+- After a server restart, the tunnel can use the phone for about a second before it returns
+  home.
 
 ## 0.5.0 (2026-11-13)
 

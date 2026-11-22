@@ -114,12 +114,22 @@ fn message(name: &str, from: State, to: State, cap: Option<u64>) -> Option<(Stri
     Some(("LinkFuse".to_string(), text))
 }
 
+/// How long the tunnel must have been unavailable before the user is told. After a wake from
+/// sleep the links take a few seconds to come back (about 4 s in tests), and the tunnel then
+/// works again at once: an outage that short is not worth a notification. 5 s covers that and a
+/// move to another link (about 2 s), and still tells of a real outage soon.
+pub const TUNNEL_HOLD: Duration = Duration::from_secs(5);
+
 /// Turns the tunnel's state into notifications: one when the server can't be reached, and one
 /// "back" when the tunnel works again, at most one pair per episode. The first Connecting at
-/// start says nothing. "Back" waits until the tunnel has been up for [`SETTLE`], so a tunnel
-/// that comes up for a moment and goes again stays one episode.
+/// start says nothing. An episode starts with the first Unavailable and ends once the tunnel
+/// has been up for [`SETTLE`], so a tunnel that comes up for a moment and goes again stays one
+/// episode. "Unavailable" is told only once the episode has lasted [`TUNNEL_HOLD`]; an episode
+/// that ends sooner says nothing, and then no "back" either.
 #[derive(Debug, Default)]
 pub struct TunnelWatch {
+    /// During an episode: since when (the first Unavailable).
+    down_since: Option<Instant>,
     /// The user was told the tunnel is unavailable, and not yet that it is back.
     down: bool,
     /// During an episode: since when the tunnel is up again.
@@ -133,19 +143,24 @@ impl TunnelWatch {
         let text = match state {
             Some(TunnelState::Unavailable { .. }) => {
                 self.up_since = None;
-                if self.down {
+                let since = *self.down_since.get_or_insert(now);
+                if self.down || now.saturating_duration_since(since) < TUNNEL_HOLD {
                     return None;
                 }
                 self.down = true;
                 "The tunnel to your server is unavailable. New connections use your connections directly until \
                  it is back."
             }
-            Some(TunnelState::Up { .. }) if self.down => {
+            Some(TunnelState::Up { .. }) if self.down_since.is_some() => {
                 let since = *self.up_since.get_or_insert(now);
                 if now.saturating_duration_since(since) < SETTLE {
                     return None;
                 }
+                let told = self.down;
                 *self = Self::default();
+                if !told {
+                    return None;
+                }
                 "Tunnel is back. New connections use your server again."
             }
             Some(TunnelState::Up { .. }) => return None,
@@ -446,10 +461,12 @@ mod tests {
         // The first Connecting at start, then up: nothing to say.
         assert_eq!(w.observe(Some(&TunnelState::Connecting), t0), None);
         assert_eq!(w.observe(Some(&up), at(t0, 500)), None);
-        // Unavailable: one toast, however long it lasts, also through reconnect attempts.
-        let gone = w.observe(Some(&down), at(t0, 10_000)).expect("a toast");
+        // Unavailable: one toast once it has lasted TUNNEL_HOLD, however long it lasts, also
+        // through reconnect attempts.
+        assert_eq!(w.observe(Some(&down), at(t0, 10_000)), None, "not yet");
+        let gone = w.observe(Some(&down), at(t0, 15_000)).expect("a toast");
         assert!(gone.1.contains("unavailable"), "{gone:?}");
-        for ms in [11_000, 20_000] {
+        for ms in [16_000, 20_000] {
             assert_eq!(w.observe(Some(&down), at(t0, ms)), None, "{ms}");
         }
         assert_eq!(w.observe(Some(&TunnelState::Connecting), at(t0, 21_000)), None);
@@ -462,16 +479,133 @@ mod tests {
         assert!(back.1.contains("back"), "{back:?}");
         assert_eq!(w.observe(Some(&up), at(t0, 40_000)), None, "said once");
         // A new episode gets its own pair.
-        assert!(w.observe(Some(&down), at(t0, 50_000)).is_some());
+        assert_eq!(w.observe(Some(&down), at(t0, 50_000)), None);
+        assert!(w.observe(Some(&down), at(t0, 55_000)).is_some());
         // The mode switched off during an episode: it ends without a word.
-        assert_eq!(w.observe(None, at(t0, 51_000)), None);
+        assert_eq!(w.observe(None, at(t0, 56_000)), None);
         assert_eq!(w.observe(Some(&up), at(t0, 60_000)), None);
         assert_eq!(w.observe(Some(&up), at(t0, 70_000)), None);
 
         // A server that can't be reached from the start is reported too.
         let mut w = TunnelWatch::default();
         assert_eq!(w.observe(Some(&TunnelState::Connecting), t0), None);
-        assert!(w.observe(Some(&down), at(t0, 5_000)).is_some());
+        assert_eq!(w.observe(Some(&down), at(t0, 5_000)), None);
+        assert!(w.observe(Some(&down), at(t0, 10_000)).is_some());
+    }
+
+    #[test]
+    fn a_short_outage_says_nothing_and_no_back_either() {
+        let t0 = Instant::now();
+        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        // After a wake: unavailable, then up on the phone half a second later, then on the home
+        // line (still up). No toast at all.
+        let mut w = TunnelWatch::default();
+        assert!(feed(&mut w, t0, 0, 5_000, Some(&up)).is_empty());
+        assert!(feed(&mut w, t0, 5_500, 5_500, Some(&down)).is_empty());
+        assert!(feed(&mut w, t0, 6_000, 60_000, Some(&up)).is_empty(), "no back for an outage never told");
+        // Unavailable for just under TUNNEL_HOLD, then up: nothing.
+        let hold = TUNNEL_HOLD.as_millis() as u64;
+        assert_eq!(w.observe(Some(&down), at(t0, 100_000)), None);
+        assert_eq!(w.observe(Some(&down), at(t0, 100_000 + hold - 1)), None, "one millisecond short");
+        assert!(feed(&mut w, t0, 100_000 + hold, 130_000, Some(&up)).is_empty());
+        // The next outage counts from its own start, not the old one.
+        assert_eq!(w.observe(Some(&down), at(t0, 200_000)), None);
+        assert_eq!(w.observe(Some(&down), at(t0, 200_000 + hold - 1)), None);
+        assert!(w.observe(Some(&down), at(t0, 200_000 + hold)).is_some(), "exactly TUNNEL_HOLD");
+    }
+
+    // ---- tester additions (release polish: B6) ----
+
+    #[test]
+    fn the_wake_scenario_says_nothing_even_through_connecting_and_flapping() {
+        // After sleep: unavailable for ~4 s with reconnect attempts in between, then up.
+        let t0 = Instant::now();
+        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let mut w = TunnelWatch::default();
+        assert!(feed(&mut w, t0, 0, 3_000, Some(&up)).is_empty());
+        let mut said = Vec::new();
+        for (i, ms) in (3_500..=7_500u64).step_by(500).enumerate() {
+            let state = if i % 2 == 0 { &down } else { &TunnelState::Connecting };
+            said.extend(w.observe(Some(state), at(t0, ms)));
+        }
+        assert!(said.is_empty(), "{said:?}");
+        // Up on the phone from 8 s (4.5 s of outage), settled by 11 s: silence, no "back".
+        assert!(feed(&mut w, t0, 8_000, 60_000, Some(&up)).is_empty());
+        // A new outage afterwards is held again, from its own start.
+        assert_eq!(w.observe(Some(&down), at(t0, 70_000)), None);
+        assert_eq!(w.observe(Some(&down), at(t0, 74_999)), None);
+        assert!(w.observe(Some(&down), at(t0, 75_000)).is_some());
+    }
+
+    #[test]
+    fn flapping_unavailable_and_connecting_for_a_minute_gives_one_toast_then_one_back() {
+        let t0 = Instant::now();
+        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let mut w = TunnelWatch::default();
+        let mut said = Vec::new();
+        let mut ms = 0u64;
+        while ms <= 60_000 {
+            // The state every half second, Connecting every third one; a blip of Up every 7th.
+            let state = match (ms / 500) % 7 {
+                0 => &up,
+                n if n % 3 == 0 => &TunnelState::Connecting,
+                _ => &down,
+            };
+            said.extend(w.observe(Some(state), at(t0, ms)).map(|m| (ms, m.1)));
+            ms += 500;
+        }
+        let said_down: Vec<_> = said.iter().filter(|s| s.1.contains("unavailable")).collect();
+        assert_eq!(said_down.len(), 1, "{said:?}");
+        // The blips of Up never last SETTLE, so there is no "back" yet.
+        assert!(!said.iter().any(|s| s.1.contains("Tunnel is back")), "{said:?}");
+        assert!(said_down[0].0 >= TUNNEL_HOLD.as_millis() as u64, "{said:?}");
+        let end = feed(&mut w, t0, 60_500, 80_000, Some(&up));
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert!(end[0].1.contains("back"), "{end:?}");
+    }
+
+    #[test]
+    fn an_engine_restart_during_the_hold_forgets_the_episode() {
+        // The controller makes a new Watcher at each engine start.
+        let t0 = Instant::now();
+        let down = tunnel_down(t0);
+        let mut w = Watcher::default();
+        assert_eq!(w.observe_tunnel(Some(&down), t0), None);
+        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 4_000)), None);
+        let mut w = Watcher::default();
+        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 4_500)), None, "a new episode, held again");
+        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 9_000)), None, "4.5 s into it");
+        assert!(w.observe_tunnel(Some(&down), at(t0, 9_500)).is_some());
+    }
+
+    #[test]
+    fn a_long_gap_between_observations_still_tells_an_outage_that_lasted() {
+        // The ticks stall (a busy PC): the first Unavailable and the next one are 10 s apart.
+        let t0 = Instant::now();
+        let down = tunnel_down(t0);
+        let mut w = TunnelWatch::default();
+        assert_eq!(w.observe(Some(&down), t0), None);
+        assert!(w.observe(Some(&down), at(t0, 10_000)).is_some());
+        assert_eq!(w.observe(Some(&down), at(t0, 10_500)), None, "once");
+    }
+
+    #[test]
+    fn a_moment_up_during_the_hold_does_not_restart_it() {
+        let t0 = Instant::now();
+        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let mut w = TunnelWatch::default();
+        assert_eq!(w.observe(Some(&down), t0), None);
+        // Up for 2 s (less than SETTLE), then unavailable again: the same episode.
+        assert!(feed(&mut w, t0, 1_000, 3_000, Some(&up)).is_empty());
+        assert_eq!(w.observe(Some(&TunnelState::Connecting), at(t0, 3_500)), None);
+        assert_eq!(w.observe(Some(&down), at(t0, 4_000)), None);
+        assert!(w.observe(Some(&down), at(t0, 5_000)).is_some(), "5 s since the episode began");
+        // Off during the hold ends the episode: the next one starts over.
+        let mut w = TunnelWatch::default();
+        assert_eq!(w.observe(Some(&down), t0), None);
+        assert_eq!(w.observe(None, at(t0, 4_000)), None);
+        assert_eq!(w.observe(Some(&down), at(t0, 5_000)), None, "a new episode");
+        assert!(w.observe(Some(&down), at(t0, 10_000)).is_some());
     }
 
     #[test]
@@ -533,10 +667,10 @@ mod tests {
         let (up, down) = (tunnel_up(), tunnel_down(t0));
         let mut w = TunnelWatch::default();
         assert!(feed(&mut w, t0, 0, 5_000, Some(&up)).is_empty());
-        // Unavailable for ten minutes: one toast, at the first observation.
+        // Unavailable for ten minutes: one toast, TUNNEL_HOLD after the first observation.
         let said = feed(&mut w, t0, 5_500, 605_500, Some(&down));
         assert_eq!(said.len(), 1, "{said:?}");
-        assert_eq!(said[0].0, 5_500);
+        assert_eq!(said[0].0, 5_500 + TUNNEL_HOLD.as_millis() as u64);
         assert!(said[0].1.contains("unavailable"), "{said:?}");
         // Up for good: one "back", exactly SETTLE after the first Up observation.
         let said = feed(&mut w, t0, 606_000, 700_000, Some(&up));
@@ -550,12 +684,20 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
     }
 
+    /// Unavailable from `start` until the user is told; returns when that was.
+    fn tell_unavailable(w: &mut TunnelWatch, start: Instant) -> Instant {
+        let down = tunnel_down(start);
+        assert_eq!(w.observe(Some(&down), start), None, "held at first");
+        let told = start + TUNNEL_HOLD;
+        assert!(w.observe(Some(&down), told).is_some(), "told after TUNNEL_HOLD");
+        told
+    }
+
     #[test]
     fn back_waits_for_the_settle_time_to_the_millisecond() {
-        let t0 = Instant::now();
-        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let up = tunnel_up();
         let mut w = TunnelWatch::default();
-        assert!(w.observe(Some(&down), t0).is_some());
+        let t0 = tell_unavailable(&mut w, Instant::now());
         assert_eq!(w.observe(Some(&up), at(t0, 1_000)), None);
         let just_short = SETTLE.as_millis() as u64 - 1;
         assert_eq!(w.observe(Some(&up), at(t0, 1_000 + just_short)), None, "one millisecond short");
@@ -586,10 +728,9 @@ mod tests {
 
     #[test]
     fn connecting_in_between_restarts_the_settle_time() {
-        let t0 = Instant::now();
-        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let up = tunnel_up();
         let mut w = TunnelWatch::default();
-        assert!(w.observe(Some(&down), t0).is_some());
+        let t0 = tell_unavailable(&mut w, Instant::now());
         assert_eq!(w.observe(Some(&up), at(t0, 1_000)), None);
         assert_eq!(w.observe(Some(&up), at(t0, 3_500)), None, "2.5 s up");
         assert_eq!(w.observe(Some(&TunnelState::Connecting), at(t0, 3_800)), None);
@@ -600,15 +741,14 @@ mod tests {
 
     #[test]
     fn switching_the_tunnel_off_ends_an_episode_without_a_word() {
-        let t0 = Instant::now();
-        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let up = tunnel_up();
         let mut w = TunnelWatch::default();
-        assert!(w.observe(Some(&down), t0).is_some());
+        let t0 = tell_unavailable(&mut w, Instant::now());
         assert_eq!(w.observe(None, at(t0, 500)), None);
         // On again and up: no "back" for an episode that ended silently.
         assert!(feed(&mut w, t0, 1_000, 30_000, Some(&up)).is_empty());
         // Unavailable after that is a new episode and is told.
-        assert!(w.observe(Some(&down), at(t0, 31_000)).is_some());
+        tell_unavailable(&mut w, at(t0, 31_000));
         // Off while up (the user chose Off): nothing, and nothing pending afterwards.
         let mut w = TunnelWatch::default();
         assert!(feed(&mut w, t0, 0, 10_000, Some(&up)).is_empty());
@@ -622,8 +762,9 @@ mod tests {
         let t0 = Instant::now();
         let (up, down) = (tunnel_up(), tunnel_down(t0));
         let mut w = Watcher::default();
-        assert!(w.observe_tunnel(Some(&down), t0).is_some());
-        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 500)), None);
+        assert_eq!(w.observe_tunnel(Some(&down), t0), None);
+        assert!(w.observe_tunnel(Some(&down), at(t0, 5_000)).is_some());
+        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 5_500)), None);
         // Restart in the middle of the episode: the old episode is forgotten, with no stale "back".
         let mut w = Watcher::default();
         assert_eq!(w.observe_tunnel(Some(&TunnelState::Connecting), at(t0, 1_000)), None);
@@ -632,7 +773,8 @@ mod tests {
         // The server is still unreachable after the restart: it is told again (a new episode).
         let mut w = Watcher::default();
         assert_eq!(w.observe_tunnel(Some(&TunnelState::Connecting), at(t0, 1_000)), None);
-        assert!(w.observe_tunnel(Some(&down), at(t0, 6_000)).is_some());
+        assert_eq!(w.observe_tunnel(Some(&down), at(t0, 6_000)), None);
+        assert!(w.observe_tunnel(Some(&down), at(t0, 11_000)).is_some());
     }
 
     #[test]
@@ -641,21 +783,26 @@ mod tests {
         let mut w = Watcher::default();
         // A link going down says nothing about the tunnel, and the other way round.
         w.observe(&[snap(true, true, false)], t0);
-        assert_eq!(w.observe_tunnel(Some(&tunnel_down(t0)), at(t0, 500)).map(|m| m.0), Some("LinkFuse".to_string()));
+        assert_eq!(w.observe_tunnel(Some(&tunnel_down(t0)), at(t0, 500)), None, "held");
         let msgs = w.observe(&[snap(true, false, false)], at(t0, 4_500));
         assert!(msgs.is_empty(), "the link had been up at 0 and is down since 4.5 s: not settled");
         let msgs = w.observe(&[snap(true, false, false)], at(t0, 8_000));
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].1.contains("Phone stopped working"));
+        assert_eq!(w.observe_tunnel(Some(&tunnel_down(t0)), at(t0, 5_500)).map(|m| m.0), Some("LinkFuse".to_string()));
         assert_eq!(w.observe_tunnel(Some(&tunnel_down(t0)), at(t0, 9_000)), None, "told once");
     }
 
     #[test]
     fn a_clock_that_goes_back_does_not_panic_or_toast() {
-        let t0 = Instant::now() + Duration::from_secs(100);
-        let (up, down) = (tunnel_up(), tunnel_down(t0));
+        let start = Instant::now() + Duration::from_secs(100);
+        let (up, down) = (tunnel_up(), tunnel_down(start));
+        // Back in time during the hold: still held.
         let mut w = TunnelWatch::default();
-        assert!(w.observe(Some(&down), t0).is_some());
+        assert_eq!(w.observe(Some(&down), start), None);
+        assert_eq!(w.observe(Some(&down), start - Duration::from_secs(50)), None);
+        let mut w = TunnelWatch::default();
+        let t0 = tell_unavailable(&mut w, start);
         assert_eq!(w.observe(Some(&up), t0), None);
         assert_eq!(w.observe(Some(&up), t0 - Duration::from_secs(50)), None);
     }
@@ -663,16 +810,16 @@ mod tests {
     #[test]
     fn the_tunnel_toasts_say_what_to_expect() {
         let t0 = Instant::now();
-        let (title, text) = TunnelWatch::default().observe(Some(&tunnel_down(t0)), t0).expect("toast");
+        let mut w = TunnelWatch::default();
+        w.observe(Some(&tunnel_down(t0)), t0);
+        let (title, text) = w.observe(Some(&tunnel_down(t0)), at(t0, 5_000)).expect("toast");
         assert_eq!(title, "LinkFuse");
         assert_eq!(
             text,
             "The tunnel to your server is unavailable. New connections use your connections directly until it is back."
         );
-        let mut w = TunnelWatch::default();
-        w.observe(Some(&tunnel_down(t0)), t0);
-        w.observe(Some(&tunnel_up()), at(t0, 500));
-        let (title, text) = w.observe(Some(&tunnel_up()), at(t0, 4_000)).expect("back");
+        w.observe(Some(&tunnel_up()), at(t0, 5_500));
+        let (title, text) = w.observe(Some(&tunnel_up()), at(t0, 9_000)).expect("back");
         assert_eq!((title.as_str(), text.as_str()), ("LinkFuse", "Tunnel is back. New connections use your server again."));
         assert!(!text.contains("  ") && !xml_escape_changes(&text), "{text}");
     }

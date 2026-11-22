@@ -742,7 +742,8 @@ impl LinkTable {
     pub fn tunnel_path(&self, current: Option<usize>) -> Option<Arc<Link>> {
         let links = rd(&self.links);
         // The server is reached over IPv4 only: a link without an IPv4 address never counts.
-        let usable = || links.iter().filter(|l| l.is_up() && !l.is_pending() && l.addrs().v4.is_some());
+        // (An up link is never pending: `mark_pending` takes it down until its next probe.)
+        let usable = || links.iter().filter(|l| l.is_up() && l.addrs().v4.is_some());
         let uncapped_healthy = usable().any(|l| l.data_cap().is_none() && l.is_healthy());
         let keep = current
             .and_then(|id| usable().find(|l| l.id == id))
@@ -1972,7 +1973,7 @@ data_saver = \"{m}\"")).expect("valid"))
         degrade(&phone);
         assert_eq!(ids(t.tunnel_path(None)), Some(home.id));
         assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(home.id));
-        // A degraded current link is kept only if nothing better exists: a healthy one wins.
+        // Home goes down: the degraded phone is the only link left, so it is used and kept.
         home.record_probe(None, 1);
         assert_eq!(ids(t.tunnel_path(Some(phone.id))), Some(phone.id), "only the degraded phone is left");
     }

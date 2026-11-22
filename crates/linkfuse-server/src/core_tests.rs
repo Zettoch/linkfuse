@@ -493,9 +493,9 @@ async fn handshake_flood_is_rate_limited() {
     for msg in &inits {
         sock.send_to(msg, h.addr).await.expect("send");
     }
+    // Each init has a newer timestamp than the one before, so only the bucket refuses them.
     let answers = count_answers(&sock).await;
-    assert!(answers <= 10, "{answers} answers in the first second");
-    assert!(answers >= 1, "the first handshakes are answered");
+    assert_eq!(answers, 10, "a full bucket: 10 answers in the first second");
 
     // The bucket refills at 10 per second: after 100 ms, one more.
     h.advance_ms(100);
@@ -1059,23 +1059,6 @@ async fn many_garbage_sources_get_no_answer_and_server_stays_healthy() {
     for sock in &socks {
         assert_eq!(recv_within(sock, Duration::from_millis(2)).await, None);
     }
-}
-
-#[test]
-fn server_path_table_is_a_fixed_array() {
-    // The one table keyed by something the peer chooses is a fixed 256-slot array indexed by
-    // the path id; nothing is keyed by source address.
-    fn len_of<T, const N: usize>(_: &[T; N]) -> usize {
-        N
-    }
-    let cfg = ServerConfig {
-        listen: "127.0.0.1:0".parse().expect("addr"),
-        keypair: StaticKeypair::generate(),
-        client: StaticKeypair::generate().public,
-        client_inner: DEFAULT_CLIENT_INNER,
-    };
-    let server = Server::new(cfg, Arc::new(Instant::now));
-    assert_eq!(len_of(&server.paths), 256);
 }
 
 #[tokio::test]

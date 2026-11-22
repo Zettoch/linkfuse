@@ -16,8 +16,13 @@ What it does and does not do:
 - It runs as the user `linkfuse`, with only the right to use port 443. systemd makes its
   network device before it starts, so the server cannot change the network settings.
 
-The server is tested in design for Ubuntu on Oracle Cloud A1 (arm64). Other Linux machines with
+The server is tested live on Ubuntu 26.04 on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
+
+The tunnel can be slower than a fast home line. In tests, an A1 VM carried about 200 Mbit/s
+with 2 OCPUs (about 170 with 1), while the home line alone gave about 450: the server handles
+each packet on its own, in one loop. With *All except listed*, list the apps or sites of large
+downloads in LinkFuse: they go direct, at full speed.
 
 ## Other servers
 

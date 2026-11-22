@@ -77,8 +77,8 @@ dark look (the colours of its icon), with short animations.
   server (whole-system mode), a tunnel card above them shows where it goes ("Tunnel: via
   Ethernet 2, 21 ms", "Tunnel: connecting…", "Tunnel: off") and how much went through your
   server this month. While the server can't be reached it says "Tunnel unavailable: using your
-  connections directly", with a banner, and a notification says so once (and once more when the
-  tunnel is back).
+  connections directly", with a banner, and a notification says so once it has lasted 5
+  seconds (and once more when the tunnel is back).
 - **History**: data use per connection for each of the last 30 days, and per month (see
   [Data use history](#data-use-history)). While the tunnel runs, a line gives this month's
   total through your server; it is not added to the totals (the connections that carried it
@@ -111,10 +111,10 @@ in the window and in a notification.
 
 **Notifications:** Windows tells you when a connection stops working (for 3 seconds or more),
 comes back, or reaches its daily data cap, and when the tunnel to your server becomes
-unavailable or is back. Short blips and the checks at start-up are not reported. Turn them off
-under *Settings → App* or in the tray menu (at once, no restart); switching them back on shows
-one notification to confirm. With `linkfuse.png`
-installed, they carry the LinkFuse icon.
+unavailable (for 5 seconds or more) or is back. Short blips and the checks at start-up are not
+reported. Turn them off under *Settings → App* or in the tray menu (at once, no restart);
+switching them back on shows one notification to confirm. With `linkfuse.png` installed, they
+carry the LinkFuse icon.
 
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
 running. The tray icon is the LinkFuse mark: green while LinkFuse runs, amber while it starts or
@@ -454,6 +454,11 @@ they wait up to 30 seconds for it (see *When the server can't be reached* below)
 To set up the server, see [docs/server.md](docs/server.md). The tunnel carries IPv4 only, and
 proxy mode never uses it.
 
+**Speed.** The tunnel can be slower than a fast home line. In tests, a server on a free Oracle
+Cloud A1 VM carried about 200 Mbit/s with 2 OCPUs (about 170 with 1), while the home line alone
+gave about 450. With *All except listed*, list the apps or sites of large downloads (a game
+store, for example): they go direct, at full speed.
+
 ### Pairing
 
 The PC and the server each make a key pair and keep only the other's public key. Pair once,
@@ -477,15 +482,21 @@ enter the server's address and paste its public key here. The first pairing sets
 - **Sites** are domain names: `example.com` matches that name only, and `*.example.com` matches
   every name below it (not `example.com` itself). To cover a site and its subdomains, list both,
   as the suggestions do for each bank (`klikbca.com` and `*.klikbca.com`); `*.go.id` alone
-  covers the government sites below `go.id`. At most 256 apps and 256 sites.
+  covers the government sites below `go.id`. At most 256 apps and 256 sites. Text typed in the
+  field but not added yet is added when you save.
+- Some sites block the addresses of cloud servers. SteamDB, for example, says "your network has
+  been flagged". With *All except listed*, add such a site to Sites, both `steamdb.info` and
+  `*.steamdb.info`: it then goes direct.
 - One address can serve several names (a shared CDN address). If any of the names it was looked
   up as is listed, **the listed name wins**: *Only listed* sends the connection through the
   tunnel, *All except listed* sends it direct.
 - Changing the mode or the lists applies to new connections at once, without a restart.
   Connections already open keep their way, with one exception: setting the mode to **Off**
   closes the connections in the tunnel (each one as soon as its app sends on it within 30
-  minutes), and their apps reconnect directly (pairing with another server, or a new key for this PC, does the same;
-  saving the same pairing again keeps them).
+  minutes), and their apps reconnect directly. An app that stays silent longer finds out by its
+  own timeout. Pairing with another server, or a new key for this PC, does the same. Pairing
+  again with the same server and key keeps them, unless the tunnel is unavailable: then it
+  starts again at once.
 - **Never tunnelled**, whatever the mode: private and LAN ranges (10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, carrier-grade NAT 100.64.0.0/10), loopback, link-local (169.254.0.0/16),
   `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15` (the LinkFuse adapter's own range is in it),
@@ -511,10 +522,12 @@ programs that keep using an address for a long time still get the listed way.
 fails), new connections go direct, exactly as without the tunnel. Connections already in the
 tunnel wait up to 30 seconds for the server to come back, and then carry on. After that they
 close: LinkFuse resets each one as soon as its app sends on it within 30 minutes, and the app
-reconnects directly. An app that stays silent longer finds out by its own timeout. LinkFuse keeps trying in the background (at least
-every 30 seconds) and uses the tunnel again once the server answers. The
-Overview says "Tunnel unavailable: using your connections directly", and a notification says so
-once. DNS keeps working too.
+reconnects directly. An app that stays silent longer finds out by its own timeout. LinkFuse
+keeps trying in the background (at least every 30 seconds) and uses the tunnel again once the
+server answers. To make it try at once (after you fixed the server), pair again with the same
+server and key under *Settings → Tunnel*. The Overview says "Tunnel unavailable: using your
+connections directly". A notification says so once, when it has lasted 5 seconds, so a short
+outage (as when the PC wakes from sleep) says nothing. DNS keeps working too.
 
 **Data use.** The tunnel's bytes count on the link that carried them, including its keep-alives,
 so a phone's daily cap covers its tunnel traffic too. The tunnel card on the Overview and the

@@ -118,7 +118,7 @@ phone "Ethernet 3" with a 1024 MiB cap:
   host retried, a full line, a line that keeps dropping out) or announced wrongly; all fixed with
   tests before the live tests above.
 
-## 0.6: a tunnel to your own server (not released yet)
+## 0.6: a tunnel to your own server (released 2026-11-27)
 
 Goal: connections that are already running survive a line drop. They go through an encrypted
 tunnel to the user's own server, so sites see the server's address, and the tunnel moves to

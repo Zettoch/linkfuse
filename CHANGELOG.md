@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (unreleased)
+## 0.6.0 (2026-11-27)
 
 Tested live with a server on an Oracle Cloud A1 VM (Ubuntu 26.04, arm64): unplugging the home
 line moved the tunnel with no gap, a server restart paused a download for 2.9 s, sleep and wake

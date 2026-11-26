@@ -596,6 +596,13 @@ mod tests {
                 })
             })
             .collect();
+        // On a slow machine the swaps below can finish before the sender threads run at all,
+        // and then nothing is tested. Start the swaps only once the senders are sending.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while ok.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(ok.load(Ordering::Relaxed) > 0, "the sender threads never got to send");
         for i in 0..300u16 {
             s.set(if i % 3 == 2 { None } else { Some(params(i)) }).await;
             if i % 3 == 2 {

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod batch;
 pub mod cli;
 pub mod config;
 mod core;

@@ -1974,6 +1974,7 @@ dependencies = [
  "blake2",
  "libc",
  "linkfuse-wire",
+ "nix 0.31.3",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",

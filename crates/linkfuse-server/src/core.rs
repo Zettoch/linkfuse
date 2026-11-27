@@ -15,6 +15,9 @@
 //!   to the path of the last authenticated packet.
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
+//! The loop works in batches (`batch`): many datagrams per system call. Each datagram and each
+//! device packet still goes through the checks above on its own, in order.
+//!
 //! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
 //! whose destination is a public address (`is_blocked_destination`); anything else is dropped.
 //! `Keepalive` is answered with a `Keepalive` on the same path, with the same payload, so the
@@ -37,15 +40,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
+
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
 
 /// Packets read from the device that wait for the server loop.
 const DEVICE_QUEUE: usize = 256;
-
-/// The UDP receive buffer. It holds any UDP datagram, so a big one never gives a receive error
-/// (Windows reports an error instead of cutting it). The header check then refuses it.
-const RECV_BUF: usize = 65536;
 
 /// How often expired sessions are dropped when there is no traffic.
 const TICK: Duration = Duration::from_secs(1);
@@ -159,39 +160,73 @@ pub(crate) async fn run_with_clock<D: PacketDevice + 'static>(
     dev: Arc<D>,
     clock: Clock,
 ) -> io::Result<()> {
+    run_on(cfg, BatchSocket::new(UdpIo::new(socket)), dev, clock).await
+}
+
+/// The loop. Each wake handles a batch: up to `BATCH` datagrams from the socket, or up to
+/// `BATCH` packets from the device. Each datagram or packet goes through `Server` on its own,
+/// in order, exactly as one at a time; only the replies wait in the queue until the batch is
+/// done, then go out in one flush.
+pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    mut socket: BatchSocket<I>,
+    dev: Arc<D>,
+    clock: Clock,
+) -> io::Result<()> {
     // The device is read in its own task, so the loop below only waits on cancel-safe
     // futures (socket receive, channel receive, timer).
     let (tx, mut rx) = mpsc::channel(DEVICE_QUEUE);
     let _reader = AbortOnDrop(tokio::spawn(read_device(dev.clone(), tx)));
     let mut server = Server::new(cfg, clock);
-    let mut buf = vec![0u8; RECV_BUF];
+    let mut datagrams = Vec::with_capacity(BATCH);
+    let mut packets = Vec::with_capacity(BATCH);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            received = socket.recv_from(&mut buf) => match received {
-                Ok((n, from)) => match server.on_datagram(&buf[..n], from) {
-                    Action::Nothing => {}
-                    Action::Send(to) => send_datagram(&socket, &server.out, to).await,
-                    Action::Device => {
-                        if let Err(e) = dev.send(&server.plain).await {
-                            debug!(error = %e, "could not write a packet to the device");
+            received = socket.recv_batch(&mut datagrams) => match received {
+                Ok(()) => {
+                    for (from, range) in datagrams.drain(..) {
+                        match server.on_datagram(socket.received(range), from) {
+                            Action::Nothing => {}
+                            Action::Send(to) => socket.queue(to, &server.out),
+                            Action::Device => {
+                                if let Err(e) = dev.send(&server.plain).await {
+                                    debug!(error = %e, "could not write a packet to the device");
+                                }
+                            }
                         }
                     }
-                },
+                    socket.flush().await;
+                }
                 Err(e) if is_transient(&e) => {
                     debug!(error = %e, "UDP receive error, ignored");
                 }
                 Err(e) => return Err(e),
             },
-            packet = rx.recv() => match packet {
-                Some(Ok(packet)) => {
-                    if let Some(to) = server.on_device_packet(&packet) {
-                        send_datagram(&socket, &server.out, to).await;
+            n = rx.recv_many(&mut packets, BATCH) => {
+                if n == 0 {
+                    return Err(io::Error::other("the device reader stopped"));
+                }
+                let mut failed = None;
+                for packet in packets.drain(..) {
+                    match packet {
+                        Ok(packet) => {
+                            if let Some(to) = server.on_device_packet(&packet) {
+                                socket.queue(to, &server.out);
+                            }
+                        }
+                        // The reader sends nothing after an error.
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
                     }
                 }
-                Some(Err(e)) => return Err(e),
-                None => return Err(io::Error::other("the device reader stopped")),
+                socket.flush().await;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
             },
             _ = tick.tick() => {
                 let now = (server.clock)();
@@ -212,12 +247,6 @@ fn is_transient(e: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     )
-}
-
-async fn send_datagram(socket: &UdpSocket, datagram: &[u8], to: SocketAddr) {
-    if let Err(e) = socket.send_to(datagram, to).await {
-        debug!(error = %e, "UDP send failed");
-    }
 }
 
 async fn read_device<D: PacketDevice>(dev: Arc<D>, tx: mpsc::Sender<io::Result<Vec<u8>>>) {

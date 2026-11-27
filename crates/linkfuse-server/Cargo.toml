@@ -30,6 +30,8 @@ libc = "0.2.191"
 # The TUN device. No default features: "address-management" would add netlink crates; the
 # address is set with ioctls without it.
 tun-rs = { version = "2.8.18", default-features = false, features = ["async"] }
+# Batched UDP: recvmmsg, UDP GRO and GSO, as safe functions. tun-rs already uses this version.
+nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]

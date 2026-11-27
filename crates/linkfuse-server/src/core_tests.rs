@@ -1654,3 +1654,317 @@ fn blocked_destinations_are_the_shared_never_tunnelled_list() {
         assert_eq!((net.addr(), net.prefix()), (addr, prefix));
     }
 }
+
+// ---- Batches (0.7) ----
+
+mod batches {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::batch::fake::{FakeIo, FakeMsg, FakeNet};
+
+    /// The PC's first path, its second path, and someone else. Test addresses: the socket is
+    /// in memory, nothing is sent anywhere.
+    const A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4000);
+    const B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 4001);
+    const STRANGER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 5000);
+
+    /// A server on the in-memory socket.
+    struct FakeHarness {
+        net: Arc<FakeNet>,
+        server: PublicKey,
+        client: StaticKeypair,
+        dev: FakeDeviceHandle,
+        task: JoinHandle<io::Result<()>>,
+    }
+
+    impl Drop for FakeHarness {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FakeHarness {
+        fn start(max_segments: usize, one_per_recv: bool) -> FakeHarness {
+            test_log();
+            let keypair = StaticKeypair::generate();
+            let server = keypair.public;
+            let client = StaticKeypair::generate();
+            let net = FakeNet::new(max_segments);
+            net.one_per_recv.store(one_per_recv, Ordering::SeqCst);
+            let (device, dev) = fake_device();
+            let cfg = ServerConfig {
+                listen: A,
+                keypair,
+                client: client.public,
+                client_inner: DEFAULT_CLIENT_INNER,
+            };
+            let socket = BatchSocket::new(FakeIo(net.clone()));
+            let task = tokio::spawn(run_on(cfg, socket, device, Arc::new(Instant::now)));
+            FakeHarness {
+                net,
+                server,
+                client,
+                dev,
+                task,
+            }
+        }
+
+        fn init(&self, keys: &StaticKeypair) -> (Initiator, Vec<u8>) {
+            Initiator::new(keys, &self.server, Instant::now()).expect("init")
+        }
+
+        /// A full handshake from `from`, before the test's batch.
+        async fn handshake(&self, from: SocketAddr) -> Session {
+            let before = self.net.sent().len();
+            let (init, msg) = self.init(&self.client);
+            self.net.push_one(from, &msg);
+            let sent = self.net.wait_sent(before + 1, ARRIVE).await;
+            let (to, resp) = sent.get(before).expect("a handshake response");
+            assert_eq!(*to, from);
+            init.finish(resp).expect("the response finishes the handshake")
+        }
+
+        /// Waits until the server handled everything before: a keepalive comes back.
+        async fn barrier(&self, s: &mut Session, from: SocketAddr) {
+            let before = self.net.sent().len();
+            self.net.push_one(from, &sealed(s, Kind::Keepalive, 0, b"end"));
+            let sent = self.net.wait_sent(before + 1, ARRIVE).await;
+            assert!(sent.len() > before, "the barrier keepalive was answered");
+        }
+
+        /// The packets the server wrote to the device, until it is quiet.
+        async fn written(&mut self) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            while let Some(p) = self.dev.next_written(Duration::from_millis(50)).await {
+                out.push(p);
+            }
+            out
+        }
+    }
+
+    fn sealed(s: &mut Session, kind: Kind, path: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        s.seal(kind, path, data, &mut out).expect("seal");
+        out
+    }
+
+    fn msg(from: SocketAddr, data: Vec<u8>) -> FakeMsg {
+        FakeMsg {
+            from,
+            data,
+            stride: 0,
+        }
+    }
+
+    /// A reply as the test sees it: where it went, its kind, and for transport kinds the path
+    /// and payload (opened with `s`).
+    type Reply = (SocketAddr, Kind, Option<(u8, Vec<u8>)>);
+
+    fn read_replies(sent: &[(SocketAddr, Vec<u8>)], s: &mut Session) -> Vec<Reply> {
+        sent.iter()
+            .map(|(to, d)| {
+                let kind = Header::parse(d).expect("header").0.kind;
+                if kind == Kind::HandshakeResp {
+                    return (*to, kind, None);
+                }
+                let mut out = Vec::new();
+                let (kind, path) = s.open(d, &mut out).expect("the reply opens");
+                (*to, kind, Some((path, out)))
+            })
+            .collect()
+    }
+
+    /// Runs the mixed batch through a server and returns what it wrote to the device and what
+    /// it replied after the two setup handshakes. `one_by_one` gives the server one datagram
+    /// per receive; else the whole batch comes in one receive.
+    async fn mixed_batch(one_by_one: bool) -> (Vec<Vec<u8>>, Vec<Reply>) {
+        let mut h = FakeHarness::start(64, one_by_one);
+        let mut s1 = h.handshake(A).await;
+        let mut s2 = h.handshake(A).await;
+        let setup = h.net.sent().len();
+
+        let current = sealed(&mut s2, Kind::Data, 0, &ipv4(2));
+        let stranger = StaticKeypair::generate();
+        let (_init, stranger_init) = h.init(&stranger);
+        let (_init3, new_init) = h.init(&h.client);
+        let batch = vec![
+            // The old session works until the new one is used.
+            msg(A, sealed(&mut s1, Kind::Data, 0, &ipv4(1))),
+            // The first packet under the new session confirms it and drops the old one.
+            msg(A, current.clone()),
+            // A replay.
+            msg(A, current),
+            // The old session is gone now.
+            msg(A, sealed(&mut s1, Kind::Data, 0, &ipv4(9))),
+            // Junk and a stranger's valid-looking init.
+            msg(STRANGER, vec![0xAB; 40]),
+            msg(STRANGER, stranger_init),
+            // A keepalive on a second path.
+            msg(B, sealed(&mut s2, Kind::Keepalive, 1, b"k1")),
+            // A new handshake: s2 becomes the previous session.
+            msg(A, new_init),
+            // s2 still works as the previous session, and replies use it until the client
+            // uses the new one.
+            msg(A, sealed(&mut s2, Kind::Data, 0, &ipv4(3))),
+            msg(A, sealed(&mut s2, Kind::Keepalive, 0, b"k2")),
+        ];
+        let count = batch.len();
+        h.net.push(batch);
+        h.barrier(&mut s2, A).await;
+
+        let calls = h.net.recv_calls();
+        if one_by_one {
+            assert!(calls.iter().all(|&n| n == 1), "{calls:?}");
+        } else {
+            // The barrier may come in the same receive.
+            assert!(
+                calls.iter().any(|&n| n >= count),
+                "the batch came in one receive: {calls:?}"
+            );
+        }
+        let written = h.written().await;
+        let sent = h.net.sent();
+        let replies = read_replies(&sent[setup..], &mut s2);
+        (written, replies)
+    }
+
+    #[tokio::test]
+    async fn a_mixed_batch_gives_the_same_results_as_one_by_one() {
+        let batched = mixed_batch(false).await;
+        let single = mixed_batch(true).await;
+        assert_eq!(batched, single);
+
+        let (written, replies) = batched;
+        assert_eq!(written, vec![ipv4(1), ipv4(2), ipv4(3)]);
+        assert_eq!(
+            replies,
+            vec![
+                (B, Kind::Keepalive, Some((1, b"k1".to_vec()))),
+                (A, Kind::HandshakeResp, None),
+                (A, Kind::Keepalive, Some((0, b"k2".to_vec()))),
+                (A, Kind::Keepalive, Some((0, b"end".to_vec()))),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_in_a_batch_drops_only_that_datagram() {
+        let h = FakeHarness::start(64, false);
+        let mut s = h.handshake(A).await;
+        let setup = h.net.sent().len();
+        let paths: Vec<SocketAddr> = (0..4u16)
+            .map(|i| SocketAddr::from(([192, 0, 2, 10], 6000 + i)))
+            .collect();
+
+        // Four replies to four addresses, so four sends. The 2nd is refused once as "would
+        // block" (it waits and goes again), then the 3rd fails for good.
+        h.net.script([
+            None,
+            Some(io::Error::from(io::ErrorKind::WouldBlock)),
+            None,
+            Some(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            None,
+        ]);
+        let batch: Vec<FakeMsg> = paths
+            .iter()
+            .zip(0u8..)
+            .map(|(&from, i)| msg(from, sealed(&mut s, Kind::Keepalive, i, &[b'p', i])))
+            .collect();
+        h.net.push(batch);
+        let sent = h.net.wait_sent(setup + 3, ARRIVE).await;
+        // Give a wrong extra send the time to show.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent_after = h.net.sent();
+        assert_eq!(sent_after.len(), sent.len(), "nothing more came");
+        let replies = read_replies(&sent_after[setup..], &mut s);
+        assert_eq!(
+            replies,
+            vec![
+                (paths[0], Kind::Keepalive, Some((0, vec![b'p', 0]))),
+                (paths[1], Kind::Keepalive, Some((1, vec![b'p', 1]))),
+                (paths[3], Kind::Keepalive, Some((3, vec![b'p', 3]))),
+            ]
+        );
+        assert_eq!(h.net.writable_waits(), 1);
+
+        // The loop goes on: the address whose send failed is answered next time.
+        h.net.push_one(paths[2], &sealed(&mut s, Kind::Keepalive, 2, b"again"));
+        let sent = h.net.wait_sent(setup + 4, ARRIVE).await;
+        let replies = read_replies(&sent[setup + 3..], &mut s);
+        assert_eq!(
+            replies,
+            vec![(paths[2], Kind::Keepalive, Some((2, b"again".to_vec())))]
+        );
+    }
+
+    #[tokio::test]
+    async fn device_packets_of_one_wake_go_in_one_gso_send() {
+        let h = FakeHarness::start(64, false);
+        let mut s = h.handshake(A).await;
+        // The client uses its session, so the return path is A.
+        h.net.push_one(A, &sealed(&mut s, Kind::Keepalive, 0, b"x"));
+        let setup = h.net.wait_sent(2, ARRIVE).await.len();
+        assert_eq!(setup, 2);
+
+        let packets: Vec<Vec<u8>> = (0..10).map(|tag| ipv4_from(CLIENT_IP, 1000, tag)).collect();
+        for p in &packets {
+            h.dev.inject(p).await.expect("inject");
+        }
+        let sent = h.net.wait_sent(setup + 10, ARRIVE).await;
+        let replies = read_replies(&sent[setup..], &mut s);
+        let expected: Vec<Reply> = packets
+            .iter()
+            .map(|p| (A, Kind::Data, Some((0, p.clone()))))
+            .collect();
+        assert_eq!(replies, expected);
+        // Packets that waited together went in one send with GSO.
+        let gso = h.net.sends().iter().filter(|c| c.segment.is_some()).count();
+        assert!(gso >= 1, "{:?}", h.net.sends());
+    }
+}
+
+/// The client sends three datagrams in one GSO call. The kernel may hand them to the server's
+/// socket as one GRO run; the server must split it and write each packet once, in order.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_gso_burst_from_the_client_is_split_into_its_datagrams() {
+    let mut h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+    let packets: Vec<Vec<u8>> = (1..=3).map(|tag| ipv4_from(CLIENT_IP, 600, tag)).collect();
+    let mut run = Vec::new();
+    let mut size = 0;
+    for p in &packets {
+        let mut d = Vec::new();
+        s.seal(Kind::Data, 0, p, &mut d).expect("seal");
+        size = d.len();
+        run.extend_from_slice(&d);
+    }
+    crate::batch::try_send_gso(&sock, h.addr, &run, u16::try_from(size).expect("size"))
+        .expect("GSO send");
+    for p in &packets {
+        assert_eq!(h.dev.next_written(ARRIVE).await.as_ref(), Some(p));
+    }
+    assert_eq!(h.dev.next_written(SILENCE).await, None);
+}
+
+/// Many device packets at once reach the client in order, each once (on Linux with GSO).
+/// 30 full packets fit in the client socket's receive buffer, also on Windows (64 KiB).
+#[tokio::test]
+async fn a_burst_of_device_packets_reaches_the_client_in_order() {
+    let h = Harness::start().await;
+    let sock = h.socket().await;
+    let mut s = h.handshake(&sock).await;
+    h.send(&sock, &mut s, Kind::Keepalive, 0, b"x").await;
+    recv_open(&sock, &mut s).await;
+    let packets: Vec<Vec<u8>> = (0..30).map(|tag| ipv4_from(CLIENT_IP, MAX_INNER, tag)).collect();
+    for p in &packets {
+        h.dev.inject(p).await.expect("inject");
+    }
+    for p in &packets {
+        assert_eq!(recv_open(&sock, &mut s).await, (Kind::Data, 0, p.clone()));
+    }
+    assert_eq!(recv_within(&sock, SILENCE).await, None);
+}

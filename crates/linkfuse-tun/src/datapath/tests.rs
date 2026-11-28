@@ -181,6 +181,7 @@ impl Rig {
             replies: replies_tx,
             dns: dns_tx,
             lookups,
+            predial: None,
         };
         Rig { dispatch, tunnel, up, rules, stack, replies, dns, _lookup_rx: lookup_rx }
     }
@@ -557,6 +558,7 @@ impl SlotRig {
             replies: replies_tx,
             dns: dns_tx,
             lookups,
+            predial: None,
         };
         slot.set(Some(params(SERVER))).await;
         SlotRig { dispatch, slot, rules, sent, stack, replies, _dns, _lookup_rx }

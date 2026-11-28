@@ -5,6 +5,8 @@
 //!   picks the stack, the tunnel, the DNS queue, a reset, or a wait for the program. While the
 //!   tunnel is down, packets of its flows are dropped for a while ([`Splitter::tunnel_refused`]);
 //!   then its TCP connections get a reset on their next packet, so their programs reconnect.
+//!   A new direct TCP connection's SYN, on its way to the stack, waits for its dial in
+//!   [`PreDial`] (also while the mode is Off).
 //! - The adapter writer calls [`Dispatch::note_written`] for each packet, so the splitter sees
 //!   replies (from the stack and from the tunnel) and knows when a TCP flow is closed.
 //! - While the tunnel mode is Off, only UDP takes the splitter's lock, and TCP while the
@@ -36,6 +38,7 @@ use tokio::sync::mpsc;
 
 use crate::dns::{ADAPTER_DNS, is_doh_address, is_doh_endpoint};
 use crate::flows::in_net;
+use crate::predial::PreDial;
 use crate::splitter::{
     FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, is_readable, refuse_doh,
 };
@@ -153,6 +156,9 @@ pub(crate) struct Dispatch {
     /// UDP questions to 198.18.0.2.
     pub(crate) dns: mpsc::Sender<Vec<u8>>,
     pub(crate) lookups: LookupQueue,
+    /// Holds the SYN of each new direct TCP connection until its dial is done (see
+    /// [`PreDial`]). `None`: the stack answers it at once.
+    pub(crate) predial: Option<Arc<PreDial>>,
 }
 
 impl std::fmt::Debug for Dispatch {
@@ -167,11 +173,11 @@ impl Dispatch {
         // Without trailing bytes; a malformed packet is dropped by the splitter.
         let pkt = ipv4_packet(raw).unwrap_or(raw);
         if self.skips_splitter(pkt) {
-            return self.to_stack(pkt).await;
+            return self.to_stack(pkt, now).await;
         }
         let verdict = lock(&self.splitter).route(pkt, now);
         match verdict {
-            Verdict::Stack => return self.to_stack(pkt).await,
+            Verdict::Stack => return self.to_stack(pkt, now).await,
             Verdict::Tunnel => return self.to_tunnel(pkt, now).await,
             Verdict::Dns => {
                 // Full: dropped; Windows asks again.
@@ -282,7 +288,7 @@ impl Dispatch {
         for pkt in &released.packets {
             let alive = match released.route {
                 Route::Tunnel => self.to_tunnel(pkt, now).await,
-                Route::Direct => self.to_stack(pkt).await,
+                Route::Direct => self.to_stack(pkt, now).await,
             };
             if !alive {
                 return false;
@@ -291,7 +297,12 @@ impl Dispatch {
         true
     }
 
-    async fn to_stack(&self, pkt: &[u8]) -> bool {
+    /// To the stack, except the bare SYN of a new direct connection, which waits for its dial
+    /// ([`PreDial::takes_syn`]).
+    async fn to_stack(&self, pkt: &[u8], now: Instant) -> bool {
+        if self.predial.as_ref().is_some_and(|p| p.takes_syn(pkt, now)) {
+            return true;
+        }
         self.stack.send(pkt.to_vec()).await.is_ok()
     }
 
@@ -302,7 +313,7 @@ impl Dispatch {
         let Err(TunnelDown) = self.tunnel.send(pkt) else { return true };
         let verdict = lock(&self.splitter).tunnel_refused(pkt, now);
         match verdict {
-            Verdict::Stack => self.to_stack(pkt).await,
+            Verdict::Stack => self.to_stack(pkt, now).await,
             Verdict::RefuseTcp => {
                 self.reset(pkt);
                 true

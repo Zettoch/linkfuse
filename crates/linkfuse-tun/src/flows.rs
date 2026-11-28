@@ -1,7 +1,9 @@
 ﻿//! Handling connections captured by the virtual adapter.
 //!
 //! - TCP: dial the real destination with [`LinkTable::dial`] (scheduler, destination policy,
-//!   retries on other links) and relay with the same relay the proxy uses.
+//!   retries on other links) and relay with the same relay the proxy uses. In whole-system mode
+//!   the dial is done before the stack answers the program's SYN (see `predial`), and the flow
+//!   takes that connection.
 //! - UDP: per flow, a UDP socket bound to the chosen link's address and connected to the
 //!   destination; datagrams are relayed both ways until the flow is idle. With game mode on,
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
@@ -9,6 +11,7 @@
 
 use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_core::link::{FlowKind, UdpGuard};
+use crate::predial::PreDial;
 use linkfuse_core::{Link, LinkTable, Target};
 use linkfuse_proxy::relay;
 use std::io;
@@ -35,6 +38,9 @@ pub struct FlowCtx {
     /// "backup" mode: after a UDP flow moved back to a link without a cap, how long before it may
     /// move back again. [`MOVE_BACK_HOLD`] outside tests.
     pub move_back_hold: Duration,
+    /// Where TCP flows find the connection dialed before their SYN was answered. `None`: each
+    /// flow dials itself.
+    pub(crate) predial: Option<Arc<PreDial>>,
 }
 
 /// See [`FlowCtx::move_back_hold`].
@@ -55,12 +61,18 @@ pub fn in_net(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     (u32::from(ip) & mask) == (u32::from(net) & mask)
 }
 
-/// Relay one captured TCP connection.
-pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, dst: SocketAddr, ctx: &FlowCtx) {
-    match ctx.table.dial(&Target::Addr(dst), ctx.connect_timeout).await {
-        Ok(dialed) => relay::run(app, dialed, ctx.idle).await,
-        Err(e) => tracing::debug!(%dst, error = %e, "system-mode TCP connect failed"),
-    }
+/// Relay one captured TCP connection from the program's `src` to `dst`. It uses the connection
+/// dialed before its SYN was answered ([`PreDial::take`]), and dials itself only when there is
+/// none.
+pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, src: SocketAddr, dst: SocketAddr, ctx: &FlowCtx) {
+    let dialed = match ctx.predial.as_ref().and_then(|p| p.take(src, dst)) {
+        Some(dialed) => dialed,
+        None => match ctx.table.dial(&Target::Addr(dst), ctx.connect_timeout).await {
+            Ok(dialed) => dialed,
+            Err(e) => return tracing::debug!(%dst, error = %e, "system-mode TCP connect failed"),
+        },
+    };
+    relay::run(app, dialed, ctx.idle).await;
 }
 
 /// How often a UDP flow checks for idleness and for its link going down.
@@ -270,6 +282,7 @@ mod tests {
             udp_idle: Duration::from_millis(500),
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
+            predial: None,
         }
     }
 
@@ -358,6 +371,7 @@ mod tests {
             udp_idle,
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
+            predial: None,
         };
         (c, a, b)
     }
@@ -445,12 +459,55 @@ mod tests {
         let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
         let (mut app, stack_side) = tokio::io::duplex(4096);
         let table = Arc::clone(&c.table);
-        tokio::spawn(async move { tcp_flow(stack_side, dst, &c).await });
+        tokio::spawn(async move { tcp_flow(stack_side, "198.18.0.1:50000".parse().expect("addr"), dst, &c).await });
         app.write_all(b"hello").await.expect("write");
         let mut buf = [0u8; 5];
         app.read_exact(&mut buf).await.expect("read");
         assert_eq!(&buf, b"hello");
         assert_eq!(table.snapshot()[0].total, 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_flow_takes_the_connection_dialed_before_the_syn_was_answered() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dst = l.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+        let table = Arc::clone(&c.table);
+        let (stack_tx, mut stack_rx) = tokio::sync::mpsc::channel(4);
+        let (replies_tx, _replies_rx) = tokio::sync::mpsc::channel(4);
+        let predial = PreDial::for_table(Arc::clone(&table), c.connect_timeout, c.own_net, stack_tx, replies_tx);
+        let mut syn = Vec::new();
+        etherparse::PacketBuilder::ipv4([198, 18, 0, 1], [127, 0, 0, 1], 64)
+            .tcp(50_000, dst.port(), 1, 64_240)
+            .syn()
+            .write(&mut syn, &[])
+            .expect("build");
+        assert!(predial.takes_syn(&syn, std::time::Instant::now()));
+        // Dialed: the held SYN goes on to the stack.
+        assert_eq!(stack_rx.recv().await, Some(syn));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let c = FlowCtx { predial: Some(Arc::new(predial)), ..c };
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let src: SocketAddr = "198.18.0.1:50000".parse().expect("addr");
+        tokio::spawn(async move { tcp_flow(stack_side, src, dst, &c).await });
+        app.write_all(b"hello").await.expect("write");
+        let mut buf = [0u8; 5];
+        app.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"hello");
+        assert_eq!(table.snapshot()[0].total, 1, "one dial, not two");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

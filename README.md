@@ -257,6 +257,10 @@ What happens:
   is not affected.
 - Each captured TCP connection and UDP flow is sent out over a real link, using the same
   scheduler, automatic weights, destination rules and stats as proxy mode.
+- A new TCP connection is answered only once LinkFuse has connected to the destination. So a
+  port check (for example `Test-NetConnection 1.1.1.1 -Port 81`) shows the real result: open,
+  refused, or a timeout. Before 0.7 every port looked open. Windows' repeated connection
+  attempts while LinkFuse connects don't start another connection.
 - **Game mode** (on by default): game UDP traffic goes to the link with the lowest and most
   stable latency (`srtt + 2 × jitter` from the health probes), not the fastest one. A game keeps
   its link for the whole session. It moves only if that link goes down, because changing links

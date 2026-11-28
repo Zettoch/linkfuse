@@ -6,6 +6,7 @@ use crate::datapath::{
 use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
+use crate::predial::PreDial;
 use crate::routes::{DnsGuard, RouteGuard};
 use crate::splitter::{FlowKey, Splitter, SplitterConfig};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
@@ -55,12 +56,15 @@ fn classify(mode: Ipv6Mode, pkt: &[u8], v6_usable: impl FnOnce() -> bool) -> Inb
 /// Where a captured packet goes. With the tunnel, the splitter takes IPv4, and IPv6 to a
 /// public encrypted DNS service is refused like IPv4 (while the rules list domains). The rest
 /// (IPv6, and IPv4 without the tunnel) goes on as before. Refused packets get their answer on
-/// `replies`. `false` once the stack is gone.
+/// `replies`. A new direct connection's SYN waits in `predial` for its dial instead of going to
+/// the stack at once (the splitter's ones too, through `dispatch`). `false` once the stack is
+/// gone.
 async fn captured(
     pkt: &[u8],
     v6_mode: Ipv6Mode,
     table: &LinkTable,
     dispatch: Option<&Dispatch>,
+    predial: Option<&PreDial>,
     stack: &mpsc::Sender<Vec<u8>>,
     replies: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
@@ -77,6 +81,9 @@ async fn captured(
         if let Some(reply) = v6block::reject(pkt) {
             let _ = replies.try_send(reply);
         }
+        return true;
+    }
+    if predial.is_some_and(|p| p.takes_syn(pkt, Instant::now())) {
         return true;
     }
     stack.send(pkt.to_vec()).await.is_ok()
@@ -163,7 +170,8 @@ type StartLookups = fn(OwnerFn, mpsc::Sender<(FlowKey, Option<String>)>) -> std:
 
 /// Starts the tunnel slot (with a client if `setup` has parameters), the splitter, the app
 /// lookup thread and the DNS service, and their tasks. Captured packets reach them through the
-/// returned `dispatch`; the stack's input is `stack`, the adapter writer's is `adapter`.
+/// returned `dispatch`; the stack's input is `stack`, the adapter writer's is `adapter`. New
+/// direct TCP connections wait in `predial` for their dial.
 ///
 /// `Err` (why, for a warning) when the lookup thread can't start. Nothing is left running then,
 /// and whole-system mode goes on without the tunnel (fail-open).
@@ -175,6 +183,7 @@ async fn start_tunnel(
     mtu: u16,
     stack: &mpsc::Sender<Vec<u8>>,
     adapter: &mpsc::Sender<Vec<u8>>,
+    predial: Option<Arc<PreDial>>,
     tasks: &mut Tasks,
     start_lookups: StartLookups,
 ) -> Result<TunnelPath, String> {
@@ -235,6 +244,7 @@ async fn start_tunnel(
         replies: adapter.clone(),
         dns: dns_tx,
         lookups,
+        predial,
     });
     let state = {
         let slot = Arc::clone(&slot);
@@ -322,10 +332,16 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let mut tasks = Tasks::default();
+    // Each new direct TCP connection is dialed before the stack answers its SYN, so a program
+    // sees the real result (open, refused, or a timeout).
+    let own_net = (sys.address, sys.prefix_len);
+    let timeout = cfg.proxy.connect_timeout();
+    let predial = Arc::new(PreDial::for_table(Arc::clone(&table), timeout, own_net, in_tx.clone(), out_tx.clone()));
+    let tunnel_predial = Some(Arc::clone(&predial));
 
     let mut tunnel_refused = plan.warning;
     let path = match plan.tunnel {
-        Some(setup) => match start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, &mut tasks, LookupQueue::start).await {
+        Some(setup) => match start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, tunnel_predial, &mut tasks, LookupQueue::start).await {
             Ok(path) => Some(path),
             Err(why) => {
                 // The adapter keeps MTU 1420: harmless without the tunnel.
@@ -341,6 +357,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     let reply_tx = out_tx.clone();
     let reader_table = Arc::clone(&table);
     let dispatch = path.as_ref().map(|p| Arc::clone(&p.dispatch));
+    let reader_predial = Arc::clone(&predial);
     let buf_len = usize::from(sys.mtu).max(1500) + 64;
     tasks.spawn("reading from the virtual adapter", async move {
         let mut buf = vec![0u8; buf_len];
@@ -348,7 +365,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
             match reader.recv(&mut buf).await {
                 Ok(0) => continue,
                 Ok(n) => {
-                    if !captured(&buf[..n], v6_mode, &reader_table, dispatch.as_deref(), &in_tx, &reply_tx).await {
+                    if !captured(&buf[..n], v6_mode, &reader_table, dispatch.as_deref(), Some(&reader_predial), &in_tx, &reply_tx).await {
                         return;
                     }
                 }
@@ -384,11 +401,12 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
         limits: Arc::new(Semaphore::new(cfg.proxy.max_connections)),
-        connect_timeout: cfg.proxy.connect_timeout(),
+        connect_timeout: timeout,
         idle: cfg.proxy.idle_timeout(),
         udp_idle: sys.udp_idle_timeout(),
-        own_net: (sys.address, sys.prefix_len),
+        own_net,
         move_back_hold: crate::flows::MOVE_BACK_HOLD,
+        predial: Some(predial),
     });
     let dns_front = path.as_ref().map(|p| Arc::clone(&p.front));
     tasks.spawn("the TCP/IP stack", serve(stack, ctx, dns_front));
@@ -429,6 +447,8 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 /// Accept the stack's connections and flows. They belong to this task: when it is aborted
 /// (LinkFuse stops or restarts), every one of them is closed too, instead of living on until it
 /// times out. With `dns`, TCP connections to 198.18.0.2 port 53 are DNS questions it answers.
+/// Other TCP connections were dialed before their SYN reached the stack; the flow takes that
+/// connection.
 async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>) {
     let dns_server = SocketAddr::from((ADAPTER_DNS, 53));
     let mut running = JoinSet::new();
@@ -443,17 +463,19 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
         };
         match stream {
             IpStackStream::Tcp(tcp) => {
-                let dst = tcp.peer_addr();
+                let (src, dst) = (tcp.local_addr(), tcp.peer_addr());
                 let to_dns = dns.as_ref().filter(|_| dst == dns_server).map(Arc::clone);
                 if to_dns.is_none() && ctx.is_own(dst.ip()) {
                     continue;
                 }
                 let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
                     tracing::warn!("system mode connection limit reached; dropping a TCP connection");
+                    // Its dialed connection closes now, not after it waited for nothing.
+                    drop(ctx.predial.as_ref().and_then(|p| p.take(src, dst)));
                     continue;
                 };
                 if let Some(front) = to_dns {
-                    let from = match tcp.local_addr() {
+                    let from = match src {
                         SocketAddr::V4(a) => Some(a),
                         SocketAddr::V6(_) => None,
                     };
@@ -466,7 +488,7 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
                 let ctx = Arc::clone(&ctx);
                 running.spawn(async move {
                     let _permit = permit;
-                    flows::tcp_flow(tcp, dst, &ctx).await;
+                    flows::tcp_flow(tcp, src, dst, &ctx).await;
                 });
             }
             IpStackStream::Udp(udp) => {
@@ -541,7 +563,7 @@ mod tests {
         let mut tasks = Tasks::default();
         // Paired, but the mode is Off at start: no client, the server is still known.
         let setup = setup_with(TunnelMode::Off, &[], Some("203.0.113.9:443".parse().expect("addr")));
-        let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+        let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, None, &mut tasks, LookupQueue::start)
             .await
             .expect("starts");
         let server = || datapath::lock(&path.dispatch.splitter).server();
@@ -586,14 +608,14 @@ mod tests {
             let (adapter, mut adapter_rx) = mpsc::channel(8);
             let mut tasks = Tasks::default();
             let setup = setup_with(mode, domains, None);
-            let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+            let path = start_tunnel(setup, &table, &sys, 1420, &stack, &adapter, None, &mut tasks, LookupQueue::start)
                 .await
                 .expect("starts");
             let d = Some(&*path.dispatch);
             let why = format!("{mode:?} {domains:?}");
             // TCP (to DoH on 443, and DoT on 853): a reset, never the stack.
             for (ip, port) in [(cloudflare, 443), (quad9, 853)] {
-                assert!(captured(&v6_to(ip, port, false), Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+                assert!(captured(&v6_to(ip, port, false), Ipv6Mode::Route, &table, d, None, &stack, &adapter).await);
                 if refused {
                     let reset = adapter_rx.try_recv().expect("a reset");
                     assert!(v6block::is_ipv6(&reset), "{why}");
@@ -604,12 +626,12 @@ mod tests {
                 }
             }
             // UDP (DNS over QUIC, HTTP/3): dropped, no answer.
-            assert!(captured(&v6_to(cloudflare, 443, true), Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+            assert!(captured(&v6_to(cloudflare, 443, true), Ipv6Mode::Route, &table, d, None, &stack, &adapter).await);
             assert_eq!(stack_rx.try_recv().is_ok(), !refused, "{why}");
             assert!(adapter_rx.try_recv().is_err(), "{why}: no ICMP");
             // Other addresses and ports go on as before.
             for pkt in [v6_to(Ipv6Addr::from(SITE), 443, false), v6_to(cloudflare, 53, true)] {
-                assert!(captured(&pkt, Ipv6Mode::Route, &table, d, &stack, &adapter).await);
+                assert!(captured(&pkt, Ipv6Mode::Route, &table, d, None, &stack, &adapter).await);
                 assert!(stack_rx.try_recv().is_ok(), "{why}");
             }
         }
@@ -623,7 +645,7 @@ mod tests {
         let (adapter, _adapter_rx) = mpsc::channel(1);
         let mut tasks = Tasks::default();
         let failing: StartLookups = |_, _| Err(std::io::Error::other("no more threads"));
-        let why = match start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, &mut tasks, failing).await {
+        let why = match start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, None, &mut tasks, failing).await {
             Ok(_) => panic!("refused"),
             Err(why) => why,
         };
@@ -633,11 +655,54 @@ mod tests {
         assert!(tasks.0.is_empty(), "nothing left running");
 
         // A thread that starts: the tunnel side runs (no client while the mode is Off).
-        let path = start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+        let path = start_tunnel(off_setup(), &table, &sys, 1420, &stack, &adapter, None, &mut tasks, LookupQueue::start)
             .await
             .expect("starts");
         assert!(!path.slot.has_client());
         assert_eq!(tasks.0.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn without_the_tunnel_a_new_direct_syn_waits_for_its_dial_in_ipv4_and_ipv6() {
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&dials);
+        let (stack, mut stack_rx) = mpsc::channel(8);
+        let (adapter, mut adapter_rx) = mpsc::channel(8);
+        let predial = PreDial::new(
+            move |_| -> crate::predial::DialFuture {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            },
+            (Ipv4Addr::new(198, 18, 0, 0), 30),
+            stack.clone(),
+            adapter.clone(),
+        );
+        let dialed = || dials.load(std::sync::atomic::Ordering::SeqCst);
+        let v4 = || PacketBuilder::ipv4([198, 18, 0, 1], [93, 184, 216, 34], 64).tcp(50_000, 443, 1, 64_240);
+        let (mut v4_syn, mut v4_ack) = (Vec::new(), Vec::new());
+        v4().syn().write(&mut v4_syn, &[]).expect("build");
+        v4().ack(9).write(&mut v4_ack, &[1]).expect("build");
+
+        // IPv4 without the tunnel: the SYN is held, other packets go on.
+        assert!(captured(&v4_syn, Ipv6Mode::Block, &table, None, Some(&predial), &stack, &adapter).await);
+        assert_eq!(dialed(), 1);
+        assert!(stack_rx.try_recv().is_err(), "held");
+        assert!(captured(&v4_ack, Ipv6Mode::Block, &table, None, Some(&predial), &stack, &adapter).await);
+        assert_eq!(stack_rx.try_recv().expect("to the stack"), v4_ack);
+        // IPv6 that reaches the stack: the same.
+        let v6_syn = v6_tcp(|b| b.syn());
+        assert!(captured(&v6_syn, Ipv6Mode::Pass, &table, None, Some(&predial), &stack, &adapter).await);
+        assert_eq!(dialed(), 2);
+        assert!(stack_rx.try_recv().is_err(), "held");
+        // IPv6 refused at once (block mode) is refused as before, never dialed.
+        assert!(captured(&v6_syn, Ipv6Mode::Block, &table, None, Some(&predial), &stack, &adapter).await);
+        assert!(adapter_rx.try_recv().is_ok(), "a reset");
+        assert_eq!(dialed(), 2);
+        // Without a pre-dialer, as before: straight to the stack.
+        let other = v6_tcp(|b| b.syn());
+        assert!(captured(&other, Ipv6Mode::Pass, &table, None, None, &stack, &adapter).await);
+        assert_eq!(stack_rx.try_recv().expect("to the stack"), other);
     }
 
     #[test]
@@ -692,10 +757,10 @@ mod tests {
         let (stack, mut stack_rx) = mpsc::channel(8);
         let (adapter, mut adapter_rx) = mpsc::channel(8);
         let mut tasks = Tasks::default();
-        let path = start_tunnel(setup_with(mode, domains, None), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+        let path = start_tunnel(setup_with(mode, domains, None), &table, &sys, 1420, &stack, &adapter, None, &mut tasks, LookupQueue::start)
             .await
             .expect("starts");
-        assert!(captured(pkt, Ipv6Mode::Route, &table, Some(&*path.dispatch), &stack, &adapter).await);
+        assert!(captured(pkt, Ipv6Mode::Route, &table, Some(&*path.dispatch), None, &stack, &adapter).await);
         path.slot.clear();
         (stack_rx.try_recv().is_ok(), adapter_rx.try_recv().is_ok())
     }
@@ -852,7 +917,7 @@ mod tests {
         let (stack, _stack_rx) = mpsc::channel(8);
         let (adapter, _adapter_rx) = mpsc::channel(8);
         let mut tasks = Tasks::default();
-        let path = start_tunnel(setup_with(TunnelMode::All, &[], None), &table, &sys, 1420, &stack, &adapter, &mut tasks, LookupQueue::start)
+        let path = start_tunnel(setup_with(TunnelMode::All, &[], None), &table, &sys, 1420, &stack, &adapter, None, &mut tasks, LookupQueue::start)
             .await
             .expect("starts");
         let server = || datapath::lock(&path.dispatch.splitter).server();

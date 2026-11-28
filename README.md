@@ -54,12 +54,13 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
 `cargo build --release`, double-click **`scripts\install.cmd`** and click Yes. It:
 
 - checks that `wintun.dll` is the WireGuard-signed 0.14.1 build;
-- when the programs come from `target\release`, checks that they are not a stale build: their
-  version must be the one in `Cargo.toml`, and they must be newer than the last git commit (this
-  time check needs Git for Windows in its usual folder under Program Files, and is skipped
-  without it). If not, it shows both and asks "Install anyway? (y/N)"; the default is no. It
-  always prints the version and build time of what it installs. Programs next to the script (a
-  release folder) are not checked;
+- when the programs come from `target\release`, checks that they are not a stale build. Their
+  version must be the one in `Cargo.toml`, and no source file may be newer than them
+  (`Cargo.toml`, `Cargo.lock`, the `.rs` and `Cargo.toml` files under `crates`, and
+  `assets\icons`). If not, it shows what is off and asks "Install anyway? (y/N)"; the default
+  is no. It reads file times only and runs no other program. It always prints the version and
+  build time of what it installs. Programs next to the script (a release folder) are not
+  checked;
 - copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as

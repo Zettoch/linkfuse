@@ -11,8 +11,9 @@
     settings stay where they are.
 
     When the programs come from target\release, it first compares their version with the one in
-    Cargo.toml and their build time with the last git commit, and asks before it installs a build
-    that looks old.
+    Cargo.toml. It also checks that no source file is newer than the programs: Cargo.toml,
+    Cargo.lock, the .rs and Cargo.toml files under crates, and assets\icons. If something is off,
+    it shows what and asks before it installs. The answer is no by default.
 
 .PARAMETER CheckOnly
     Runs only that build check (no administrator rights, nothing is copied) and exits with 0 if
@@ -59,40 +60,58 @@ function Get-WorkspaceVersion([string] $CargoToml) {
     $null
 }
 
-# The time of the last git commit (UTC), or $null if git.exe is not in its usual folder under
-# Program Files or it says nothing. git is never looked up on PATH: this runs as administrator.
-function Get-LastCommitTime([string] $RepoDir) {
-    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
-    if (-not $programFiles) { return $null }
-    foreach ($rel in @('Git\cmd\git.exe', 'Git\bin\git.exe')) {
-        $git = Join-Path $programFiles $rel
-        if (-not (Test-Path -LiteralPath $git -PathType Leaf)) { continue }
-        try {
-            $out = & $git --no-pager -C $RepoDir log -1 --format=%ct 2>$null
-            $seconds = 0L
-            if ($LASTEXITCODE -eq 0 -and [long]::TryParse(([string] $out).Trim(), [ref] $seconds)) {
-                return [DateTimeOffset]::FromUnixTimeSeconds($seconds).UtcDateTime
+# The newest build input under the source folder: Cargo.toml, Cargo.lock, every .rs and
+# Cargo.toml under crates (build.rs too) and the files in assets\icons. Returns the file, or
+# $null if there is none. Links and junctions are not followed, and target is skipped.
+# This reads file times only. It runs no other program: this runs as administrator.
+function Get-NewestInput([string] $SrcRoot) {
+    $best = $null
+    $budget = 20000
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    foreach ($name in @('Cargo.toml', 'Cargo.lock')) {
+        $p = Join-Path $SrcRoot $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $f = Get-Item -LiteralPath $p
+            if (-not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if ($null -eq $best -or $f.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $f }
             }
-        } catch { }
-        return $null
+        }
     }
-    $null
+    # Each entry: the folder and what counts in it.
+    $icons = Join-Path $SrcRoot 'assets\icons'
+    if (Test-Path -LiteralPath $icons -PathType Container) { $stack.Push(@($icons, 'all')) }
+    $crates = Join-Path $SrcRoot 'crates'
+    if (Test-Path -LiteralPath $crates -PathType Container) { $stack.Push(@($crates, 'rust')) }
+    while ($stack.Count -gt 0 -and $budget -gt 0) {
+        $dir, $kind = $stack.Pop()
+        foreach ($e in (Get-ChildItem -LiteralPath $dir -Force -Attributes '!ReparsePoint')) {
+            if (--$budget -le 0) { break }
+            if ($e.PSIsContainer) {
+                if ($kind -eq 'rust' -and $e.Name -ine 'target') { $stack.Push(@($e.FullName, 'rust')) }
+            } elseif ($kind -eq 'all' -or $e.Extension -ieq '.rs' -or $e.Name -ieq 'Cargo.toml') {
+                if ($null -eq $best -or $e.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $e }
+            }
+        }
+    }
+    $best
 }
 
 # Prints what is about to be installed (version and build time of each program). With
 # $Compare, also compares them with the source folder: the version must be the one in
-# Cargo.toml and the build must not be older than the last commit. If something looks wrong,
+# Cargo.toml, and no build input may be newer than the program. If something looks wrong,
 # prints it and asks; the default answer is no. Returns $true to go on.
-function Confirm-Build([string[]] $Exes, [bool] $Compare, [string] $CargoToml, [string] $RepoDir) {
+function Confirm-Build([string[]] $Exes, [bool] $Compare, [string] $SrcRoot) {
     $wantVersion = $null
-    $commit = $null
+    $newest = $null
     if ($Compare) {
-        $wantVersion = Get-WorkspaceVersion $CargoToml
-        $commit = Get-LastCommitTime $RepoDir
+        $wantVersion = Get-WorkspaceVersion (Join-Path $SrcRoot 'Cargo.toml')
+        $newest = Get-NewestInput $SrcRoot
         if (-not $wantVersion) { Write-Host '  (the version in Cargo.toml was not found: version not checked)' }
-        if (-not $commit) { Write-Host '  (git was not found or said nothing: build time not checked)' }
+        if (-not $newest) { Write-Host '  (no source files were found: build time not checked)' }
     }
     $problems = @()
+    $rel = ''
+    if ($newest) { $rel = $newest.FullName.Substring($SrcRoot.TrimEnd('\').Length + 1) }
     foreach ($exe in $Exes) {
         $item = Get-Item -LiteralPath $exe
         $name = $item.Name
@@ -102,11 +121,11 @@ function Confirm-Build([string[]] $Exes, [bool] $Compare, [string] $CargoToml, [
         if ($wantVersion -and $version -ne $wantVersion) {
             $problems += "$name is version $version, but the source is version $wantVersion."
         }
-        if ($commit -and $built -lt $commit) {
-            $problems += "$name was built $($built.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')), before the last commit ($($commit.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))). Run cargo build --release again."
+        if ($newest -and $built -lt $newest.LastWriteTimeUtc) {
+            $problems += "$name is older than the source: it was built $($built.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')), but $rel changed $($newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')). Run cargo build --release."
         }
     }
-    if ($commit) { Write-Host ("  last commit: {0}" -f $commit.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')) }
+    if ($newest) { Write-Host ("  newest source file: {0}, changed {1}" -f $rel, $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) }
     if ($wantVersion) { Write-Host "  source version: $wantVersion" }
     if ($problems.Count -eq 0) { return $true }
     Write-Host ''
@@ -148,7 +167,7 @@ try {
     $releaseDir = [IO.Path]::GetFullPath((Join-Path $srcRoot 'target\release'))
     $exes = @($files['linkfuse-gui.exe'], $files['linkfuse.exe'])
     $fromRelease = ((Split-Path -Parent $exes[0]) -ieq $releaseDir) -or ((Split-Path -Parent $exes[1]) -ieq $releaseDir)
-    $go = Confirm-Build $exes $fromRelease (Join-Path $srcRoot 'Cargo.toml') $srcRoot
+    $go = Confirm-Build $exes $fromRelease $srcRoot
     if ($CheckOnly) {
         Write-Host ''
         Write-Host $(if ($go) { 'Check only: it would install.' } else { 'Check only: it would stop.' })

@@ -30,10 +30,15 @@
 //! Rekeying is a fresh handshake (as in WireGuard), not a ratchet. `Rotating` keeps the old
 //! session until the new one is confirmed.
 //!
+//! The send half of a session (`Sealer`: the send key and its counter) can be shared between
+//! threads. The receive half (the receive key and the replay window) cannot.
+//!
 //! Errors are for the local caller only. Never send them to the peer: a failed packet or
 //! handshake is dropped silently, so a remote peer cannot learn which check failed.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
@@ -661,24 +666,92 @@ impl Responder {
 // Sessions.
 // ---------------------------------------------------------------------------------------------
 
-/// One set of transport keys from one handshake.
-pub struct Session {
+/// The send half of a session: the session id, the send key and the send counter. Several
+/// threads can seal with one `Sealer` at once (share it in an `Arc`); each datagram still gets
+/// its own counter. The send key is wiped when the last `Arc` drops.
+pub struct Sealer {
     id: u32,
-    initiator: bool,
-    send: AeadKey,
-    recv: AeadKey,
-    /// The counter of the next sealed datagram. Never reaches `REKEY_AFTER_MESSAGES` + 1.
-    next_send: u64,
-    replay: ReplayWindow,
+    key: AeadKey,
+    /// The counter of the next sealed datagram. Never goes past `REKEY_AFTER_MESSAGES`.
+    next: AtomicU64,
     created: Instant,
+}
+
+impl fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sealer")
+            .field("id", &self.id)
+            .field("next", &self.next_counter())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sealer {
+    /// The counter the next datagram would get.
+    fn next_counter(&self) -> u64 {
+        // Relaxed: only a hint for rekeying and for Debug; `take_counter` is what counts.
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// Takes the next counter for one datagram, or `None` once the limit is reached. Each
+    /// counter is returned once only, even to threads that race. The counter stops at
+    /// `REKEY_AFTER_MESSAGES` and is never used there, so it never wraps.
+    fn take_counter(&self) -> Option<u64> {
+        // Relaxed is enough. All read-modify-writes of one atomic happen in one total order,
+        // whatever the ordering, so no two callers get the same value. Nothing else is
+        // published through the counter: the key does not change after the `Sealer` is made,
+        // and the `Arc` that shares it makes it visible to other threads. The order in which
+        // datagrams reach the peer does not matter (the replay window takes any order).
+        // A compare-exchange loop rather than `fetch_add`, so a refused call never moves the
+        // counter past the limit.
+        self.next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < REKEY_AFTER_MESSAGES).then(|| n + 1)
+            })
+            .ok()
+    }
+
+    /// Seals `payload` into one datagram, written to `out` (cleared first).
+    pub fn seal(
+        &self,
+        kind: Kind,
+        path: u8,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
+        out.clear();
+        if matches!(kind, Kind::HandshakeInit | Kind::HandshakeResp) {
+            return Err(SessionError::WrongKind);
+        }
+        if payload.len() > MAX_INNER {
+            return Err(SessionError::TooLong);
+        }
+        // The counter is used up before encrypting, so it is never used twice.
+        let counter = self.take_counter().ok_or(SessionError::Exhausted)?;
+        Header::new(kind, self.id, path, counter).write(out);
+        out.extend_from_slice(payload);
+        let (header, body) = out.split_at_mut(HEADER_LEN);
+        let tag = self.key.seal_in_place(counter, header, body);
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+}
+
+/// One set of transport keys from one handshake. The send half is a shared `Sealer`; the
+/// receive key and the replay window belong to the session alone.
+pub struct Session {
+    initiator: bool,
+    sealer: Arc<Sealer>,
+    recv: AeadKey,
+    replay: ReplayWindow,
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("id", &self.id)
+            .field("id", &self.sealer.id)
             .field("initiator", &self.initiator)
-            .field("next_send", &self.next_send)
+            .field("next_send", &self.sealer.next_counter())
             .finish_non_exhaustive()
     }
 }
@@ -686,14 +759,24 @@ impl fmt::Debug for Session {
 impl Session {
     fn new(id: u32, send: AeadKey, recv: AeadKey, initiator: bool, created: Instant) -> Session {
         Session {
-            id,
             initiator,
-            send,
+            sealer: Arc::new(Sealer {
+                id,
+                key: send,
+                next: AtomicU64::new(0),
+                created,
+            }),
             recv,
-            next_send: 0,
             replay: ReplayWindow::new(),
-            created,
         }
+    }
+
+    /// Changes the session id. Only before the sealer is shared.
+    #[cfg(test)]
+    pub(crate) fn set_id(&mut self, id: u32) {
+        Arc::get_mut(&mut self.sealer)
+            .expect("the sealer is not shared yet")
+            .id = id;
     }
 
     #[cfg(test)]
@@ -715,12 +798,17 @@ impl Session {
 
     /// The session id in every header of this session.
     pub fn id(&self) -> u32 {
-        self.id
+        self.sealer.id
     }
 
     /// True on the client (the side that started the handshake).
     pub fn is_initiator(&self) -> bool {
         self.initiator
+    }
+
+    /// The send half, to seal from another thread too. It shares the counter with `seal`.
+    pub fn sealer(&self) -> Arc<Sealer> {
+        Arc::clone(&self.sealer)
     }
 
     /// Seals `payload` into one datagram, written to `out` (cleared first).
@@ -731,25 +819,7 @@ impl Session {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        out.clear();
-        if matches!(kind, Kind::HandshakeInit | Kind::HandshakeResp) {
-            return Err(SessionError::WrongKind);
-        }
-        if payload.len() > MAX_INNER {
-            return Err(SessionError::TooLong);
-        }
-        let counter = self.next_send;
-        if counter >= REKEY_AFTER_MESSAGES {
-            return Err(SessionError::Exhausted);
-        }
-        // Use the counter up before encrypting, so it is never used twice.
-        self.next_send = counter + 1;
-        Header::new(kind, self.id, path, counter).write(out);
-        out.extend_from_slice(payload);
-        let (header, body) = out.split_at_mut(HEADER_LEN);
-        let tag = self.send.seal_in_place(counter, header, body);
-        out.extend_from_slice(&tag);
-        Ok(())
+        self.sealer.seal(kind, path, payload, out)
     }
 
     /// Opens one datagram. The payload is written to `out` (cleared first); returns the kind
@@ -760,7 +830,7 @@ impl Session {
         if matches!(header.kind, Kind::HandshakeInit | Kind::HandshakeResp) {
             return Err(SessionError::WrongKind);
         }
-        if header.session != self.id {
+        if header.session != self.id() {
             return Err(SessionError::WrongSession);
         }
         let len = body
@@ -795,13 +865,13 @@ impl Session {
 
     /// True once a new handshake is due: the session is 120 s old, or has sent 2^60 messages.
     pub fn needs_rekey(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) >= REKEY_AFTER_TIME
-            || self.next_send >= REKEY_AFTER_MESSAGES
+        now.saturating_duration_since(self.sealer.created) >= REKEY_AFTER_TIME
+            || self.sealer.next_counter() >= REKEY_AFTER_MESSAGES
     }
 
     /// True once the session is 180 s old and must not be used any more.
     pub fn is_expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) >= REJECT_AFTER_TIME
+        now.saturating_duration_since(self.sealer.created) >= REJECT_AFTER_TIME
     }
 }
 
@@ -872,9 +942,21 @@ impl Rotating {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        match self.previous.as_mut() {
-            Some(previous) if !self.confirmed => previous.seal(kind, path, payload, out),
-            _ => self.current.seal(kind, path, payload, out),
+        self.sending().sealer.seal(kind, path, payload, out)
+    }
+
+    /// The sealer `seal` uses now: the current session's, or the previous one's while the
+    /// current one is not confirmed. A holder must take it again after `rotate`, after `open`
+    /// confirmed a session, and after `drop_expired`.
+    pub fn sealer(&self) -> Arc<Sealer> {
+        Arc::clone(&self.sending().sealer)
+    }
+
+    /// The session that seals now.
+    fn sending(&self) -> &Session {
+        match self.previous.as_ref() {
+            Some(previous) if !self.confirmed => previous,
+            _ => &self.current,
         }
     }
 

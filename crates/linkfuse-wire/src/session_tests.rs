@@ -1,6 +1,8 @@
 //! Tests of the handshake and the sessions.
 
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -550,7 +552,7 @@ fn needs_rekey_after_120s() {
 fn needs_rekey_and_refuses_to_seal_at_2_pow_60_messages() {
     let now = Instant::now();
     let mut p = handshake(now);
-    p.client.next_send = REKEY_AFTER_MESSAGES - 1;
+    set_next_send(&p.client, REKEY_AFTER_MESSAGES - 1);
     assert!(!p.client.needs_rekey(now));
     let d = seal(&mut p.client, Kind::Data, 0, b"last");
     assert!(p.client.needs_rekey(now));
@@ -560,7 +562,7 @@ fn needs_rekey_and_refuses_to_seal_at_2_pow_60_messages() {
         p.client.seal(Kind::Data, 0, b"one more", &mut out),
         Err(SessionError::Exhausted)
     );
-    assert_eq!(p.client.next_send, REKEY_AFTER_MESSAGES);
+    assert_eq!(next_send(&p.client), REKEY_AFTER_MESSAGES);
     // A received counter at or over the limit is refused before decrypting.
     let mut forged = Vec::new();
     Header::new(Kind::Data, p.server.id(), 0, REKEY_AFTER_MESSAGES).write(&mut forged);
@@ -638,10 +640,10 @@ fn rotating_with_equal_session_ids_tries_both() {
     let mut server_old = a.server;
     let mut server_new = b.server;
     // Force a session id collision.
-    server_new.id = server_old.id;
-    sender_old.id = server_old.id;
+    server_new.set_id(server_old.id());
+    sender_old.set_id(server_old.id());
     let d = seal(&mut sender_old, Kind::Data, 0, b"old");
-    server_old.id = server_new.id;
+    server_old.set_id(server_new.id());
     let mut rot = Rotating::new(server_old);
     rot.rotate(server_new);
     let mut got = Vec::new();
@@ -653,7 +655,10 @@ fn rotating_with_equal_session_ids_tries_both() {
 fn session_keys_zeroised_on_drop() {
     let p = handshake(Instant::now());
     let client = p.client;
-    let keys = [*client.send.key_for_test(), *client.recv.key_for_test()];
+    let keys = [
+        *client.sealer.key.key_for_test(),
+        *client.recv.key_for_test(),
+    ];
     assert!(keys.iter().all(|k| k != &[0; 32]));
     assert_ne!(keys[0], keys[1]);
     let _ = take_dropped_keys();
@@ -669,13 +674,13 @@ fn moving_a_session_does_not_copy_its_keys() {
     // behind in the old place.
     let s = Session::from_keys(1, &[1; 32], &[2; 32], true, Instant::now());
     let before = (
-        std::ptr::from_ref(s.send.key_for_test()),
+        std::ptr::from_ref(s.sealer.key.key_for_test()),
         std::ptr::from_ref(s.recv.key_for_test()),
     );
     let moved = Box::new(Some(s));
     let s = moved.as_ref().as_ref().expect("session");
     let after = (
-        std::ptr::from_ref(s.send.key_for_test()),
+        std::ptr::from_ref(s.sealer.key.key_for_test()),
         std::ptr::from_ref(s.recv.key_for_test()),
     );
     assert_eq!(before, after);
@@ -842,7 +847,7 @@ fn header_ad_known_answer() {
     let send_key = [0x42u8; 32];
     let recv_key = [0x24u8; 32];
     let mut session = Session::from_keys(0x0A0B_0C0D, &send_key, &recv_key, true, Instant::now());
-    session.next_send = 0x0102_0304_0506;
+    set_next_send(&session, 0x0102_0304_0506);
     let payload = b"known answer payload";
     let mut out = Vec::new();
     session
@@ -878,6 +883,228 @@ fn header_ad_known_answer() {
     let mut got = Vec::new();
     assert_eq!(peer.open(&out, &mut got), Ok((Kind::Data, 9)));
     assert_eq!(got, payload);
+}
+
+/// The sealed bytes for fixed keys, as the code made them before the send half became shared
+/// (captured from commit e1d4c97). The wire format must not change.
+#[test]
+fn session_seal_output_is_unchanged() {
+    let mut session =
+        Session::from_keys(0x1122_3344, &[0x07; 32], &[0x09; 32], false, Instant::now());
+    let mut sealed = Vec::new();
+    let mut out = Vec::new();
+    for (kind, path, payload) in [
+        (Kind::Data, 2, &b"first payload"[..]),
+        (Kind::Keepalive, 0, &b""[..]),
+        (Kind::PathActive, 7, &[0xa5; 5][..]),
+    ] {
+        session.seal(kind, path, payload, &mut out).expect("seal");
+        sealed.push(hex(&out));
+    }
+    assert_eq!(
+        sealed,
+        [
+            "0103020011223344000000000000000051ed5b7f144b749cb91e6b61ad17c45cfd9d00363e2a8cac177fca4bc4",
+            "0104000011223344000000000000000116bc010ce9a7c4255a4d60329b2e1f14",
+            "010507001122334400000000000000023270f65a17dbf38b26a34e45a182285954f646d0d5",
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shared send half.
+// ---------------------------------------------------------------------------------------------
+
+fn next_send(s: &Session) -> u64 {
+    s.sealer.next.load(Ordering::Relaxed)
+}
+
+fn set_next_send(s: &Session, next: u64) {
+    s.sealer.next.store(next, Ordering::Relaxed);
+}
+
+/// Opens every datagram in counter order (so none falls out of the replay window), checks
+/// each payload against what was sealed, and returns the counters in that order.
+fn open_in_counter_order(peer: &mut Session, sealed: Vec<(u8, Vec<u8>, Vec<u8>)>) -> Vec<u64> {
+    let mut sealed: Vec<(u64, u8, Vec<u8>, Vec<u8>)> = sealed
+        .into_iter()
+        .map(|(path, payload, d)| {
+            (
+                Header::parse(&d).expect("header").0.counter,
+                path,
+                payload,
+                d,
+            )
+        })
+        .collect();
+    sealed.sort_by_key(|s| s.0);
+    for (counter, path, payload, d) in &sealed {
+        assert_eq!(
+            open(peer, d),
+            Ok((Kind::Data, *path, payload.clone())),
+            "counter {counter}"
+        );
+    }
+    sealed.into_iter().map(|s| s.0).collect()
+}
+
+#[test]
+fn two_threads_sealing_at_once_use_each_counter_once() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<Sealer>();
+    const EACH: u32 = 10_000;
+    let mut p = handshake(Instant::now());
+    let sealer = p.server.sealer();
+    let threads: Vec<_> = (0..2u8)
+        .map(|path| {
+            let sealer = Arc::clone(&sealer);
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                (0..EACH)
+                    .map(|i| {
+                        let payload = i.to_be_bytes().to_vec();
+                        sealer
+                            .seal(Kind::Data, path, &payload, &mut out)
+                            .expect("seal");
+                        (path, payload, out.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut sealed = Vec::new();
+    for t in threads {
+        sealed.extend(t.join().expect("thread"));
+    }
+    assert_eq!(sealed.len(), 2 * EACH as usize);
+    let counters = open_in_counter_order(&mut p.client, sealed);
+    assert_eq!(counters, (0..u64::from(2 * EACH)).collect::<Vec<_>>());
+    // The session seals with the same counter.
+    let d = seal(&mut p.server, Kind::Data, 0, b"after");
+    assert_eq!(
+        Header::parse(&d).expect("header").0.counter,
+        u64::from(2 * EACH)
+    );
+}
+
+#[test]
+fn sealing_stops_at_the_counter_limit_under_a_race() {
+    const LEFT: u64 = 50;
+    const THREADS: usize = 8;
+    const TRIES: usize = 100;
+    let now = Instant::now();
+    let mut p = handshake(now);
+    set_next_send(&p.server, REKEY_AFTER_MESSAGES - LEFT);
+    let sealer = p.server.sealer();
+    let threads: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let sealer = Arc::clone(&sealer);
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let mut sealed = Vec::new();
+                let mut refused = Vec::new();
+                for i in 0..TRIES {
+                    let payload = vec![t as u8, i as u8];
+                    match sealer.seal(Kind::Data, 1, &payload, &mut out) {
+                        Ok(()) => sealed.push((1, payload, out.clone())),
+                        Err(e) => {
+                            assert!(out.is_empty(), "out is cleared on error");
+                            refused.push(e);
+                        }
+                    }
+                }
+                (sealed, refused)
+            })
+        })
+        .collect();
+    let mut sealed = Vec::new();
+    let mut refused = Vec::new();
+    for t in threads {
+        let (s, r) = t.join().expect("thread");
+        sealed.extend(s);
+        refused.extend(r);
+    }
+    assert_eq!(sealed.len() as u64, LEFT);
+    assert_eq!(refused.len() as u64, (THREADS * TRIES) as u64 - LEFT);
+    assert!(
+        refused.iter().all(|e| *e == SessionError::Exhausted),
+        "{refused:?}"
+    );
+    let counters = open_in_counter_order(&mut p.client, sealed);
+    assert_eq!(
+        counters,
+        (REKEY_AFTER_MESSAGES - LEFT..REKEY_AFTER_MESSAGES).collect::<Vec<_>>()
+    );
+    // The counter stops at the limit, so it can never wrap.
+    assert_eq!(next_send(&p.server), REKEY_AFTER_MESSAGES);
+    assert!(p.server.needs_rekey(now));
+    let mut out = Vec::new();
+    assert_eq!(
+        p.server.seal(Kind::Data, 0, b"x", &mut out),
+        Err(SessionError::Exhausted)
+    );
+}
+
+#[test]
+fn rotating_sealer_is_the_previous_until_confirmed() {
+    /// The session id `Rotating::seal` uses and the one its sealer uses, which must agree.
+    fn ids(r: &mut Rotating) -> (u32, u32) {
+        let mut out = Vec::new();
+        r.seal(Kind::Data, 0, b"seal", &mut out).expect("seal");
+        let by_seal = Header::parse(&out).expect("header").0.session;
+        r.sealer()
+            .seal(Kind::Data, 0, b"sealer", &mut out)
+            .expect("seal");
+        (by_seal, Header::parse(&out).expect("header").0.session)
+    }
+    let now = Instant::now();
+    let p = handshake(now);
+    let old_id = p.server.id();
+    let mut client = Rotating::new(p.client);
+    let mut server = Rotating::new(p.server);
+    // One session only: it is used, confirmed or not.
+    assert_eq!(ids(&mut server), (old_id, old_id));
+    assert!(Arc::ptr_eq(&server.sealer(), &server.current().sealer()));
+
+    let later = now + Duration::from_secs(120);
+    let (init, msg) = Initiator::new(&p.client_key, &p.server_key.public, later).expect("init");
+    let (s2, resp) = Responder::new()
+        .respond(&p.server_key, &p.client_key.public, &msg, later)
+        .expect("respond");
+    let new_id = s2.id();
+    server.rotate(s2);
+    // Not confirmed: the previous session's sealer.
+    assert_eq!(ids(&mut server), (old_id, old_id));
+    let previous = server.previous().expect("previous").sealer();
+    assert!(Arc::ptr_eq(&server.sealer(), &previous));
+
+    // The client switches at once: its new session is confirmed for it.
+    client.rotate(init.finish(&resp).expect("finish"));
+    assert_eq!(ids(&mut client), (new_id, new_id));
+    assert!(Arc::ptr_eq(&client.sealer(), &client.current().sealer()));
+
+    // A packet under the new keys confirms them on the server.
+    let mut out = Vec::new();
+    client.seal(Kind::Data, 0, b"new", &mut out).expect("seal");
+    let mut got = Vec::new();
+    assert!(server.open(&out, &mut got).is_ok());
+    assert_eq!(ids(&mut server), (new_id, new_id));
+    assert!(Arc::ptr_eq(&server.sealer(), &server.current().sealer()));
+    assert!(!Arc::ptr_eq(&server.sealer(), &previous));
+}
+
+#[test]
+fn the_send_key_is_wiped_when_the_last_sealer_drops() {
+    let session = Session::from_keys(1, &[1; 32], &[2; 32], true, Instant::now());
+    let sealer = session.sealer();
+    let _ = take_dropped_keys();
+    drop(session);
+    // Only the receive key: the sealer still holds the send key.
+    assert_eq!(take_dropped_keys(), vec![[0u8; 32]]);
+    let mut out = Vec::new();
+    sealer.seal(Kind::Data, 0, b"x", &mut out).expect("seal");
+    drop(sealer);
+    assert_eq!(take_dropped_keys(), vec![[0u8; 32]]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -964,7 +1191,7 @@ fn a_packet_cannot_be_opened_by_another_session_with_the_same_id() {
     let now = Instant::now();
     let mut a = handshake(now);
     let mut b = handshake(now);
-    b.server.id = a.client.id();
+    b.server.set_id(a.client.id());
     let d = seal(&mut a.client, Kind::Data, 0, b"x");
     assert_eq!(open(&mut b.server, &d), Err(SessionError::Decrypt));
     assert!(open(&mut a.server, &d).is_ok());
@@ -991,20 +1218,20 @@ fn open_refuses_a_datagram_over_max_inner_and_refused_seal_keeps_the_counter() {
     Header::new(Kind::Data, p.server.id(), 0, 0).write(&mut d);
     d.extend_from_slice(&vec![0u8; MAX_INNER + 1 + TAG_LEN]);
     assert_eq!(open(&mut p.server, &d), Err(SessionError::TooLong));
-    let before = p.client.next_send;
+    let before = next_send(&p.client);
     let mut out = vec![1, 2, 3];
     assert_eq!(
         p.client.seal(Kind::Data, 0, &[0; MAX_INNER + 1], &mut out),
         Err(SessionError::TooLong)
     );
-    assert_eq!(p.client.next_send, before);
+    assert_eq!(next_send(&p.client), before);
     assert!(out.is_empty(), "out is cleared on error");
 }
 
 #[test]
 fn counter_limit_is_inclusive_below_and_stays_refused() {
     let mut p = handshake(Instant::now());
-    p.client.next_send = REKEY_AFTER_MESSAGES - 1;
+    set_next_send(&p.client, REKEY_AFTER_MESSAGES - 1);
     let last = seal(&mut p.client, Kind::Data, 0, b"last");
     assert_eq!(
         Header::parse(&last).expect("header").0.counter,
@@ -1023,7 +1250,7 @@ fn counter_limit_is_inclusive_below_and_stays_refused() {
         );
         assert!(out.is_empty());
     }
-    assert_eq!(p.client.next_send, REKEY_AFTER_MESSAGES);
+    assert_eq!(next_send(&p.client), REKEY_AFTER_MESSAGES);
 }
 
 #[test]
@@ -1061,7 +1288,7 @@ fn far_jump_forward_refuses_everything_old() {
     let early: Vec<Vec<u8>> = (0..10)
         .map(|_| seal(&mut p.client, Kind::Data, 0, b"e"))
         .collect();
-    p.client.next_send = (1 << 50) - 1;
+    set_next_send(&p.client, (1 << 50) - 1);
     let just_below = seal(&mut p.client, Kind::Data, 0, b"below");
     let far = seal(&mut p.client, Kind::Data, 0, b"far");
     assert!(open(&mut p.server, &early[3]).is_ok());

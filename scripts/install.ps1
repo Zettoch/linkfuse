@@ -231,6 +231,7 @@ try {
     # view, the one LinkFuse reads. If this fails, the records still work as before.
     $hklm = $null
     $key = $null
+    $stage = ''
     try {
         $view = [Microsoft.Win32.RegistryView]::Registry64
         $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
@@ -266,11 +267,27 @@ try {
                 [Security.AccessControl.PropagationFlags]::None,
                 [Security.AccessControl.AccessControlType]::Allow)))
         }
+        $stage = 'set'
         $key.SetAccessControl($acl)
         Write-Host '  pairing records: only administrators can change HKLM\SOFTWARE\LinkFuse'
     } catch {
         $why = $_.Exception.Message
-        Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse could not be set ($why)." -ForegroundColor Yellow
+        # Did the key itself get the permissions, and only passing them to the keys below fail?
+        $keyDone = $false
+        if ($stage -eq 'set' -and $key) {
+            try {
+                $now = $key.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
+                $count = $now.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).Count
+                $keyDone = $now.AreAccessRulesProtected -and $count -eq $rules.Count
+            } catch { $keyDone = $false }
+        }
+        if ($keyDone) {
+            Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse were set, but passing them to the keys" -ForegroundColor Yellow
+            Write-Host "  below it failed ($why)." -ForegroundColor Yellow
+            Write-Host '  A record that was there before may keep its old permissions.' -ForegroundColor Yellow
+        } else {
+            Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse could not be set ($why)." -ForegroundColor Yellow
+        }
         Write-Host '  The pairing records still work.' -ForegroundColor Yellow
     } finally {
         if ($key) { $key.Dispose() }

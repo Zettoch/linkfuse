@@ -143,7 +143,12 @@ impl RecordSource {
         let found = match &self.config {
             Some(config) => {
                 pairing_record::look_up(store.as_ref(), config, cfg)
-                    .map_err(|e| format!("the pairing record can't be read ({e}). Pair again"))?
+                    .map_err(|e| {
+                        let why = e.to_string();
+                        // Pairing again can't help until the Windows user is found.
+                        pairing_record::unknown_user_advice(&why)
+                            .map_or_else(|| format!("the pairing record can't be read ({why}). Pair again"), Into::into)
+                    })?
                     .0
             }
             None => PairingCheck::Missing,
@@ -1069,7 +1074,8 @@ mod tests {
         let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::default());
         assert!(setup.is_none(), "no tunnel");
         let why = why.expect("a warning");
-        assert!(why.contains(crate::pairing_record::UNKNOWN_USER_TEXT) && why.contains("Pair again"), "{why}");
+        // Pairing again can't help until the user is found, so the text doesn't say so.
+        assert_eq!(why, crate::pairing_record::UNKNOWN_USER_ADVICE);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

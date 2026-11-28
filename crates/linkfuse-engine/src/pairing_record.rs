@@ -52,6 +52,16 @@ pub fn other_file_text(other: &Path) -> String {
 /// (`whoami` failed, or its answer wasn't understood).
 pub const UNKNOWN_USER_TEXT: &str = "the Windows user couldn't be found";
 
+/// What to tell the user when the Windows user couldn't be found. Pairing again does not help:
+/// no record is saved until the user is found.
+pub const UNKNOWN_USER_ADVICE: &str =
+    "LinkFuse couldn't find your Windows user. Try again later or restart LinkFuse.";
+
+/// [`UNKNOWN_USER_ADVICE`] when `why` (an error's text) says the Windows user couldn't be found.
+pub fn unknown_user_advice(why: &str) -> Option<&'static str> {
+    why.contains(UNKNOWN_USER_TEXT).then_some(UNKNOWN_USER_ADVICE)
+}
+
 /// The error for a check that needs this Windows user while it isn't known.
 fn unknown_user() -> io::Error {
     io::Error::other(UNKNOWN_USER_TEXT)
@@ -561,6 +571,22 @@ mod tests {
         known.write(own_file(), &record_for("203.0.113.9:443")).expect("write");
         assert_eq!(MemoryStore::for_user(TEST_USER).other_file(copied_file()).expect("other"), None);
         assert_eq!(known.other_file(copied_file()).expect("other"), Some(own_file().to_path_buf()));
+    }
+
+    #[test]
+    fn an_unknown_user_gets_advice_that_is_not_pair_again() {
+        assert_eq!(
+            UNKNOWN_USER_ADVICE,
+            "LinkFuse couldn't find your Windows user. Try again later or restart LinkFuse."
+        );
+        let store = MemoryStore::unknown_user();
+        let read = store.other_file(copied_file()).expect_err("fail closed").to_string();
+        let write = store.write(copied_file(), &record_for("198.51.100.66:443")).expect_err("not saved").to_string();
+        for why in [read, write] {
+            assert_eq!(unknown_user_advice(&why), Some(UNKNOWN_USER_ADVICE), "{why}");
+        }
+        assert_eq!(unknown_user_advice("access denied"), None);
+        assert!(!UNKNOWN_USER_ADVICE.to_lowercase().contains("pair"));
     }
 
     #[cfg(windows)]

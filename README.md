@@ -526,9 +526,10 @@ you confirmed a pairing for another settings file, LinkFuse says so, names that 
 offers only *Pair again…*, no *Confirm*: don't pair the copy unless you moved your settings.
 The warning stays while you pair. If the settings file was changed outside LinkFuse, or is
 another one than you confirmed, *Pair again…* starts with the pairing you confirmed (or empty,
-if that record can't be read), never with the one in the file. If Windows can't say which user
-you are, LinkFuse can't check this: the tunnel stays off, and pairing saves no record until
-it can. Proxy mode doesn't use the tunnel, so it doesn't need the record.
+if that record can't be read or used), never with the one in the file. If Windows can't say
+which user you are, LinkFuse can't check this: the tunnel stays off, and pairing saves no
+record until it can. LinkFuse then says it couldn't find your Windows user: try again later
+or restart LinkFuse. Proxy mode doesn't use the tunnel, so it doesn't need the record.
 
 ### Which connections use it
 

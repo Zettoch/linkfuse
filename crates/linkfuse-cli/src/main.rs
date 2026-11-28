@@ -475,12 +475,16 @@ fn pair_with(
     let server = ask(input, out, "Server address (ip or ip:port, port 443 if left out): ", check_server_address)?;
     let server_key = ask(input, out, "Server's public key (from its install script): ", |t| check_server_key(t, &own))?;
     let cfg = save_pair(cfg_path, server, &server_key)?;
-    store.write(cfg_path, &PairingRecord { server, server_key }).with_context(|| {
-        format!(
-            "saved in {}, but the pairing record could not be saved, so the tunnel stays off. Run \
-             `linkfuse server confirm` in a console started as administrator",
+    store.write(cfg_path, &PairingRecord { server, server_key }).map_err(|e| {
+        // Confirming can't work until the Windows user is found, so the text says what helps.
+        let next = pairing_record::unknown_user_advice(&e.to_string()).map_or_else(
+            || "Run `linkfuse server confirm` in a console started as administrator".to_string(),
+            str::to_string,
+        );
+        anyhow::Error::new(e).context(format!(
+            "saved in {}, but the pairing record could not be saved, so the tunnel stays off. {next}",
             cfg_path.display()
-        )
+        ))
     })?;
     writeln!(out, "\n{}", paired_text(&cfg, cfg_path))?;
     Ok(())
@@ -1289,6 +1293,9 @@ mod record_tests {
         let text = format!("{err:#}");
         assert!(text.contains("the pairing record could not be saved"), "{text}");
         assert!(text.contains(pairing_record::UNKNOWN_USER_TEXT), "{text}");
+        // It says what helps, not "confirm" (that can't work until the user is found).
+        assert!(text.contains(pairing_record::UNKNOWN_USER_ADVICE), "{text}");
+        assert!(!text.contains("server confirm"), "{text}");
         assert_eq!(store.read(&cfg_path).expect("read"), None);
         // Confirm: refused before asking, nothing saved.
         let cfg = Config::load(&cfg_path).expect("saved");

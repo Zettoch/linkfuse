@@ -11,7 +11,9 @@ mod core;
 pub mod keyfile;
 pub mod testing;
 
-pub use crate::core::{DEFAULT_CLIENT_INNER, Ipv4Net, PacketDevice, ServerConfig, run};
+pub use crate::core::{
+    DEFAULT_CLIENT_INNER, Ipv4Net, MAX_READ_BATCH, PacketDevice, ServerConfig, run,
+};
 
 /// Checks the length of one read from a packet device. A read of 0 bytes means the device is
 /// gone: it is an error, so the server stops (and systemd restarts it) instead of spinning.

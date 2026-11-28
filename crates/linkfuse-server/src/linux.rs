@@ -8,7 +8,7 @@
 //! restart the server after 78 (`RestartPreventExitStatus=78`), so a missing PC key does not
 //! make a restart loop.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
@@ -17,11 +17,19 @@ use std::sync::Arc;
 use linkfuse_server::cli::{self, Command, USAGE};
 use linkfuse_server::config::{self, Config, DEFAULT_CONFIG_TEXT};
 use linkfuse_server::keyfile;
-use linkfuse_server::{DEFAULT_CLIENT_INNER, PacketDevice, ServerConfig, checked_read_len};
+use linkfuse_server::{
+    DEFAULT_CLIENT_INNER, MAX_READ_BATCH, PacketDevice, ServerConfig, checked_read_len,
+};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::MAX_INNER;
 use tokio::net::UdpSocket;
-use tracing::{error, info};
+use tracing::{debug, error, info};
+// The offload parts of tun-rs are public but hidden from its docs. If an update moves them,
+// the build fails; nothing changes quietly.
+use tun_rs::{
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+    gso_split,
+};
 
 /// The config is wrong or incomplete (sysexits.h EX_CONFIG).
 const EXIT_CONFIG: u8 = 78;
@@ -206,22 +214,16 @@ fn check_mtu(device: &str, mtu: u16) -> Result<(), Failure> {
 }
 
 async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result<(), Failure> {
-    // Attach only: no address, MTU or up/down change, so no CAP_NET_ADMIN is needed. Attaching
-    // to a persistent device works for its owner (`ip tuntap add ... user linkfuse`).
-    let device = tun_rs::DeviceBuilder::new()
-        .name(cfg.tun_name.as_str())
-        .inherit_enable_state()
-        .build_async()
-        .map_err(|e| {
-            stopped(io::Error::new(
-                e.kind(),
-                format!(
-                    "could not open the TUN device {} ({e}). systemd makes it before the server starts: start the server with systemctl",
-                    cfg.tun_name
-                ),
-            ))
-        })?;
-    check_mtu(&cfg.tun_name, device.mtu().map_err(stopped)?)?;
+    let device = Tun::open(&cfg.tun_name).map_err(|e| {
+        stopped(io::Error::new(
+            e.kind(),
+            format!(
+                "could not open the TUN device {} ({e}). systemd makes it before the server starts: start the server with systemctl",
+                cfg.tun_name
+            ),
+        ))
+    })?;
+    check_mtu(&cfg.tun_name, device.dev.mtu().map_err(stopped)?)?;
     let socket = UdpSocket::bind(SocketAddr::V4(cfg.listen))
         .await
         .map_err(|e| {
@@ -233,6 +235,7 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result
     info!(
         listen = %cfg.listen,
         device = %cfg.tun_name,
+        offload = device.offload.is_some(),
         "the server is running"
     );
     let server_cfg = ServerConfig {
@@ -241,27 +244,224 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result
         client,
         client_inner: DEFAULT_CLIENT_INNER,
     };
-    linkfuse_server::run(server_cfg, socket, Arc::new(Tun(device)))
+    linkfuse_server::run(server_cfg, socket, Arc::new(device))
         .await
         .map_err(stopped)
 }
 
+/// The most packets one offload read may hold. The service sets the device's `gso_max_segs`
+/// to this, so the kernel makes no longer run; a longer one would be dropped whole.
+const OFFLOAD_SEGMENTS: usize = MAX_READ_BATCH;
+
+/// The read buffer with offload: a virtio-net header and the biggest IPv4 packet.
+const OFFLOAD_READ: usize = VIRTIO_NET_HDR_LEN + 65_535;
+
+/// virtio_net.h: the header's flag for a checksum still to be done, and its GSO types.
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
 /// The Linux TUN device as the server's packet device.
-struct Tun(tun_rs::AsyncDevice);
+///
+/// With offload (`IFF_VNET_HDR`, TCP and UDP segmentation offload), the kernel may hand over a
+/// run of TCP or UDP segments of one flow as one big packet with a virtio-net header. It is
+/// split here into plain packets, each with its own IP and transport header and checksums,
+/// before the server sees them. So each real packet still goes through the server's checks on
+/// its own (its length among them). Packets written to the device stay plain: each write has
+/// a header that says "no offload".
+struct Tun {
+    dev: tun_rs::AsyncDevice,
+    /// With offload: the buffer for one read.
+    offload: Option<tokio::sync::Mutex<Vec<u8>>>,
+}
+
+impl Tun {
+    /// Attaches to the device. Attach only: no address, MTU or up/down change, so no
+    /// CAP_NET_ADMIN is needed. Attaching to a persistent device works for its owner
+    /// (`ip tuntap add ... user linkfuse`), and so does turning on offload for this attach.
+    /// Without offload the server still works, one packet per read.
+    fn open(name: &str) -> io::Result<Tun> {
+        let builder = || {
+            tun_rs::DeviceBuilder::new()
+                .name(name)
+                .inherit_enable_state()
+        };
+        match builder().offload(true).build_async() {
+            Ok(dev) if dev.tcp_gso() => {
+                return Ok(Tun {
+                    dev,
+                    offload: Some(tokio::sync::Mutex::new(vec![0u8; OFFLOAD_READ])),
+                });
+            }
+            Ok(_) => info!("TUN offload is not available; one packet per read"),
+            Err(e) => info!(error = %e, "TUN offload is not available; one packet per read"),
+        }
+        Ok(Tun {
+            dev: builder().build_async()?,
+            offload: None,
+        })
+    }
+
+    /// One offload read, split into `bufs`. Returns how many packets; 0 when the read held
+    /// nothing usable (it is dropped).
+    async fn recv_offload<B: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        raw: &tokio::sync::Mutex<Vec<u8>>,
+        bufs: &mut [B],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        let mut raw = raw.lock().await;
+        // 0 bytes is an error: the server stops and systemd restarts it, no busy loop.
+        let n = checked_read_len(self.dev.recv(&mut raw).await?)?;
+        let read = raw.get_mut(..n).unwrap_or_default();
+        match split_offload_read(read, bufs, lens) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                debug!(error = %e, "dropped a packet from the TUN device");
+                Ok(0)
+            }
+        }
+    }
+}
 
 impl PacketDevice for Tun {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // 0 bytes is an error: the server stops and systemd restarts it, no busy loop.
-        checked_read_len(self.0.recv(buf).await?)
+        match &self.offload {
+            // 0 bytes is an error: the server stops and systemd restarts it, no busy loop.
+            None => checked_read_len(self.dev.recv(buf).await?),
+            // The server reads with `recv_batch`. A run of more than one packet does not fit
+            // in one buffer and is dropped; 0 bytes is a packet that is not IPv4.
+            Some(raw) => {
+                let mut lens = [0];
+                let n = self.recv_offload(raw, &mut [buf], &mut lens).await?;
+                Ok(if n == 1 { lens[0] } else { 0 })
+            }
+        }
     }
 
     async fn send(&self, packet: &[u8]) -> io::Result<()> {
-        let n = self.0.send(packet).await?;
+        let n = match self.offload {
+            None => self.dev.send(packet).await?,
+            Some(_) => {
+                // An all-zero header: no checksum to do, no segmentation.
+                let header = [0u8; VIRTIO_NET_HDR_LEN];
+                let parts = [IoSlice::new(&header), IoSlice::new(packet)];
+                self.dev.send_vectored(&parts).await?.saturating_sub(VIRTIO_NET_HDR_LEN)
+            }
+        };
         if n != packet.len() {
             return Err(io::Error::other("the TUN device took only part of a packet"));
         }
         Ok(())
     }
+
+    fn batch_size(&self) -> usize {
+        if self.offload.is_some() {
+            OFFLOAD_SEGMENTS
+        } else {
+            1
+        }
+    }
+
+    async fn recv_batch(&self, bufs: &mut [Vec<u8>], lens: &mut [usize]) -> io::Result<usize> {
+        match &self.offload {
+            Some(raw) => self.recv_offload(raw, bufs, lens).await,
+            None => {
+                let (Some(buf), Some(len)) = (bufs.first_mut(), lens.first_mut()) else {
+                    return Ok(0);
+                };
+                *len = self.recv(buf).await?;
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// Splits one offload read (a virtio-net header, then a packet) into plain packets: packet `i`
+/// into `bufs[i]`, its length into `lens[i]`. Returns how many. An error when the read is
+/// malformed, or when its packets do not fit in `bufs`.
+fn split_offload_read<B: AsRef<[u8]> + AsMut<[u8]>>(
+    read: &mut [u8],
+    bufs: &mut [B],
+    lens: &mut [usize],
+) -> io::Result<usize> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    if read.len() <= VIRTIO_NET_HDR_LEN {
+        return Err(bad("shorter than its header"));
+    }
+    let (head, packet) = read.split_at_mut(VIRTIO_NET_HDR_LEN);
+    let mut hdr = VirtioNetHdr::decode(head)?;
+    if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+        if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+            finish_checksum(packet, usize::from(hdr.csum_start), usize::from(hdr.csum_offset))
+                .ok_or_else(|| bad("its checksum fields are out of range"))?;
+        }
+        let (Some(buf), Some(len)) = (bufs.first_mut(), lens.first_mut()) else {
+            return Err(bad("no buffer"));
+        };
+        let out = buf
+            .as_mut()
+            .get_mut(..packet.len())
+            .ok_or_else(|| bad("longer than a buffer"))?;
+        out.copy_from_slice(packet);
+        *len = packet.len();
+        return Ok(1);
+    }
+    // A run of segments. Only IPv4 comes: the device has no IPv6 address or route.
+    if packet.first().map(|b| b >> 4) != Some(4) {
+        return Err(bad("a segment run that is not IPv4"));
+    }
+    // The kernel's header length is not reliable for forwarded packets; use the transport
+    // header's own length, as tun-rs does.
+    let csum_start = usize::from(hdr.csum_start);
+    let transport = match hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN {
+        VIRTIO_NET_HDR_GSO_TCPV4 => {
+            let offset = packet
+                .get(csum_start + 12)
+                .ok_or_else(|| bad("a TCP run without a TCP header"))?;
+            let len = usize::from(offset >> 4) * 4;
+            if !(20..=60).contains(&len) {
+                return Err(bad("a TCP run with a bad header length"));
+            }
+            len
+        }
+        VIRTIO_NET_HDR_GSO_UDP_L4 => 8,
+        _ => return Err(bad("an unknown kind of segment run")),
+    };
+    hdr.hdr_len = u16::try_from(csum_start + transport).map_err(|_| bad("a header too long"))?;
+    // Checks the rest (sizes, checksum place, buffer space) and makes each packet's headers
+    // and checksums.
+    let n = gso_split(packet, hdr, bufs, lens, 0, false)?;
+    Ok(n)
+}
+
+/// Finishes a checksum the kernel left to do: the ones' complement sum from `start` to the
+/// end, over the partial sum it left at `start + offset`. `None` when the fields are out of
+/// range.
+fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Option<()> {
+    let at = start.checked_add(offset)?;
+    let field = packet.get(at..at.checked_add(2)?)?;
+    let initial = u32::from(u16::from_be_bytes([field[0], field[1]]));
+    packet.get_mut(at..at + 2)?.fill(0);
+    let mut sum = initial;
+    for pair in packet.get(start..)?.chunks(2) {
+        let word = u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]);
+        sum += u32::from(word);
+        // Fold now and then, so the sum never overflows.
+        if sum > 0xFFFF_0000 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+    }
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    // 0 goes out as 0xFFFF, the same in ones' complement: for UDP, 0 would mean "no checksum".
+    let checksum = match !u16::try_from(sum).ok()? {
+        0 => 0xFFFF,
+        c => c,
+    };
+    packet.get_mut(at..at + 2)?.copy_from_slice(&checksum.to_be_bytes());
+    Some(())
 }
 
 #[cfg(test)]
@@ -291,5 +491,212 @@ mod tests {
             assert!(failure.message.contains(&mtu.to_string()), "{}", failure.message);
         }
         assert!(check_mtu("lf0", 0).is_ok());
+    }
+
+    // ---- Offload reads ----
+
+    const SRC: [u8; 4] = [203, 0, 113, 20];
+    const DST: [u8; 4] = [198, 18, 0, 2];
+
+    /// The ones' complement sum of `data` on top of `initial`, folded to 16 bits.
+    fn ones_sum(data: &[u8], initial: u32) -> u16 {
+        let mut sum = initial;
+        for pair in data.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]));
+        }
+        while sum > 0xFFFF {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        u16::try_from(sum).expect("folded")
+    }
+
+    /// The pseudo-header sum of a transport segment of `len` bytes.
+    fn pseudo(proto: u8, len: usize) -> u32 {
+        let mut p = Vec::new();
+        p.extend_from_slice(&SRC);
+        p.extend_from_slice(&DST);
+        p.extend_from_slice(&[0, proto]);
+        p.extend_from_slice(&u16::try_from(len).expect("len").to_be_bytes());
+        u32::from(ones_sum(&p, 0))
+    }
+
+    /// An IPv4 TCP packet with `payload`, its checksums not set. Sequence number `seq`.
+    fn tcp_packet(seq: u32, payload: &[u8]) -> Vec<u8> {
+        let total = 40 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
+        p[4..6].copy_from_slice(&7u16.to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&SRC);
+        p[16..20].copy_from_slice(&DST);
+        p[20..22].copy_from_slice(&443u16.to_be_bytes());
+        p[22..24].copy_from_slice(&50000u16.to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        // Data offset 5 words; ACK and PSH.
+        p[32] = 5 << 4;
+        p[33] = 0x18;
+        p[34..36].copy_from_slice(&64000u16.to_be_bytes());
+        p[40..].copy_from_slice(payload);
+        p
+    }
+
+    fn header(hdr: VirtioNetHdr) -> Vec<u8> {
+        let mut h = vec![0u8; VIRTIO_NET_HDR_LEN];
+        hdr.encode(&mut h).expect("encode");
+        h
+    }
+
+    /// True when the packet's IP header checksum and its TCP checksum are right.
+    fn checksums_hold(p: &[u8]) -> bool {
+        let ip_ok = ones_sum(&p[..20], 0) == 0xFFFF;
+        let tcp_ok = ones_sum(&p[20..], pseudo(6, p.len() - 20)) == 0xFFFF;
+        ip_ok && tcp_ok
+    }
+
+    fn buffers(n: usize) -> (Vec<Vec<u8>>, Vec<usize>) {
+        (vec![vec![0u8; 1500]; n], vec![0; n])
+    }
+
+    #[test]
+    fn a_plain_offload_read_is_one_packet() {
+        let packet = tcp_packet(1, b"hello");
+        let mut read = header(VirtioNetHdr::default());
+        read.extend_from_slice(&packet);
+        let (mut bufs, mut lens) = buffers(4);
+        assert_eq!(split_offload_read(&mut read, &mut bufs, &mut lens).expect("split"), 1);
+        assert_eq!(&bufs[0][..lens[0]], &packet[..]);
+    }
+
+    #[test]
+    fn a_checksum_left_to_do_is_finished() {
+        // As the kernel leaves it: the pseudo-header sum in the TCP checksum field.
+        let mut packet = tcp_packet(1, b"some data, odd length");
+        let segment = packet.len() - 20;
+        let partial = u16::try_from(pseudo(6, segment)).expect("folded");
+        packet[36..38].copy_from_slice(&partial.to_be_bytes());
+        let ip = !ones_sum(&packet[..20], 0);
+        packet[10..12].copy_from_slice(&ip.to_be_bytes());
+        let mut read = header(VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 20,
+            csum_offset: 16,
+            ..VirtioNetHdr::default()
+        });
+        read.extend_from_slice(&packet);
+        let (mut bufs, mut lens) = buffers(1);
+        assert_eq!(split_offload_read(&mut read, &mut bufs, &mut lens).expect("split"), 1);
+        assert_eq!(lens[0], packet.len());
+        assert!(checksums_hold(&bufs[0][..lens[0]]));
+    }
+
+    #[test]
+    fn a_tcp_run_is_split_into_plain_packets() {
+        // 3 full segments of 1,380 bytes and a short one, as from a forwarded download.
+        let payload: Vec<u8> = (0..3 * 1380 + 500).map(|i| (i % 251) as u8).collect();
+        let run = tcp_packet(1000, &payload);
+        let mut read = header(VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            // The kernel's value is not used.
+            hdr_len: 9999,
+            gso_size: 1380,
+            csum_start: 20,
+            csum_offset: 16,
+        });
+        read.extend_from_slice(&run);
+        let (mut bufs, mut lens) = buffers(OFFLOAD_SEGMENTS);
+        let n = split_offload_read(&mut read, &mut bufs, &mut lens).expect("split");
+        assert_eq!(n, 4);
+        let mut data = Vec::new();
+        for (i, (buf, &len)) in bufs.iter().zip(&lens).take(n).enumerate() {
+            let p = &buf[..len];
+            assert_eq!(len, 40 + if i < 3 { 1380 } else { 500 });
+            assert!(len <= MAX_INNER);
+            assert_eq!(usize::from(u16::from_be_bytes([p[2], p[3]])), len, "total length");
+            assert_eq!((&p[12..16], &p[16..20]), (&SRC[..], &DST[..]));
+            let seq = u32::from_be_bytes([p[24], p[25], p[26], p[27]]);
+            assert_eq!(seq, 1000 + 1380 * u32::try_from(i).expect("i"));
+            // PSH only on the last one.
+            assert_eq!(p[33] & 0x08 != 0, i == 3);
+            assert!(checksums_hold(p), "segment {i}");
+            data.extend_from_slice(&p[40..]);
+        }
+        assert_eq!(data, payload);
+    }
+
+    #[test]
+    fn a_run_longer_than_the_buffers_is_dropped_whole() {
+        let payload = vec![7u8; 5 * 100];
+        let mut read = header(VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 100,
+            csum_start: 20,
+            csum_offset: 16,
+        });
+        read.extend_from_slice(&tcp_packet(1, &payload));
+        let (mut bufs, mut lens) = buffers(4);
+        assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err());
+    }
+
+    #[test]
+    fn malformed_offload_reads_are_errors_not_panics() {
+        let run = tcp_packet(1, &[1u8; 300]);
+        let good = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 100,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let cases: Vec<(VirtioNetHdr, Vec<u8>)> = vec![
+            // Checksum fields beyond the packet.
+            (
+                VirtioNetHdr { gso_type: VIRTIO_NET_HDR_GSO_NONE, csum_start: 5000, ..good },
+                run.clone(),
+            ),
+            (
+                VirtioNetHdr { gso_type: VIRTIO_NET_HDR_GSO_NONE, csum_offset: u16::MAX, ..good },
+                run.clone(),
+            ),
+            // A run without a segment size, of an unknown kind, or with a bad TCP offset.
+            (VirtioNetHdr { gso_size: 0, ..good }, run.clone()),
+            (VirtioNetHdr { gso_type: 3, ..good }, run.clone()),
+            (VirtioNetHdr { csum_start: 300, ..good }, run.clone()),
+            (VirtioNetHdr { csum_offset: 6, ..good }, run.clone()),
+            // Not IPv4, or cut short.
+            (good, {
+                let mut p = run.clone();
+                p[0] = 0x60;
+                p
+            }),
+            (good, run[..30].to_vec()),
+            (good, {
+                let mut p = run.clone();
+                p[32] = 2 << 4;
+                p
+            }),
+        ];
+        for (i, (hdr, packet)) in cases.into_iter().enumerate() {
+            let mut read = header(hdr);
+            read.extend_from_slice(&packet);
+            let (mut bufs, mut lens) = buffers(OFFLOAD_SEGMENTS);
+            assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err(), "case {i}");
+        }
+        // Only a header, or less.
+        for len in [0, 1, VIRTIO_NET_HDR_LEN] {
+            let mut read = vec![0u8; len];
+            let (mut bufs, mut lens) = buffers(1);
+            assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err(), "{len} bytes");
+        }
+        // A plain packet longer than the buffer.
+        let mut read = header(VirtioNetHdr::default());
+        read.extend_from_slice(&tcp_packet(1, &[0u8; 2000]));
+        let (mut bufs, mut lens) = buffers(1);
+        assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err());
     }
 }

@@ -129,6 +129,8 @@ impl<I: DatagramIo> BatchSocket<I> {
             loop {
                 self.io.readable().await?;
                 match self.io.try_recv(&mut self.recv_buf, &mut self.recv_meta) {
+                    // Nothing came: wait again. `UdpIo` reports 0 messages as `WouldBlock`, so
+                    // tokio clears the readiness and the wait does not end at once.
                     Ok(0) => continue,
                     Ok(n) => {
                         self.filled = n.min(self.recv_meta.len());
@@ -317,8 +319,14 @@ impl DatagramIo for UdpIo {
     fn try_recv(&self, buf: &mut [u8], meta: &mut [Received]) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         {
-            self.socket
-                .try_io(tokio::io::Interest::READABLE, || linux::recv(&self.socket, buf, meta))
+            // tokio clears the readiness only on `WouldBlock`; a receive of 0 messages must
+            // clear it too, or the next wait for readable would end at once, again and again.
+            self.socket.try_io(tokio::io::Interest::READABLE, || {
+                match linux::recv(&self.socket, buf, meta) {
+                    Ok(0) => Err(io::ErrorKind::WouldBlock.into()),
+                    other => other,
+                }
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -523,6 +531,9 @@ pub(crate) mod fake {
         sent: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
         sends: Mutex<Vec<FakeSend>>,
         writable_waits: Mutex<usize>,
+        /// While set, a wait for writable does not end (see `hold_writable`).
+        writable_held: AtomicBool,
+        writable_open: Notify,
         max_segments: usize,
     }
 
@@ -573,6 +584,17 @@ pub(crate) mod fake {
             *lock(&self.writable_waits)
         }
 
+        /// From now on, a wait for writable lasts until `release_writable`. With a scripted
+        /// `WouldBlock`, this stops the loop in the middle of a flush.
+        pub(crate) fn hold_writable(&self) {
+            self.writable_held.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn release_writable(&self) {
+            self.writable_held.store(false, Ordering::SeqCst);
+            self.writable_open.notify_waiters();
+        }
+
         /// Waits until at least `n` datagrams were sent, at most `wait`. Returns them all.
         pub(crate) async fn wait_sent(&self, n: usize, wait: Duration) -> Vec<(SocketAddr, Vec<u8>)> {
             let deadline = tokio::time::Instant::now() + wait;
@@ -601,7 +623,14 @@ pub(crate) mod fake {
 
         async fn writable(&self) -> io::Result<()> {
             *lock(&self.0.writable_waits) += 1;
-            Ok(())
+            loop {
+                // Made before the check, so a release in between is not missed.
+                let open = self.0.writable_open.notified();
+                if !self.0.writable_held.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                open.await;
+            }
         }
 
         fn try_recv(&self, buf: &mut [u8], meta: &mut [Received]) -> io::Result<usize> {

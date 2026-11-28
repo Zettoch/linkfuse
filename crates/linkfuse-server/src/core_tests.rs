@@ -1662,7 +1662,7 @@ mod batches {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::batch::fake::{FakeIo, FakeMsg, FakeNet};
+    use crate::batch::fake::{FakeIo, FakeMsg, FakeNet, FakeSend};
 
     /// The PC's first path, its second path, and someone else. Test addresses: the socket is
     /// in memory, nothing is sent anywhere.
@@ -1899,6 +1899,15 @@ mod batches {
         );
     }
 
+    /// Waits until `done` is true, at most `ARRIVE`.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + ARRIVE;
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test]
     async fn device_packets_of_one_wake_go_in_one_gso_send() {
         let h = FakeHarness::start(64, false);
@@ -1908,21 +1917,234 @@ mod batches {
         let setup = h.net.wait_sent(2, ARRIVE).await.len();
         assert_eq!(setup, 2);
 
+        // Stop the loop in the middle of a flush: the reply to this keepalive meets a full
+        // socket, and the wait for writable lasts until the test releases it.
+        h.net.script([Some(io::Error::from(io::ErrorKind::WouldBlock))]);
+        h.net.hold_writable();
+        h.net.push_one(A, &sealed(&mut s, Kind::Keepalive, 0, b"hold"));
+        wait_until("the loop waits for writable", || h.net.writable_waits() == 1).await;
+
+        // All packets wait for the loop before it can take any.
         let packets: Vec<Vec<u8>> = (0..10).map(|tag| ipv4_from(CLIENT_IP, 1000, tag)).collect();
         for p in &packets {
             h.dev.inject(p).await.expect("inject");
         }
-        let sent = h.net.wait_sent(setup + 10, ARRIVE).await;
+        wait_until("the reader took all packets", || h.dev.pending() == 0).await;
+        tokio::task::yield_now().await;
+        h.net.release_writable();
+
+        let sent = h.net.wait_sent(setup + 11, ARRIVE).await;
         let replies = read_replies(&sent[setup..], &mut s);
-        let expected: Vec<Reply> = packets
-            .iter()
-            .map(|p| (A, Kind::Data, Some((0, p.clone()))))
-            .collect();
+        let mut expected: Vec<Reply> = vec![(A, Kind::Keepalive, Some((0, b"hold".to_vec())))];
+        expected.extend(packets.iter().map(|p| (A, Kind::Data, Some((0, p.clone())))));
         assert_eq!(replies, expected);
-        // Packets that waited together went in one send with GSO.
-        let gso = h.net.sends().iter().filter(|c| c.segment.is_some()).count();
-        assert!(gso >= 1, "{:?}", h.net.sends());
+        // The ten packets went in one send with GSO.
+        let sends = h.net.sends();
+        let size = sent[setup + 1].1.len();
+        assert_eq!(
+            sends.last(),
+            Some(&FakeSend {
+                to: A,
+                len: 10 * size,
+                segment: Some(u16::try_from(size).expect("size")),
+            }),
+            "{sends:?}"
+        );
     }
+
+    /// A device whose writes take 50 ms each. It never gives packets.
+    struct SlowDevice {
+        net: Arc<FakeNet>,
+        /// Each written packet, and how many datagrams the server had sent when its write
+        /// ended.
+        written: std::sync::Mutex<Vec<(Vec<u8>, usize)>>,
+    }
+
+    impl PacketDevice for SlowDevice {
+        async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, packet: &[u8]) -> io::Result<()> {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sent = self.net.sent().len();
+            self.written
+                .lock()
+                .expect("lock")
+                .push((packet.to_vec(), sent));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_device_write_does_not_stop_socket_receives() {
+        test_log();
+        let keypair = StaticKeypair::generate();
+        let server = keypair.public;
+        let client = StaticKeypair::generate();
+        let net = FakeNet::new(64);
+        // One datagram per receive: the keepalive comes in the receive after the data.
+        net.one_per_recv.store(true, Ordering::SeqCst);
+        let device = Arc::new(SlowDevice {
+            net: net.clone(),
+            written: std::sync::Mutex::new(Vec::new()),
+        });
+        let cfg = ServerConfig {
+            listen: A,
+            keypair,
+            client: client.public,
+            client_inner: DEFAULT_CLIENT_INNER,
+        };
+        let socket = BatchSocket::new(FakeIo(net.clone()));
+        let task = tokio::spawn(run_on(cfg, socket, device.clone(), Arc::new(Instant::now)));
+
+        let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
+        net.push_one(A, &init_msg);
+        let sent = net.wait_sent(1, ARRIVE).await;
+        let mut s = init.finish(&sent[0].1).expect("the handshake finishes");
+
+        // A data packet for the device, and a keepalive right after it.
+        net.push([
+            msg(A, sealed(&mut s, Kind::Data, 0, &ipv4(1))),
+            msg(A, sealed(&mut s, Kind::Keepalive, 0, b"k")),
+        ]);
+        let sent = net.wait_sent(2, ARRIVE).await;
+        assert_eq!(
+            read_replies(&sent[1..], &mut s),
+            vec![(A, Kind::Keepalive, Some((0, b"k".to_vec())))]
+        );
+        wait_until("the device write ended", || {
+            !device.written.lock().expect("lock").is_empty()
+        })
+        .await;
+        let written = device.written.lock().expect("lock").clone();
+        // The keepalive was answered while the write still waited.
+        assert_eq!(written, vec![(ipv4(1), 2)]);
+        task.abort();
+    }
+
+    /// A device that takes every write at once and keeps the tag of each packet.
+    #[derive(Default)]
+    struct CountingDevice {
+        tags: std::sync::Mutex<Vec<u8>>,
+    }
+
+    impl PacketDevice for CountingDevice {
+        async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, packet: &[u8]) -> io::Result<()> {
+            let tag = packet.last().copied().unwrap_or_default();
+            self.tags.lock().expect("lock").push(tag);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_burst_for_the_device_is_not_dropped() {
+        test_log();
+        let keypair = StaticKeypair::generate();
+        let server = keypair.public;
+        let client = StaticKeypair::generate();
+        let net = FakeNet::new(64);
+        let device = Arc::new(CountingDevice::default());
+        let cfg = ServerConfig {
+            listen: A,
+            keypair,
+            client: client.public,
+            client_inner: DEFAULT_CLIENT_INNER,
+        };
+        let socket = BatchSocket::new(FakeIo(net.clone()));
+        let task = tokio::spawn(run_on(cfg, socket, device.clone(), Arc::new(Instant::now)));
+        let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
+        net.push_one(A, &init_msg);
+        let sent = net.wait_sent(1, ARRIVE).await;
+        let mut s = init.finish(&sent[0].1).expect("the handshake finishes");
+
+        // Twenty full batches at once, five times the writer's buffers: the loop must let the
+        // writer run between batches.
+        let count = 20 * BATCH;
+        let burst: Vec<FakeMsg> = (0..count)
+            .map(|i| {
+                let tag = u8::try_from(i % 256).expect("tag");
+                msg(A, sealed(&mut s, Kind::Data, 0, &ipv4(tag)))
+            })
+            .collect();
+        net.push(burst);
+        wait_until("every packet was written", || {
+            device.tags.lock().expect("lock").len() >= count
+        })
+        .await;
+        let tags = device.tags.lock().expect("lock").clone();
+        let expected: Vec<u8> = (0..count)
+            .map(|i| u8::try_from(i % 256).expect("tag"))
+            .collect();
+        assert_eq!(tags, expected);
+        task.abort();
+    }
+}
+
+// ---- The device side (0.7) ----
+
+/// The reader has a fixed set of buffers. A packet comes in a buffer of the set, and the
+/// reader stops when all of them are out, until one comes back.
+#[tokio::test]
+async fn device_reader_reuses_its_buffers() {
+    let (device, dev) = fake_device();
+    let mut reader = DeviceReader::spawn(device);
+    let packet = |i: usize| ipv4_from(CLIENT_IP, 100 + i % 50, u8::try_from(i % 256).expect("tag"));
+    let total = DEVICE_BUFFERS + 10;
+    let feeder = tokio::spawn(async move {
+        for i in 0..total {
+            dev.inject(&packet(i)).await.expect("inject");
+        }
+        dev
+    });
+
+    // Take all buffers and keep them.
+    let mut out = Vec::new();
+    let mut batch = Vec::new();
+    while out.len() < DEVICE_BUFFERS {
+        let n = tokio::time::timeout(ARRIVE, reader.packets.recv_many(&mut batch, BATCH))
+            .await
+            .expect("packets come");
+        assert!(n > 0, "the reader stopped");
+        out.extend(batch.drain(..).map(|p| p.expect("a packet")));
+    }
+    assert_eq!(out.len(), DEVICE_BUFFERS);
+    for (i, p) in out.iter().enumerate() {
+        assert_eq!(p.bytes(), &packet(i)[..]);
+        assert_eq!(p.buf.capacity(), MAX_DATAGRAM);
+    }
+    // All are held, so their addresses differ; none is new while they are held.
+    let addresses: Vec<usize> = out.iter().map(|p| p.buf.as_ptr() as usize).collect();
+    // Nothing more comes while every buffer is out.
+    assert!(
+        tokio::time::timeout(SILENCE, reader.packets.recv())
+            .await
+            .is_err(),
+        "a packet came without a free buffer"
+    );
+
+    // Give back ten: the last ten packets come in exactly those buffers.
+    let back: Vec<usize> = addresses[..10].to_vec();
+    for p in out.drain(..10) {
+        reader.give_back(p.buf);
+    }
+    let mut more = Vec::new();
+    while more.len() < 10 {
+        let n = tokio::time::timeout(ARRIVE, reader.packets.recv_many(&mut batch, BATCH))
+            .await
+            .expect("packets come");
+        assert!(n > 0, "the reader stopped");
+        more.extend(batch.drain(..).map(|p| p.expect("a packet")));
+    }
+    for (k, p) in more.iter().enumerate() {
+        assert_eq!(p.bytes(), &packet(DEVICE_BUFFERS + k)[..]);
+        assert!(back.contains(&(p.buf.as_ptr() as usize)), "a new buffer was made");
+    }
+    feeder.await.expect("the feeder");
 }
 
 /// The client sends three datagrams in one GSO call. The kernel may hand them to the server's

@@ -53,6 +53,11 @@ impl FakeDeviceHandle {
             .map_err(|_| closed())
     }
 
+    /// How many injected packets the server has not read yet.
+    pub fn pending(&self) -> usize {
+        self.incoming.max_capacity() - self.incoming.capacity()
+    }
+
     /// The next packet the server wrote to the device, or `None` after `wait`.
     pub async fn next_written(&mut self, wait: Duration) -> Option<Vec<u8>> {
         tokio::time::timeout(wait, self.written.recv())

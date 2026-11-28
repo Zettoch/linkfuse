@@ -30,6 +30,11 @@ ExecStartPre=+-/usr/sbin/ip link delete dev lf0
 ExecStartPre=+/usr/sbin/ip tuntap add dev lf0 mode tun user linkfuse group linkfuse
 ExecStartPre=+/usr/sbin/ip address add 10.66.0.1/30 dev lf0
 ExecStartPre=+/usr/sbin/ip link set dev lf0 mtu 1420 up
+# The server turns on offload when it attaches: one read may then hold many packets of one
+# download. At most 256, as many as the server splits a read into ("-": an older ip or kernel
+# can't set it; then a longer run, of packets under 256 bytes, is dropped and TCP sends it
+# again).
+ExecStartPre=+-/usr/sbin/ip link set dev lf0 gso_max_segs 256
 ExecStartPre=+/usr/sbin/ip -4 route replace 198.18.0.0/30 dev lf0
 # Undo all of it when the server stops. The route goes away with the device.
 ExecStopPost=+-/usr/sbin/ip link delete dev lf0

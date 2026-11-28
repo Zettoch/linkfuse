@@ -16,7 +16,9 @@
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
 //! The loop works in batches (`batch`): many datagrams per system call. Each datagram and each
-//! device packet still goes through the checks above on its own, in order.
+//! device packet still goes through the checks above on its own, in order. The device is read
+//! and written by two tasks with fixed sets of buffers, so no packet costs an allocation and a
+//! slow device write does not hold up the socket.
 //!
 //! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
 //! whose destination is a public address (`is_blocked_destination`); anything else is dropped.
@@ -45,8 +47,17 @@ use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
 
-/// Packets read from the device that wait for the server loop.
-const DEVICE_QUEUE: usize = 256;
+/// The buffers for packets read from the device, each `MAX_DATAGRAM` bytes. A fixed number:
+/// they go to the loop and back, and the reader waits while all of them are out.
+pub(crate) const DEVICE_BUFFERS: usize = 512;
+
+/// The most buffers one device read may fill (`PacketDevice::batch_size`). Half the set, so
+/// the loop always has buffers too.
+pub const MAX_READ_BATCH: usize = DEVICE_BUFFERS / 2;
+
+/// The buffers for packets that wait for the device writer. When all of them are in use, a
+/// packet for the device is dropped, as a full network queue does.
+const WRITE_BUFFERS: usize = 256;
 
 /// How often expired sessions are dropped when there is no traffic.
 const TICK: Duration = Duration::from_secs(1);
@@ -56,12 +67,35 @@ pub(crate) const OLD_INIT_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
 ///
-/// Implementations may write `async fn` for both methods. The futures must be `Send`.
+/// Implementations may write `async fn` for the methods. The futures must be `Send`.
 pub trait PacketDevice: Send + Sync {
     /// Reads one packet into `buf` and returns its length.
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     /// Writes one packet.
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// The most packets one `recv_batch` call can give. The reader passes this many buffers,
+    /// at most `MAX_READ_BATCH`.
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    /// Reads one or more packets: packet `i` into `bufs[i]`, its length into `lens[i]`.
+    /// Returns how many, which may be 0 when a read held nothing usable. An error stops the
+    /// server. The default reads one packet with `recv`.
+    fn recv_batch(
+        &self,
+        bufs: &mut [Vec<u8>],
+        lens: &mut [usize],
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            let (Some(buf), Some(len)) = (bufs.first_mut(), lens.first_mut()) else {
+                return Ok(0);
+            };
+            *len = self.recv(buf).await?;
+            Ok(1)
+        }
+    }
 }
 
 /// What the server needs to know.
@@ -145,7 +179,7 @@ pub async fn run<D: PacketDevice + 'static>(
     run_with_clock(cfg, socket, dev, Arc::new(Instant::now)).await
 }
 
-/// Aborts the task when dropped, so the device reader stops with the server.
+/// Aborts the task when dropped, so the device reader and writer stop with the server.
 struct AbortOnDrop(JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -166,55 +200,65 @@ pub(crate) async fn run_with_clock<D: PacketDevice + 'static>(
 /// The loop. Each wake handles a batch: up to `BATCH` datagrams from the socket, or up to
 /// `BATCH` packets from the device. Each datagram or packet goes through `Server` on its own,
 /// in order, exactly as one at a time; only the replies wait in the queue until the batch is
-/// done, then go out in one flush.
+/// done, then go out in one flush. Packets for the device go to the writer task, so a slow
+/// device write never holds up the socket.
 pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
     cfg: ServerConfig,
     mut socket: BatchSocket<I>,
     dev: Arc<D>,
     clock: Clock,
 ) -> io::Result<()> {
-    // The device is read in its own task, so the loop below only waits on cancel-safe
-    // futures (socket receive, channel receive, timer).
-    let (tx, mut rx) = mpsc::channel(DEVICE_QUEUE);
-    let _reader = AbortOnDrop(tokio::spawn(read_device(dev.clone(), tx)));
+    // The device is read and written in tasks of its own, so the loop below only waits on
+    // cancel-safe futures (socket receive, channel receive, timer).
+    let mut reader = DeviceReader::spawn(dev.clone());
+    let mut writer = DeviceWriter::spawn(dev);
     let mut server = Server::new(cfg, clock);
     let mut datagrams = Vec::with_capacity(BATCH);
     let mut packets = Vec::with_capacity(BATCH);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // True after a full batch: more may be waiting.
+        let mut full = false;
         tokio::select! {
             received = socket.recv_batch(&mut datagrams) => match received {
                 Ok(()) => {
+                    full = datagrams.len() >= BATCH;
+                    let mut failed = None;
                     for (from, range) in datagrams.drain(..) {
                         match server.on_datagram(socket.received(range), from) {
                             Action::Nothing => {}
                             Action::Send(to) => socket.queue(to, &server.out),
                             Action::Device => {
-                                if let Err(e) = dev.send(&server.plain).await {
-                                    debug!(error = %e, "could not write a packet to the device");
+                                if let Err(e) = writer.push(&mut server.plain) {
+                                    failed = Some(e);
                                 }
                             }
                         }
                     }
                     socket.flush().await;
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
                 }
                 Err(e) if is_transient(&e) => {
                     debug!(error = %e, "UDP receive error, ignored");
                 }
                 Err(e) => return Err(e),
             },
-            n = rx.recv_many(&mut packets, BATCH) => {
+            n = reader.packets.recv_many(&mut packets, BATCH) => {
                 if n == 0 {
                     return Err(io::Error::other("the device reader stopped"));
                 }
+                full = n >= BATCH;
                 let mut failed = None;
                 for packet in packets.drain(..) {
                     match packet {
                         Ok(packet) => {
-                            if let Some(to) = server.on_device_packet(&packet) {
+                            if let Some(to) = server.on_device_packet(packet.bytes()) {
                                 socket.queue(to, &server.out);
                             }
+                            reader.give_back(packet.buf);
                         }
                         // The reader sends nothing after an error.
                         Err(e) => {
@@ -233,6 +277,12 @@ pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
                 server.drop_expired(now);
             }
         }
+        // After a full batch, let the device reader and writer run before the next one. They
+        // share this thread, and a busy socket would otherwise keep them waiting: the device
+        // side would fall behind, and packets for the device would be dropped.
+        if full {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -249,22 +299,144 @@ fn is_transient(e: &io::Error) -> bool {
     )
 }
 
-async fn read_device<D: PacketDevice>(dev: Arc<D>, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
+/// A packet read from the device, in a buffer of the reader's set.
+pub(crate) struct DevicePacket {
+    /// `MAX_DATAGRAM` bytes; the packet is the first `len`.
+    pub(crate) buf: Vec<u8>,
+    len: usize,
+}
+
+impl DevicePacket {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or_default()
+    }
+}
+
+/// The task that reads the device, and its fixed set of `DEVICE_BUFFERS` buffers. Each packet
+/// comes in one of them; the loop gives it back when the packet is sealed. Nothing is
+/// allocated per packet.
+pub(crate) struct DeviceReader {
+    /// The packets, in order. After an error nothing more comes.
+    pub(crate) packets: mpsc::Receiver<io::Result<DevicePacket>>,
+    free: mpsc::Sender<Vec<u8>>,
+    _task: AbortOnDrop,
+}
+
+impl DeviceReader {
+    pub(crate) fn spawn<D: PacketDevice + 'static>(dev: Arc<D>) -> DeviceReader {
+        // Both channels hold every buffer at once, so sends to them never wait.
+        let (tx, packets) = mpsc::channel(DEVICE_BUFFERS);
+        let (free, free_rx) = mpsc::channel(DEVICE_BUFFERS);
+        for _ in 0..DEVICE_BUFFERS {
+            // The channel has room for all of them.
+            let _ = free.try_send(vec![0u8; MAX_DATAGRAM]);
+        }
+        DeviceReader {
+            packets,
+            free,
+            _task: AbortOnDrop(tokio::spawn(read_device(dev, tx, free_rx))),
+        }
+    }
+
+    /// Gives a buffer back to the reader.
+    pub(crate) fn give_back(&self, buf: Vec<u8>) {
+        // Only fails when the reader has stopped; then the loop stops too.
+        let _ = self.free.try_send(buf);
+    }
+}
+
+async fn read_device<D: PacketDevice>(
+    dev: Arc<D>,
+    tx: mpsc::Sender<io::Result<DevicePacket>>,
+    mut free: mpsc::Receiver<Vec<u8>>,
+) {
+    let want = dev.batch_size().clamp(1, MAX_READ_BATCH);
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(want);
+    let mut lens = [0usize; MAX_READ_BATCH];
     loop {
-        match dev.recv(&mut buf).await {
+        // One read may fill `want` buffers: wait until the reader has them.
+        while bufs.len() < want {
+            match free.recv().await {
+                Some(buf) => bufs.push(buf),
+                None => return,
+            }
+        }
+        match dev.recv_batch(&mut bufs, &mut lens[..want]).await {
             Ok(n) => {
-                let Some(packet) = buf.get(..n) else {
-                    continue;
-                };
-                if tx.send(Ok(packet.to_vec())).await.is_err() {
-                    return;
+                let n = n.min(want);
+                for (buf, &len) in bufs.drain(..n).zip(&lens[..n]) {
+                    let packet = DevicePacket {
+                        len: len.min(buf.len()),
+                        buf,
+                    };
+                    if tx.send(Ok(packet)).await.is_err() {
+                        return;
+                    }
                 }
             }
             Err(e) => {
                 let _ = tx.send(Err(e)).await;
                 return;
             }
+        }
+    }
+}
+
+/// The task that writes packets to the device, in order, and its fixed set of
+/// `WRITE_BUFFERS` buffers.
+struct DeviceWriter {
+    queue: mpsc::Sender<Vec<u8>>,
+    free: mpsc::Receiver<Vec<u8>>,
+    _task: AbortOnDrop,
+}
+
+impl DeviceWriter {
+    fn spawn<D: PacketDevice + 'static>(dev: Arc<D>) -> DeviceWriter {
+        // Both channels hold every buffer at once, so sends to them never wait.
+        let (queue, queue_rx) = mpsc::channel(WRITE_BUFFERS);
+        let (free_tx, free) = mpsc::channel(WRITE_BUFFERS);
+        for _ in 0..WRITE_BUFFERS {
+            let _ = free_tx.try_send(Vec::with_capacity(MAX_DATAGRAM));
+        }
+        DeviceWriter {
+            queue,
+            free,
+            _task: AbortOnDrop(tokio::spawn(write_device(dev, queue_rx, free_tx))),
+        }
+    }
+
+    /// Hands the packet in `packet` to the writer, without waiting; `packet` gets a free
+    /// buffer in its place. When every buffer waits for the device, the packet is dropped.
+    /// An error only when the writer has stopped.
+    fn push(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
+        let Ok(mut spare) = self.free.try_recv() else {
+            if self.queue.is_closed() {
+                return Err(io::Error::other("the device writer stopped"));
+            }
+            debug!("dropped a packet for the device: its queue is full");
+            return Ok(());
+        };
+        spare.clear();
+        std::mem::swap(packet, &mut spare);
+        self.queue
+            .try_send(spare)
+            .map_err(|_| io::Error::other("the device writer stopped"))
+    }
+}
+
+async fn write_device<D: PacketDevice>(
+    dev: Arc<D>,
+    mut queue: mpsc::Receiver<Vec<u8>>,
+    free: mpsc::Sender<Vec<u8>>,
+) {
+    let mut batch = Vec::with_capacity(BATCH);
+    while queue.recv_many(&mut batch, BATCH).await > 0 {
+        for packet in batch.drain(..) {
+            if let Err(e) = dev.send(&packet).await {
+                debug!(error = %e, "could not write a packet to the device");
+            }
+            // The channel has room for every buffer.
+            let _ = free.try_send(packet);
         }
     }
 }

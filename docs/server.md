@@ -87,7 +87,9 @@ The script also does this:
   traffic through (Oracle's Ubuntu images block everything but SSH). Nothing else in iptables
   is changed or saved;
 - installs and enables the service `linkfuse-server`. When the service starts, it loads both
-  rule sets and makes the tunnel device `lf0`. When it stops, it removes them again.
+  rule sets and makes the tunnel device `lf0`. When it stops, it removes them again. The
+  server reads `lf0` with offload when the kernel allows it: one read can then hold up to 256
+  packets of one download. The server splits them and checks each packet on its own.
 
 The script stops with an error when the config file uses other settings than the defaults
 (see Settings).

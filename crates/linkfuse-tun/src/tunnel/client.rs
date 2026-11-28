@@ -1,5 +1,9 @@
 //! The client task: owns the sessions and the paths, and is the only place that seals or opens
-//! datagrams. One reader task per path socket hands it what arrives.
+//! datagrams. One reader task per path socket hands it what arrives, in batches.
+//!
+//! Each pass of the loop seals what waits to go into the tunnel first (up to a batch), then
+//! opens one batch from the readers. So an upload waits behind one batch of a download at most,
+//! and a heavy upload can't hold back a download either.
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -20,8 +24,13 @@ use super::{
     TunnelState, UNAVAILABLE_AFTER, is_transient,
 };
 
-/// Datagrams from the reader tasks that wait for the client task.
-const INBOUND_QUEUE: usize = 1024;
+/// Batches from the reader tasks that wait for the client task. With `RECV_BATCH`, at most
+/// 4,096 datagrams of at most `MAX_DATAGRAM` bytes (6 MB).
+const INBOUND_QUEUE: usize = 128;
+
+/// At most this many datagrams are read from a path socket in one go, and opened by the client
+/// in one pass. It is also the most packets for the tunnel sealed in one pass.
+pub(super) const RECV_BATCH: usize = 32;
 
 /// The receive buffer of a path. It holds any UDP datagram, so a big one never gives a receive
 /// error (Windows reports an error instead of cutting it). Longer than `MAX_DATAGRAM` is dropped.
@@ -42,7 +51,8 @@ const REOPEN_AFTER: Duration = Duration::from_millis(500);
 
 /// What a reader task hands to the client task.
 enum Inbound {
-    Datagram { link: usize, serial: u64, data: Vec<u8> },
+    /// Datagrams of one socket, in the order they arrived (at most `RECV_BATCH`).
+    Batch { link: usize, serial: u64, datagrams: Vec<Vec<u8>> },
     Failed { link: usize, serial: u64, error: io::Error },
 }
 
@@ -164,73 +174,81 @@ pub(crate) async fn run<N: Net>(
         out: Vec::with_capacity(MAX_DATAGRAM),
         plain: Vec::with_capacity(MAX_DATAGRAM),
     };
-    let mut turns = Turns::default();
+    let mut ups = Vec::with_capacity(RECV_BATCH);
     loop {
         let now = Instant::now();
         c.shared.note_wake();
         c.on_timers(now);
         let wake = c.next_wake(now);
-        match turns.next(&mut in_rx, &mut up, wake).await {
-            // The client holds a sender, so the channel never closes.
-            Event::Inbound(msg) => {
+        match next_pass(&mut in_rx, &mut up, &mut ups, wake).await {
+            Pass::Work(msg) => {
+                for packet in ups.drain(..) {
+                    c.on_up(&packet);
+                }
                 if let Some(msg) = msg {
                     c.on_inbound(msg);
                 }
             }
-            Event::Up(Some(packet)) => c.on_up(&packet),
             // The handle is gone.
-            Event::Up(None) => return,
-            Event::Timer => {}
+            Pass::Closed => return,
+            Pass::Timer => {}
         }
     }
 }
 
-/// What the client loop handles next.
+/// What one pass of the client loop handles.
 #[derive(Debug, PartialEq, Eq)]
-enum Event<I> {
-    /// From the reader tasks (`None`: the channel closed).
-    Inbound(Option<I>),
-    /// A packet to send into the tunnel (`None`: the handle is gone).
-    Up(Option<Vec<u8>>),
+enum Pass<I> {
+    /// The packets for the tunnel put in `ups` (maybe none), then this message from the
+    /// readers, if one waits.
+    Work(Option<I>),
+    /// The handle is gone.
+    Closed,
     /// The wake-up time came.
     Timer,
 }
 
-/// Takes turns between what comes from the server and what goes to it: when both wait, they
-/// alternate. So a heavy download can't hold back the uploads (its TCP ACKs among them), nor
-/// the other way round. The timers run at every pass of the loop, whichever side wins here.
-#[derive(Debug, Default)]
-struct Turns {
-    up_first: bool,
-}
-
-impl Turns {
-    async fn next<I>(&mut self, inbound: &mut mpsc::Receiver<I>, up: &mut mpsc::Receiver<Vec<u8>>, wake: Instant) -> Event<I> {
-        // All three are cancel-safe: a lost race loses nothing.
-        let event = if self.up_first {
-            tokio::select! {
-                biased;
-                packet = up.recv() => Event::Up(packet),
-                msg = inbound.recv() => Event::Inbound(msg),
-                () = tokio::time::sleep_until(wake) => Event::Timer,
-            }
-        } else {
-            tokio::select! {
-                biased;
-                msg = inbound.recv() => Event::Inbound(msg),
-                packet = up.recv() => Event::Up(packet),
-                () = tokio::time::sleep_until(wake) => Event::Timer,
-            }
-        };
-        match event {
-            Event::Inbound(_) => self.up_first = true,
-            Event::Up(_) => self.up_first = false,
-            Event::Timer => {}
+/// Waits for the next pass. Packets for the tunnel come first: what waits of them now, up to
+/// `RECV_BATCH`, goes into `ups`. Then one message from the readers (one batch), if one waits.
+/// So an upload (a TCP ACK of a download among them) waits behind one batch of the download at
+/// most, and a download behind one batch of uploads. The timers run at every pass.
+async fn next_pass<I>(
+    inbound: &mut mpsc::Receiver<I>,
+    up: &mut mpsc::Receiver<Vec<u8>>,
+    ups: &mut Vec<Vec<u8>>,
+    wake: Instant,
+) -> Pass<I> {
+    ups.clear();
+    while ups.len() < RECV_BATCH {
+        match up.try_recv() {
+            Ok(packet) => ups.push(packet),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            // The next pass says so, after these packets.
+            Err(mpsc::error::TryRecvError::Disconnected) if !ups.is_empty() => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => return Pass::Closed,
         }
-        event
+    }
+    if !ups.is_empty() {
+        return Pass::Work(inbound.try_recv().ok());
+    }
+    // All three are cancel-safe: a lost race loses nothing.
+    tokio::select! {
+        biased;
+        packet = up.recv() => match packet {
+            Some(packet) => {
+                ups.push(packet);
+                Pass::Work(None)
+            }
+            None => Pass::Closed,
+        },
+        // The client holds a sender, so this channel never closes.
+        msg = inbound.recv() => Pass::Work(msg),
+        () = tokio::time::sleep_until(wake) => Pass::Timer,
     }
 }
 
+/// Reads a path socket: waits for one datagram, then takes what else is ready without waiting,
+/// up to `RECV_BATCH` reads, and hands them over as one batch.
 async fn read_path<S: PathSocket>(
     sock: Arc<S>,
     link: usize,
@@ -239,25 +257,36 @@ async fn read_path<S: PathSocket>(
 ) {
     let mut buf = vec![0u8; RECV_BUF];
     loop {
-        match sock.recv(&mut buf).await {
-            Ok(n) => {
-                let Some(data) = buf.get(..n).filter(|d| d.len() <= MAX_DATAGRAM) else {
-                    continue;
-                };
-                let msg = Inbound::Datagram {
-                    link,
-                    serial,
-                    data: data.to_vec(),
-                };
-                if tx.send(msg).await.is_err() {
+        let mut datagrams = Vec::new();
+        let mut got = sock.recv(&mut buf).await;
+        let mut reads = 1;
+        loop {
+            match got {
+                Ok(n) => {
+                    // Longer than any tunnel datagram: dropped.
+                    if let Some(data) = buf.get(..n).filter(|d| d.len() <= MAX_DATAGRAM) {
+                        datagrams.push(data.to_vec());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if is_transient(&e) => {}
+                Err(error) => {
+                    // What came before the error is still handed over.
+                    if !datagrams.is_empty() {
+                        let _ = tx.send(Inbound::Batch { link, serial, datagrams }).await;
+                    }
+                    let _ = tx.send(Inbound::Failed { link, serial, error }).await;
                     return;
                 }
             }
-            Err(e) if is_transient(&e) => {}
-            Err(error) => {
-                let _ = tx.send(Inbound::Failed { link, serial, error }).await;
-                return;
+            if reads >= RECV_BATCH {
+                break;
             }
+            reads += 1;
+            got = sock.try_recv(&mut buf);
+        }
+        if !datagrams.is_empty() && tx.send(Inbound::Batch { link, serial, datagrams }).await.is_err() {
+            return;
         }
     }
 }
@@ -743,22 +772,30 @@ impl<N: Net> Client<N> {
                     self.fail_socket(i, now, &error);
                 }
             }
-            Inbound::Datagram { link, serial, data } => {
+            Inbound::Batch { link, serial, datagrams } => {
+                // Looked up once: only `sync_links` (in the timers) adds or removes paths, and
+                // only a reopened socket gets a new serial.
                 let Some(i) = self.path_index(link).filter(|&i| self.paths[i].serial == serial) else {
                     return;
                 };
-                self.paths[i].link.add_down(data.len() as u64);
-                match Header::parse(&data) {
-                    Ok((h, _)) if h.kind == Kind::HandshakeResp => {
-                        self.on_handshake_resp(i, &data, now);
-                    }
-                    Ok((h, _)) if h.kind == Kind::HandshakeInit => {
-                        debug!("dropped a handshake init: the client never answers one");
-                    }
-                    Ok(_) => self.on_transport(i, &data, now),
-                    Err(e) => debug!(error = %e, "dropped a tunnel datagram"),
+                for data in &datagrams {
+                    self.on_datagram(i, data, now);
                 }
             }
+        }
+    }
+
+    fn on_datagram(&mut self, i: usize, data: &[u8], now: Instant) {
+        self.paths[i].link.add_down(data.len() as u64);
+        match Header::parse(data) {
+            Ok((h, _)) if h.kind == Kind::HandshakeResp => {
+                self.on_handshake_resp(i, data, now);
+            }
+            Ok((h, _)) if h.kind == Kind::HandshakeInit => {
+                debug!("dropped a handshake init: the client never answers one");
+            }
+            Ok(_) => self.on_transport(i, data, now),
+            Err(e) => debug!(error = %e, "dropped a tunnel datagram"),
         }
     }
 
@@ -884,34 +921,39 @@ fn fallback_order(a: &Link, b: &Link) -> std::cmp::Ordering {
 mod tests {
     use super::*;
 
-    fn up_packets(events: &[Event<u32>]) -> Vec<u8> {
-        events.iter().filter_map(|e| if let Event::Up(Some(p)) = e { p.first().copied() } else { None }).collect()
+    fn firsts(ups: &[Vec<u8>]) -> Vec<u8> {
+        ups.iter().filter_map(|p| p.first().copied()).collect()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn uploads_take_turns_with_a_continuous_download() {
+    async fn uploads_go_first_while_a_download_never_lets_up() {
         let (in_tx, mut in_rx) = mpsc::channel(256);
         let (up_tx, mut up_rx) = mpsc::channel(256);
-        // A download that never lets up: the inbound queue is full at every turn.
+        // A download that never lets up: the inbound queue is full at every pass.
         for i in 0..200u32 {
             in_tx.try_send(i).expect("room");
         }
-        for i in 0..5u8 {
+        for i in 0..70u8 {
             up_tx.try_send(vec![i]).expect("room");
         }
         let wake = Instant::now() + Duration::from_secs(1);
-        let mut turns = Turns::default();
-        let mut events = Vec::new();
-        for _ in 0..10 {
-            events.push(turns.next(&mut in_rx, &mut up_rx, wake).await);
-        }
-        assert_eq!(up_packets(&events), [0, 1, 2, 3, 4], "every upload within 10 turns, in order: {events:?}");
-        assert_eq!(events[0], Event::Inbound(Some(0)));
-        assert_eq!(events[1], Event::Up(Some(vec![0])), "an upload right after one download message");
+        let mut ups = Vec::new();
+        // A batch of uploads, then one batch of the download, in every pass.
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(0)));
+        assert_eq!(firsts(&ups), (0..32).collect::<Vec<_>>());
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(1)));
+        assert_eq!(firsts(&ups), (32..64).collect::<Vec<_>>());
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(2)));
+        assert_eq!(firsts(&ups), (64..70).collect::<Vec<_>>());
         // No uploads left: the download goes on without waiting.
-        for i in 5..20u32 {
-            assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Inbound(Some(i)));
+        for i in 3..20u32 {
+            assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(i)));
+            assert!(ups.is_empty());
         }
+        // An upload that comes now goes before the next batch of the download.
+        up_tx.try_send(vec![99]).expect("room");
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(20)));
+        assert_eq!(firsts(&ups), [99]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -923,17 +965,27 @@ mod tests {
         }
         in_tx.try_send(7u32).expect("room");
         let wake = Instant::now() + Duration::from_millis(10);
-        let mut turns = Turns { up_first: true };
-        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Up(Some(vec![0])));
-        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Inbound(Some(7)));
-        assert_eq!(turns.next(&mut in_rx, &mut up_rx, wake).await, Event::Up(Some(vec![1])));
+        let mut ups = Vec::new();
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(7)));
+        assert_eq!(ups.len(), RECV_BATCH, "one batch of uploads, then the download");
+        assert_eq!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(None));
+        assert_eq!(firsts(&ups), (32..64).collect::<Vec<_>>());
         // Both idle: the timer.
         let (_idle_in_tx, mut idle_in) = mpsc::channel::<u32>(1);
-        let (_idle_up_tx, mut idle_up) = mpsc::channel(1);
-        assert_eq!(turns.next(&mut idle_in, &mut idle_up, wake).await, Event::Timer);
-        // The handle is gone: said so.
-        let (gone_tx, mut gone_rx) = mpsc::channel(1);
+        let (idle_up_tx, mut idle_up) = mpsc::channel(1);
+        assert_eq!(next_pass(&mut idle_in, &mut idle_up, &mut ups, wake).await, Pass::Timer);
+        assert!(ups.is_empty());
+        // An upload while both wait: at once.
+        idle_up_tx.try_send(vec![5]).expect("room");
+        assert_eq!(next_pass(&mut idle_in, &mut idle_up, &mut ups, wake).await, Pass::Work(None));
+        assert_eq!(firsts(&ups), [5]);
+        // The handle is gone: the packets it queued still go, then it is said.
+        let (gone_tx, mut gone_rx) = mpsc::channel(4);
+        gone_tx.try_send(vec![1]).expect("room");
+        gone_tx.try_send(vec![2]).expect("room");
         drop(gone_tx);
-        assert_eq!(turns.next(&mut idle_in, &mut gone_rx, wake).await, Event::Up(None));
+        assert_eq!(next_pass(&mut idle_in, &mut gone_rx, &mut ups, wake).await, Pass::Work(None));
+        assert_eq!(firsts(&ups), [1, 2]);
+        assert_eq!(next_pass(&mut idle_in, &mut gone_rx, &mut ups, wake).await, Pass::Closed);
     }
 }

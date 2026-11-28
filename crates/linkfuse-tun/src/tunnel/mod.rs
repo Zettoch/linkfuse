@@ -289,6 +289,8 @@ pub(crate) trait PathSocket: Send + Sync + 'static {
     fn try_send(&self, datagram: &[u8]) -> io::Result<()>;
     /// Receives one datagram.
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Receives one datagram without waiting: `WouldBlock` when none is ready.
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 /// Real UDP sockets.
@@ -317,6 +319,11 @@ impl PathSocket for tokio::net::UdpSocket {
 
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         tokio::net::UdpSocket::recv(self, buf).await
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // tokio's own: a `WouldBlock` clears the readiness, so the next `recv` waits again.
+        tokio::net::UdpSocket::try_recv(self, buf)
     }
 }
 

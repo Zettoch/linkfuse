@@ -323,6 +323,29 @@ impl PathSocket for ShimSocket {
             }
         }
     }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.is_broken() {
+            return Err(broken_pipe());
+        }
+        if let Ok(mut forged) = self.forged_rx.try_lock()
+            && let Ok(d) = forged.try_recv()
+        {
+            buf[..d.len()].copy_from_slice(&d);
+            return Ok(d.len());
+        }
+        loop {
+            let n = PathSocket::try_recv(&self.inner, buf)?;
+            if self.is_broken() {
+                return Err(broken_pipe());
+            }
+            if !self.is_dropped() {
+                let mut got = self.state.received.lock().expect("lock");
+                *got.entry(self.local).or_default() += n as u64;
+                return Ok(n);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1352,4 +1375,309 @@ async fn shutdown_ends_the_task_and_closes_the_sockets() {
     assert_eq!(shared.wakes.load(Ordering::Relaxed), wakes, "the loop no longer runs");
     assert_eq!(r.net.total_sent(), sent, "nothing more is sent");
     assert_eq!(r.net.live(), 0, "every path socket is closed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A path socket that can flood the client (0.7).
+// ---------------------------------------------------------------------------------------------
+
+/// The server's end of a fake path: it answers the handshake itself, and hands the client
+/// data datagrams sealed beforehand, as fast as the client reads them. Reading costs nothing,
+/// so the client is always the slow side. No real socket and no real server: the tests count
+/// events instead of time.
+struct FloodState {
+    server_key: StaticKeypair,
+    client_key: linkfuse_wire::keys::PublicKey,
+    responder: Mutex<linkfuse_wire::session::Responder>,
+    session: Mutex<Option<linkfuse_wire::session::Session>>,
+    /// Datagrams ready for the client.
+    queue: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    ready: tokio::sync::Notify,
+    next_down: AtomicU64,
+    /// The client's counters: their down bytes tell how many data datagrams it opened.
+    counters: Arc<TunnelCounters>,
+    /// Every upload that left the client: its number, and the datagrams opened by then.
+    uploads: Mutex<Vec<(u32, u64)>>,
+    /// Datagrams read so far.
+    reads: AtomicU64,
+    /// Packets queued for the tunnel when the reader takes datagram number `.0`: a burst of
+    /// uploads while the reader is ahead of the client.
+    burst: Mutex<Option<Burst>>,
+    /// The datagrams the client had opened when the burst was queued.
+    burst_opened: AtomicU64,
+}
+
+/// When (the read number), into which queue, and what.
+type Burst = (u64, mpsc::Sender<Vec<u8>>, Vec<Vec<u8>>);
+
+#[derive(Clone)]
+struct FloodNet(Arc<FloodState>);
+
+struct FloodSocket(Arc<FloodState>);
+
+/// The size of `down_packet`.
+const DOWN_LEN: u64 = 24;
+
+impl FloodNet {
+    fn new(server_key: &StaticKeypair, client_key: &StaticKeypair, counters: Arc<TunnelCounters>) -> FloodNet {
+        FloodNet(Arc::new(FloodState {
+            server_key: copy_key(server_key),
+            client_key: client_key.public,
+            responder: Mutex::new(linkfuse_wire::session::Responder::new()),
+            session: Mutex::new(None),
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            ready: tokio::sync::Notify::new(),
+            next_down: AtomicU64::new(0),
+            counters,
+            uploads: Mutex::new(Vec::new()),
+            reads: AtomicU64::new(0),
+            burst: Mutex::new(None),
+            burst_opened: AtomicU64::new(0),
+        }))
+    }
+
+    /// Queues `packets` into `up` (the client's queue) once `after` more datagrams were read.
+    fn burst_after(&self, after: u64, up: mpsc::Sender<Vec<u8>>, packets: Vec<Vec<u8>>) {
+        let at = self.0.reads.load(Ordering::SeqCst) + after;
+        *self.0.burst.lock().expect("lock") = Some((at, up, packets));
+    }
+
+    /// The datagrams opened when the burst was queued; `None` before.
+    fn burst_opened(&self) -> Option<u64> {
+        let fired = self.0.burst.lock().expect("lock").is_none();
+        fired.then(|| self.0.burst_opened.load(Ordering::SeqCst))
+    }
+
+    /// The data datagrams the client opened so far.
+    fn opened(&self) -> u64 {
+        self.0.counters.down() / DOWN_LEN
+    }
+
+    fn uploads(&self) -> Vec<(u32, u64)> {
+        self.0.uploads.lock().expect("lock").clone()
+    }
+
+    /// Seals `n` data datagrams (numbered on from the last ones) and makes them ready at once.
+    fn push_data(&self, n: usize) {
+        let s = &self.0;
+        let mut session = s.session.lock().expect("lock");
+        let session = session.as_mut().expect("a session");
+        let mut queue = s.queue.lock().expect("lock");
+        for _ in 0..n {
+            let seq = s.next_down.fetch_add(1, Ordering::SeqCst);
+            let mut out = Vec::new();
+            let packet = down_packet(u32::try_from(seq).expect("seq"));
+            session.seal(Kind::Data, 0, &packet, &mut out).expect("seal");
+            queue.push_back(out);
+        }
+        drop(queue);
+        s.ready.notify_one();
+    }
+
+    /// Datagrams not read yet.
+    fn waiting(&self) -> usize {
+        self.0.queue.lock().expect("lock").len()
+    }
+}
+
+impl FloodState {
+    fn next(&self) -> Option<Vec<u8>> {
+        let d = self.queue.lock().expect("lock").pop_front()?;
+        let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let due = {
+            let mut burst = self.burst.lock().expect("lock");
+            if burst.as_ref().is_some_and(|(at, _, _)| read >= *at) { burst.take() } else { None }
+        };
+        if let Some((_, up, packets)) = due {
+            self.burst_opened.store(self.counters.down() / DOWN_LEN, Ordering::SeqCst);
+            for p in packets {
+                up.try_send(p).expect("room in the upload queue");
+            }
+        }
+        Some(d)
+    }
+}
+
+impl Net for FloodNet {
+    type Socket = FloodSocket;
+
+    fn open(&self, _local: Ipv4Addr, _server: SocketAddr) -> io::Result<FloodSocket> {
+        Ok(FloodSocket(self.0.clone()))
+    }
+}
+
+impl PathSocket for FloodSocket {
+    fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
+        let s = &self.0;
+        let Ok((header, _)) = Header::parse(datagram) else {
+            return Ok(());
+        };
+        match header.kind {
+            Kind::HandshakeInit => {
+                let mut responder = s.responder.lock().expect("lock");
+                let now = std::time::Instant::now();
+                if let Ok((session, resp)) = responder.respond(&s.server_key, &s.client_key, datagram, now) {
+                    *s.session.lock().expect("lock") = Some(session);
+                    s.queue.lock().expect("lock").push_back(resp);
+                    s.ready.notify_one();
+                }
+            }
+            Kind::Data => {
+                let mut plain = Vec::new();
+                let mut session = s.session.lock().expect("lock");
+                if let Some(session) = session.as_mut()
+                    && session.open(datagram, &mut plain).is_ok()
+                {
+                    let opened = s.counters.down() / DOWN_LEN;
+                    s.uploads.lock().expect("lock").push((seq_of(&plain), opened));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(d) = self.0.next() {
+                buf[..d.len()].copy_from_slice(&d);
+                return Ok(d.len());
+            }
+            self.0.ready.notified().await;
+        }
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let d = self.0.next().ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        buf[..d.len()].copy_from_slice(&d);
+        Ok(d.len())
+    }
+}
+
+struct FloodRig {
+    client: TunnelClient,
+    net: FloodNet,
+    adapter: mpsc::Receiver<Vec<u8>>,
+    _table: Arc<LinkTable>,
+    _frozen: Frozen,
+}
+
+impl FloodRig {
+    /// A client with one path ("home") on a flood socket, up. The clock stands still.
+    async fn up() -> FloodRig {
+        let frozen = freeze();
+        let server_key = StaticKeypair::generate();
+        let client_key = StaticKeypair::generate();
+        let table = Arc::new(LinkTable::new(Config::default()));
+        table.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(HOME), v6: None }, 10);
+        let counters = Arc::new(TunnelCounters::default());
+        let net = FloodNet::new(&server_key, &client_key, counters.clone());
+        // Room for everything a test sends, so no packet is lost to a full adapter queue.
+        let (to_adapter, adapter) = mpsc::channel(1 << 16);
+        let params = TunnelParams {
+            server: "127.0.0.1:9".parse().expect("addr"),
+            server_key: server_key.public,
+            keypair: copy_key(&client_key),
+        };
+        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter, counters);
+        let r = FloodRig { client, net, adapter, _table: table, _frozen: frozen };
+        assert!(r.yield_until(|r| r.client.is_up()).await, "not up: {:?}", r.client.state());
+        r.yield_until(|_| false).await;
+        r
+    }
+
+    /// Lets the tasks run (the clock does not move) until `cond` holds, at most 10,000 turns.
+    async fn yield_until(&self, mut cond: impl FnMut(&FloodRig) -> bool) -> bool {
+        for _ in 0..10_000 {
+            if cond(self) {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        cond(self)
+    }
+
+    fn left(&self, seq: u32) -> Option<u64> {
+        self.net.uploads().iter().find(|(s, _)| *s == seq).map(|(_, opened)| *opened)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_moves_while_a_download_floods_the_client() {
+    let r = FloodRig::up().await;
+    let start = Instant::now();
+    let batch = client::RECV_BATCH as u64;
+    let mut pushed = 0;
+
+    // Uploads queued while the reader runs ahead of the client (in the middle of its reads):
+    // `last` leaves after at most one batch of opened datagrams, and the download still flows
+    // then (more of it waits to be opened).
+    let mut burst = async |packets: std::ops::Range<u32>| {
+        pushed += 2000;
+        r.net.push_data(2000);
+        let last = packets.end - 1;
+        r.net.burst_after(500, r.client.up.clone(), packets.map(up_packet).collect());
+        assert!(r.yield_until(|r| r.left(last).is_some()).await, "upload {last} never left");
+        let before = r.net.burst_opened().expect("the uploads were queued");
+        let at = r.left(last).expect("left");
+        assert!(at - before <= batch, "upload {last} waited behind {} datagrams", at - before);
+        assert!(at < pushed, "the download ran dry: the test proves nothing");
+    };
+    // One upload at a time.
+    for seq in 0..10 {
+        burst(seq..seq + 1).await;
+    }
+    // Two batches of uploads at once: one batch of the download at most in between.
+    burst(100..100 + 2 * batch as u32).await;
+
+    // Far more uploads than the queue holds: the rest is dropped, like on a full link.
+    pushed += 3000;
+    r.net.push_data(3000);
+    for seq in 1000..6000 {
+        r.client.send(&up_packet(seq)).expect("up");
+    }
+    let last = 1000 + UP_QUEUE as u32 - 1;
+    assert!(r.yield_until(|r| r.left(last).is_some()).await, "the queued uploads never left");
+    // Let the download end, then make sure nothing more comes out of a queue.
+    assert!(r.yield_until(|r| r.net.opened() == pushed).await, "the download did not end");
+    r.yield_until(|_| false).await;
+    let big: Vec<u32> = r.net.uploads().iter().map(|(s, _)| *s).filter(|s| *s >= 1000).collect();
+    assert_eq!(big, (1000..=last).collect::<Vec<_>>(), "the queue holds {UP_QUEUE}, in order");
+
+    // Everything in order, and no time passed: nothing waited on a timer.
+    let ups: Vec<u32> = r.net.uploads().iter().map(|(s, _)| *s).collect();
+    assert!(ups.is_sorted(), "uploads in order");
+    assert_eq!(r.net.waiting(), 0);
+    assert_eq!(Instant::now(), start);
+    assert!(r.client.is_up());
+}
+
+#[tokio::test(start_paused = true)]
+async fn received_datagrams_are_drained_in_batches() {
+    let mut r = FloodRig::up().await;
+    while r.adapter.try_recv().is_ok() {}
+    let wakes = r.client.wakes();
+
+    // 32 datagrams wait on the socket: the client takes them in one pass.
+    r.net.push_data(client::RECV_BATCH);
+    r.yield_until(|r| r.net.opened() == client::RECV_BATCH as u64).await;
+    r.yield_until(|_| false).await;
+    assert_eq!(r.client.wakes() - wakes, 1, "one wake for the whole batch");
+    let mut got = Vec::new();
+    while let Ok(p) = r.adapter.try_recv() {
+        got.push(seq_of(&p));
+    }
+    assert_eq!(got, (0..client::RECV_BATCH as u32).collect::<Vec<_>>(), "all of them, in order");
+
+    // One more than a batch: two passes, still in order.
+    let wakes = r.client.wakes();
+    r.net.push_data(client::RECV_BATCH + 1);
+    r.yield_until(|_| false).await;
+    assert_eq!(r.client.wakes() - wakes, 2);
+    let mut got = Vec::new();
+    while let Ok(p) = r.adapter.try_recv() {
+        got.push(seq_of(&p));
+    }
+    let first = client::RECV_BATCH as u32;
+    assert_eq!(got, (first..2 * first + 1).collect::<Vec<_>>());
 }

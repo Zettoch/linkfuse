@@ -65,10 +65,11 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
   administrator;
-- runs the installed `linkfuse.exe server confirm --yes`. If your config file has a tunnel
-  pairing without a [pairing record](#pairing) (as after an update from 0.6), that saves the
-  record and prints the server and key fingerprint it confirmed. A record that holds another
-  pairing is never replaced: then pair again.
+- runs the installed `linkfuse.exe server confirm`. Only if your config file has a tunnel
+  pairing without a [pairing record](#pairing) (as after an update from 0.6), it shows the
+  server and its key's fingerprint and asks "Confirm? (y/N)". Answer yes only if that is your
+  server; the default is no, and then you can confirm later under *Settings → Tunnel*. A record
+  that holds another pairing is never replaced: then pair again.
 
 To update, quit LinkFuse and run it again; your settings stay. Program Files on purpose:
 LinkFuse runs as administrator, so it must live where only administrators can change it. In a
@@ -234,8 +235,7 @@ stops pairing with nothing saved in the config file (the PC's key file may alrea
 nothing.
 
 `server confirm` shows the server and its key's fingerprint from the config file and asks
-before it saves them in the pairing record (`--yes` doesn't ask; the install script uses it).
-It only confirms a pairing that has no record yet. If the record holds another server or key,
+before it saves them in the pairing record; Enter means no. It only confirms a pairing that has no record yet. If the record holds another server or key,
 it says so and saves nothing: pair again.
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
@@ -501,8 +501,9 @@ There is one record per config file. Each start of the tunnel compares the two. 
 differ, or there is no record, the tunnel stays off and new connections go direct (the
 window, the tray and the log say why): a program running as you can change `linkfuse.toml`,
 but not the record, so it can't point the tunnel at another server. A pairing made with 0.6
-has no record: the install script confirms it, or press *Confirm* under *Settings → Tunnel*
-(or run `linkfuse server confirm`), after checking the server and key fingerprint it shows.
+has no record. Check the server and key fingerprint shown, then confirm it: the install
+script asks, or press *Confirm* under *Settings → Tunnel*, or run `linkfuse server confirm`.
+Nothing confirms a pairing without asking you.
 If the settings file was changed outside LinkFuse, *Pair again…* starts with the pairing you
 confirmed. Proxy mode doesn't use the tunnel, so it doesn't need the record.
 

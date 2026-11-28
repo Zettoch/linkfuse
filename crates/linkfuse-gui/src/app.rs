@@ -94,10 +94,24 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     edit != *saved
 }
 
+/// [`save_form_checked`] when every pairing has its record (for tests).
+#[cfg(test)]
+fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase: Phase, system: bool) -> Vec<Command> {
+    save_form_checked(form, path, restart, phase, system, &|_| true)
+}
+
 /// Save the Settings screen's changes to `path` (`None`: there is no place for the file) and
 /// set the form's message. Returns the commands for the controller: notifications, then a
 /// restart (`restart` and running), or else the tunnel's changes (applied without a restart).
-fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase: Phase, system: bool) -> Vec<Command> {
+/// `confirmed`: whether the pairing record holds a pairing (see `tunnel_card::RecordState`).
+fn save_form_checked(
+    form: &mut SettingsForm,
+    path: Option<&Path>,
+    restart: bool,
+    phase: Phase,
+    system: bool,
+    confirmed: &dyn Fn(&TunnelConfig) -> bool,
+) -> Vec<Command> {
     form.message_at = Instant::now();
     // Text typed in the Apps or Sites field but not added: add it now, or save nothing.
     if !form.add_pending_entries() {
@@ -118,7 +132,8 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
         Ok(cfg) => {
             // A pairing made elsewhere since the form was read (`linkfuse server pair`, or
             // another program) is taken over; the tunnel then restarts with it below. Say so.
-            let changed = pairing_changed(&before, &cfg.tunnel, phase == Phase::Running && system);
+            let in_record = confirmed(&cfg.tunnel);
+            let changed = pairing_changed(&before, &cfg.tunnel, phase == Phase::Running && system, in_record);
             if let Some(c) = &changed {
                 tracing::warn!("{}", c.log);
             }
@@ -145,6 +160,7 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
                 && tunnel.is_some()
                 && form.saved.tunnel_mode != TunnelMode::Off
                 && tunnel_card::is_paired(&form.saved)
+                && in_record
             {
                 "Saved. New connections follow the new tunnel settings."
             } else {
@@ -174,7 +190,8 @@ struct PairingChange {
 /// Whether the file's `[tunnel]` (just saved) names another server or key than `loaded`, what
 /// the window read before. Another program (or `linkfuse server pair`) changed it in between.
 /// `live`: a running LinkFuse in whole-system mode takes the new pairing at once.
-fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool) -> Option<PairingChange> {
+/// `confirmed`: the pairing record holds the new pairing; without that the tunnel stays off.
+fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool, confirmed: bool) -> Option<PairingChange> {
     if loaded.tunnel_server == file.server && loaded.tunnel_server_key == file.server_key {
         return None;
     }
@@ -182,7 +199,9 @@ fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool) -> Option
     Some(match (file.server, key) {
         (Some(server), Some(key)) => {
             let fp = linkfuse_engine::pairing::fingerprint(&key);
-            let then = if file.mode == TunnelMode::Off {
+            let then = if !confirmed {
+                "it isn't confirmed, so the tunnel stays off"
+            } else if file.mode == TunnelMode::Off {
                 "LinkFuse keeps the pairing and the tunnel stays off"
             } else if live {
                 "the tunnel now uses it"
@@ -615,12 +634,16 @@ impl LinkFuseApp {
     fn save_settings(&mut self, restart: bool, phase: Phase) {
         let Some(form) = &mut self.form else { return };
         let path = paths::config_path();
-        for command in save_form(form, path.as_deref(), restart, phase, self.system) {
+        let store = self.pairing.as_deref();
+        let confirmed = |t: &TunnelConfig| {
+            tunnel_card::RecordState::look(store, path.as_deref(), t) == tunnel_card::RecordState::Confirmed
+        };
+        for command in save_form_checked(form, path.as_deref(), restart, phase, self.system, &confirmed) {
             let _ = self.commands.send(command);
         }
         // The file's pairing may have changed since the form was read: look at its record again.
         let tunnel = tunnel_card::tunnel_config(&form.saved);
-        form.tunnel.record = tunnel_card::RecordState::look(self.pairing.as_deref(), path.as_deref(), &tunnel);
+        form.tunnel.record = tunnel_card::RecordState::look(store, path.as_deref(), &tunnel);
         self.refresh_saved(true); // the tray shows the new settings at once
     }
 
@@ -1578,6 +1601,59 @@ mod tests {
     }
 
     #[test]
+    fn a_save_never_says_an_unconfirmed_pairing_is_used() {
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let fp = linkfuse_engine::pairing::fingerprint(&other);
+        for (phase, system, mode) in [
+            (Phase::Running, true, TunnelMode::All),
+            (Phase::Running, false, TunnelMode::All),
+            (Phase::Stopped, true, TunnelMode::All),
+            (Phase::Running, true, TunnelMode::Off),
+        ] {
+            let (dir, path, _) = saved_form("tunnel-unconfirmed", paired_settings(TunnelMode::All));
+            settings::save(&path, &paired_settings(mode)).expect("mode");
+            let mut f = form(Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid")));
+            // Another program pairs the file with its own server; the record doesn't hold it.
+            settings::save_pairing(&path, b, OTHER_KEY).expect("paired elsewhere");
+            f.edit.tunnel_apps = vec!["discord.exe".into()];
+            let record = linkfuse_engine::pairing_record::MemoryStore::new();
+            let confirmed = |t: &TunnelConfig| {
+                tunnel_card::RecordState::look(Some(&record), Some(&path), t) == tunnel_card::RecordState::Confirmed
+            };
+            let _ = save_form_checked(&mut f, Some(&path), false, phase, system, &confirmed);
+            let (ok, text) = f.message.clone().expect("message");
+            assert!(ok, "{text}");
+            let tail = format!(
+                "The pairing in the settings file changed to 198.51.100.5:8443 (key {fp}); it isn't confirmed, so \
+                 the tunnel stays off."
+            );
+            assert!(text.ends_with(&tail), "{phase:?} system={system} {mode:?}: {text}");
+            assert!(!text.contains("now uses it") && !text.contains("keeps it"), "{text}");
+            assert!(!text.contains("New connections follow"), "the tunnel is off: {text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // With the record holding it, a running whole-system LinkFuse uses it.
+        let (dir, path, mut f) = saved_form("tunnel-confirmed", paired_settings(TunnelMode::All));
+        settings::save_pairing(&path, b, OTHER_KEY).expect("paired with the CLI");
+        let record = linkfuse_engine::pairing_record::MemoryStore::new();
+        linkfuse_engine::pairing_record::PairingStore::write(
+            &record,
+            &path,
+            &linkfuse_engine::pairing_record::PairingRecord { server: b, server_key: other },
+        )
+        .expect("record");
+        f.edit.tunnel_apps = vec!["discord.exe".into()];
+        let confirmed = |t: &TunnelConfig| {
+            tunnel_card::RecordState::look(Some(&record), Some(&path), t) == tunnel_card::RecordState::Confirmed
+        };
+        let _ = save_form_checked(&mut f, Some(&path), false, Phase::Running, true, &confirmed);
+        let text = f.message.clone().expect("message").1;
+        assert!(text.ends_with("the tunnel now uses it."), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_message_fits_mode_off() {
         let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
         let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
@@ -1632,23 +1708,23 @@ mod tests {
             apps: Vec::new(),
             domains: Vec::new(),
         };
-        let c = pairing_changed(&loaded, &file, true).expect("changed");
+        let c = pairing_changed(&loaded, &file, true, true).expect("changed");
         assert!(c.log.contains(&linkfuse_engine::pairing::fingerprint(&other)), "{}", c.log);
         for leak in ["198.51.100.5", "8443", OTHER_KEY] {
             assert!(!c.log.contains(leak), "{}", c.log);
         }
         // Only the key changed: still told.
         file.server = loaded.tunnel_server;
-        assert!(pairing_changed(&loaded, &file, true).is_some());
+        assert!(pairing_changed(&loaded, &file, true, true).is_some());
         // Removed.
         file.server = None;
         file.server_key = None;
-        let c = pairing_changed(&loaded, &file, true).expect("removed");
+        let c = pairing_changed(&loaded, &file, true, true).expect("removed");
         assert_eq!(c.message, "The pairing in the settings file was removed.");
         // The same pairing: nothing to tell.
         file.server = loaded.tunnel_server;
         file.server_key.clone_from(&loaded.tunnel_server_key);
-        assert!(pairing_changed(&loaded, &file, true).is_none());
+        assert!(pairing_changed(&loaded, &file, true, true).is_none());
     }
 
     #[test]

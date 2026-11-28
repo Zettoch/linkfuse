@@ -137,13 +137,9 @@ enum ServerCmd {
         new_key: bool,
     },
     /// Confirm the pairing in the config file (as after an update from 0.6): shows the server
-    /// and its key's fingerprint, then saves them in the pairing record (needs a console
-    /// started as administrator)
-    Confirm {
-        /// Don't ask (for the install script)
-        #[arg(long)]
-        yes: bool,
-    },
+    /// and its key's fingerprint and asks, then saves them in the pairing record (needs a
+    /// console started as administrator)
+    Confirm,
 }
 
 #[derive(Subcommand)]
@@ -198,12 +194,12 @@ async fn main() -> Result<()> {
             Cmd::Test { iface } => test(cfg, iface).await,
             Cmd::Run { socks, http, system } => run(cfg, &source, socks, http, system).await,
             Cmd::Server { cmd: ServerCmd::Pair { new_key } } => pair(source.path.clone(), new_key),
-            Cmd::Server { cmd: ServerCmd::Confirm { yes } } => {
+            Cmd::Server { cmd: ServerCmd::Confirm } => {
                 let store = pairing_store()?;
                 let stdin = std::io::stdin();
                 let mut input = stdin.lock();
                 // The record is kept for the file the engine reads: `source.path`.
-                confirm(&cfg, source.path.as_deref(), yes, &*store, &is_elevated, &mut input, &mut std::io::stdout())
+                confirm(&cfg, source.path.as_deref(), &*store, &is_elevated, &mut input, &mut std::io::stdout())
             }
             Cmd::Tunnel { cmd: TunnelCmd::Status } => {
                 tunnel_status(&cfg, source.path.as_deref());
@@ -497,13 +493,13 @@ fn record_text(record: &PairingRecord) -> String {
 }
 
 /// `linkfuse server confirm`: shows the pairing in the config file at `cfg_path` (the one
-/// the engine reads) and, once the user agrees (or with `yes`), saves it in the pairing record.
-/// Only a pairing without a record is confirmed: a record with another server or key means the
-/// pairing was changed outside LinkFuse, and needs pairing again.
+/// the engine reads) and, once the user agrees, saves it in the pairing record. It always asks:
+/// Enter, any other answer or closed input is no. Only a pairing without a record is confirmed,
+/// so it only asks then: a record with another server or key means the pairing was changed
+/// outside LinkFuse, and needs pairing again.
 fn confirm(
     cfg: &Config,
     cfg_path: Option<&Path>,
-    yes: bool,
     store: &dyn PairingStore,
     elevated: &dyn Fn() -> bool,
     input: &mut impl BufRead,
@@ -544,13 +540,11 @@ fn confirm(
         bail!(NEEDS_ADMIN_TEXT);
     }
     writeln!(out, "The pairing in {}:\n{}", path.display(), record_text(&own))?;
-    if !yes {
-        write!(out, "Is this your server? Only confirm a pairing you made. (y/N): ")?;
-        out.flush()?;
-        let answer = read_answer(input).context("reading the answer; nothing was saved")?;
-        if !answer.is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")) {
-            bail!("not confirmed: nothing was saved");
-        }
+    write!(out, "Only confirm a pairing you made yourself. Confirm? (y/N): ")?;
+    out.flush()?;
+    let answer = read_answer(input).context("reading the answer; nothing was saved")?;
+    if !answer.is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")) {
+        bail!("not confirmed: nothing was saved");
     }
     store.write(path, &own).context("saving the pairing record")?;
     writeln!(
@@ -1158,52 +1152,52 @@ mod record_tests {
         let cfg = save_pair(&path, "203.0.113.7:443".parse().expect("addr"), &server).expect("saved");
         let want = record("203.0.113.7:443", server);
         let store = MemoryStore::new();
-        let run = |yes_flag: bool, answer: &str, elevated: &dyn Fn() -> bool| {
+        let run = |answer: &str, elevated: &dyn Fn() -> bool| {
             let mut out = Vec::new();
-            let r = confirm(&cfg, Some(&path), yes_flag, &store, elevated, &mut Cursor::new(answer.as_bytes().to_vec()), &mut out);
+            let r = confirm(&cfg, Some(&path), &store, elevated, &mut Cursor::new(answer.as_bytes().to_vec()), &mut out);
             (r, String::from_utf8(out).expect("utf-8"))
         };
 
-        // Not agreed (no, Enter, end of input): nothing is saved.
-        for answer in ["n\n", "\n", "", "maybe\n"] {
-            let (r, shown) = run(false, answer, &yes);
+        // Not agreed (no, Enter, closed input, anything else): nothing is saved. It always
+        // shows the server and the fingerprint, then asks, with no as the default.
+        for answer in ["n\n", "no\n", "\n", "", "maybe\n", "yess\n"] {
+            let (r, shown) = run(answer, &yes);
             assert!(r.expect_err(answer).to_string().contains("nothing was saved"), "{answer:?}");
             assert!(shown.contains("203.0.113.7:443") && shown.contains(&fingerprint(&server)), "{shown}");
+            assert!(shown.ends_with("Confirm? (y/N): "), "{shown}");
             assert_eq!(store.read(&path).expect("read"), None, "{answer:?}");
         }
         // Without administrator rights: refused before asking.
-        let (r, shown) = run(false, "yes\n", &no);
+        let (r, shown) = run("yes\n", &no);
         assert!(r.expect_err("no admin").to_string().contains("Run this in a console started as administrator"));
         assert!(!shown.contains("(y/N)"), "{shown}");
         assert_eq!(store.read(&path).expect("read"), None);
 
         // Agreed: the record holds the config's pairing, for the config's file.
-        let (r, shown) = run(false, " Yes \r\n", &yes);
+        let (r, shown) = run(" Yes \r\n", &yes);
         r.expect("confirmed");
         assert_eq!(store.read(&path).expect("read"), Some(want));
         assert!(shown.contains("Confirmed"), "{shown}");
         assert!(!shown.contains(&server.to_base64()), "only the fingerprint: {shown}");
         // Again: already confirmed, nothing asked.
-        let (r, shown) = run(false, "", &yes);
+        let (r, shown) = run("", &yes);
         r.expect("already");
         assert!(shown.contains("already confirmed"), "{shown}");
 
-        // `--yes` (the install script) doesn't ask, and shows what it confirmed.
+        // "y" works too, on a fresh store.
         let fresh = MemoryStore::new();
-        let mut out = Vec::new();
-        confirm(&cfg, Some(&path), true, &fresh, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("confirmed");
+        confirm(&cfg, Some(&path), &fresh, &yes, &mut Cursor::new(b"y\n".to_vec()), &mut Vec::new()).expect("confirmed");
         assert_eq!(fresh.read(&path).expect("read"), Some(want));
-        let shown = String::from_utf8(out).expect("utf-8");
-        assert!(shown.contains("203.0.113.7:443") && shown.contains(&fingerprint(&server)) && !shown.contains("(y/N)"), "{shown}");
 
-        // A record with another server is never replaced, not even with `--yes`.
+        // A record with another server is never replaced, and nothing is asked.
         let other = record("198.51.100.8:443", StaticKeypair::from_private([5; 32]).public);
         let changed = MemoryStore::new();
         changed.write(&path, &other).expect("write");
-        for yes_flag in [false, true] {
+        {
             let mut out = Vec::new();
-            let err = confirm(&cfg, Some(&path), yes_flag, &changed, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
+            let err = confirm(&cfg, Some(&path), &changed, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
                 .expect_err("changed");
+            assert!(!String::from_utf8_lossy(&out).contains("(y/N)"), "nothing asked");
             let text = format!("{err:#}");
             assert!(text.contains("changed outside LinkFuse") && text.contains("198.51.100.8:443"), "{text}");
             assert_eq!(changed.read(&path).expect("read"), Some(other));
@@ -1212,14 +1206,14 @@ mod record_tests {
         // No pairing, or no config file: nothing to confirm, nothing written.
         let empty = MemoryStore::new();
         let mut out = Vec::new();
-        confirm(&Config::default(), Some(&path), true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("nothing");
+        confirm(&Config::default(), Some(&path), &empty, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("nothing");
         assert!(String::from_utf8(out).expect("utf-8").contains("nothing to confirm"));
-        confirm(&cfg, None, true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).expect("no file");
+        confirm(&cfg, None, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).expect("no file");
         assert_eq!(empty.read(&path).expect("read"), None);
         // A pairing with a key that isn't valid can't be confirmed.
         let mut bad = cfg.clone();
         bad.tunnel.server_key = Some("not a key".into());
-        assert!(confirm(&bad, Some(&path), true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).is_err());
+        assert!(confirm(&bad, Some(&path), &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).is_err());
         assert_eq!(empty.read(&path).expect("read"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1249,6 +1243,8 @@ mod record_tests {
         assert!(script.contains(r"SOFTWARE\LinkFuse"), "uninstall.ps1 does not remove the pairing record");
         let install = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install.ps1"))
             .expect("script");
-        assert!(install.contains("'server', 'confirm', '--yes'"), "install.ps1 does not confirm a 0.6 pairing");
+        // The install asks: no `--yes`, and its output isn't captured (the question must show).
+        assert!(install.contains("& $cli server confirm\r\n"), "install.ps1 does not ask to confirm a 0.6 pairing");
+        assert!(!install.contains("--yes") && !install.contains("server confirm 2>&1"), "install.ps1 must not answer for the user");
     }
 }

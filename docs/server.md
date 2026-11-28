@@ -73,6 +73,10 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
    The first run installs Rust and builds the server. This takes several minutes. At the end
    the script prints the server's public key.
 
+   On an arm64 server the build uses the NEON code of ChaCha20 (the encryption), which is much
+   faster than the plain code. The source turns this on in `.cargo/config.toml`, so run the
+   script from the source folder and do not set `RUSTFLAGS`.
+
 The script also does this:
 
 - creates the user `linkfuse` and the folder `/etc/linkfuse`;

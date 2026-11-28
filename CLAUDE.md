@@ -152,3 +152,7 @@ agents that edit files never work on the same files at once.
   with `APPDATA`/`LOCALAPPDATA` pointed at temp folders and a test config on other ports.
 - `ipstack` logs harmless races as WARN/ERROR; the default log filter turns it off
   (`RUST_LOG=info,ipstack=debug` to see them).
+- `.cargo/config.toml` sets `--cfg chacha20_force_neon` for `aarch64-unknown-linux-gnu` only:
+  chacha20 0.9 uses its slow software backend on arm64 without it. Don't set `RUSTFLAGS` for
+  that target (it replaces the config's flags). Check with `cargo check -p linkfuse-wire
+  --target aarch64-unknown-linux-gnu -v`.

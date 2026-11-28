@@ -1,0 +1,5 @@
+# The ChaCha20 crate (used by the tunnel's encryption) only uses its fast NEON code on arm64
+# when this flag is set. Without it, the arm64 server encrypts with plain software code.
+# This only affects builds for arm64 Linux (the server). Windows and x86 builds are unchanged.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["--cfg", "chacha20_force_neon"]

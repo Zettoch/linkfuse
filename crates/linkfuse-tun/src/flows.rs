@@ -9,10 +9,10 @@
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
+use crate::predial::PreDial;
 use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_core::link::{FlowKind, UdpGuard};
-use crate::predial::PreDial;
-use linkfuse_core::{Link, LinkTable, Target};
+use linkfuse_core::{Dialed, Link, LinkTable, Target};
 use linkfuse_proxy::relay;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// Largest UDP payload we relay (IPv4 maximum).
@@ -61,11 +61,22 @@ pub fn in_net(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     (u32::from(ip) & mask) == (u32::from(net) & mask)
 }
 
-/// Relay one captured TCP connection from the program's `src` to `dst`. It uses the connection
-/// dialed before its SYN was answered ([`PreDial::take`]), and dials itself only when there is
-/// none.
-pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, src: SocketAddr, dst: SocketAddr, ctx: &FlowCtx) {
-    let dialed = match ctx.predial.as_ref().and_then(|p| p.take(src, dst)) {
+/// The connection slot (one of `max_connections`, [`FlowCtx::limits`]) for a captured TCP
+/// connection from the program's `src` to `dst`, and the connection dialed before its SYN was
+/// answered, if there is one ([`PreDial::take`]). That one brings the slot its dial took, so a
+/// flow never holds two. Without one, a free slot is taken. `None`: no slot is free.
+pub(crate) fn claim_tcp(ctx: &FlowCtx, src: SocketAddr, dst: SocketAddr) -> Option<(OwnedSemaphorePermit, Option<Dialed>)> {
+    if let Some(claimed) = ctx.predial.as_ref().and_then(|p| p.take(src, dst)) {
+        return Some((claimed.permit, Some(claimed.stream)));
+    }
+    let permit = Arc::clone(&ctx.limits).try_acquire_owned().ok()?;
+    Some((permit, None))
+}
+
+/// Relay one captured TCP connection to `dst`, over `dialed` (dialed before its SYN was
+/// answered, see [`claim_tcp`]). Without one, it dials itself first.
+pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, dst: SocketAddr, dialed: Option<Dialed>, ctx: &FlowCtx) {
+    let dialed = match dialed {
         Some(dialed) => dialed,
         None => match ctx.table.dial(&Target::Addr(dst), ctx.connect_timeout).await {
             Ok(dialed) => dialed,
@@ -459,7 +470,7 @@ mod tests {
         let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
         let (mut app, stack_side) = tokio::io::duplex(4096);
         let table = Arc::clone(&c.table);
-        tokio::spawn(async move { tcp_flow(stack_side, "198.18.0.1:50000".parse().expect("addr"), dst, &c).await });
+        tokio::spawn(async move { tcp_flow(stack_side, dst, None, &c).await });
         app.write_all(b"hello").await.expect("write");
         let mut buf = [0u8; 5];
         app.read_exact(&mut buf).await.expect("read");
@@ -482,11 +493,14 @@ mod tests {
                 });
             }
         });
-        let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+        // One connection slot: the pre-dial takes it, and the flow must use that same one.
+        let limits = Arc::new(Semaphore::new(1));
+        let c = FlowCtx { limits: Arc::clone(&limits), ..ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() }) };
         let table = Arc::clone(&c.table);
         let (stack_tx, mut stack_rx) = tokio::sync::mpsc::channel(4);
         let (replies_tx, _replies_rx) = tokio::sync::mpsc::channel(4);
-        let predial = PreDial::for_table(Arc::clone(&table), c.connect_timeout, c.own_net, stack_tx, replies_tx);
+        let predial =
+            PreDial::for_table(Arc::clone(&table), c.connect_timeout, c.own_net, Arc::clone(&limits), stack_tx, replies_tx);
         let mut syn = Vec::new();
         etherparse::PacketBuilder::ipv4([198, 18, 0, 1], [127, 0, 0, 1], 64)
             .tcp(50_000, dst.port(), 1, 64_240)
@@ -497,17 +511,34 @@ mod tests {
         // Dialed: the held SYN goes on to the stack.
         assert_eq!(stack_rx.recv().await, Some(syn));
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(limits.available_permits(), 0, "the dial holds the slot");
 
-        let c = FlowCtx { predial: Some(Arc::new(predial)), ..c };
-        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let c = Arc::new(FlowCtx { predial: Some(Arc::new(predial)), ..c });
         let src: SocketAddr = "198.18.0.1:50000".parse().expect("addr");
-        tokio::spawn(async move { tcp_flow(stack_side, src, dst, &c).await });
+        // Another connection finds no free slot...
+        assert!(claim_tcp(&c, "198.18.0.1:50001".parse().expect("addr"), dst).is_none());
+        // ...while the pre-dialed one brings its own.
+        let (permit, dialed) = claim_tcp(&c, src, dst).expect("claimed");
+        assert!(dialed.is_some());
+        assert_eq!(limits.available_permits(), 0, "the same slot, not a second one");
+        let (mut app, stack_side) = tokio::io::duplex(4096);
+        let flow = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let _permit = permit;
+                tcp_flow(stack_side, dst, dialed, &c).await;
+            }
+        });
         app.write_all(b"hello").await.expect("write");
         let mut buf = [0u8; 5];
         app.read_exact(&mut buf).await.expect("read");
         assert_eq!(&buf, b"hello");
         assert_eq!(table.snapshot()[0].total, 1, "one dial, not two");
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The flow ends: its slot is free again.
+        drop(app);
+        flow.await.expect("join");
+        assert_eq!(limits.available_permits(), 1);
     }
 
     #[test]

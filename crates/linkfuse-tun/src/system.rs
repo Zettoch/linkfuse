@@ -335,8 +335,11 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     // Each new direct TCP connection is dialed before the stack answers its SYN, so a program
     // sees the real result (open, refused, or a timeout).
     let own_net = (sys.address, sys.prefix_len);
+    // One cap for both: a dial takes a slot before it starts, and the flow keeps it.
+    let limits = Arc::new(Semaphore::new(cfg.proxy.max_connections));
     let timeout = cfg.proxy.connect_timeout();
-    let predial = Arc::new(PreDial::for_table(Arc::clone(&table), timeout, own_net, in_tx.clone(), out_tx.clone()));
+    let predial = PreDial::for_table(Arc::clone(&table), timeout, own_net, Arc::clone(&limits), in_tx.clone(), out_tx.clone());
+    let predial = Arc::new(predial);
     let tunnel_predial = Some(Arc::clone(&predial));
 
     let mut tunnel_refused = plan.warning;
@@ -400,7 +403,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
-        limits: Arc::new(Semaphore::new(cfg.proxy.max_connections)),
+        limits,
         connect_timeout: timeout,
         idle: cfg.proxy.idle_timeout(),
         udp_idle: sys.udp_idle_timeout(),
@@ -448,7 +451,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 /// (LinkFuse stops or restarts), every one of them is closed too, instead of living on until it
 /// times out. With `dns`, TCP connections to 198.18.0.2 port 53 are DNS questions it answers.
 /// Other TCP connections were dialed before their SYN reached the stack; the flow takes that
-/// connection.
+/// connection and the connection slot its dial took ([`flows::claim_tcp`]).
 async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>) {
     let dns_server = SocketAddr::from((ADAPTER_DNS, 53));
     let mut running = JoinSet::new();
@@ -468,13 +471,11 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
                 if to_dns.is_none() && ctx.is_own(dst.ip()) {
                     continue;
                 }
-                let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
-                    tracing::warn!("system mode connection limit reached; dropping a TCP connection");
-                    // Its dialed connection closes now, not after it waited for nothing.
-                    drop(ctx.predial.as_ref().and_then(|p| p.take(src, dst)));
-                    continue;
-                };
                 if let Some(front) = to_dns {
+                    let Ok(permit) = Arc::clone(&ctx.limits).try_acquire_owned() else {
+                        tracing::warn!("system mode connection limit reached; dropping a TCP connection");
+                        continue;
+                    };
                     let from = match src {
                         SocketAddr::V4(a) => Some(a),
                         SocketAddr::V6(_) => None,
@@ -485,10 +486,15 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
                     });
                     continue;
                 }
+                // A pre-dialed connection brings the slot its dial took.
+                let Some((permit, dialed)) = flows::claim_tcp(&ctx, src, dst) else {
+                    tracing::warn!("system mode connection limit reached; dropping a TCP connection");
+                    continue;
+                };
                 let ctx = Arc::clone(&ctx);
                 running.spawn(async move {
                     let _permit = permit;
-                    flows::tcp_flow(tcp, src, dst, &ctx).await;
+                    flows::tcp_flow(tcp, dst, dialed, &ctx).await;
                 });
             }
             IpStackStream::Udp(udp) => {
@@ -675,6 +681,7 @@ mod tests {
                 Box::pin(std::future::pending())
             },
             (Ipv4Addr::new(198, 18, 0, 0), 30),
+            Arc::new(Semaphore::new(16)),
             stack.clone(),
             adapter.clone(),
         );

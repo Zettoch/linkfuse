@@ -58,13 +58,17 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
   version must be the one in `Cargo.toml`, and no source file may be newer than them
   (`Cargo.toml`, `Cargo.lock`, the `.rs` and `Cargo.toml` files under `crates`, and
   `assets\icons`). If not, it shows what is off and asks "Install anyway? (y/N)"; the default
-  is no. It reads file times only and runs no other program. It always prints the version and
+  is no. This check reads file times only and runs no other program. It always prints the version and
   build time of what it installs. Programs next to the script (a release folder) are not
   checked;
 - copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
-  administrator.
+  administrator;
+- runs the installed `linkfuse.exe server confirm --yes`. If your config file has a tunnel
+  pairing without a [pairing record](#pairing) (as after an update from 0.6), that saves the
+  record and prints the server and key fingerprint it confirmed. A record that holds another
+  pairing is never replaced: then pair again.
 
 To update, quit LinkFuse and run it again; your settings stay. Program Files on purpose:
 LinkFuse runs as administrator, so it must live where only administrators can change it. In a
@@ -99,7 +103,10 @@ dark look (the colours of its icon), with short animations.
   `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes them.
   The **Tunnel** card pairs this PC with your own server: it shows this PC's public key (with
   *Copy*) and takes the server's address and key, checked like `linkfuse server pair` checks
-  them. Pairing is saved at once. Then the mode (*Off / All / Only listed / All except listed*)
+  them. Pairing is saved at once, in the settings file and in the [pairing record](#pairing),
+  so it needs LinkFuse running as administrator (without that, *Pair* is greyed out). A pairing
+  without a record (as after an update from 0.6) shows the server and its key's fingerprint
+  with *Confirm*; one that differs from its record offers *Pair again…*. Then the mode (*Off / All / Only listed / All except listed*)
   and the lists of apps (by file name, like `discord.exe`) and sites (`example.com`,
   `*.example.com`) can be changed; they are saved with *Save* and apply to new connections
   without a restart. If this PC's key file can't be used, the card says so and offers *Make a
@@ -190,8 +197,9 @@ change everything later under *Settings*.
 ## Uninstall
 
 Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
-click Yes. It removes the *Start when I log in* task, the shortcuts and
-`C:\Program Files\LinkFuse`, and asks before deleting your settings, data use, tunnel key, logs
+click Yes. It removes the *Start when I log in* task, the shortcuts,
+`C:\Program Files\LinkFuse` and the pairing records (`HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse`),
+and asks before deleting your settings, data use, tunnel key, logs
 and crash record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification
 registration). To remove the tunnel server too, see [docs/server.md](docs/server.md#uninstall).
 
@@ -209,18 +217,26 @@ troubleshooting:
 linkfuse list            # usable adapters (add --all to see every adapter and why it's skipped)
 linkfuse test            # connect through each link and show its public IP
 linkfuse run             # start LinkFuse in the console (logs only; the window shows live speeds)
-linkfuse server pair     # pair this PC with your own tunnel server
-linkfuse tunnel status   # the tunnel's settings and this PC's public key
+linkfuse server pair     # pair this PC with your own tunnel server (as administrator)
+linkfuse server confirm  # confirm a pairing that has no pairing record yet (as administrator)
+linkfuse tunnel status   # the tunnel's settings, its pairing record and this PC's public key
 ```
 
 `server pair` makes this PC's tunnel key the first time and prints its public key. Give that
 key to the server with `sudo linkfuse-server set-client <key>`, then `sudo systemctl restart
 linkfuse-server` (see [docs/server.md](docs/server.md#pair-the-pc)). Then type the server's
 address (`ip` or `ip:port`; the port is 443 if left out) and paste the server's public key.
-LinkFuse checks both and saves them in the config file. The first pairing also sets the tunnel
-mode to `all_except`, with the suggested banking and government domains going direct. The
-tunnel starts with the next whole-system run. Ctrl+C stops pairing with nothing saved in the
-config file (the PC's key file may already be made).
+LinkFuse checks both and saves them in the config file and in the [pairing record](#pairing).
+The first pairing also sets the tunnel mode to `all_except`, with the suggested banking and
+government domains going direct. The tunnel starts with the next whole-system run. Ctrl+C
+stops pairing with nothing saved in the config file (the PC's key file may already be made).
+`server pair` needs a console started as administrator; without one it says so and does
+nothing.
+
+`server confirm` shows the server and its key's fingerprint from the config file and asks
+before it saves them in the pairing record (`--yes` doesn't ask; the install script uses it).
+It only confirms a pairing that has no record yet. If the record holds another server or key,
+it says so and saves nothing: pair again.
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
 your user account (see [The key](#the-key)). If the file can't be read, LinkFuse says so and
@@ -479,6 +495,17 @@ systemctl restart linkfuse-server`; see [docs/server.md](docs/server.md#pair-the
 enter the server's address and paste its public key here. The first pairing sets the mode to
 *All except listed*, with the suggested banking and government sites going direct.
 
+**The pairing record.** Pairing saves the server's address and key twice: in `linkfuse.toml`
+and in `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse\Pairing`, where only administrators can write.
+There is one record per config file. Each start of the tunnel compares the two. If they
+differ, or there is no record, the tunnel stays off and new connections go direct (the
+window, the tray and the log say why): a program running as you can change `linkfuse.toml`,
+but not the record, so it can't point the tunnel at another server. A pairing made with 0.6
+has no record: the install script confirms it, or press *Confirm* under *Settings → Tunnel*
+(or run `linkfuse server confirm`), after checking the server and key fingerprint it shows.
+If the settings file was changed outside LinkFuse, *Pair again…* starts with the pairing you
+confirmed. Proxy mode doesn't use the tunnel, so it doesn't need the record.
+
 ### Which connections use it
 
 | Mode | File value | New connections through the tunnel |
@@ -565,7 +592,7 @@ key fails with a message that says so.
 LinkFuse runs as administrator. If you start it with *another* administrator account (a
 standard user typing an admin's password), it uses that account's `%APPDATA%`: its own settings
 and its own key. Pair that account too, by running `linkfuse server pair` elevated the same
-way.
+way. Its config file has its own pairing record.
 
 ## Security
 
@@ -644,10 +671,12 @@ way.
   malformed packets, packets with IP options. So even a server in the wrong hands can't reach
   this PC's services, as your home router keeps the internet out.
 - **Who decides where the tunnel goes.** The server's address and key are in
-  `linkfuse.toml`, which any program running as you can change, and such a program can also
-  read or replace the key file (DPAPI doesn't stop it, see [The key](#the-key)). So it could
-  send your tunnelled traffic, from every app, to a server of its own. Keep programs you don't
-  trust off your account. A pairing record that only an administrator can change is planned.
+  `linkfuse.toml`, which any program running as you can change. So they are also kept in a
+  [pairing record](#pairing) that only an administrator can write, and the tunnel doesn't start
+  when the two differ. Pairing, and confirming a pairing, need LinkFuse running as
+  administrator. Such a program can still read or replace this PC's key file (DPAPI doesn't
+  stop it, see [The key](#the-key)), which breaks the tunnel but doesn't move it to another
+  server. Keep programs you don't trust off your account.
 - **The tunnel is not a privacy guarantee for every address.** One address can serve several
   names, and a listed name wins (see [Which connections use it](#which-connections-use-it)).
   In *All except listed*, a connection to an address that was also looked up as a listed name
@@ -669,7 +698,8 @@ way.
   one LinkFuse makes for its [shared-line warning](#how-it-works). It reads and writes only
   `%APPDATA%\LinkFuse\` (settings, usage and its history, the tunnel key) and
   `%LOCALAPPDATA%\LinkFuse\` (its log,
-  a lock file that keeps it to one window), never a file in the current folder. For
+  a lock file that keeps it to one window), never a file in the current folder, and writes the
+  [pairing record](#pairing) under `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse` when you pair. For
   notifications it registers the name "LinkFuse" and its icon under
   `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
   `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,
@@ -716,9 +746,6 @@ Planned:
 
 After 0.6:
 
-- A pairing record that only an administrator can change (in the registry or
-  `%ProgramData%`), checked at each start, so a program running as you can't point the tunnel
-  at another server.
 - Find `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup instead of the
   environment variables, which a program running as you can set for programs you later start
   as administrator.

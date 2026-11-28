@@ -87,7 +87,7 @@ impl EngineOptions {
 }
 
 /// The pairing records the apps use: in the registry on Windows, none elsewhere.
-fn user_pairing_store() -> Option<Arc<dyn pairing_record::PairingStore>> {
+pub fn user_pairing_store() -> Option<Arc<dyn pairing_record::PairingStore>> {
     #[cfg(windows)]
     return Some(Arc::new(pairing_record::RegistryStore));
     #[cfg(not(windows))]

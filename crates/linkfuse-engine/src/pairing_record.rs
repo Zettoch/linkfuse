@@ -159,8 +159,14 @@ impl PairingStore for RegistryStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let server = reg(key.get_string("Server"))?;
-        let server_key = reg(key.get_string("ServerKey"))?;
+        // A record key without its values was not written by LinkFuse (it writes all of them in
+        // one transaction): damaged, like a value that doesn't parse.
+        let value = |name: &str, what: &str| match reg(key.get_string(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(damaged(what)),
+            other => other,
+        };
+        let server = value("Server", "server address")?;
+        let server_key = value("ServerKey", "server key")?;
         let server = server.parse::<SocketAddr>().map_err(|_| damaged("server address"))?;
         let server_key = PublicKey::from_base64(&server_key).map_err(|_| damaged("server key"))?;
         Ok(Some(PairingRecord { server, server_key }))

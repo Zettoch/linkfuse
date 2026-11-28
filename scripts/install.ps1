@@ -15,6 +15,11 @@
     Cargo.lock, the .rs and Cargo.toml files under crates, and assets\icons. If something is off,
     it shows what and asks before it installs. The answer is no by default.
 
+    After copying, it runs the installed linkfuse.exe server confirm --yes. If your config file
+    has a tunnel pairing without a pairing record (as after an update from 0.6), that saves the
+    record and shows the server and key fingerprint it confirmed. A record that holds another
+    pairing is never replaced.
+
 .PARAMETER CheckOnly
     Runs only that build check (no administrator rights, nothing is copied) and exits with 0 if
     it would install, 1 if it would stop. For trying the check.
@@ -211,6 +216,32 @@ try {
         $bytes[0x15] = $bytes[0x15] -bor 0x20
         [IO.File]::WriteAllBytes($lnk, $bytes)
         Write-Host "  shortcut $lnk"
+    }
+
+    # A pairing made with 0.6 has no pairing record yet, and the tunnel stays off without one.
+    # The installed linkfuse.exe (64-bit, so it writes the registry view LinkFuse reads) looks
+    # at your config file where LinkFuse finds it. If it is paired and has no record yet, it
+    # saves the record and prints the server and key fingerprint it confirmed. It never
+    # replaces a record that holds another pairing.
+    Write-Host ''
+    Write-Host 'Tunnel pairing:'
+    $cli = Join-Path $Dest 'linkfuse.exe'
+    $confirmArgs = @('server', 'confirm', '--yes')
+    $output = @()
+    $code = 1
+    # Its error text comes on stderr; Windows PowerShell would stop at it with 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& $cli $confirmArgs 2>&1)
+        $code = $LASTEXITCODE
+    } catch {
+        $output = @("could not run linkfuse.exe: $($_.Exception.Message)")
+    } finally {
+        $ErrorActionPreference = 'Stop'
+    }
+    foreach ($line in $output) { Write-Host "  $line" }
+    if ($code -ne 0) {
+        Write-Host '  The pairing was not confirmed. Confirm it in LinkFuse under Settings > Tunnel, or pair again.' -ForegroundColor Yellow
     }
     Write-Host ''
     Write-Host "LinkFuse is installed in $Dest. Open it from the desktop or the Start menu." -ForegroundColor Green

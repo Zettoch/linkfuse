@@ -25,6 +25,7 @@ use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, 
 use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelConfig, TunnelMode};
 use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{desktop, iface};
+use linkfuse_engine::pairing_record::PairingStore;
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
 use std::path::Path;
@@ -336,6 +337,10 @@ pub struct LinkFuseApp {
     /// The first-run setup, while it is shown (there was no settings file). LinkFuse doesn't
     /// start until it is finished.
     setup: Option<Setup>,
+    /// Where the pairing records are kept (the registry), for the Tunnel card.
+    pairing: Option<std::sync::Arc<dyn PairingStore>>,
+    /// Whether the window runs as administrator; asked once, when Settings first opens.
+    elevated: Option<bool>,
 }
 
 /// How the window was started.
@@ -424,6 +429,8 @@ impl LinkFuseApp {
             brand: texture(ctx, "linkfuse-icon", 64, &linkfuse_icon::app_rgba(64)),
             mark: texture(ctx, "linkfuse-mark", 128, &linkfuse_icon::mark_rgba(128, linkfuse_icon::Rgb(255, 255, 255))),
             setup,
+            pairing: linkfuse_engine::user_pairing_store(),
+            elevated: None,
         };
         app.refresh_saved(true);
         app.start_autostart_job(ctx, None);
@@ -550,10 +557,16 @@ impl LinkFuseApp {
         }
     }
 
+    /// Whether the window runs as administrator (asks Windows the first time).
+    fn elevated(&mut self) -> bool {
+        *self.elevated.get_or_insert_with(linkfuse_core::hardening::is_elevated)
+    }
+
     fn load_form(&mut self, ctx: &egui::Context) {
         self.autostart_message = None;
+        let elevated = self.elevated();
         match load_config(None) {
-            Ok((cfg, _, _)) => {
+            Ok((cfg, source, _)) => {
                 let s = Settings::from_config(&cfg);
                 // Every connection that could be used (switched off ones included), by name.
                 let adapters = iface::list()
@@ -565,6 +578,10 @@ impl LinkFuseApp {
                 if tunnel_card::is_paired(&s) || tunnel.pairing {
                     tunnel.pc_key = tunnel_card::PcKey::look(paths::tunnel_key_path().as_deref(), false);
                 }
+                // The record for the file the engine reads too.
+                tunnel.record =
+                    tunnel_card::RecordState::look(self.pairing.as_deref(), source.path.as_deref(), &cfg.tunnel);
+                tunnel.elevated = elevated;
                 self.form = Some(SettingsForm {
                     edit: s.clone(),
                     saved: s,
@@ -597,9 +614,13 @@ impl LinkFuseApp {
     /// tunnel changes without a restart.
     fn save_settings(&mut self, restart: bool, phase: Phase) {
         let Some(form) = &mut self.form else { return };
-        for command in save_form(form, paths::config_path().as_deref(), restart, phase, self.system) {
+        let path = paths::config_path();
+        for command in save_form(form, path.as_deref(), restart, phase, self.system) {
             let _ = self.commands.send(command);
         }
+        // The file's pairing may have changed since the form was read: look at its record again.
+        let tunnel = tunnel_card::tunnel_config(&form.saved);
+        form.tunnel.record = tunnel_card::RecordState::look(self.pairing.as_deref(), path.as_deref(), &tunnel);
         self.refresh_saved(true); // the tray shows the new settings at once
     }
 

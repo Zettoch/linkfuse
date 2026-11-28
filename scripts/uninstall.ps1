@@ -90,6 +90,20 @@ try {
         Remove-Item -LiteralPath $Dest -Recurse -Force
         Write-Host "  removed $Dest"
     }
+    # The pairing records (HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse), in the 64-bit registry view
+    # LinkFuse uses, also when this runs in a 32-bit PowerShell. Only administrators can
+    # change that key. A new install confirms an existing pairing again.
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $record = $hklm.OpenSubKey('SOFTWARE\LinkFuse')
+        if ($null -ne $record) {
+            $record.Close()
+            $hklm.DeleteSubKeyTree('SOFTWARE\LinkFuse')
+            Write-Host '  removed the pairing records (HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse)'
+        }
+    } finally {
+        $hklm.Close()
+    }
 
     Write-Host ''
     $answer = Read-Host 'Also delete your LinkFuse settings, data use and log? (y/N)'

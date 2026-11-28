@@ -149,29 +149,14 @@ mod sys {
         if text.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { text }
     }
 
-    /// Whether this process runs as administrator (high integrity level). A task created as
-    /// administrator is invisible to a non-administrator query, so without this, "not found"
-    /// would wrongly read as "off".
-    fn is_elevated() -> bool {
-        const HIGH: &str = "S-1-16-12288";
-        const SYSTEM: &str = "S-1-16-16384";
-        Command::new(linkfuse_core::hardening::system_dir().join("whoami.exe"))
-            .arg("/groups")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| {
-                let text = String::from_utf8_lossy(&o.stdout);
-                o.status.success() && (text.contains(HIGH) || text.contains(SYSTEM))
-            })
-            .unwrap_or(false)
-    }
-
     pub fn status() -> Status {
         let exe = match allowed_exe() {
             Ok(e) => e,
             Err(e) => return Status::Unavailable(format!("{e:#}")),
         };
-        if !is_elevated() {
+        // A task created as administrator is invisible to a non-administrator query, so
+        // without this, "not found" would wrongly read as "off".
+        if !linkfuse_core::hardening::is_elevated() {
             return Status::Unavailable(
                 "Open LinkFuse from its desktop shortcut (it runs as administrator) to see or change this.".into(),
             );

@@ -3,10 +3,12 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use linkfuse_core::hardening::is_elevated;
 use linkfuse_core::metered::{self, CapReason};
 use linkfuse_core::{Config, LinkTable, TunnelConfig, TunnelMode, iface, publicip};
 use linkfuse_engine::logfile::{LogFile, LogWriter};
 use linkfuse_engine::pairing::{check_server_address, check_server_key, fingerprint};
+use linkfuse_engine::pairing_record::{self, PairingCheck, PairingRecord, PairingStore};
 use linkfuse_engine::{
     ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
     tunnel_key,
@@ -126,12 +128,21 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ServerCmd {
     /// Pair this PC with your server: shows this PC's public key, then asks for the server's
-    /// address and public key and saves them in the config file
+    /// address and public key and saves them in the config file and the pairing record (needs
+    /// a console started as administrator)
     Pair {
         /// Make a new key for this PC, also when the key file can't be read (the old file is
         /// kept as tunnel-key.bin.old). Give the server the new public key afterwards.
         #[arg(long)]
         new_key: bool,
+    },
+    /// Confirm the pairing in the config file (as after an update from 0.6): shows the server
+    /// and its key's fingerprint, then saves them in the pairing record (needs a console
+    /// started as administrator)
+    Confirm {
+        /// Don't ask (for the install script)
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -187,8 +198,15 @@ async fn main() -> Result<()> {
             Cmd::Test { iface } => test(cfg, iface).await,
             Cmd::Run { socks, http, system } => run(cfg, &source, socks, http, system).await,
             Cmd::Server { cmd: ServerCmd::Pair { new_key } } => pair(source.path.clone(), new_key),
+            Cmd::Server { cmd: ServerCmd::Confirm { yes } } => {
+                let store = pairing_store()?;
+                let stdin = std::io::stdin();
+                let mut input = stdin.lock();
+                // The record is kept for the file the engine reads: `source.path`.
+                confirm(&cfg, source.path.as_deref(), yes, &*store, &is_elevated, &mut input, &mut std::io::stdout())
+            }
             Cmd::Tunnel { cmd: TunnelCmd::Status } => {
-                tunnel_status(&cfg);
+                tunnel_status(&cfg, source.path.as_deref());
                 Ok(())
             }
         }
@@ -414,35 +432,136 @@ async fn run(
 /// The longest answer `server pair` reads from one line.
 const MAX_ANSWER: usize = 512;
 
+/// What `server pair` and `server confirm` say without administrator rights.
+const NEEDS_ADMIN_TEXT: &str = "Run this in a console started as administrator. Only an administrator can pair this PC, \
+                                so other programs can't change the tunnel's server. Nothing was saved.";
+
+/// Where the pairing records are kept.
+fn pairing_store() -> Result<std::sync::Arc<dyn PairingStore>> {
+    linkfuse_engine::user_pairing_store().context("there is no place for the pairing record on this system")
+}
+
 /// `linkfuse server pair`: makes this PC's key if needed, shows its public key, asks for the
-/// server's address and key, and saves them in the config file.
+/// server's address and key, and saves them in the config file and the pairing record.
 fn pair(cfg_path: Option<PathBuf>, new_key: bool) -> Result<()> {
     let key_path = paths::tunnel_key_path().context("APPDATA is not set, so there is no place for the key")?;
+    // The file the engine reads at the next start: the one given, or the default one.
     let cfg_path = cfg_path.or_else(paths::config_path).context("APPDATA is not set, so there is no config file")?;
-    let had_file = std::fs::symlink_metadata(&key_path).is_ok();
-    let pair = if new_key { tunnel_key::replace_key(&key_path) } else { tunnel_key::load_or_create_key(&key_path) }?;
-    if new_key && had_file {
-        println!(
-            "Made a new key for this PC. The old key file is kept as {}.",
-            tunnel_key::old_path(&key_path).display()
-        );
-    }
-    println!("{}", give_key_text(&pair.public));
-    let own = pair.public;
-    drop(pair);
+    let store = pairing_store()?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
-    let mut out = std::io::stdout();
-    let server = ask(&mut input, &mut out, "Server address (ip or ip:port, port 443 if left out): ", check_server_address)?;
-    let server_key =
-        ask(&mut input, &mut out, "Server's public key (from its install script): ", |t| check_server_key(t, &own))?;
-    let cfg = save_pair(&cfg_path, server, &server_key)?;
-    println!("\n{}", paired_text(&cfg, &cfg_path));
+    pair_with(&cfg_path, &key_path, new_key, &*store, &is_elevated, &mut input, &mut std::io::stdout())
+}
+
+/// [`pair`] with its files, the record store, the administrator check, and the console given.
+/// Nothing is made or saved without administrator rights. The config file is saved first,
+/// then the record.
+fn pair_with(
+    cfg_path: &Path,
+    key_path: &Path,
+    new_key: bool,
+    store: &dyn PairingStore,
+    elevated: &dyn Fn() -> bool,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<()> {
+    if !elevated() {
+        bail!(NEEDS_ADMIN_TEXT);
+    }
+    let had_file = std::fs::symlink_metadata(key_path).is_ok();
+    let pair = if new_key { tunnel_key::replace_key(key_path) } else { tunnel_key::load_or_create_key(key_path) }?;
+    if new_key && had_file {
+        writeln!(out, "Made a new key for this PC. The old key file is kept as {}.", tunnel_key::old_path(key_path).display())?;
+    }
+    writeln!(out, "{}", give_key_text(&pair.public))?;
+    let own = pair.public;
+    drop(pair);
+    let server = ask(input, out, "Server address (ip or ip:port, port 443 if left out): ", check_server_address)?;
+    let server_key = ask(input, out, "Server's public key (from its install script): ", |t| check_server_key(t, &own))?;
+    let cfg = save_pair(cfg_path, server, &server_key)?;
+    store.write(cfg_path, &PairingRecord { server, server_key }).with_context(|| {
+        format!(
+            "saved in {}, but the pairing record could not be saved, so the tunnel stays off. Run \
+             `linkfuse server confirm` in a console started as administrator",
+            cfg_path.display()
+        )
+    })?;
+    writeln!(out, "\n{}", paired_text(&cfg, cfg_path))?;
     Ok(())
 }
 
-/// `linkfuse tunnel status`.
-fn tunnel_status(cfg: &Config) {
+/// The pairing as `server pair` and `server confirm` show it: the address and a short
+/// fingerprint of the key.
+fn record_text(record: &PairingRecord) -> String {
+    format!("  Server:      {}\n  Server key:  {}", record.server, fingerprint(&record.server_key))
+}
+
+/// `linkfuse server confirm`: shows the pairing in the config file at `cfg_path` (the one
+/// the engine reads) and, once the user agrees (or with `yes`), saves it in the pairing record.
+/// Only a pairing without a record is confirmed: a record with another server or key means the
+/// pairing was changed outside LinkFuse, and needs pairing again.
+fn confirm(
+    cfg: &Config,
+    cfg_path: Option<&Path>,
+    yes: bool,
+    store: &dyn PairingStore,
+    elevated: &dyn Fn() -> bool,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<()> {
+    let Some(path) = cfg_path else {
+        writeln!(out, "There is no config file, so there is no pairing to confirm.")?;
+        return Ok(());
+    };
+    let t = &cfg.tunnel;
+    if t.server.is_none() && t.server_key.is_none() {
+        writeln!(out, "{} has no tunnel pairing, so there is nothing to confirm.", path.display())?;
+        return Ok(());
+    }
+    let Some(own) = PairingRecord::from_config(t) else {
+        bail!(
+            "the pairing in {} isn't complete, or its server key isn't valid. Pair again with `linkfuse server pair`",
+            path.display()
+        );
+    };
+    let record = store.read(path).context("reading the pairing record")?;
+    match (pairing_record::check(t, record.as_ref()), record) {
+        (PairingCheck::Confirmed, _) => {
+            writeln!(out, "The pairing in {} is already confirmed:\n{}", path.display(), record_text(&own))?;
+            return Ok(());
+        }
+        (PairingCheck::Changed, Some(record)) => bail!(
+            "the pairing in {} is not the one in the pairing record: it was changed outside LinkFuse.\n\
+             In the config file:\n{}\nIn the record:\n{}\nNothing was saved. If the config file is right, pair \
+             again with `linkfuse server pair`",
+            path.display(),
+            record_text(&own),
+            record_text(&record),
+        ),
+        _ => {}
+    }
+    if !elevated() {
+        bail!(NEEDS_ADMIN_TEXT);
+    }
+    writeln!(out, "The pairing in {}:\n{}", path.display(), record_text(&own))?;
+    if !yes {
+        write!(out, "Is this your server? Only confirm a pairing you made. (y/N): ")?;
+        out.flush()?;
+        let answer = read_answer(input).context("reading the answer; nothing was saved")?;
+        if !answer.is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")) {
+            bail!("not confirmed: nothing was saved");
+        }
+    }
+    store.write(path, &own).context("saving the pairing record")?;
+    writeln!(
+        out,
+        "Confirmed. The tunnel starts with the next whole-system run (linkfuse run --system, or the LinkFuse window)."
+    )?;
+    Ok(())
+}
+
+/// `linkfuse tunnel status`. `cfg_path`: the config file `cfg` came from.
+fn tunnel_status(cfg: &Config, cfg_path: Option<&Path>) {
     let key = match paths::tunnel_key_path() {
         None => KeyState::Unusable("APPDATA is not set".into()),
         Some(p) => match tunnel_key::load_key(&p) {
@@ -451,7 +570,30 @@ fn tunnel_status(cfg: &Config) {
             Err(e) => KeyState::Unusable(e.to_string()),
         },
     };
-    println!("{}", status_text(&cfg.tunnel, &key));
+    let store = linkfuse_engine::user_pairing_store();
+    println!("{}", status_text(&cfg.tunnel, &key, &record_state(&cfg.tunnel, cfg_path, store.as_deref())));
+}
+
+/// What `tunnel status` says about the pairing record.
+fn record_state(t: &TunnelConfig, cfg_path: Option<&Path>, store: Option<&dyn PairingStore>) -> String {
+    if !t.is_paired() {
+        return "-".into();
+    }
+    let (Some(path), Some(store)) = (cfg_path, store) else {
+        return "missing (there is no place for it)".into();
+    };
+    match store.read(path) {
+        Err(e) => format!("can't be read: {e}"),
+        Ok(record) => match pairing_record::check(t, record.as_ref()) {
+            PairingCheck::Confirmed => "confirmed".into(),
+            PairingCheck::Missing => {
+                "missing: the tunnel stays off. Run `linkfuse server confirm` as administrator".into()
+            }
+            PairingCheck::Changed => {
+                "doesn't match: the pairing was changed outside LinkFuse, so the tunnel stays off. Pair again".into()
+            }
+        },
+    }
 }
 
 /// One answer from `input`, trimmed. `None` at the end of input. A line longer than
@@ -514,8 +656,9 @@ fn paired_text(cfg: &Config, path: &Path) -> String {
     let t = &cfg.tunnel;
     let key = t.server_key.as_deref().and_then(|k| PublicKey::from_base64(k).ok());
     format!(
-        "Saved in {}:\n  Server:      {}\n  Server key:  {}\n  Mode:        {}\nThe tunnel starts with the next \
-         whole-system run (linkfuse run --system, or the LinkFuse window). Proxy mode doesn't use it.",
+        "Saved in {} and in the pairing record:\n  Server:      {}\n  Server key:  {}\n  Mode:        {}\nThe \
+         tunnel starts with the next whole-system run (linkfuse run --system, or the LinkFuse window). Proxy mode \
+         doesn't use it.",
         path.display(),
         opt(t.server),
         key.map_or_else(|| "-".into(), |k| fingerprint(&k)),
@@ -533,8 +676,9 @@ enum KeyState {
     Unusable(String),
 }
 
-/// The text of `linkfuse tunnel status`. Never contains the private key (it isn't given).
-fn status_text(t: &TunnelConfig, key: &KeyState) -> String {
+/// The text of `linkfuse tunnel status`. `record`: what [`record_state`] says. Never contains
+/// the private key (it isn't given).
+fn status_text(t: &TunnelConfig, key: &KeyState, record: &str) -> String {
     let mode = if t.mode != TunnelMode::Off && !t.is_paired() {
         format!("{} (off until a server and its key are set)", t.mode.as_str())
     } else {
@@ -552,7 +696,8 @@ fn status_text(t: &TunnelConfig, key: &KeyState) -> String {
     let server = t.server.map_or_else(|| "not set".into(), |a| a.to_string());
     let mut text = format!(
         "Mode:                  {mode}\nServer:                {server}\nServer key:            {server_key}\n\
-         This PC's key:         {pc_key}\nThis PC's public key:  {pc_public}\nThe tunnel runs only in whole-system mode."
+         Pairing record:        {record}\nThis PC's key:         {pc_key}\nThis PC's public key:  {pc_public}\n\
+         The tunnel runs only in whole-system mode."
     );
     if !t.is_paired() {
         text.push_str("\nTo pair with your server, run `linkfuse server pair`.");
@@ -691,7 +836,7 @@ mod tests {
         let pc = StaticKeypair::from_private([0x42; 32]);
         let server = StaticKeypair::from_private([4; 32]).public;
         let mut cfg = Config::default();
-        let unpaired = status_text(&cfg.tunnel, &KeyState::Missing);
+        let unpaired = status_text(&cfg.tunnel, &KeyState::Missing, "-");
         assert!(unpaired.contains("Mode:") && unpaired.contains("off"), "{unpaired}");
         assert!(unpaired.contains("Server:") && unpaired.contains("not set"), "{unpaired}");
         assert!(unpaired.contains("linkfuse server pair"), "{unpaired}");
@@ -699,7 +844,7 @@ mod tests {
         cfg.tunnel.mode = TunnelMode::AllExcept;
         cfg.tunnel.server = Some("203.0.113.7:443".parse().expect("addr"));
         cfg.tunnel.server_key = Some(server.to_base64());
-        let text = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        let text = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public), "-");
         for want in ["Mode:", "all_except", "Server:", "203.0.113.7:443", "Server key:", &fingerprint(&server),
             "This PC's key:", "This PC's public key:", &pc.public.to_base64()]
         {
@@ -713,15 +858,15 @@ mod tests {
         assert!(!text.contains(pc.private_to_base64().as_str()), "{text}");
         assert!(!text.contains(&hex), "{text}");
 
-        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("the file is damaged".into()));
+        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("the file is damaged".into()), "-");
         assert!(bad.contains("the file is damaged"), "{bad}");
         // Paired, but mode off.
         cfg.tunnel.mode = TunnelMode::Off;
-        assert!(status_text(&cfg.tunnel, &KeyState::Loaded(pc.public)).contains("off"));
+        assert!(status_text(&cfg.tunnel, &KeyState::Loaded(pc.public), "-").contains("off"));
         // A mode without a server: says it stays off.
         cfg.tunnel.mode = TunnelMode::All;
         cfg.tunnel.server = None;
-        let half = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        let half = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public), "-");
         assert!(half.contains("off until"), "{half}");
     }
 }
@@ -898,13 +1043,13 @@ mod extra_tests {
 
         let mut t = cfg.tunnel.clone();
         t.server_key = Some("SECRET-NOT-A-KEY".into());
-        let s = status_text(&t, &KeyState::Missing);
+        let s = status_text(&t, &KeyState::Missing, "-");
         assert!(s.contains("not valid") && !s.contains("SECRET-NOT-A-KEY"), "{s}");
         assert!(s.contains("missing"), "{s}");
-        let paired = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public));
+        let paired = status_text(&cfg.tunnel, &KeyState::Loaded(pc.public), "-");
         assert!(!paired.contains("linkfuse server pair"), "{paired}");
         let hex: String = pc.private_to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("damaged".into()));
+        let bad = status_text(&cfg.tunnel, &KeyState::Unusable("damaged".into()), "-");
         assert!(!bad.contains(&hex) && !bad.contains(pc.private_to_base64().as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -928,5 +1073,182 @@ mod extra_tests {
         }
         let roaming = script.lines().find(|l| l.contains("$roaming 'LinkFuse'")).expect("roaming line");
         assert!(roaming.contains("'tunnel-key.bin.old'"), "{roaming}");
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use linkfuse_engine::pairing_record::MemoryStore;
+    use linkfuse_wire::keys::StaticKeypair;
+    use std::io::Cursor;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linkfuse-cli-rec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn yes() -> bool {
+        true
+    }
+
+    fn no() -> bool {
+        false
+    }
+
+    fn record(server: &str, key: PublicKey) -> PairingRecord {
+        PairingRecord { server: server.parse().expect("addr"), server_key: key }
+    }
+
+    #[test]
+    fn pair_writes_the_record() {
+        let dir = tmp_dir("pair");
+        let (cfg_path, key_path) = (dir.join("linkfuse.toml"), dir.join("tunnel-key.bin"));
+        let store = MemoryStore::new();
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let mut input = Cursor::new(format!("203.0.113.7\n{}\n", server.to_base64()).into_bytes());
+        let mut out = Vec::new();
+        pair_with(&cfg_path, &key_path, false, &store, &yes, &mut input, &mut out).expect("paired");
+
+        // The record holds what the config file now has, for that file.
+        let kept = store.read(&cfg_path).expect("read").expect("a record");
+        assert_eq!(kept, record("203.0.113.7:443", server));
+        let cfg = Config::load(&cfg_path).expect("saved");
+        assert_eq!(pairing_record::check(&cfg.tunnel, Some(&kept)), PairingCheck::Confirmed);
+        // The console shows the server and a fingerprint, never the whole server key.
+        let shown = String::from_utf8(out).expect("utf-8");
+        assert!(shown.contains("203.0.113.7:443") && shown.contains(&fingerprint(&server)), "{shown}");
+        assert!(shown.contains("pairing record"), "{shown}");
+        assert!(!shown.contains(&server.to_base64()), "{shown}");
+
+        // Pairing again with another server replaces the record.
+        let other = StaticKeypair::from_private([5; 32]).public;
+        let mut input = Cursor::new(format!("198.51.100.8:8443\n{}\n", other.to_base64()).into_bytes());
+        pair_with(&cfg_path, &key_path, false, &store, &yes, &mut input, &mut Vec::new()).expect("paired again");
+        assert_eq!(store.read(&cfg_path).expect("read"), Some(record("198.51.100.8:8443", other)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_without_admin_says_so() {
+        let dir = tmp_dir("noadmin");
+        let (cfg_path, key_path) = (dir.join("linkfuse.toml"), dir.join("tunnel-key.bin"));
+        let store = MemoryStore::new();
+        let server = StaticKeypair::from_private([4; 32]).public;
+        for new_key in [false, true] {
+            let mut input = Cursor::new(format!("203.0.113.7\n{}\n", server.to_base64()).into_bytes());
+            let mut out = Vec::new();
+            let err = pair_with(&cfg_path, &key_path, new_key, &store, &no, &mut input, &mut out).expect_err("refused");
+            assert!(err.to_string().contains("Run this in a console started as administrator"), "{err:#}");
+            // Nothing was made, asked or saved.
+            assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+            assert!(!cfg_path.exists() && !key_path.exists());
+            assert_eq!(store.read(&cfg_path).expect("read"), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_writes_the_record_for_the_configured_pairing() {
+        let dir = tmp_dir("confirm");
+        let path = dir.join("linkfuse.toml");
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let cfg = save_pair(&path, "203.0.113.7:443".parse().expect("addr"), &server).expect("saved");
+        let want = record("203.0.113.7:443", server);
+        let store = MemoryStore::new();
+        let run = |yes_flag: bool, answer: &str, elevated: &dyn Fn() -> bool| {
+            let mut out = Vec::new();
+            let r = confirm(&cfg, Some(&path), yes_flag, &store, elevated, &mut Cursor::new(answer.as_bytes().to_vec()), &mut out);
+            (r, String::from_utf8(out).expect("utf-8"))
+        };
+
+        // Not agreed (no, Enter, end of input): nothing is saved.
+        for answer in ["n\n", "\n", "", "maybe\n"] {
+            let (r, shown) = run(false, answer, &yes);
+            assert!(r.expect_err(answer).to_string().contains("nothing was saved"), "{answer:?}");
+            assert!(shown.contains("203.0.113.7:443") && shown.contains(&fingerprint(&server)), "{shown}");
+            assert_eq!(store.read(&path).expect("read"), None, "{answer:?}");
+        }
+        // Without administrator rights: refused before asking.
+        let (r, shown) = run(false, "yes\n", &no);
+        assert!(r.expect_err("no admin").to_string().contains("Run this in a console started as administrator"));
+        assert!(!shown.contains("(y/N)"), "{shown}");
+        assert_eq!(store.read(&path).expect("read"), None);
+
+        // Agreed: the record holds the config's pairing, for the config's file.
+        let (r, shown) = run(false, " Yes \r\n", &yes);
+        r.expect("confirmed");
+        assert_eq!(store.read(&path).expect("read"), Some(want));
+        assert!(shown.contains("Confirmed"), "{shown}");
+        assert!(!shown.contains(&server.to_base64()), "only the fingerprint: {shown}");
+        // Again: already confirmed, nothing asked.
+        let (r, shown) = run(false, "", &yes);
+        r.expect("already");
+        assert!(shown.contains("already confirmed"), "{shown}");
+
+        // `--yes` (the install script) doesn't ask, and shows what it confirmed.
+        let fresh = MemoryStore::new();
+        let mut out = Vec::new();
+        confirm(&cfg, Some(&path), true, &fresh, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("confirmed");
+        assert_eq!(fresh.read(&path).expect("read"), Some(want));
+        let shown = String::from_utf8(out).expect("utf-8");
+        assert!(shown.contains("203.0.113.7:443") && shown.contains(&fingerprint(&server)) && !shown.contains("(y/N)"), "{shown}");
+
+        // A record with another server is never replaced, not even with `--yes`.
+        let other = record("198.51.100.8:443", StaticKeypair::from_private([5; 32]).public);
+        let changed = MemoryStore::new();
+        changed.write(&path, &other).expect("write");
+        for yes_flag in [false, true] {
+            let mut out = Vec::new();
+            let err = confirm(&cfg, Some(&path), yes_flag, &changed, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
+                .expect_err("changed");
+            let text = format!("{err:#}");
+            assert!(text.contains("changed outside LinkFuse") && text.contains("198.51.100.8:443"), "{text}");
+            assert_eq!(changed.read(&path).expect("read"), Some(other));
+        }
+
+        // No pairing, or no config file: nothing to confirm, nothing written.
+        let empty = MemoryStore::new();
+        let mut out = Vec::new();
+        confirm(&Config::default(), Some(&path), true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("nothing");
+        assert!(String::from_utf8(out).expect("utf-8").contains("nothing to confirm"));
+        confirm(&cfg, None, true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).expect("no file");
+        assert_eq!(empty.read(&path).expect("read"), None);
+        // A pairing with a key that isn't valid can't be confirmed.
+        let mut bad = cfg.clone();
+        bad.tunnel.server_key = Some("not a key".into());
+        assert!(confirm(&bad, Some(&path), true, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).is_err());
+        assert_eq!(empty.read(&path).expect("read"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_status_says_whether_the_pairing_is_confirmed() {
+        let path = Path::new(r"C:\Temp\lf\linkfuse.toml");
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let mut cfg = Config::default();
+        assert_eq!(record_state(&cfg.tunnel, Some(path), Some(&MemoryStore::new())), "-", "not paired");
+        cfg.tunnel.server = Some("203.0.113.7:443".parse().expect("addr"));
+        cfg.tunnel.server_key = Some(server.to_base64());
+        let store = MemoryStore::new();
+        assert!(record_state(&cfg.tunnel, Some(path), Some(&store)).contains("linkfuse server confirm"));
+        store.write(path, &record("203.0.113.7:443", server)).expect("write");
+        assert_eq!(record_state(&cfg.tunnel, Some(path), Some(&store)), "confirmed");
+        store.write(path, &record("198.51.100.8:443", server)).expect("write");
+        assert!(record_state(&cfg.tunnel, Some(path), Some(&store)).contains("changed outside LinkFuse"));
+        let text = status_text(&cfg.tunnel, &KeyState::Missing, "confirmed");
+        assert!(text.contains("Pairing record:        confirmed"), "{text}");
+    }
+
+    #[test]
+    fn uninstall_script_removes_the_pairing_record() {
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/uninstall.ps1"))
+            .expect("script");
+        assert!(script.contains(r"SOFTWARE\LinkFuse"), "uninstall.ps1 does not remove the pairing record");
+        let install = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install.ps1"))
+            .expect("script");
+        assert!(install.contains("'server', 'confirm', '--yes'"), "install.ps1 does not confirm a 0.6 pairing");
     }
 }

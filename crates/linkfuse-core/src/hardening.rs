@@ -22,6 +22,31 @@ pub fn system_dir() -> PathBuf {
     imp::system_dir()
 }
 
+/// Whether this process runs as administrator (a high or system integrity level). Asks
+/// Windows' own `whoami.exe`, by full path from [`system_dir`], without a console window.
+/// `false` when it can't tell, and on other systems.
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// No console window flashes up for the call.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const HIGH: &str = "S-1-16-12288";
+        const SYSTEM: &str = "S-1-16-16384";
+        std::process::Command::new(system_dir().join("whoami.exe"))
+            .arg("/groups")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                o.status.success() && (text.contains(HIGH) || text.contains(SYSTEM))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {

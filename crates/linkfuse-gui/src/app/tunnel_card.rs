@@ -4,6 +4,10 @@
 //! The mode and the lists are part of the form and saved from the save bar, like every other
 //! setting; a running LinkFuse then applies them to new connections without a restart. Pairing
 //! and a new key for this PC are saved at once (see `LinkFuseApp::tunnel_action`).
+//!
+//! Pairing also saves the pairing record, which only an administrator can write (see
+//! `linkfuse_engine::pairing_record`). A pairing without a record (as after an update from
+//! 0.6) is shown with Confirm; one that differs from its record offers to pair again.
 
 use super::{LinkFuseApp, SettingsForm};
 use crate::controller::Command;
@@ -12,7 +16,8 @@ use crate::widgets::{self, ButtonStyle, Tone};
 use eframe::egui::{self, Align, Id, Layout, RichText, Ui};
 use linkfuse_core::config::{MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode};
 use linkfuse_core::tunnel_rules::{normalize_app, normalize_domain};
-use linkfuse_engine::pairing::{self, PublicKey};
+use linkfuse_engine::pairing::{self, PublicKey, fingerprint};
+use linkfuse_engine::pairing_record::{self, PairingCheck, PairingRecord, PairingStore};
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{paths, tunnel_key};
 use std::net::SocketAddr;
@@ -219,11 +224,137 @@ impl PcKey {
     }
 }
 
+/// Why Pair and Confirm can't be used: the window doesn't run as administrator.
+pub(super) const ADMIN_TEXT: &str = "Run LinkFuse as administrator to pair: open it from its desktop shortcut.";
+
+/// The pairing record for the settings file, as the card knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum RecordState {
+    /// Not looked at, or the settings are not paired.
+    #[default]
+    Unknown,
+    /// The record holds the settings file's pairing.
+    Confirmed,
+    /// There is no record (as after an update from 0.6).
+    Missing,
+    /// The record holds another pairing: the settings file was changed outside LinkFuse. The
+    /// record's pairing (the one the user confirmed).
+    Changed(PairingRecord),
+    /// The record can't be read or saved; why.
+    Failed(String),
+}
+
+impl RecordState {
+    /// Look at the record for the settings file at `path` and its pairing `cfg`. `store`:
+    /// where records are kept (`None`: nowhere on this system).
+    pub(super) fn look(store: Option<&dyn PairingStore>, path: Option<&Path>, cfg: &TunnelConfig) -> RecordState {
+        if !cfg.is_paired() {
+            return RecordState::Unknown;
+        }
+        let Some(store) = store else {
+            return RecordState::Failed("there is no place for it on this system".into());
+        };
+        let Some(path) = path else { return RecordState::Missing };
+        match store.read(path) {
+            Err(e) => RecordState::Failed(e.to_string()),
+            Ok(record) => match (pairing_record::check(cfg, record.as_ref()), record) {
+                (PairingCheck::Confirmed, _) => RecordState::Confirmed,
+                (PairingCheck::Changed, Some(r)) => RecordState::Changed(r),
+                _ => RecordState::Missing,
+            },
+        }
+    }
+}
+
+/// A button in the Server row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowButton {
+    pub(super) label: &'static str,
+    pub(super) action: TunnelAction,
+    pub(super) enabled: bool,
+}
+
+/// What the Server row shows while the pairing fields are closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ServerRow {
+    /// The server's address; `None`: not paired yet.
+    pub(super) server: Option<String>,
+    /// A warning about the pairing record.
+    pub(super) banner: Option<String>,
+    /// From the right.
+    pub(super) buttons: Vec<RowButton>,
+    /// Why a button can't be used.
+    pub(super) note: Option<&'static str>,
+}
+
+/// The Server row for the saved settings, their pairing record, and whether the window runs as
+/// administrator. Shows the server's address and its key's fingerprint before anything is
+/// confirmed, never the whole key.
+pub(super) fn server_row(saved: &Settings, record: &RecordState, elevated: bool) -> ServerRow {
+    let open = |label| RowButton { label, action: TunnelAction::OpenPairing, enabled: true };
+    let Some(addr) = saved.tunnel_server.filter(|_| is_paired(saved)) else {
+        return ServerRow { server: None, banner: None, buttons: vec![open("Pair with a server…")], note: None };
+    };
+    let key = |k: Option<&str>| k.and_then(|k| PublicKey::from_base64(k).ok()).map_or_else(|| "not valid".into(), |k| fingerprint(&k));
+    let fp = key(saved.tunnel_server_key.as_deref());
+    let (banner, buttons, note) = match record {
+        RecordState::Unknown | RecordState::Confirmed => (None, vec![open("Change…")], None),
+        RecordState::Missing => (
+            Some(format!(
+                "This pairing isn't confirmed yet, so the tunnel stays off: server {addr}, key {fp}. If this is your \
+                 server, press Confirm. If not, pair again."
+            )),
+            vec![RowButton { label: "Confirm", action: TunnelAction::Confirm, enabled: elevated }, open("Change…")],
+            (!elevated).then_some(ADMIN_TEXT),
+        ),
+        RecordState::Changed(r) => (
+            Some(format!(
+                "The pairing was changed outside LinkFuse, so the tunnel stays off. The settings file names {addr} \
+                 (key {fp}), but you confirmed {} (key {}). Pair again: the fields start with the pairing you confirmed.",
+                r.server,
+                fingerprint(&r.server_key),
+            )),
+            vec![open("Pair again…")],
+            None,
+        ),
+        RecordState::Failed(why) => (
+            Some(format!("The pairing record can't be used ({why}), so the tunnel stays off. Pair again.")),
+            vec![open("Pair again…")],
+            None,
+        ),
+    };
+    ServerRow { server: Some(addr.to_string()), banner, buttons, note }
+}
+
+/// Whether the pairing fields' Pair button can be used, and why not.
+pub(super) fn pair_button(t: &TunnelForm) -> (bool, Option<&'static str>) {
+    if !t.elevated {
+        return (false, Some(ADMIN_TEXT));
+    }
+    (matches!(t.pc_key, PcKey::Ready(_)), None)
+}
+
+/// The engine's reason the tunnel can't start, unless the Server row already says it (a
+/// pairing that isn't confirmed or was changed).
+pub(super) fn shown_problem<'a>(problem: Option<&'a str>, record: &RecordState) -> Option<&'a str> {
+    let told = matches!(record, RecordState::Missing | RecordState::Changed(_) | RecordState::Failed(_));
+    problem.filter(|p| {
+        !(told
+            && (p.contains(pairing_record::MISSING_TEXT)
+                || p.contains(pairing_record::CHANGED_TEXT)
+                || p.contains("pairing record")))
+    })
+}
+
 /// The Tunnel card's own state: what isn't a setting (the pairing fields, the text being typed
 /// into the lists, messages).
 #[derive(Debug, Clone, Default)]
 pub(super) struct TunnelForm {
     pub(super) pc_key: PcKey,
+    /// The pairing record for the settings file.
+    pub(super) record: RecordState,
+    /// The window runs as administrator (needed to pair or confirm).
+    pub(super) elevated: bool,
     /// The pairing fields are open.
     pub(super) pairing: bool,
     pub(super) address: String,
@@ -271,13 +402,19 @@ impl TunnelForm {
         self
     }
 
-    /// Open the pairing fields, filled with the server now set (if any).
+    /// Open the pairing fields, filled with the server now set (if any). When the settings file
+    /// was changed outside LinkFuse, filled with the pairing the user confirmed instead.
     /// Already open (a new key was just made): what was typed stays.
     pub(super) fn open_pairing(&mut self, saved: &Settings, key_path: Option<&Path>) {
         if !self.pairing {
             self.pairing = true;
-            self.address = saved.tunnel_server.map(|a| a.to_string()).unwrap_or_default();
-            self.server_key = saved.tunnel_server_key.clone().unwrap_or_default();
+            (self.address, self.server_key) = match &self.record {
+                RecordState::Changed(r) => (r.server.to_string(), r.server_key.to_base64()),
+                _ => (
+                    saved.tunnel_server.map(|a| a.to_string()).unwrap_or_default(),
+                    saved.tunnel_server_key.clone().unwrap_or_default(),
+                ),
+            };
             self.errors = PairingErrors::default();
             self.note = None;
             self.note_at = None;
@@ -319,7 +456,7 @@ pub(super) fn tunnel_change(before: &Settings, after: &Settings) -> Option<Tunne
 }
 
 /// The `[tunnel]` section the settings stand for.
-fn tunnel_config(s: &Settings) -> TunnelConfig {
+pub(super) fn tunnel_config(s: &Settings) -> TunnelConfig {
     TunnelConfig {
         mode: s.tunnel_mode,
         server: s.tunnel_server,
@@ -331,11 +468,25 @@ fn tunnel_config(s: &Settings) -> TunnelConfig {
 
 impl SettingsForm {
     /// Pair at once: save the server and its key in the settings file at `path` (a first
-    /// pairing also sets the mode and the suggested sites, see `settings::save_pairing`). The
-    /// form takes the file's new tunnel settings; a mode or list edited but not saved yet stays
-    /// as edited. Returns the saved `[tunnel]`.
-    pub(super) fn save_pairing(&mut self, path: &Path, server: SocketAddr, key: &PublicKey) -> anyhow::Result<TunnelConfig> {
+    /// pairing also sets the mode and the suggested sites, see `settings::save_pairing`), then
+    /// in the pairing record for that file (in `store`). The form takes the file's new tunnel
+    /// settings; a mode or list edited but not saved yet stays as edited. Returns the saved
+    /// `[tunnel]`. Whether the record was saved is in `self.tunnel.record`.
+    pub(super) fn save_pairing(
+        &mut self,
+        path: &Path,
+        server: SocketAddr,
+        key: &PublicKey,
+        store: Option<&dyn PairingStore>,
+    ) -> anyhow::Result<TunnelConfig> {
         let cfg = settings::save_pairing(path, server, &key.to_base64())?;
+        self.tunnel.record = match store {
+            None => RecordState::Failed("there is no place for it on this system".into()),
+            Some(store) => match store.write(path, &PairingRecord { server, server_key: *key }) {
+                Ok(()) => RecordState::Confirmed,
+                Err(e) => RecordState::Failed(e.to_string()),
+            },
+        };
         let new = Settings::from_config(&cfg);
         let (edit, saved) = (&mut self.edit, &mut self.saved);
         edit.tunnel_server = new.tunnel_server;
@@ -355,6 +506,39 @@ impl SettingsForm {
         saved.tunnel_apps = new.tunnel_apps;
         saved.tunnel_domains = new.tunnel_domains;
         Ok(cfg.tunnel)
+    }
+
+    /// Confirm: save the pairing the card shows (the saved settings) in the pairing record for
+    /// the settings file at `path`. Only a pairing without a record: the record is looked at
+    /// again first, and one that holds another pairing is never replaced. Returns the
+    /// `[tunnel]` to start the tunnel with, or why not.
+    pub(super) fn confirm_pairing(&mut self, path: &Path, store: Option<&dyn PairingStore>) -> Result<TunnelConfig, String> {
+        if !self.tunnel.elevated {
+            return Err(ADMIN_TEXT.into());
+        }
+        let cfg = tunnel_config(&self.saved);
+        let Some(record) = PairingRecord::from_config(&cfg) else {
+            return Err("The pairing isn't complete. Pair again.".into());
+        };
+        let Some(store) = store else {
+            return Err("There is no place for the pairing record on this system.".into());
+        };
+        match RecordState::look(Some(store), Some(path), &cfg) {
+            RecordState::Missing => {}
+            RecordState::Confirmed => {
+                self.tunnel.record = RecordState::Confirmed;
+                return Ok(cfg);
+            }
+            other => {
+                self.tunnel.record = other;
+                return Err("The pairing record changed. See the message above.".into());
+            }
+        }
+        if let Err(e) = store.write(path, &record) {
+            return Err(format!("The pairing record could not be saved: {e}."));
+        }
+        self.tunnel.record = RecordState::Confirmed;
+        Ok(cfg)
     }
 
     /// Whether text was typed in the Apps or Sites field and not added yet.
@@ -388,38 +572,73 @@ pub(super) enum TunnelAction {
     OpenPairing,
     /// Check the pairing fields and save them.
     Pair,
+    /// Save the pairing shown in the pairing record.
+    Confirm,
     /// Replace this PC's key (confirmed).
     NewKey,
 }
 
 impl LinkFuseApp {
-    /// Carry out what the Tunnel card asked for. Pairing and a new key are saved at once, and a
-    /// running LinkFuse starts its tunnel again with them.
+    /// Carry out what the Tunnel card asked for. Pairing, confirming and a new key are saved at
+    /// once, and a running LinkFuse starts its tunnel again with them. The pairing record is
+    /// kept for `paths::config_path()`: the file the window saves, and the one the engine reads.
     pub(super) fn tunnel_action(&mut self, action: TunnelAction) {
         let key_path = paths::tunnel_key_path();
+        let store = self.pairing.as_deref();
         let Some(form) = &mut self.form else { return };
         let mut command = None;
         match action {
             TunnelAction::OpenPairing => form.tunnel.open_pairing(&form.saved, key_path.as_deref()),
             TunnelAction::Pair => {
                 let PcKey::Ready(own) = form.tunnel.pc_key.clone() else { return };
+                if !form.tunnel.elevated {
+                    return;
+                }
                 match check_pairing(&form.tunnel.address, &form.tunnel.server_key, &own) {
                     Err(errors) => form.tunnel.errors = errors,
                     Ok((server, key)) => {
                         let saved = match paths::config_path() {
-                            Some(p) => form.save_pairing(&p, server, &key),
+                            Some(p) => form.save_pairing(&p, server, &key, store),
                             None => Err(anyhow::anyhow!("%APPDATA% is not set")),
                         };
                         match saved {
                             Ok(tunnel) => {
-                                tracing::info!("paired with a tunnel server");
+                                tracing::info!(key = %fingerprint(&key), "paired with a tunnel server");
                                 form.tunnel.close_pairing();
-                                form.tunnel.set_note(true, format!("Paired with {server}. The tunnel runs in whole-system mode."));
+                                match &form.tunnel.record {
+                                    RecordState::Failed(why) => form.tunnel.set_note(
+                                        false,
+                                        format!(
+                                            "Saved in the settings file, but the pairing record could not be saved \
+                                             ({why}), so the tunnel stays off. Pair again."
+                                        ),
+                                    ),
+                                    _ => form.tunnel.set_note(
+                                        true,
+                                        format!("Paired with {server}. The tunnel runs in whole-system mode."),
+                                    ),
+                                }
                                 command = Some(Command::RestartTunnel(tunnel));
                             }
                             Err(e) => form.tunnel.set_note(false, format!("Not saved: {e:#}")),
                         }
                     }
+                }
+            }
+            TunnelAction::Confirm => {
+                let confirmed = match paths::config_path() {
+                    Some(p) => form.confirm_pairing(&p, store),
+                    None => Err("%APPDATA% is not set.".into()),
+                };
+                match confirmed {
+                    Ok(tunnel) => {
+                        let key = tunnel.server_key.as_deref().and_then(|k| PublicKey::from_base64(k).ok());
+                        tracing::info!(key = %key.map(|k| fingerprint(&k)).unwrap_or_default(), "confirmed the tunnel pairing");
+                        let server = tunnel.server.map(|a| a.to_string()).unwrap_or_default();
+                        form.tunnel.set_note(true, format!("Confirmed the pairing with {server}."));
+                        command = Some(Command::RestartTunnel(tunnel));
+                    }
+                    Err(why) => form.tunnel.set_note(false, format!("Not confirmed: {why}")),
                 }
             }
             TunnelAction::NewKey => {
@@ -470,7 +689,7 @@ pub(super) fn tunnel_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, pr
             .color(TEXT_FAINT),
         );
         ui.add_space(4.0);
-        if let Some(why) = problem {
+        if let Some(why) = shown_problem(problem, &form.tunnel.record) {
             widgets::banner(ui, Tone::Warning, &problem_text(why), 1.0);
             ui.add_space(6.0);
         }
@@ -510,18 +729,30 @@ fn server_rows(ui: &mut Ui, form: &mut SettingsForm) -> Option<TunnelAction> {
     let t = &mut form.tunnel;
     ui.label(RichText::new("Server").color(TEXT));
     if !t.pairing {
+        let row = server_row(&form.saved, &t.record, t.elevated);
         ui.horizontal(|ui| {
-            let (text, button) = match form.saved.tunnel_server {
-                Some(addr) if paired => (RichText::new(addr.to_string()).font(mono(13.0)).color(TEXT), "Change…"),
-                _ => (RichText::new("Not paired yet.").color(TEXT_DIM), "Pair with a server…"),
+            let text = match &row.server {
+                Some(addr) => RichText::new(addr).font(mono(13.0)).color(TEXT),
+                None => RichText::new("Not paired yet.").color(TEXT_DIM),
             };
             ui.label(text);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button(ui, button, ButtonStyle::Secondary, true).clicked() {
-                    action = Some(TunnelAction::OpenPairing);
+                for b in &row.buttons {
+                    let style =
+                        if b.action == TunnelAction::Confirm { ButtonStyle::Primary(GREEN) } else { ButtonStyle::Secondary };
+                    if widgets::button(ui, b.label, style, b.enabled).clicked() {
+                        action = Some(b.action);
+                    }
                 }
             });
         });
+        if let Some(text) = &row.banner {
+            ui.add_space(4.0);
+            widgets::banner(ui, Tone::Warning, text, 1.0);
+        }
+        if let Some(note) = row.note {
+            ui.label(RichText::new(note).small().color(AMBER));
+        }
         if !paired {
             ui.label(
                 RichText::new("You need your own server with the LinkFuse server installed. Its install script prints its key.")
@@ -606,7 +837,7 @@ fn pairing_fields(ui: &mut Ui, t: &mut TunnelForm, paired: bool) -> Option<Tunne
             action = Some(TunnelAction::NewKey);
         }
     }
-    let ready = matches!(t.pc_key, PcKey::Ready(_));
+    let (ready, why_not) = pair_button(t);
     ui.add_space(6.0);
     field(ui, "Server address", "ip or ip:port (port 443 if left out)", &mut t.address, t.errors.address.as_deref());
     field(ui, "Server's public key", "44 characters, printed by the server's install script", &mut t.server_key, t.errors.key.as_deref());
@@ -619,6 +850,9 @@ fn pairing_fields(ui: &mut Ui, t: &mut TunnelForm, paired: bool) -> Option<Tunne
             t.close_pairing();
         }
     });
+    if let Some(note) = why_not {
+        ui.label(RichText::new(note).small().color(AMBER));
+    }
     if !paired {
         ui.label(
             RichText::new("Pairing saves the server at once and sets the mode to All except listed.")
@@ -827,7 +1061,7 @@ mod tests {
         };
         form.edit.tunnel_apps.push("discord.exe".into()); // not saved yet
         let server: SocketAddr = "203.0.113.9:443".parse().expect("addr");
-        let tunnel = form.save_pairing(&path, server, &key(4)).expect("paired");
+        let tunnel = form.save_pairing(&path, server, &key(4), None).expect("paired");
 
         // The file: server, key, and (first pairing) the mode and the suggested sites.
         assert_eq!((tunnel.server, tunnel.server_key.clone()), (Some(server), Some(key(4).to_base64())));
@@ -1129,7 +1363,7 @@ mod tests {
         let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
         let mut form = blank_form(saved.clone());
         let new_server: SocketAddr = "198.51.100.5:8443".parse().expect("addr");
-        let cfg = form.save_pairing(&path, new_server, &key(9)).expect("paired again");
+        let cfg = form.save_pairing(&path, new_server, &key(9), None).expect("paired again");
         assert_eq!((cfg.mode, cfg.server, cfg.server_key.clone()), (TunnelMode::OnlyListed, Some(new_server), Some(key(9).to_base64())));
         assert_eq!((cfg.apps.as_slice(), cfg.domains.as_slice()), (&["steam.exe".to_string()][..], &["example.com".to_string()][..]));
         assert_eq!(tunnel_change(&saved, &form.saved), Some(TunnelEdit::Server));
@@ -1146,7 +1380,7 @@ mod tests {
         let mut form = blank_form(unpaired());
         let before = (form.edit.clone(), form.saved.clone());
         let server: SocketAddr = "203.0.113.9:443".parse().expect("addr");
-        assert!(form.save_pairing(&path, server, &key(4)).is_err());
+        assert!(form.save_pairing(&path, server, &key(4), None).is_err());
         assert_eq!((form.edit.clone(), form.saved.clone()), before, "the form still shows what the file had");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "[tunnel\nthis is not toml", "the file was not touched");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1243,5 +1477,149 @@ mod tests {
         form.edit.tunnel_domains = (0..MAX_TUNNEL_ENTRIES).map(|i| format!("a-long-site-name-{i}.example.com")).collect();
         form.tunnel.app_error = Some("An error.".into());
         assert_eq!(draw(&mut form, true, None), None);
+    }
+
+    // ---- the pairing record (Task 11b) ----
+
+    use linkfuse_engine::pairing_record::MemoryStore;
+
+    fn saved_record() -> PairingRecord {
+        PairingRecord { server: "203.0.113.9:443".parse().expect("addr"), server_key: key(4) }
+    }
+
+    /// A paired settings file in a temp folder and a form that read it.
+    fn paired_file(name: &str) -> (std::path::PathBuf, std::path::PathBuf, SettingsForm) {
+        let dir = tmp(name);
+        let path = dir.join("linkfuse.toml");
+        settings::save_pairing(&path, "203.0.113.9:443".parse().expect("addr"), &key(4).to_base64()).expect("paired");
+        let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+        (dir, path, blank_form(saved))
+    }
+
+    #[test]
+    fn card_shows_confirm_for_a_missing_record() {
+        let (dir, path, mut form) = paired_file("confirm");
+        let store = MemoryStore::new();
+        form.tunnel.record = RecordState::look(Some(&store), Some(&path), &tunnel_config(&form.saved));
+        assert_eq!(form.tunnel.record, RecordState::Missing);
+
+        // The row shows the server and the key's fingerprint, never the whole key, and Confirm.
+        let row = server_row(&form.saved, &form.tunnel.record, true);
+        assert_eq!(row.server.as_deref(), Some("203.0.113.9:443"));
+        assert_eq!(row.buttons[0], RowButton { label: "Confirm", action: TunnelAction::Confirm, enabled: true });
+        assert!(row.buttons.iter().any(|b| b.label == "Change…" && b.action == TunnelAction::OpenPairing));
+        let banner = row.banner.expect("banner");
+        assert!(banner.contains("203.0.113.9:443") && banner.contains(&fingerprint(&key(4))), "{banner}");
+        assert!(!banner.contains(&key(4).to_base64()), "{banner}");
+        assert_eq!(row.note, None);
+        // The engine's reason is not shown twice.
+        let why = format!("The tunnel can't start: {}", pairing_record::MISSING_TEXT);
+        assert_eq!(shown_problem(Some(&why), &form.tunnel.record), None);
+        assert_eq!(shown_problem(Some("the server didn't answer"), &form.tunnel.record), Some("the server didn't answer"));
+        assert_eq!(shown_problem(Some(&why), &RecordState::Confirmed), Some(why.as_str()));
+
+        // Confirm writes the record for that file, and gives the tunnel to start.
+        form.tunnel.elevated = true;
+        let tunnel = form.confirm_pairing(&path, Some(&store)).expect("confirmed");
+        assert_eq!(tunnel, tunnel_config(&form.saved));
+        assert_eq!(store.read(&path).expect("read"), Some(saved_record()));
+        assert_eq!(form.tunnel.record, RecordState::Confirmed);
+        assert_eq!(RecordState::look(Some(&store), Some(&path), &tunnel), RecordState::Confirmed);
+        // Then the row is the usual one.
+        let row = server_row(&form.saved, &form.tunnel.record, true);
+        assert_eq!((row.banner, row.buttons.len(), row.buttons[0].label), (None, 1, "Change…"));
+        assert_eq!(draw(&mut form, true, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_shows_pair_again_for_a_changed_record() {
+        let (dir, path, mut form) = paired_file("changed");
+        let store = MemoryStore::new();
+        let confirmed = PairingRecord { server: "198.51.100.5:8443".parse().expect("addr"), server_key: key(9) };
+        store.write(&path, &confirmed).expect("write");
+        form.tunnel.record = RecordState::look(Some(&store), Some(&path), &tunnel_config(&form.saved));
+        assert_eq!(form.tunnel.record, RecordState::Changed(confirmed));
+
+        let row = server_row(&form.saved, &form.tunnel.record, true);
+        assert_eq!(row.buttons, [RowButton { label: "Pair again…", action: TunnelAction::OpenPairing, enabled: true }]);
+        let banner = row.banner.expect("banner");
+        assert!(banner.contains("changed outside LinkFuse"), "{banner}");
+        assert!(banner.contains("203.0.113.9:443") && banner.contains("198.51.100.5:8443"), "{banner}");
+        assert!(banner.contains(&fingerprint(&key(4))) && banner.contains(&fingerprint(&key(9))), "{banner}");
+        let why = format!("The tunnel can't start: {}", pairing_record::CHANGED_TEXT);
+        assert_eq!(shown_problem(Some(&why), &form.tunnel.record), None);
+
+        // Pair again starts with the pairing the user confirmed, not the file's.
+        form.tunnel.open_pairing(&form.saved, Some(&dir.join("tunnel-key.bin")));
+        assert_eq!(form.tunnel.address, "198.51.100.5:8443");
+        assert_eq!(form.tunnel.server_key, key(9).to_base64());
+
+        // Confirm never replaces a record with another pairing.
+        form.tunnel.elevated = true;
+        assert!(form.confirm_pairing(&path, Some(&store)).is_err());
+        assert_eq!(store.read(&path).expect("read"), Some(confirmed));
+        assert_eq!(form.tunnel.record, RecordState::Changed(confirmed));
+
+        // A record that can't be read: also pair again.
+        let row = server_row(&form.saved, &RecordState::Failed("damaged".into()), true);
+        assert_eq!(row.buttons[0].label, "Pair again…");
+        assert!(row.banner.is_some_and(|b| b.contains("damaged")));
+        assert_eq!(draw(&mut form, true, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_is_disabled_without_admin() {
+        let mut t = TunnelForm { pc_key: PcKey::Ready(key(3)), ..TunnelForm::default() };
+        let (enabled, why) = pair_button(&t);
+        assert!(!enabled);
+        assert!(why.is_some_and(|w| w.contains("Run LinkFuse as administrator to pair")), "{why:?}");
+        t.elevated = true;
+        assert_eq!(pair_button(&t), (true, None));
+        t.pc_key = PcKey::Missing;
+        assert_eq!(pair_button(&t), (false, None), "no key yet");
+
+        // Confirm is shown but can't be used, and says why.
+        let (dir, path, mut form) = paired_file("noadmin");
+        let row = server_row(&form.saved, &RecordState::Missing, false);
+        assert_eq!(row.buttons[0], RowButton { label: "Confirm", action: TunnelAction::Confirm, enabled: false });
+        assert_eq!(row.note, Some(ADMIN_TEXT));
+        assert!(ADMIN_TEXT.contains("Run LinkFuse as administrator to pair"));
+        // Opening the fields (to see this PC's key) still works.
+        assert!(server_row(&blank_form(unpaired()).saved, &RecordState::Unknown, false).buttons.iter().all(|b| b.enabled));
+        // And nothing is written without administrator rights.
+        let store = MemoryStore::new();
+        form.tunnel.record = RecordState::Missing;
+        assert_eq!(form.confirm_pairing(&path, Some(&store)), Err(ADMIN_TEXT.to_string()));
+        assert_eq!(store.read(&path).expect("read"), None);
+        assert_eq!(draw(&mut form, false, None), None);
+        form.tunnel.pairing = true;
+        form.tunnel.pc_key = PcKey::Ready(key(3));
+        assert_eq!(draw(&mut form, false, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_writes_the_record_after_the_settings_file() {
+        let dir = tmp("pair-record");
+        let path = dir.join("linkfuse.toml");
+        let store = MemoryStore::new();
+        let mut form = blank_form(unpaired());
+        let server: SocketAddr = "203.0.113.9:443".parse().expect("addr");
+        let tunnel = form.save_pairing(&path, server, &key(4), Some(&store)).expect("paired");
+        assert_eq!(store.read(&path).expect("read"), Some(saved_record()));
+        assert_eq!(form.tunnel.record, RecordState::Confirmed);
+        assert_eq!(pairing_record::check(&tunnel, Some(&saved_record())), PairingCheck::Confirmed);
+        // Without a place for records: the file is saved, the card says the record isn't.
+        let mut form = blank_form(unpaired());
+        form.save_pairing(&path, server, &key(4), None).expect("file saved");
+        assert!(matches!(form.tunnel.record, RecordState::Failed(_)));
+        // A broken settings file: neither is saved.
+        let broken = dir.join("broken.toml");
+        std::fs::write(&broken, "[tunnel\nnot toml").expect("write");
+        assert!(blank_form(unpaired()).save_pairing(&broken, server, &key(4), Some(&store)).is_err());
+        assert_eq!(store.read(&broken).expect("read"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

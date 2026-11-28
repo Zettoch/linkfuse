@@ -89,7 +89,9 @@ The script also does this:
 - installs and enables the service `linkfuse-server`. When the service starts, it loads both
   rule sets and makes the tunnel device `lf0`. When it stops, it removes them again. The
   server reads `lf0` with offload when the kernel allows it: one read can then hold up to 256
-  packets of one download. The server splits them and checks each packet on its own.
+  packets of one download. The server splits them and checks each packet on its own. The
+  service sets that limit of 256 on `lf0` (`gso_max_segs`). If an older kernel can't, longer
+  runs are dropped, and the log warns about it once a minute at most.
 
 The script stops with an error when the config file uses other settings than the defaults
 (see Settings).

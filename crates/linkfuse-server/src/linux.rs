@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use linkfuse_server::cli::{self, Command, USAGE};
 use linkfuse_server::config::{self, Config, DEFAULT_CONFIG_TEXT};
@@ -23,7 +24,7 @@ use linkfuse_server::{
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::MAX_INNER;
 use tokio::net::UdpSocket;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 // The offload parts of tun-rs are public but hidden from its docs. If an update moves them,
 // the build fails; nothing changes quietly.
 use tun_rs::{
@@ -256,6 +257,9 @@ const OFFLOAD_SEGMENTS: usize = MAX_READ_BATCH;
 /// The read buffer with offload: a virtio-net header and the biggest IPv4 packet.
 const OFFLOAD_READ: usize = VIRTIO_NET_HDR_LEN + 65_535;
 
+/// The warning about runs too long for the reader is logged at most this often.
+const LONG_RUN_WARN_EVERY: Duration = Duration::from_secs(60);
+
 /// virtio_net.h: the header's flag for a checksum still to be done, and its GSO types.
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
@@ -271,8 +275,51 @@ const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 /// a header that says "no offload".
 struct Tun {
     dev: tun_rs::AsyncDevice,
+    /// The device's name, for the logs.
+    name: String,
     /// With offload: the buffer for one read.
-    offload: Option<tokio::sync::Mutex<Vec<u8>>>,
+    offload: Option<tokio::sync::Mutex<OffloadRead>>,
+}
+
+/// What an offload read needs: its buffer, and when a run too long for the reader was last
+/// warned about.
+struct OffloadRead {
+    raw: Vec<u8>,
+    long_run_warned: Option<Instant>,
+}
+
+/// True when a warning last given at `last` may be given again at `now`.
+fn warn_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= LONG_RUN_WARN_EVERY)
+}
+
+/// Why an offload read was dropped.
+#[derive(Debug)]
+enum Dropped {
+    /// A run of more segments than the reader has buffers. The kernel makes none when the
+    /// device's `gso_max_segs` is at most `OFFLOAD_SEGMENTS`.
+    TooLong { segments: usize },
+    /// A read that is not well formed.
+    Bad(io::Error),
+}
+
+impl From<io::Error> for Dropped {
+    fn from(e: io::Error) -> Dropped {
+        Dropped::Bad(e)
+    }
+}
+
+/// The length of the one packet that `Tun::recv` read with offload: `n` packets, their lengths
+/// in `lens`. A read that is not one packet (dropped, or a run) is an error, not 0: 0 bytes
+/// means the device is gone.
+fn one_packet(n: usize, lens: [usize; 1]) -> io::Result<usize> {
+    match n {
+        1 => Ok(lens[0]),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the TUN read was not one packet",
+        )),
+    }
 }
 
 impl Tun {
@@ -290,7 +337,11 @@ impl Tun {
             Ok(dev) if dev.tcp_gso() => {
                 return Ok(Tun {
                     dev,
-                    offload: Some(tokio::sync::Mutex::new(vec![0u8; OFFLOAD_READ])),
+                    name: name.to_string(),
+                    offload: Some(tokio::sync::Mutex::new(OffloadRead {
+                        raw: vec![0u8; OFFLOAD_READ],
+                        long_run_warned: None,
+                    })),
                 });
             }
             Ok(_) => info!("TUN offload is not available; one packet per read"),
@@ -298,6 +349,7 @@ impl Tun {
         }
         Ok(Tun {
             dev: builder().build_async()?,
+            name: name.to_string(),
             offload: None,
         })
     }
@@ -306,17 +358,39 @@ impl Tun {
     /// nothing usable (it is dropped).
     async fn recv_offload<B: AsRef<[u8]> + AsMut<[u8]>>(
         &self,
-        raw: &tokio::sync::Mutex<Vec<u8>>,
+        state: &tokio::sync::Mutex<OffloadRead>,
         bufs: &mut [B],
         lens: &mut [usize],
     ) -> io::Result<usize> {
-        let mut raw = raw.lock().await;
+        let mut state = state.lock().await;
+        let OffloadRead {
+            raw,
+            long_run_warned,
+        } = &mut *state;
         // 0 bytes is an error: the server stops and systemd restarts it, no busy loop.
-        let n = checked_read_len(self.dev.recv(&mut raw).await?)?;
+        let n = checked_read_len(self.dev.recv(raw).await?)?;
         let read = raw.get_mut(..n).unwrap_or_default();
         match split_offload_read(read, bufs, lens) {
             Ok(n) => Ok(n),
-            Err(e) => {
+            Err(Dropped::TooLong { segments }) => {
+                debug!(segments, "dropped a run from the TUN device: too many segments");
+                // Not malformed: the device makes runs this long. Say so at the default level,
+                // once a minute at most.
+                let now = Instant::now();
+                if warn_due(*long_run_warned, now) {
+                    *long_run_warned = Some(now);
+                    warn!(
+                        segments,
+                        "dropped a run of packets from the TUN device: one read takes at most \
+                         {OFFLOAD_SEGMENTS}. Check that the service sets gso_max_segs \
+                         {OFFLOAD_SEGMENTS} on {} (ip -d link show {})",
+                        self.name,
+                        self.name
+                    );
+                }
+                Ok(0)
+            }
+            Err(Dropped::Bad(e)) => {
                 debug!(error = %e, "dropped a packet from the TUN device");
                 Ok(0)
             }
@@ -329,12 +403,12 @@ impl PacketDevice for Tun {
         match &self.offload {
             // 0 bytes is an error: the server stops and systemd restarts it, no busy loop.
             None => checked_read_len(self.dev.recv(buf).await?),
-            // The server reads with `recv_batch`. A run of more than one packet does not fit
-            // in one buffer and is dropped; 0 bytes is a packet that is not IPv4.
-            Some(raw) => {
+            // The server reads with `recv_batch`, so this is not used with offload. A read
+            // that is not one packet is an error (`one_packet`).
+            Some(state) => {
                 let mut lens = [0];
-                let n = self.recv_offload(raw, &mut [buf], &mut lens).await?;
-                Ok(if n == 1 { lens[0] } else { 0 })
+                let n = self.recv_offload(state, &mut [buf], &mut lens).await?;
+                one_packet(n, lens)
             }
         }
     }
@@ -365,7 +439,7 @@ impl PacketDevice for Tun {
 
     async fn recv_batch(&self, bufs: &mut [Vec<u8>], lens: &mut [usize]) -> io::Result<usize> {
         match &self.offload {
-            Some(raw) => self.recv_offload(raw, bufs, lens).await,
+            Some(state) => self.recv_offload(state, bufs, lens).await,
             None => {
                 let (Some(buf), Some(len)) = (bufs.first_mut(), lens.first_mut()) else {
                     return Ok(0);
@@ -379,13 +453,13 @@ impl PacketDevice for Tun {
 
 /// Splits one offload read (a virtio-net header, then a packet) into plain packets: packet `i`
 /// into `bufs[i]`, its length into `lens[i]`. Returns how many. An error when the read is
-/// malformed, or when its packets do not fit in `bufs`.
+/// malformed (`Bad`), or when it is a run of more segments than `bufs` (`TooLong`).
 fn split_offload_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     read: &mut [u8],
     bufs: &mut [B],
     lens: &mut [usize],
-) -> io::Result<usize> {
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+) -> Result<usize, Dropped> {
+    let bad = |what: &str| Dropped::Bad(io::Error::new(io::ErrorKind::InvalidData, what.to_string()));
     if read.len() <= VIRTIO_NET_HDR_LEN {
         return Err(bad("shorter than its header"));
     }
@@ -429,6 +503,18 @@ fn split_offload_read<B: AsRef<[u8]> + AsMut<[u8]>>(
         _ => return Err(bad("an unknown kind of segment run")),
     };
     hdr.hdr_len = u16::try_from(csum_start + transport).map_err(|_| bad("a header too long"))?;
+    // A run longer than the buffers is told apart from a malformed one: the service's
+    // `gso_max_segs` setting prevents it, so the reader warns about it.
+    let gso_size = usize::from(hdr.gso_size);
+    if gso_size > 0 {
+        let segments = packet
+            .len()
+            .saturating_sub(usize::from(hdr.hdr_len))
+            .div_ceil(gso_size);
+        if segments > bufs.len() {
+            return Err(Dropped::TooLong { segments });
+        }
+    }
     // Checks the rest (sizes, checksum place, buffer space) and makes each packet's headers
     // and checksums.
     let n = gso_split(packet, hdr, bufs, lens, 0, false)?;
@@ -639,7 +725,35 @@ mod tests {
         });
         read.extend_from_slice(&tcp_packet(1, &payload));
         let (mut bufs, mut lens) = buffers(4);
-        assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err());
+        // Told apart from a malformed read, so the reader can warn about it.
+        assert!(matches!(
+            split_offload_read(&mut read, &mut bufs, &mut lens),
+            Err(Dropped::TooLong { segments: 5 })
+        ));
+        // With one more buffer it fits.
+        let (mut bufs, mut lens) = buffers(5);
+        assert_eq!(split_offload_read(&mut read, &mut bufs, &mut lens).expect("split"), 5);
+    }
+
+    #[test]
+    fn the_long_run_warning_comes_once_a_minute_at_most() {
+        let start = Instant::now();
+        assert!(warn_due(None, start));
+        assert!(!warn_due(Some(start), start));
+        assert!(!warn_due(Some(start), start + LONG_RUN_WARN_EVERY - Duration::from_millis(1)));
+        assert!(warn_due(Some(start), start + LONG_RUN_WARN_EVERY));
+        // A clock that went back does not make it due.
+        assert!(!warn_due(Some(start + Duration::from_secs(5)), start));
+    }
+
+    #[test]
+    fn recv_with_offload_gives_one_packet_or_an_error() {
+        assert_eq!(one_packet(1, [40]).expect("one packet"), 40);
+        // A dropped read or a run: an error, never 0 (0 means the device is gone).
+        for n in [0, 2, OFFLOAD_SEGMENTS] {
+            let err = one_packet(n, [40]).expect_err("not one packet");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{n} packets");
+        }
     }
 
     #[test]
@@ -685,18 +799,21 @@ mod tests {
             let mut read = header(hdr);
             read.extend_from_slice(&packet);
             let (mut bufs, mut lens) = buffers(OFFLOAD_SEGMENTS);
-            assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err(), "case {i}");
+            let result = split_offload_read(&mut read, &mut bufs, &mut lens);
+            assert!(matches!(result, Err(Dropped::Bad(_))), "case {i}: {result:?}");
         }
         // Only a header, or less.
         for len in [0, 1, VIRTIO_NET_HDR_LEN] {
             let mut read = vec![0u8; len];
             let (mut bufs, mut lens) = buffers(1);
-            assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err(), "{len} bytes");
+            let result = split_offload_read(&mut read, &mut bufs, &mut lens);
+            assert!(matches!(result, Err(Dropped::Bad(_))), "{len} bytes: {result:?}");
         }
         // A plain packet longer than the buffer.
         let mut read = header(VirtioNetHdr::default());
         read.extend_from_slice(&tcp_packet(1, &[0u8; 2000]));
         let (mut bufs, mut lens) = buffers(1);
-        assert!(split_offload_read(&mut read, &mut bufs, &mut lens).is_err());
+        let result = split_offload_read(&mut read, &mut bufs, &mut lens);
+        assert!(matches!(result, Err(Dropped::Bad(_))), "{result:?}");
     }
 }

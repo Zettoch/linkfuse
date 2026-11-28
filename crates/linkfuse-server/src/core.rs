@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use linkfuse_wire::NEVER_TUNNELLED;
@@ -56,7 +57,8 @@ pub(crate) const DEVICE_BUFFERS: usize = 512;
 pub const MAX_READ_BATCH: usize = DEVICE_BUFFERS / 2;
 
 /// The buffers for packets that wait for the device writer. When all of them are in use, a
-/// packet for the device is dropped, as a full network queue does.
+/// packet for the device is dropped, as a full network queue does. The loop lets the writer
+/// catch up (`writer_catch_up`), so that only happens while the device itself is slow.
 const WRITE_BUFFERS: usize = 256;
 
 /// How often expired sessions are dropped when there is no traffic.
@@ -277,11 +279,39 @@ pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
                 server.drop_expired(now);
             }
         }
-        // After a full batch, let the device reader and writer run before the next one. They
-        // share this thread, and a busy socket would otherwise keep them waiting: the device
-        // side would fall behind, and packets for the device would be dropped.
-        if full {
-            tokio::task::yield_now().await;
+        // Let the device reader and writer run before the next batch: after a full batch, and
+        // while the writer has `BATCH` or more packets queued. They share this thread, and a
+        // busy socket would otherwise keep them waiting: the device side would fall behind,
+        // and packets for the device would be dropped.
+        if full || writer.queued() >= BATCH {
+            writer_catch_up(&writer).await;
+        }
+    }
+}
+
+// The bound behind `writer_catch_up`: a queue under `BATCH`, the writer's own batch, and one
+// more batch from the socket always fit.
+const _: () = assert!(WRITE_BUFFERS >= 3 * BATCH);
+
+/// Yields until the writer has fewer than `BATCH` packets queued, as long as it can run. The
+/// writer holds at most `BATCH` packets besides its queue, and one batch adds at most `BATCH`,
+/// so the next batch always finds a free buffer.
+///
+/// The runtime has one thread. Two yields in a row run every task that was ready: the first
+/// may wake this task before others that yielded with it, and the second lets those run. So
+/// a writer that did not run during two yields is waiting for the device. Then the loop goes
+/// on, and a packet is dropped only when every buffer is in use: a slow device never holds
+/// up the socket.
+async fn writer_catch_up(writer: &DeviceWriter) {
+    loop {
+        let runs = writer.runs();
+        tokio::task::yield_now().await;
+        if writer.queued() < BATCH {
+            return;
+        }
+        tokio::task::yield_now().await;
+        if writer.queued() < BATCH || writer.runs() == runs {
+            return;
         }
     }
 }
@@ -387,6 +417,9 @@ async fn read_device<D: PacketDevice>(
 struct DeviceWriter {
     queue: mpsc::Sender<Vec<u8>>,
     free: mpsc::Receiver<Vec<u8>>,
+    /// How many times the runtime has run the writer task. It does not change while the
+    /// writer waits for the device (or for packets).
+    runs: Arc<AtomicU64>,
     _task: AbortOnDrop,
 }
 
@@ -398,10 +431,21 @@ impl DeviceWriter {
         for _ in 0..WRITE_BUFFERS {
             let _ = free_tx.try_send(Vec::with_capacity(MAX_DATAGRAM));
         }
+        let runs = Arc::new(AtomicU64::new(0));
+        let counted = runs.clone();
+        let task = async move {
+            let mut write = std::pin::pin!(write_device(dev, queue_rx, free_tx));
+            std::future::poll_fn(|cx| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                write.as_mut().poll(cx)
+            })
+            .await;
+        };
         DeviceWriter {
             queue,
             free,
-            _task: AbortOnDrop(tokio::spawn(write_device(dev, queue_rx, free_tx))),
+            runs,
+            _task: AbortOnDrop(tokio::spawn(task)),
         }
     }
 
@@ -421,6 +465,16 @@ impl DeviceWriter {
         self.queue
             .try_send(spare)
             .map_err(|_| io::Error::other("the device writer stopped"))
+    }
+
+    /// The packets in the queue that the writer has not taken yet.
+    fn queued(&self) -> usize {
+        self.queue.max_capacity() - self.queue.capacity()
+    }
+
+    /// How many times the writer task has run so far.
+    fn runs(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
     }
 }
 

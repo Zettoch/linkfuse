@@ -522,6 +522,9 @@ pub(crate) mod fake {
         arrived: Notify,
         /// Give out at most one message per receive.
         pub(crate) one_per_recv: AtomicBool,
+        /// The most messages each next receive gives out, one number per receive (see
+        /// `limit_recvs`).
+        recv_limits: Mutex<VecDeque<usize>>,
         /// How many messages each receive gave out.
         recv_calls: Mutex<Vec<usize>>,
         /// What the next send attempts do: `None` sends, `Some` fails with that error. When it
@@ -562,6 +565,12 @@ pub(crate) mod fake {
                 data: data.to_vec(),
                 stride: 0,
             }]);
+        }
+
+        /// The next receives give out at most these many messages, one number per receive.
+        /// After the last one, a receive gives out as many as fit.
+        pub(crate) fn limit_recvs(&self, limits: impl IntoIterator<Item = usize>) {
+            lock(&self.recv_limits).extend(limits);
         }
 
         pub(crate) fn script(&self, outcomes: impl IntoIterator<Item = Option<io::Error>>) {
@@ -635,11 +644,16 @@ pub(crate) mod fake {
 
         fn try_recv(&self, buf: &mut [u8], meta: &mut [Received]) -> io::Result<usize> {
             let mut incoming = lock(&self.0.incoming);
-            let most = if self.0.one_per_recv.load(Ordering::SeqCst) {
+            let mut most = if self.0.one_per_recv.load(Ordering::SeqCst) {
                 1
             } else {
                 meta.len()
             };
+            if !incoming.is_empty()
+                && let Some(limit) = lock(&self.0.recv_limits).pop_front()
+            {
+                most = most.min(limit);
+            }
             let mut n = 0;
             for (slot, m) in buf.chunks_mut(SLOT).zip(meta.iter_mut()).take(most) {
                 let Some(msg) = incoming.pop_front() else {

@@ -19,6 +19,13 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 toml_edit = "0.25.18"
 tracing = "0.1.44"
 zeroize = "1.9.1"
+# The pairing record's name: a hash of the config file's path. The same crate and version
+# linkfuse-wire (and snow) use.
+blake2 = { version = "0.10.6", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# The pairing record in HKEY_LOCAL_MACHINE (safe API; windows-rs, the same family as `windows`).
+windows-registry = "0.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }

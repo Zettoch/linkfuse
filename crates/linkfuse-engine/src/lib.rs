@@ -10,6 +10,7 @@ pub mod crash;
 pub mod format;
 pub mod logfile;
 pub mod pairing;
+pub mod pairing_record;
 pub mod paths;
 pub mod settings;
 pub mod tunnel;
@@ -38,7 +39,7 @@ pub const DEFAULT_LOG_FILTER: &str = "info,ipstack=off";
 
 /// Options that aren't part of the config file. The default uses no files at all (for tests);
 /// the apps use [`EngineOptions::with_user_files`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct EngineOptions {
     /// Whole-system mode (virtual adapter; needs administrator rights).
     pub system: bool,
@@ -51,11 +52,28 @@ pub struct EngineOptions {
     /// `tunnel-key.bin`: this PC's tunnel key, read (never created) when whole-system mode
     /// starts paired. `None`: no tunnel.
     pub tunnel_key_path: Option<PathBuf>,
+    /// Where the pairing record for `config_path` is read, each time the tunnel starts (see
+    /// [`pairing_record`]). `None`: no tunnel.
+    pub pairing: Option<Arc<dyn pairing_record::PairingStore>>,
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineOptions")
+            .field("system", &self.system)
+            .field("usage_path", &self.usage_path)
+            .field("history_path", &self.history_path)
+            .field("config_path", &self.config_path)
+            .field("tunnel_key_path", &self.tunnel_key_path)
+            .field("pairing", &self.pairing.as_ref().map(|_| "..."))
+            .finish()
+    }
 }
 
 impl EngineOptions {
     /// The user's own files (see [`paths`]). Caps that follow a phone are saved in the file the
-    /// config was loaded from (none with the built-in defaults).
+    /// config was loaded from (none with the built-in defaults). The pairing record is read
+    /// from the registry (Windows only).
     pub fn with_user_files(system: bool, source: &ConfigSource) -> EngineOptions {
         EngineOptions {
             system,
@@ -63,8 +81,17 @@ impl EngineOptions {
             history_path: paths::usage_history_path(),
             config_path: source.path.clone(),
             tunnel_key_path: paths::tunnel_key_path(),
+            pairing: user_pairing_store(),
         }
     }
+}
+
+/// The pairing records the apps use: in the registry on Windows, none elsewhere.
+fn user_pairing_store() -> Option<Arc<dyn pairing_record::PairingStore>> {
+    #[cfg(windows)]
+    return Some(Arc::new(pairing_record::RegistryStore));
+    #[cfg(not(windows))]
+    None
 }
 
 /// Where the config came from: a file, or the built-in defaults. Shown as the path, or as
@@ -180,7 +207,7 @@ pub fn problem(err: &anyhow::Error) -> Problem {
 impl Engine {
     /// Start LinkFuse. Must be called inside a tokio runtime.
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
-        let EngineOptions { system, usage_path, history_path, config_path, tunnel_key_path } = opts;
+        let EngineOptions { system, usage_path, history_path, config_path, tunnel_key_path, pairing } = opts;
         config.validate()?;
         #[cfg(windows)]
         if system && another_instance_running() {
@@ -211,6 +238,7 @@ impl Engine {
         };
         // Runs even without files: it also starts a new day at midnight.
         engine.tasks.push(("saving data use", usage::spawn(Arc::clone(&table), Arc::clone(&tracker))));
+        let record = tunnel::RecordSource { store: pairing, config: config_path.clone() };
         let cap_saver = spawn_cap_saver(Arc::clone(&table), config_path, tracker, Arc::clone(&engine.cap_moves));
         engine.tasks.push(("saving moved data caps", cap_saver));
         engine.tasks.push(("checking the connections", health::spawn(Arc::clone(&table))));
@@ -241,11 +269,13 @@ impl Engine {
             }
         }
 
-        // The key file is read again at every start. The server and rules come from `config`,
-        // the settings this start was given. The window reads the file again for every start
-        // (its watchdog's too), so a restart there picks up a new pairing. The CLI's watchdog
-        // restarts with the settings read at launch: there only a new key is picked up.
-        let (setup, why) = tunnel::prepare(&config.tunnel, system, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
+        // The key file and the pairing record are read again at every start. The server and
+        // rules come from `config`, the settings this start was given. The window reads the
+        // file again for every start (its watchdog's too), so a restart there picks up a new
+        // pairing. The CLI's watchdog restarts with the settings read at launch: there only a
+        // new key (or record) is picked up.
+        let (setup, why) =
+            tunnel::prepare(&config.tunnel, system, &record, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
         if let Some(why) = why {
             tracing::warn!("{why}");
         }
@@ -257,12 +287,12 @@ impl Engine {
             match linkfuse_tun::start(Arc::clone(&table), setup).await {
                 Ok(s) => {
                     // No slot when whole-system mode refused the tunnel (warned; kept, so a live
-                    // edit doesn't restart for nothing). The key path also without it: a live
-                    // pairing checks the key before asking for a restart.
+                    // edit doesn't restart for nothing). The key path and the record also
+                    // without it: a live pairing checks both before asking for a restart.
                     let slot = s.tunnel();
                     let rules = if slot.is_some() { rules } else { None };
                     let refused = s.tunnel_refused().map(str::to_string);
-                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, refused };
+                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, record, refused };
                     engine.system_mode = Some(s);
                 }
                 Err(e) => {
@@ -592,6 +622,7 @@ mod tests {
         let o = EngineOptions::default();
         assert!(!o.system && o.usage_path.is_none() && o.history_path.is_none() && o.config_path.is_none());
         assert!(o.tunnel_key_path.is_none(), "no tunnel key in tests");
+        assert!(o.pairing.is_none(), "no pairing record in tests: the real registry is never read");
         let dir = tmp_dir("options");
         let file = dir.join("linkfuse.toml");
         std::fs::write(&file, "").expect("write");

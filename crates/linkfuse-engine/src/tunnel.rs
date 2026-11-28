@@ -1,27 +1,31 @@
 //! The tunnel to the user's own server, as the engine runs it (whole-system mode only).
 //!
 //! At start ([`prepare`]): in whole-system mode with a server and server key set (paired),
-//! this PC's key is loaded (never created here). A missing or damaged key is a warning, and
-//! whole-system mode starts without the tunnel (fail-open). In proxy mode there is no tunnel.
+//! the pairing is checked against its record (see [`crate::pairing_record`]) and this PC's key
+//! is loaded (never created here). A missing or changed record, or a missing or damaged key, is
+//! a warning, and whole-system mode starts without the tunnel (fail-open). In proxy mode there
+//! is no tunnel, and the record isn't read.
 //!
 //! While running, the tunnel can change without restarting whole-system mode:
 //!
 //! - [`Engine::set_tunnel_rules`]: mode and list edits. The live rules are swapped; a change
 //!   between Off and another mode also stops or starts the client.
-//! - [`Engine::restart_tunnel`]: server or key edits. The key is read again and the client
-//!   replaced (only the client: the adapter, routes and connections stay). A client that
-//!   already uses the same server and keys keeps running, unless it is unavailable.
+//! - [`Engine::restart_tunnel`]: server or key edits. The record and the key are read again
+//!   and the client replaced (only the client: the adapter, routes and connections stay). A
+//!   client that already uses the same server and keys keeps running, unless it is unavailable.
 //!
 //! The adapter's MTU (1420) and its DNS server (LinkFuse) are set when whole-system mode
 //! starts, and only when the PC is paired then (also with the mode Off, so a later mode change
 //! needs no restart). When whole-system mode runs without the tunnel and a restart would start
-//! it (paired, this PC's key loads, mode not Off), both calls answer
-//! [`TunnelChange::RestartNeeded`]: the caller restarts the engine. When the key can't be used,
-//! they answer [`TunnelChange::Unavailable`] instead, so an edit doesn't restart for nothing.
+//! it (paired, the record holds the pairing, this PC's key loads, mode not Off), both calls
+//! answer [`TunnelChange::RestartNeeded`]: the caller restarts the engine. When the record or
+//! the key doesn't allow it, they answer [`TunnelChange::Unavailable`] instead, so an edit
+//! doesn't restart for nothing.
 //!
 //! The tunnel's bytes go to the usage tracker's own counter (see `linkfuse_core::usage`),
 //! never to a link: they are already counted on the link that carried them.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +38,7 @@ use linkfuse_tun::TunnelSetup;
 use linkfuse_tun::tunnel::{TunnelParams, TunnelSlot, TunnelState};
 use linkfuse_wire::keys::PublicKey;
 
+use crate::pairing_record::{self, PairingCheck, PairingStore};
 use crate::{Engine, tunnel_key};
 
 /// The tunnel, for displays: present whenever whole-system mode runs with the tunnel set up
@@ -57,11 +62,13 @@ pub struct TunnelStatus {
 pub enum TunnelChange {
     /// Done (or nothing to do, as in proxy mode or with the mode Off).
     Applied,
-    /// The PC is paired and its key loads, but whole-system mode was started without the tunnel
-    /// (the adapter's MTU and DNS server are set at start): restart the engine to use it.
+    /// The PC is paired (with a record) and its key loads, but whole-system mode was started
+    /// without the tunnel (the adapter's MTU and DNS server are set at start): restart the
+    /// engine to use it.
     RestartNeeded,
-    /// The tunnel stays off: this PC's key (or the server key) can't be used. Why, with what to
-    /// do (also logged as a warning). Connections go direct; no restart helps until it is fixed.
+    /// The tunnel stays off: this PC's key (or the server key) can't be used, or the pairing
+    /// record is missing or holds another pairing. Why, with what to do (also logged as a
+    /// warning). Connections go direct; no restart helps until it is fixed.
     Unavailable(String),
 }
 
@@ -74,6 +81,8 @@ pub(crate) struct TunnelPart {
     pub(crate) slot: Option<Arc<TunnelSlot>>,
     /// This PC's key file, read again for each new client.
     pub(crate) key_path: Option<PathBuf>,
+    /// Where the pairing record is read, again for each new client.
+    pub(crate) record: RecordSource,
     /// Why whole-system mode refused the tunnel at start (see `SystemMode::tunnel_refused`).
     /// The `[system]` settings only change with a restart. A restart refuses a bad address
     /// again; after a lookup thread that couldn't start, it may help (the text says so).
@@ -98,19 +107,58 @@ impl TunnelPart {
     }
 }
 
+/// Where the pairing record is read: the store, and the config file it is kept for. Without a
+/// store there is no tunnel (as without a key path).
+#[derive(Clone, Default)]
+pub(crate) struct RecordSource {
+    pub(crate) store: Option<Arc<dyn PairingStore>>,
+    /// The config file; without one there can be no record (counts as missing).
+    pub(crate) config: Option<PathBuf>,
+}
+
+impl fmt::Debug for RecordSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordSource")
+            .field("store", &self.store.as_ref().map(|_| "..."))
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl RecordSource {
+    /// `Ok` when the record holds the pairing in `cfg`; else why not, with what to do.
+    fn confirm(&self, cfg: &TunnelConfig) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Err("there is no pairing record to check it against".into());
+        };
+        let record = match &self.config {
+            Some(config) => {
+                store.read(config).map_err(|e| format!("the pairing record can't be read ({e}). Pair again"))?
+            }
+            None => None,
+        };
+        match pairing_record::check(cfg, record.as_ref()) {
+            PairingCheck::Confirmed => Ok(()),
+            PairingCheck::Missing => Err(pairing_record::MISSING_TEXT.into()),
+            PairingCheck::Changed => Err(pairing_record::CHANGED_TEXT.into()),
+        }
+    }
+}
+
 /// `cfg` with the mode that applies (Off until paired).
 fn rules_for(cfg: &TunnelConfig) -> TunnelRules {
     TunnelRules::new(&TunnelConfig { mode: cfg.effective_mode(), ..cfg.clone() })
 }
 
-/// How to reach the server: its address and key from `cfg`, this PC's key from `key_path`.
-/// `Err` says why not, with what to do.
-fn load_params(cfg: &TunnelConfig, key_path: Option<&Path>) -> Result<TunnelParams, String> {
+/// How to reach the server: its address and key from `cfg` (when `record` holds the same),
+/// this PC's key from `key_path`. `Err` says why not, with what to do.
+fn load_params(cfg: &TunnelConfig, record: &RecordSource, key_path: Option<&Path>) -> Result<TunnelParams, String> {
     let (Some(server), Some(server_key)) = (cfg.server, cfg.server_key.as_deref()) else {
         return Err("no tunnel server is set. Run `linkfuse server pair`".into());
     };
     let server_key = PublicKey::from_base64(server_key)
         .map_err(|_| "tunnel.server_key is not a valid public key. Run `linkfuse server pair` again".to_string())?;
+    record.confirm(cfg)?;
     let Some(path) = key_path else {
         return Err("APPDATA is not set, so this PC's tunnel key can't be found".into());
     };
@@ -121,12 +169,14 @@ fn load_params(cfg: &TunnelConfig, key_path: Option<&Path>) -> Result<TunnelPara
     }
 }
 
-/// The tunnel for a start: `Some` in whole-system mode when paired and this PC's key can be
-/// loaded (with no client while the mode is Off). The second value is a warning to log when the
-/// tunnel was asked for but can't be used. Logs once in proxy mode when paired.
+/// The tunnel for a start: `Some` in whole-system mode when paired, the pairing record holds
+/// the same pairing, and this PC's key can be loaded (with no client while the mode is Off).
+/// The second value is a warning to log when the tunnel was asked for but can't be used. Logs
+/// once in proxy mode when paired.
 pub(crate) fn prepare(
     cfg: &TunnelConfig,
     system: bool,
+    record: &RecordSource,
     key_path: Option<&Path>,
     day_bytes: Arc<AtomicU64>,
 ) -> (Option<TunnelSetup>, Option<String>) {
@@ -137,7 +187,7 @@ pub(crate) fn prepare(
         tracing::info!("the tunnel works in whole-system mode only; proxy mode doesn't use it");
         return (None, None);
     }
-    match load_params(cfg, key_path) {
+    match load_params(cfg, record, key_path) {
         Ok(params) => {
             let server = Some(params.server);
             let params = (cfg.effective_mode() != TunnelMode::Off).then_some(params);
@@ -194,7 +244,7 @@ impl Engine {
 
     /// Whole-system mode runs without the tunnel, or proxy mode runs. A restart only when it
     /// would start the tunnel: paired, mode not Off, not refused by whole-system mode at start,
-    /// and the key loads now.
+    /// the record holds the pairing, and the key loads now.
     fn without_slot(&self, cfg: &TunnelConfig) -> TunnelChange {
         if !self.system || cfg.effective_mode() == TunnelMode::Off {
             return TunnelChange::Applied;
@@ -203,7 +253,7 @@ impl Engine {
             tracing::warn!("{why}");
             return TunnelChange::Unavailable(why.clone());
         }
-        match load_params(cfg, self.tunnel.key_path.as_deref()) {
+        match load_params(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()) {
             Ok(_) => {
                 tracing::info!("the tunnel needs whole-system mode to start again");
                 TunnelChange::RestartNeeded
@@ -215,7 +265,8 @@ impl Engine {
         }
     }
 
-    /// A new client in `slot` (the old one stops first); none when the key can't be loaded.
+    /// A new client in `slot` (the old one stops first); none when the record doesn't hold the
+    /// pairing or the key can't be loaded.
     /// A running client that already uses the same server, server key and key of this PC
     /// keeps running, with its connections: as when the window saves the pairing the engine
     /// already read from the file (after `linkfuse server pair` and a restart). Not when it is
@@ -224,7 +275,7 @@ impl Engine {
     /// were only waiting for the server.
     async fn start_client(&self, slot: &TunnelSlot, cfg: &TunnelConfig) -> TunnelChange {
         let unavailable = matches!(slot.state(), Some(TunnelState::Unavailable { .. }));
-        match load_params(cfg, self.tunnel.key_path.as_deref()) {
+        match load_params(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()) {
             Ok(params) if !unavailable && slot.runs_with(&params) => {
                 tracing::debug!("the tunnel client already uses this server and key: it keeps running");
                 TunnelChange::Applied
@@ -246,6 +297,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::pairing_record::{CHANGED_TEXT, MISSING_TEXT, MemoryStore, PairingRecord};
     use linkfuse_core::config::{Config, TunnelMode};
     use linkfuse_core::clock::Date;
     use linkfuse_core::{LinkTable, clock, usage};
@@ -279,6 +331,29 @@ mod tests {
         let path = dir.join("tunnel-key.bin");
         crate::tunnel_key::load_or_create_key(&path).expect("key");
         path
+    }
+
+    /// A store with no record yet, for a config file that is never read (the store is in
+    /// memory; the real registry is never touched).
+    fn no_record() -> RecordSource {
+        RecordSource {
+            store: Some(Arc::new(MemoryStore::new())),
+            config: Some(PathBuf::from(r"C:\LinkFuse-test\linkfuse.toml")),
+        }
+    }
+
+    /// Keeps the record for `cfg`'s pairing, as pairing as administrator does.
+    fn confirm(record: &RecordSource, cfg: &TunnelConfig) {
+        let r = PairingRecord::from_config(cfg).expect("a complete pairing");
+        let config = record.config.as_deref().expect("a config file");
+        record.store.as_ref().expect("a store").write(config, &r).expect("write");
+    }
+
+    /// A store with the record for `cfg`.
+    fn confirmed(cfg: &TunnelConfig) -> RecordSource {
+        let record = no_record();
+        confirm(&record, cfg);
+        record
     }
 
     /// Fake clients: count starts and stops, and report "up" on "home".
@@ -316,7 +391,7 @@ mod tests {
     }
 
     /// A whole-system engine (without the adapter) with a tunnel slot of fake clients, as
-    /// `Engine::start` would leave it for `cfg`.
+    /// `Engine::start` would leave it for `cfg` (with its pairing record).
     async fn engine(cfg: &TunnelConfig, key_path: Option<PathBuf>, tracker: usage::Tracker) -> (Engine, Arc<Fakes>) {
         let fakes = Arc::new(Fakes::default());
         let f = Arc::clone(&fakes);
@@ -325,14 +400,15 @@ mod tests {
             Box::new(Fake(Arc::clone(&f)))
         });
         let slot = Arc::new(TunnelSlot::new(start, Arc::new(TunnelCounters::new(Some(tracker.tunnel_counter())))));
-        let (setup, why) = prepare(cfg, true, key_path.as_deref(), tracker.tunnel_counter());
+        let record = confirmed(cfg);
+        let (setup, why) = prepare(cfg, true, &record, key_path.as_deref(), tracker.tunnel_counter());
         assert!(why.is_none(), "{why:?}");
         let setup = setup.expect("a tunnel setup");
         slot.set(setup.params).await;
         let config = Config { tunnel: cfg.clone(), ..Config::default() };
         let mut e = Engine::bare(Arc::new(LinkTable::new(config)), tracker);
         e.system = true;
-        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, refused: None };
+        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, record, refused: None };
         (e, fakes)
     }
 
@@ -399,6 +475,7 @@ mod tests {
         let (mut e, fakes) = engine(&paired(TunnelMode::All, &[]), Some(key.clone()), tracker()).await;
         let mut moved = paired(TunnelMode::All, &[]);
         moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        confirm(&e.tunnel.record, &moved);
         assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
         assert_eq!((fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst)), (2, 1));
         assert_eq!(e.status().tunnel.map(|t| t.server), moved.server, "the new server");
@@ -447,6 +524,7 @@ mod tests {
         // Another server: a restart.
         let mut c = paired(TunnelMode::All, &[]);
         c.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        confirm(&e.tunnel.record, &c);
         assert_eq!(e.restart_tunnel(&c).await, TunnelChange::Applied);
         assert_eq!(counts(), (2, 1));
         assert_eq!(forgotten.load(Ordering::SeqCst), 1);
@@ -455,6 +533,7 @@ mod tests {
         // Another server key: a restart.
         let mut d = c.clone();
         d.server_key = Some("CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=".into());
+        confirm(&e.tunnel.record, &d);
         assert_eq!(e.restart_tunnel(&d).await, TunnelChange::Applied);
         assert_eq!(counts(), (3, 2));
 
@@ -539,6 +618,7 @@ mod tests {
         e.system = true;
         e.tunnel.key_path = Some(dir.join("tunnel-key.bin"));
         let cfg = paired(TunnelMode::AllExcept, &[]);
+        e.tunnel.record = confirmed(&cfg);
 
         // Paired, but the key is missing: a restart wouldn't start the tunnel, so none.
         for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
@@ -656,8 +736,9 @@ mod tests {
     fn missing_key_starts_without_tunnel() {
         let dir = tmp_dir("missing");
         let cfg = paired(TunnelMode::AllExcept, &[]);
+        let record = confirmed(&cfg);
         let day = Arc::new(AtomicU64::new(0));
-        let (setup, why) = prepare(&cfg, true, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
+        let (setup, why) = prepare(&cfg, true, &record, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
         assert!(setup.is_none(), "no tunnel");
         let why = why.expect("a warning");
         assert!(why.contains("linkfuse server pair"), "{why}");
@@ -665,19 +746,19 @@ mod tests {
 
         // A damaged key file: the same, with the key module's hint.
         std::fs::write(dir.join("tunnel-key.bin"), b"not a key").expect("write");
-        let (setup, why) = prepare(&cfg, true, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
+        let (setup, why) = prepare(&cfg, true, &record, Some(&dir.join("tunnel-key.bin")), Arc::clone(&day));
         assert!(setup.is_none());
         assert!(why.expect("a warning").contains("linkfuse server pair"));
         // No place for the key at all (APPDATA not set).
-        let (setup, why) = prepare(&cfg, true, None, Arc::clone(&day));
+        let (setup, why) = prepare(&cfg, true, &record, None, Arc::clone(&day));
         assert!(setup.is_none() && why.is_some());
 
         // With the key: a setup, with a client unless the mode is Off.
         let key = key_in(&dir.join("good"));
-        let (setup, why) = prepare(&cfg, true, Some(&key), Arc::clone(&day));
+        let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::clone(&day));
         assert!(why.is_none());
         assert!(setup.expect("setup").params.is_some());
-        let (setup, _) = prepare(&paired(TunnelMode::Off, &[]), true, Some(&key), day);
+        let (setup, _) = prepare(&paired(TunnelMode::Off, &[]), true, &record, Some(&key), day);
         let setup = setup.expect("set up anyway: MTU and DNS stay ready for a later mode change");
         assert!(setup.params.is_none(), "no client while Off");
         assert_eq!(setup.rules.get().mode(), TunnelMode::Off);
@@ -691,9 +772,10 @@ mod tests {
         let dir = tmp_dir("proxy");
         let key = key_in(&dir);
         let day = Arc::new(AtomicU64::new(0));
-        let (setup, why) = prepare(&paired(TunnelMode::All, &[]), false, Some(&key), Arc::clone(&day));
+        // Proxy mode doesn't need the pairing record: none here, and no warning about it.
+        let (setup, why) = prepare(&paired(TunnelMode::All, &[]), false, &no_record(), Some(&key), Arc::clone(&day));
         assert!(setup.is_none() && why.is_none());
-        let (setup, why) = prepare(&TunnelConfig::default(), true, Some(&key), day);
+        let (setup, why) = prepare(&TunnelConfig::default(), true, &no_record(), Some(&key), day);
         assert!(setup.is_none() && why.is_none(), "not paired: no tunnel, nothing to warn about");
 
         // Live changes in proxy mode change the config only.
@@ -780,7 +862,7 @@ mod tests {
         assert_eq!(fakes.stopped.load(Ordering::SeqCst), 1, "fail-open: the old client is gone");
         assert_eq!(fakes.started.load(Ordering::SeqCst), 1);
         // And at start: no setup, a warning.
-        let (setup, why) = prepare(&bad, true, Some(&key_in(&dir)), Arc::default());
+        let (setup, why) = prepare(&bad, true, &e.tunnel.record, Some(&key_in(&dir)), Arc::default());
         assert!(setup.is_none() && why.is_some());
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
@@ -804,6 +886,7 @@ mod tests {
         // A client restart (a new server) keeps the totals since whole-system mode started.
         let mut moved = paired(TunnelMode::All, &[]);
         moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        confirm(&e.tunnel.record, &moved);
         assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
         assert_eq!(fakes.started.load(Ordering::SeqCst), 2, "a new client");
         slot.counters().add_down(1);
@@ -854,7 +937,8 @@ mod tests {
     fn rules_come_from_the_effective_mode_at_start() {
         let dir = tmp_dir("effective");
         let key = key_in(&dir);
-        let (setup, _) = prepare(&paired(TunnelMode::OnlyListed, &["a.com"]), true, Some(&key), Arc::default());
+        let cfg = paired(TunnelMode::OnlyListed, &["a.com"]);
+        let (setup, _) = prepare(&cfg, true, &confirmed(&cfg), Some(&key), Arc::default());
         let setup = setup.expect("setup");
         assert_eq!(setup.rules.get().mode(), TunnelMode::OnlyListed);
         assert!(setup.rules.get().wants_tunnel(None, Some("a.com")));
@@ -862,6 +946,103 @@ mod tests {
         let mut unpaired = paired(TunnelMode::All, &[]);
         unpaired.server_key = None;
         assert_eq!(rules_for(&unpaired).mode(), TunnelMode::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the pairing record (0.7, spec item 11) ----
+
+    #[tokio::test]
+    async fn a_missing_record_keeps_the_tunnel_off_with_its_text() {
+        let dir = tmp_dir("record-missing");
+        let key = key_in(&dir);
+        let cfg = paired(TunnelMode::All, &[]);
+        // At start: no tunnel (fail-open), and the warning says what to do. No config file
+        // to keep a record for counts as missing too.
+        for record in [no_record(), RecordSource { config: None, ..no_record() }] {
+            let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::default());
+            assert!(setup.is_none(), "no tunnel");
+            let why = why.expect("a warning");
+            assert!(why.contains(MISSING_TEXT), "{why}");
+        }
+        // No store at all (as with the default options): no tunnel either.
+        let (setup, why) = prepare(&cfg, true, &RecordSource::default(), Some(&key), Arc::default());
+        assert!(setup.is_none() && why.is_some());
+
+        // Paired while running without the tunnel: a restart wouldn't start it, so none.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key);
+        e.tunnel.record = no_record();
+        for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
+            assert_eq!(change, TunnelChange::Unavailable(MISSING_TEXT.into()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_changed_record_keeps_the_tunnel_off_with_its_text() {
+        let dir = tmp_dir("record-changed");
+        let key = key_in(&dir);
+        let b = paired(TunnelMode::All, &[]);
+        let mut other = b.clone();
+        other.server = Some("198.51.100.7:443".parse().expect("addr"));
+
+        // At start: the config names another server than the record.
+        let (setup, why) = prepare(&other, true, &confirmed(&b), Some(&key), Arc::default());
+        assert!(setup.is_none(), "no tunnel");
+        let why = why.expect("a warning");
+        assert!(why.contains(CHANGED_TEXT), "{why}");
+
+        // While running: the file now names another server, or another server key, without a
+        // record for it. The client stops (fail-open) and none starts.
+        let (mut e, fakes) = engine(&b, Some(key), tracker()).await;
+        let counts = || (fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst));
+        assert_eq!(e.restart_tunnel(&other).await, TunnelChange::Unavailable(CHANGED_TEXT.into()));
+        assert_eq!(counts(), (1, 1));
+        let mut other_key = b.clone();
+        other_key.server_key = Some("CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=".into());
+        assert_eq!(e.restart_tunnel(&other_key).await, TunnelChange::Unavailable(CHANGED_TEXT.into()));
+        assert_eq!(e.set_tunnel_rules(&other_key).await, TunnelChange::Unavailable(CHANGED_TEXT.into()));
+        assert_eq!(counts(), (1, 1), "no new client");
+        assert_eq!(e.status().tunnel.expect("still shown").state, None);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_record_starts_the_tunnel() {
+        let dir = tmp_dir("record-confirmed");
+        let key = key_in(&dir);
+        let cfg = paired(TunnelMode::All, &[]);
+        // The record was written from `server pair 203.0.113.9` (the default port); the file
+        // spells the port out. The same pairing.
+        let record = no_record();
+        let written = PairingRecord {
+            server: linkfuse_core::config::parse_tunnel_server("203.0.113.9").expect("addr"),
+            server_key: PublicKey::from_base64(SERVER_KEY).expect("key"),
+        };
+        record.store.as_ref().expect("store").write(record.config.as_deref().expect("file"), &written).expect("write");
+        let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::default());
+        assert!(why.is_none(), "{why:?}");
+        assert!(setup.expect("a tunnel").params.is_some(), "a client");
+
+        // Paired while running without the tunnel: a restart starts it.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key.clone());
+        e.tunnel.record = record;
+        assert_eq!(e.restart_tunnel(&cfg).await, TunnelChange::RestartNeeded);
+        drop(e);
+
+        // Paired again with another server (the record is written first): a new client.
+        let (mut e, fakes) = engine(&cfg, Some(key), tracker()).await;
+        let mut moved = cfg.clone();
+        moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        confirm(&e.tunnel.record, &moved);
+        assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
+        assert_eq!((fakes.started.load(Ordering::SeqCst), fakes.stopped.load(Ordering::SeqCst)), (2, 1));
+        assert_eq!(e.status().tunnel.map(|t| t.server), moved.server);
+        drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

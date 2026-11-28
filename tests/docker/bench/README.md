@@ -45,8 +45,8 @@ see where packets were lost.
 
 `crates/linkfuse-server/examples/bench.rs` runs `linkfuse_server::run_threads` on two
 threads, one per direction (each with a current-thread runtime, like the daemon), with an
-in-memory packet device, and a client on loopback that does the same handshake as the PC. Every inner packet is 1,420 bytes, the biggest
-the tunnel carries.
+in-memory packet device, and a client on loopback that does the same handshake as the PC.
+Every inner packet is 1,420 bytes, the biggest the tunnel carries.
 
 - **down** (from the internet to the PC): the device makes packets as fast as the server takes
   them. The server seals and sends them. The client counts what arrives, and opens one in 256

@@ -14,7 +14,8 @@ ways:
   TCP and UDP, with no proxy settings.
 
 New in 0.6, optional: an encrypted [tunnel to your own server](#tunnel-to-your-own-server), so
-connections keep running when the line they use drops.
+connections keep running when the line they use drops. 0.7 makes the tunnel faster, and
+makes pairing safer.
 
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
@@ -107,9 +108,9 @@ dark look (the colours of its icon), with short animations.
   them. Pairing is saved at once, in the settings file and in the [pairing record](#pairing),
   so it needs LinkFuse running as administrator (without that, *Pair* is greyed out). A pairing
   without a record (as after an update from 0.6) shows the server and its key's fingerprint
-  with *Confirm*; one that differs from its record offers *Pair again…*. Then the mode (*Off / All / Only listed / All except listed*)
-  and the lists of apps (by file name, like `discord.exe`) and sites (`example.com`,
-  `*.example.com`) can be changed; they are saved with *Save* and apply to new connections
+  with *Confirm*; one that differs from its record offers *Pair again…*. Then the mode
+  (*Off / All / Only listed / All except listed*) and the lists of apps (by file name, like
+  `discord.exe`) and sites (`example.com`, `*.example.com`) can be changed; they are saved with *Save* and apply to new connections
   without a restart. If this PC's key file can't be used, the card says so and offers *Make a
   new key*.
 - **Log**: the latest log lines in your local time, coloured by level, with a *Copy* button
@@ -235,8 +236,9 @@ stops pairing with nothing saved in the config file (the PC's key file may alrea
 nothing.
 
 `server confirm` shows the server and its key's fingerprint from the config file and asks
-before it saves them in the pairing record; Enter means no. It only confirms a pairing that has no record yet. If the record holds another server or key,
-it says so and saves nothing: pair again.
+before it saves them in the pairing record; Enter means no. It only confirms a pairing that
+has no record yet. If the record holds another server or key, it says so and saves nothing:
+pair again.
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
 your user account (see [The key](#the-key)). If the file can't be read, LinkFuse says so and
@@ -283,7 +285,9 @@ What happens:
 - A new TCP connection is answered only once LinkFuse has connected to the destination. So a
   port check (for example `Test-NetConnection 1.1.1.1 -Port 81`) shows the real result: open,
   refused, or a timeout. Before 0.7 every port looked open. Windows' repeated connection
-  attempts while LinkFuse connects don't start another connection.
+  attempts while LinkFuse connects don't start another connection. A connection that is still
+  being made counts against `max_connections`; at that limit, new ones are reset, so a port
+  check shows "refused" then.
 - **Game mode** (on by default): game UDP traffic goes to the link with the lowest and most
   stable latency (`srtt + 2 × jitter` from the health probes), not the fastest one. A game keeps
   its link for the whole session. It moves only if that link goes down, because changing links
@@ -481,10 +485,15 @@ they wait up to 30 seconds for it (see *When the server can't be reached* below)
 To set up the server, see [docs/server.md](docs/server.md). The tunnel carries IPv4 only, and
 proxy mode never uses it.
 
-**Speed.** The tunnel can be slower than a fast home line. In tests, a server on a free Oracle
-Cloud A1 VM carried about 200 Mbit/s with 2 OCPUs (about 170 with 1), while the home line alone
-gave about 450. With *All except listed*, list the apps or sites of large downloads (a game
-store, for example): they go direct, at full speed.
+**Speed.** The tunnel can be slower than a fast home line. In tests of 0.7, a server on a free
+Oracle Cloud A1 VM with 2 OCPUs carried about 290 Mbit/s of downloads (0.6 gave about 200) and
+about 95 Mbit/s of uploads, while that day's home line alone gave about 320 down. What limits
+it is the VM: its CPU is shared, and the server's busiest thread is full. 0.7 sends and reads
+packets in batches, and its server uses two threads, one for each direction. A big download
+no longer makes pings slower, and an upload during one gets about half of its normal speed.
+The numbers are in [docs/roadmap.md](docs/roadmap.md). With *All except
+listed*, list the apps or sites of large downloads (a game store, for example): they go
+direct, at full speed.
 
 ### Pairing
 
@@ -735,6 +744,7 @@ Done:
 2. ✅ Whole-system mode (Wintun virtual adapter, TCP + UDP)
 3. ✅ Desktop window with tray icon and start at login (Windows)
 4. ✅ Encrypted tunnel to your own server, with seamless failover between links (0.6)
+5. ✅ A faster tunnel and a pairing record only an administrator can change (0.7)
 
 Planned:
 
@@ -745,8 +755,5 @@ Planned:
   with multi-part downloads to get the combined speed for big files.
 - Android app (VpnService + Wi-Fi + cellular)
 
-After 0.6:
-
-- Find `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup instead of the
-  environment variables, which a program running as you can set for programs you later start
-  as administrator.
+More detail on what comes next, and the results of the live tests, is in
+[docs/roadmap.md](docs/roadmap.md).

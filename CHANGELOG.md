@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.7.0 (not released yet)
+
+A faster tunnel, and a pairing that a program running as you can't change. Speed tests so far
+(an Oracle Cloud A1 VM with 2 OCPUs; the results are in `docs/roadmap.md`): downloads through
+the tunnel about 290 Mbit/s (0.6: about 200), uploads about 95. Final live test: to be filled
+in.
+
+The tunnel's protocol is unchanged: a 0.6 PC works with a 0.7 server. After updating from 0.6,
+the tunnel stays off until you confirm the pairing (see *Security*).
+
+### Added
+
+- **Pairing record**: the server's address and key are also saved where only an administrator
+  can write (`HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse\Pairing`). The tunnel starts only when
+  `linkfuse.toml` and the record agree. A pairing from 0.6 has no record: `linkfuse server
+  confirm`, *Settings → Tunnel → Confirm* and the install script show the server and its key's
+  fingerprint and ask (the default is no). Nothing confirms a pairing without asking. *Pair
+  again…* starts with the pairing you confirmed. The uninstall script removes the records.
+- **Install checks the build**: `scripts\install.ps1` compares the programs in `target\release`
+  with the source files by file times (no git, no other program) and asks before it installs a
+  stale build. `-CheckOnly` runs the check without installing.
+- **Benchmark** for the server (`bash tests/docker/bench/run.sh`): packets and Mbit/s of the
+  server core in each direction on loopback, to compare two versions on one PC.
+
+### Changed
+
+- **A faster server**: it receives and sends UDP in batches (`recvmmsg`, UDP GRO and GSO), reads
+  the tunnel device with offload (one read holds up to 256 packets of one download; the service
+  sets `gso_max_segs` 256 on `lf0`), copies packets less, uses two threads (one for each
+  direction), and on arm64 uses the NEON code of ChaCha20. In the loopback benchmark, downloads
+  went from about 0.8 to about 3.5 Gbit/s.
+- **A faster PC side**: the tunnel client seals uploads first and opens received packets in
+  batches, so an upload during a big download keeps about half of its speed (about 15 Mbit/s
+  of 96 before the server's second thread; 49 after), and a big download no longer slows pings
+  (19 ms before and during it; 82 ms before the second thread).
+- **Port checks tell the truth** (whole-system mode): a new direct TCP connection is answered
+  only after LinkFuse has connected to the destination. `Test-NetConnection 1.1.1.1 -Port 81`
+  shows closed or a timeout, as without LinkFuse; before, every port looked open. A connection
+  being made counts against `max_connections`; at the limit, new ones are reset.
+- A handshake try on a path waits 1 s, then 2 s after a failed try on that path, then 3 s (it
+  was 1 s each time), so a phone whose upload is full can still get through. Failover and
+  fail-open times are unchanged.
+- *Save* writes only the settings you changed, so a mode or pairing changed outside the window
+  is kept. Text typed in the Apps or Sites field is added when you save; if it isn't valid,
+  nothing is saved and the field says why.
+
+### Security
+
+- The pairing record above: a program running as you can change `linkfuse.toml`, but not the
+  record, so it can't point the tunnel at another server.
+- The `chacha20` crate's NEON code is turned on for the arm64 server build
+  (`.cargo/config.toml`); it is the same RustCrypto code, not new cryptography.
+
+### Known limits
+
+- Through the tunnel, a download gets about 290 Mbit/s with a 2-OCPU Oracle A1 server, on a home
+  line that gave about 320 direct. The VM's shared CPU is the limit: the server's busiest thread
+  is full, with about 45 % of the time stolen by other VMs.
+- At a key change (every 2 minutes), packets of the old key that are still on their way can be
+  lost for a moment. Connections don't notice.
+- A phone that never answers the handshake keeps its 3 s wait on every try.
+- Connections that are being made, or whose pre-dial nobody has claimed yet, hold a
+  `max_connections` slot. At the limit a port check shows "refused".
+- A download alone is about 12 % slower in the loopback benchmark than with one thread, because
+  the two threads wake each other. With both directions busy it is much faster.
+- `install.ps1` also flags a build when only test code, the server or icongen changed. Rebuilding
+  doesn't clear it: answer yes to install anyway.
+
 ## 0.6.0 (2026-11-27)
 
 Tested live with a server on an Oracle Cloud A1 VM (Ubuntu 26.04, arm64): unplugging the home

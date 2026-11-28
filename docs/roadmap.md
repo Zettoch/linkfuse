@@ -1,8 +1,8 @@
-# Roadmap: 0.3 to 0.6
+# Roadmap: 0.3 to 0.7
 
-0.3.0 to 0.5.0 are released; 0.6.0 waits for its live tests on a real server. Developing and
-testing needs Smart App Control off: with it on, newly built programs (and often the compiler's own helpers) are blocked
-until Microsoft clears them.
+0.3.0 to 0.6.0 are released; 0.7.0 waits for its final live test. Developing and testing needs
+Smart App Control off: with it on, newly built programs (and often the compiler's own helpers)
+are blocked until Microsoft clears them.
 
 ## 0.3: reliability (released 2026-11-12)
 
@@ -184,14 +184,11 @@ Small things found in reviews and in the live tests, left as they are for 0.6:
 
 - Through the tunnel, a download gets about 200 Mbit/s with a 2-OCPU Oracle A1 server (about
   170 with 1 OCPU), even on a faster home line: the server handles each packet on its own, in
-  one loop. Batches of packets per system call, or a second worker, are for 0.7. Until then,
-  *All except listed* with large-download apps or sites listed keeps those at full speed.
+  one loop. Fixed in 0.7 (see below).
 - Right after the server starts, its handshake limit can let a few extra handshakes through in
   the first 100 ms.
-- When the PC can't keep up with a fast download through the tunnel, uploads can wait behind
-  it.
 - A handshake gives up after 1 s and tries again. Over a phone whose upload is full, that can
-  be too short a few times in a row.
+  be too short a few times in a row. In 0.7 the wait grows to 2 s and 3 s after failed tries.
 - While the home line is down, an idle tunnel on the phone costs about 45 MB a day in
   keep-alives (plus about 5 MB for path messages).
 - Packets that arrive out of order while the tunnel moves home, to the phone and home again can
@@ -204,18 +201,99 @@ Small things found in reviews and in the live tests, left as they are for 0.6:
   name doesn't match the final ς. Saving a changed Apps or Sites list rewrites the whole list
   in `linkfuse.toml`, so comments inside the list are lost (comments around it are kept).
 
-## After 0.6
+## 0.7: a faster tunnel and a safer pairing (not released yet)
 
-- **0.7**: bonding (one download over several links at once), on the tunnel's packet format;
-  a faster server (batches of packets per system call).
-- **0.8**: game routes through the server.
+Goal: downloads through the tunnel at 300 Mbit/s or more on a 2-OCPU server (0.6: about 200), a
+big download that doesn't make pings slower, and an upload that keeps at least half of its
+speed during a download. Spec: `docs/superpowers/specs/2026-11-27-v0.7-design.md`; plan:
+`docs/superpowers/plans/2026-11-27-v0.7.md`.
+
+### Done
+
+- **Benchmark** (`tests/docker/bench`): the server core on loopback in Docker, packets and
+  Mbit/s per direction, to compare versions on one PC.
+- **Server in batches**: UDP in batches (`recvmmsg`, UDP GRO and GSO through `nix`, which was
+  already in the tree; `quinn-udp` forces a path MTU setting that could lose big datagrams on
+  a small-MTU line), the tunnel device read with offload (up to 256 packets per read,
+  `gso_max_segs` 256 set by the service), and fixed buffers, so no packet costs an allocation.
+- **Two server threads**, one per direction. The send half of a session (`Sealer` in
+  `linkfuse-wire`) is shared, so the download thread seals while the upload thread owns the
+  receive half and every decision.
+- **ChaCha20 NEON on arm64** (`.cargo/config.toml`): the crate uses its slow software code on
+  arm64 without it.
+- **PC client**: uploads are sealed first, received datagrams are opened in batches of at most
+  32, so an upload waits for at most one batch.
+- **Direct TCP answered after the dial** (`predial.rs`): a port check shows the real result.
+  A dial takes a `max_connections` slot first; at the limit the program gets a reset.
+- **Handshake wait** of 1 s, then 2 s and 3 s after failed tries on a path.
+- **Pairing record** (`HKLM\SOFTWARE\LinkFuse\Pairing`, only administrators can write): the
+  tunnel starts only when it matches `linkfuse.toml`. `linkfuse server confirm` (always asks),
+  *Confirm* in the window, the install script asks, the uninstall script removes the records.
+- **Install check**: `install.ps1` compares build and source file times (no git), and
+  `-CheckOnly` tries it without installing.
+- **Parked polish** from 0.6: *Save* writes only what you changed, and other small fixes.
+
+### Test results
+
+The server: an Oracle Cloud A1 VM (Ubuntu 26.04, arm64) with 2 OCPUs. Home "Ethernet 2" and the
+phone "Ethernet 3", mode *All*, release build, all on 2026-11-28. That day the home line gave
+319 Mbit/s down and 101 up by speedtest.net (Jakarta servers), with a ping of 3 ms idle, 3
+during a download and 26 during an upload.
+
+- **Loopback benchmark** (Docker on WSL2, 1,420-byte packets, 10 s each, the same PC): with the
+  0.6 code, download 773 Mbit/s, upload 3,636, both at once 490 down plus 981 up. With the 0.7
+  code, download about 3.2 to 3.7 Gbit/s, upload about 3.2 to 3.5 (the client's own sending
+  rate, so no change there), both at once 3.6 down plus 3.5 up. Runs differ by about 5 percent,
+  and the PC's own load drifts during a day.
+- **Where 0.6 stood** (one thread, 4 parallel downloads from a test server in Singapore): 247
+  Mbit/s, the server's thread at 100 % (73 % of it in the kernel: per-packet send and
+  forwarding), the PC at 44 % of one core. The server was the limit.
+- **After batching** (one thread): 279 to 290 Mbit/s, the kernel's share down to 55 %.
+- **After NEON** (one thread): 277 to 281 Mbit/s, no change: the thread was still full, and the
+  VM took 44 % of its time. Pings during a full download were 82 ms (19 ms idle), so the work
+  needed a second thread.
+- **After two threads**: downloads (4 parallel) 292, 283 and 288 Mbit/s; uploads (4 parallel)
+  98 and 95 Mbit/s (direct: 158 on the same test server, 101 by speedtest.net). Pings (a TCP
+  connect by address): 19 ms idle, 19 ms during a full download (before: 82), 42 ms during a
+  full upload (direct: also 23 ms more). An upload during a full download: 49 Mbit/s, 51 % of
+  its 96 alone (before the second thread: 15), while the download kept 243.
+- **speedtest.net through the tunnel** (one thread, before the second one): 243 down, 100 up,
+  ping 20 idle, 55 during a download, 42 during an upload.
+- **A 0.6 PC with the 0.7 server** connected and said "the tunnel is up".
+- **A 0.7 PC with a 0.6 server**: to be filled in.
+- Final live test: to be filled in.
+
+### Known limits
+
+- Speed is limited by the VM: its busiest server thread is full, and about 45 % of that
+  thread's time is taken by other VMs (about 288 Mbit/s by curl, against about 319 direct).
+- At a rekey (every 2 minutes), a batch sealed under the old key can reach the socket after a
+  reply under the new key, and the PC drops it. The window is a few microseconds long.
+- A download alone is about 12 % slower in the loopback benchmark with two threads than with
+  one, because the threads wake each other. With both directions busy it is much faster.
+- A phone that never answers keeps its 3 s handshake wait on every try.
+- Connections being made, and pre-dials that nobody has claimed yet, hold a `max_connections`
+  slot. At the limit a port check shows "refused".
+- `install.ps1` flags a build when only test code, the server or icongen changed, and a
+  rebuild can't clear that. Answer yes to install anyway.
+
+## After 0.7
+
+- **Bonding** (one download over several links at once), on the tunnel's packet format, later.
+  What it needs: off by default; easy to switch on and off from the window and the tray; per
+  app if possible; never uses up a phone's cap by accident; customizable.
+- **Game routes through the server.** Kept, with a note: Counter-Strike 2 already uses Valve's
+  relays, so the gain there is small.
+- **Traffic priority** (small packets first) only if a need shows. The ping under a full
+  download passed in 0.7.
+- **A small item**: curl and other apps that try IPv6 first wait about 200 ms to connect to
+  sites with an AAAA record in whole-system mode, because the IPv6 attempts aren't refused fast
+  enough. It is older than 0.7.
 - **1.0**: feature freeze, a full security review, documentation, release.
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).
-- Security, from audit 2 (no version yet):
-  - A pairing record that only an administrator can change (in the registry or
-    `%ProgramData%`), checked at each start, so a program running as you can't point the
-    tunnel at another server (today the server and key are in `linkfuse.toml`, which such a
-    program can change).
-  - Find `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup instead of the
-    environment variables, which a program running as you can set for programs you later
-    start as administrator.
+- Security, from audit 2:
+  - A pairing record that only an administrator can change: done in 0.7.
+  - Dropped: finding `%APPDATA%` and `%LOCALAPPDATA%` through Windows' known-folder lookup.
+    That lookup reads `HKCU\...\User Shell Folders`, which a program running as you can also
+    change, so it would protect little, and it would break the temp-folder setup that tests
+    and GUI trials use.

@@ -36,7 +36,7 @@ struct View {
     backup: Option<BackupEpisode>,
     /// The tunnel, while whole-system mode runs with it set up.
     tunnel: Option<TunnelStatus>,
-    /// Why the last tunnel change couldn't start the tunnel.
+    /// Why the tunnel doesn't run: found at start, or by the last tunnel change.
     tunnel_problem: Option<String>,
 }
 
@@ -145,8 +145,8 @@ fn shown_state(state: Option<&TunnelState>, wanted: bool) -> Option<TunnelState>
 /// the change.
 const STOPPED_TEXT: &str = "The tunnel stopped. The Log page says why.";
 
-/// The banner when whole-system mode runs without the tunnel. `problem`: the engine's reason, if
-/// a change brought one.
+/// The banner when whole-system mode runs without the tunnel. `problem`: the engine's reason
+/// (from the start, or from a change), if known.
 fn missing_text(problem: Option<&str>) -> String {
     let why = problem.map_or_else(|| "The Log page says why.".to_string(), sentence);
     format!("Tunnel unavailable: using your connections directly. The tunnel did not start. {why}")
@@ -780,6 +780,22 @@ mod tests {
             "Tunnel unavailable: using your connections directly. The tunnel did not start. The Log page says why."
         );
         assert_eq!(super::super::tunnel_card::problem_text("no tunnel server is set"), "The tunnel can't start: No tunnel server is set.");
+    }
+
+    #[test]
+    fn the_reason_found_at_start_is_shown_not_the_log_page() {
+        // As the controller keeps it after a start without a confirmed pairing.
+        let why = crate::controller::tunnel_problem_text(linkfuse_engine::pairing_record::MISSING_TEXT);
+        assert_eq!(
+            missing_text(Some(&why)),
+            "Tunnel unavailable: using your connections directly. The tunnel did not start. The pairing isn't \
+             confirmed yet. Confirm it in Settings > Tunnel, or pair again."
+        );
+        let mut v = blank_view();
+        v.info = Some(run_info(true, TunnelMode::All, true));
+        v.tunnel_problem = Some(why);
+        assert!(v.tunnel_missing());
+        assert!(draw_tunnel_card(&v));
     }
 
     /// Draw `tunnel_card` for a frame or two without a window. Returns whether it showed anything.

@@ -46,9 +46,22 @@ pub struct Shared {
     /// Caps that followed a phone to a new name (already saved), for the Settings screen to
     /// take over so it doesn't write the old name back.
     pub cap_moves: Vec<CapMove>,
-    /// Why the last tunnel change couldn't start the tunnel ([`TunnelChange::Unavailable`]),
-    /// with what to do. Cleared by the next change that works, and at each start and stop.
+    /// Why the tunnel doesn't run, with what to do: found at start ([`Engine::tunnel_warning`]),
+    /// or by the last tunnel change ([`TunnelChange::Unavailable`]). Cleared by the next change
+    /// that works, and at each stop; replaced at each start.
     pub tunnel_problem: Option<String>,
+}
+
+impl Shared {
+    /// Whole-system mode runs paired with a mode other than Off, but no tunnel client runs: it
+    /// didn't start, or it was stopped (see `tunnel_problem` for why).
+    pub fn tunnel_off(&self) -> bool {
+        let wanted = self.info.as_ref().is_some_and(|i| {
+            i.system && i.config.tunnel.effective_mode() != linkfuse_core::config::TunnelMode::Off
+        });
+        let client = self.status.as_ref().and_then(|s| s.tunnel.as_ref()).is_some_and(|t| t.state.is_some());
+        self.phase == Phase::Running && wanted && !client
+    }
 }
 
 impl Default for Shared {
@@ -262,6 +275,8 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
     s.tunnel_problem = None;
     let engine = match result {
         Ok(e) => {
+            // Why the tunnel didn't start, for the Overview, the Tunnel card and the tray.
+            s.tunnel_problem = start_problem(e.tunnel_warning());
             s.phase = Phase::Running;
             s.info = Some(RunInfo {
                 listening: e.listening().to_vec(),
@@ -319,11 +334,22 @@ fn set_tunnel_status(status: &mut Option<EngineStatus>, tunnel: Option<linkfuse_
     }
 }
 
+/// The window's tunnel problem for an engine that started with `warning` (see
+/// [`Engine::tunnel_warning`]).
+fn start_problem(warning: Option<&str>) -> Option<String> {
+    warning.map(tunnel_problem_text)
+}
+
 /// Why the tunnel can't start, as the engine says it (for the log and the console), reworded
-/// for the window: where the console says to run `linkfuse server pair`, the window points to
-/// its own Tunnel card.
-fn tunnel_problem_text(why: &str) -> String {
-    why.replace("run `linkfuse server pair --new-key`", "press Make a new key in Settings > Tunnel")
+/// for the window: where the console says to run `linkfuse server pair` or `linkfuse server
+/// confirm`, the window points to its own Tunnel card.
+pub(crate) fn tunnel_problem_text(why: &str) -> String {
+    why.replace(
+        "Run `linkfuse server confirm`, or pair again with `linkfuse server pair`",
+        "Confirm it in Settings > Tunnel, or pair again",
+    )
+    .replace("pair again with `linkfuse server pair`", "pair again in Settings > Tunnel")
+    .replace("run `linkfuse server pair --new-key`", "press Make a new key in Settings > Tunnel")
         .replace("Run `linkfuse server pair` again", "Pair this PC again in Settings > Tunnel")
         .replace("Run `linkfuse server pair`", "Pair this PC in Settings > Tunnel")
         .replace("`linkfuse server pair --new-key`", "Make a new key in Settings > Tunnel")
@@ -431,6 +457,7 @@ mod tests {
     #[test]
     fn tunnel_problems_tell_window_users_where_to_pair() {
         let key_file = r"C:\Users\me\AppData\Roaming\LinkFuse\tunnel-key.bin";
+        let settings_file = r"C:\Users\me\AppData\Roaming\LinkFuse\linkfuse.toml";
         let cases = [
             ("no tunnel server is set. Run `linkfuse server pair`", "no tunnel server is set. Pair this PC in Settings > Tunnel"),
             (
@@ -455,6 +482,17 @@ mod tests {
             ),
             // Nothing to say about pairing: as it is.
             ("the adapter's address is outside 198.18.0.0/30", "the adapter's address is outside 198.18.0.0/30"),
+            // The pairing record's texts.
+            (
+                linkfuse_engine::pairing_record::MISSING_TEXT,
+                "the pairing isn't confirmed yet. Confirm it in Settings > Tunnel, or pair again",
+            ),
+            (
+                &linkfuse_engine::pairing_record::other_file_text(std::path::Path::new(settings_file)) as &str,
+                "LinkFuse has a confirmed pairing for another settings file (C:\\Users\\me\\AppData\\Roaming\\\
+                 LinkFuse\\linkfuse.toml). Don't confirm this one unless you moved your settings. If you did, pair \
+                 again in Settings > Tunnel",
+            ),
         ];
         for (engine, window) in cases {
             assert_eq!(tunnel_problem_text(engine), window);
@@ -514,6 +552,57 @@ mod tests {
         let mut none = None;
         set_tunnel_status(&mut none, Some(tunnel_status(None)));
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn the_start_warning_becomes_the_windows_tunnel_problem() {
+        use linkfuse_engine::pairing_record::MISSING_TEXT;
+        assert_eq!(start_problem(None), None);
+        assert_eq!(
+            start_problem(Some(MISSING_TEXT)).as_deref(),
+            Some("the pairing isn't confirmed yet. Confirm it in Settings > Tunnel, or pair again")
+        );
+        // Whole-system mode's own reasons go as they are.
+        assert_eq!(start_problem(Some("the adapter refused it")).as_deref(), Some("the adapter refused it"));
+    }
+
+    fn running(
+        system: bool,
+        mode: linkfuse_core::config::TunnelMode,
+        tunnel: Option<linkfuse_engine::TunnelStatus>,
+    ) -> Shared {
+        let config = Config { tunnel: tunnel_cfg(mode), ..Config::default() };
+        Shared {
+            phase: Phase::Running,
+            info: Some(RunInfo { listening: Vec::new(), system, config }),
+            status: Some(engine_status(tunnel)),
+            ..Shared::default()
+        }
+    }
+
+    #[test]
+    fn the_tunnel_is_off_when_whole_system_mode_runs_paired_without_it() {
+        use linkfuse_core::config::TunnelMode;
+        // Started without the tunnel (no status), or its client stopped.
+        assert!(running(true, TunnelMode::All, None).tunnel_off());
+        assert!(running(true, TunnelMode::AllExcept, Some(tunnel_status(None))).tunnel_off());
+        // Running, connecting or down (it keeps trying): not off.
+        let down = linkfuse_engine::TunnelState::Unavailable { since: Instant::now() };
+        for state in [linkfuse_engine::TunnelState::Connecting, down] {
+            assert!(!running(true, TunnelMode::All, Some(tunnel_status(Some(state)))).tunnel_off());
+        }
+        // Mode Off, proxy mode, not paired, not running: nothing to say.
+        assert!(!running(true, TunnelMode::Off, None).tunnel_off());
+        assert!(!running(false, TunnelMode::All, None).tunnel_off());
+        let mut unpaired = running(true, TunnelMode::All, None);
+        if let Some(info) = &mut unpaired.info {
+            info.config.tunnel.server = None;
+        }
+        assert!(!unpaired.tunnel_off());
+        let mut stopped = running(true, TunnelMode::All, None);
+        stopped.phase = Phase::Stopped;
+        assert!(!stopped.tunnel_off());
+        assert!(!Shared::default().tunnel_off());
     }
 
     #[test]

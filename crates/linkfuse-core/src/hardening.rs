@@ -47,6 +47,67 @@ pub fn is_elevated() -> bool {
     false
 }
 
+/// This process's Windows user as a SID, like `S-1-5-21-…-1001`. An administrator console of
+/// the same user has the same SID. Asks Windows' own `whoami.exe /user`, by full path from
+/// [`system_dir`], without a console window. `None` when it can't tell, and on other systems.
+pub fn current_user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// No console window flashes up for the call.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(system_dir().join("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_user_sid(&out.stdout)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The longest output of `whoami /user /fo csv /nh` that is read: a name of up to a few hundred
+/// characters and a SID.
+const MAX_WHOAMI_OUTPUT: usize = 1024;
+
+/// The longest SID text: `S-1-`, an authority and 15 parts of up to 10 digits each.
+const MAX_SID_CHARS: usize = 184;
+
+/// The SID in the output of `whoami /user /fo csv /nh`: exactly one line,
+/// `"<domain>\<user>","<SID>"`. `None` for anything else (strict: the SID decides which pairing
+/// records count as this user's).
+pub fn parse_user_sid(out: &[u8]) -> Option<String> {
+    if out.len() > MAX_WHOAMI_OUTPUT {
+        return None;
+    }
+    // The name may be in the console's code page; only the SID (ASCII) is used.
+    let text = String::from_utf8_lossy(out);
+    let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
+    if line.contains(['\r', '\n']) {
+        return None;
+    }
+    let (name, sid) = line.strip_suffix('"')?.rsplit_once("\",\"")?;
+    let name = name.strip_prefix('"')?;
+    if name.is_empty() || name.contains('"') || !is_sid(sid) {
+        return None;
+    }
+    Some(sid.to_string())
+}
+
+/// Whether `text` is a SID as Windows writes it: `S-1-<authority>-<part>…`, decimal numbers,
+/// with 1 to 15 parts after the authority.
+fn is_sid(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("S-1-") else { return false };
+    let numbers: Vec<&str> = rest.split('-').collect();
+    text.len() <= MAX_SID_CHARS
+        && (2..=16).contains(&numbers.len())
+        && numbers.iter().all(|n| (1..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -101,6 +162,62 @@ mod imp {
 
     pub fn system_dir() -> PathBuf {
         PathBuf::from(r"C:\Windows\System32")
+    }
+}
+
+#[cfg(test)]
+mod sid_tests {
+    use super::parse_user_sid;
+
+    const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+
+    #[test]
+    fn the_sid_is_read_from_whoamis_one_line() {
+        let line = format!("\"desktop-abc\\someone\",\"{SID}\"\r\n");
+        assert_eq!(parse_user_sid(line.as_bytes()).as_deref(), Some(SID));
+        // Without the line end, or with a bare LF: the same.
+        assert_eq!(parse_user_sid(line.trim_end().as_bytes()).as_deref(), Some(SID));
+        assert_eq!(parse_user_sid(format!("\"pc\\me\",\"{SID}\"\n").as_bytes()).as_deref(), Some(SID));
+        // A name that isn't UTF-8 (the console's code page) still gives the SID.
+        let mut odd = b"\"pc\\J\x81rgen\",\"".to_vec();
+        odd.extend_from_slice(SID.as_bytes());
+        odd.extend_from_slice(b"\"\r\n");
+        assert_eq!(parse_user_sid(&odd).as_deref(), Some(SID));
+        // Well-known SIDs have fewer parts.
+        assert_eq!(parse_user_sid(b"\"nt authority\\system\",\"S-1-5-18\"").as_deref(), Some("S-1-5-18"));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        for bad in [
+            String::new(),
+            "\r\n".into(),
+            SID.into(),
+            format!("\"{SID}\""),
+            format!("\"pc\\me\",{SID}"),
+            format!("\"pc\\me\",\"{SID}"),
+            format!("pc\\me,\"{SID}\""),
+            format!("\"\",\"{SID}\""),
+            format!("\"pc\\me\",\"{SID}\"\r\n\"pc\\other\",\"{SID}\""),
+            format!("\"pc\\me\",\"{SID}\"\r\n\r\n"),
+            format!("\"pc\\me\",\"{SID}\",\"more\""),
+            format!("\"pc\\\"me\",\"{SID}\""),
+            "\"pc\\me\",\"S-1-5\"".into(),
+            "\"pc\\me\",\"S-2-5-21-1\"".into(),
+            "\"pc\\me\",\"s-1-5-21-1\"".into(),
+            "\"pc\\me\",\"S-1-5-21-\"".into(),
+            "\"pc\\me\",\"S-1-5--21\"".into(),
+            "\"pc\\me\",\"S-1-0x5-21\"".into(),
+            "\"pc\\me\",\"S-1-5-21-1 \"".into(),
+            "\"pc\\me\",\"S-1-5-21-1234567890123456\"".into(),
+            format!("\"pc\\me\",\"S-1-5{}\"", "-1".repeat(16)),
+            "INFO: no user".into(),
+        ] {
+            assert_eq!(parse_user_sid(bad.as_bytes()), None, "{bad:?}");
+        }
+        // Too much output is not read.
+        let long = format!("\"{}\",\"{SID}\"", "a".repeat(2000));
+        assert_eq!(parse_user_sid(long.as_bytes()), None);
     }
 }
 

@@ -8,24 +8,43 @@
 //! the tunnel compares the config with the record ([`check`]). A missing record counts as a
 //! mismatch too: otherwise such a program could pair a PC that has no record yet.
 //!
+//! Each record also keeps the Windows user it was written for (the user's SID). Such a program
+//! could copy `%APPDATA%\LinkFuse` elsewhere and point `APPDATA` there: the copy has no record.
+//! When this user has a record for another config file, the check says so
+//! ([`PairingCheck::OtherFile`]), and confirming the copy is refused: only pairing again works.
+//!
 //! The engine reads the record through a [`PairingStore`], so tests use a [`MemoryStore`] and
 //! never touch the real registry.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use linkfuse_core::config::TunnelConfig;
 use linkfuse_wire::keys::PublicKey;
 
 /// Why the tunnel stays off when the config's pairing has no record yet (as after an update
-/// from 0.6).
-pub const MISSING_TEXT: &str = "the pairing isn't confirmed yet. Confirm it in Settings → Tunnel, or pair again";
+/// from 0.6). Console wording; the window says where to confirm.
+pub const MISSING_TEXT: &str =
+    "the pairing isn't confirmed yet. Run `linkfuse server confirm`, or pair again with `linkfuse server pair`";
 
 /// Why the tunnel stays off when the config's pairing differs from the record.
 pub const CHANGED_TEXT: &str = "the pairing was changed outside LinkFuse. Pair again";
+
+/// How every text about [`PairingCheck::OtherFile`] starts.
+pub const OTHER_FILE_LEAD: &str = "LinkFuse has a confirmed pairing for another settings file";
+
+/// Why the tunnel stays off when the config file has no record but this Windows user has one
+/// for the config file at `other`. Console wording, as [`MISSING_TEXT`].
+pub fn other_file_text(other: &Path) -> String {
+    format!(
+        "{OTHER_FILE_LEAD} ({}). Don't confirm this one unless you moved your settings. If you did, pair again \
+         with `linkfuse server pair`",
+        other.display()
+    )
+}
 
 /// A pairing as the record keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,27 +63,38 @@ impl PairingRecord {
     }
 }
 
-/// Where pairing records are kept, one per config file.
+/// Where pairing records are kept, one per config file, each with the Windows user it was
+/// written for.
 pub trait PairingStore: Send + Sync {
     /// The record for the config file at `config`; `None` when there is none.
     fn read(&self, config: &Path) -> io::Result<Option<PairingRecord>>;
-    /// Keeps `record` for the config file at `config` (replaces an older one).
+    /// Keeps `record` for the config file at `config`, for this Windows user (replaces an older
+    /// one).
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()>;
+    /// The config file of a record this Windows user has for another config file than
+    /// `config`; `None` when there is none. A record without a user (written by a 0.7 build
+    /// before records had one) is no one's. `None` too when this user isn't known.
+    fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>>;
 }
 
 /// How the config's pairing compares with the record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingCheck {
     /// The same server address and server key.
     Confirmed,
     /// There is no record.
     Missing,
+    /// There is no record for this config file, but this Windows user has one for the config
+    /// file at `path`. The settings may have been copied by another program: never confirmed,
+    /// only paired again (see the module notes).
+    OtherFile { path: PathBuf },
     /// The record has another server or key (or the config's pairing isn't complete).
     Changed,
 }
 
 /// Compares the config's pairing with `record`: the parsed address and key bytes, not their
-/// text, so `1.2.3.4` and `1.2.3.4:443` are the same server.
+/// text, so `1.2.3.4` and `1.2.3.4:443` are the same server. Never [`PairingCheck::OtherFile`]
+/// (see [`look_up`]).
 pub fn check(cfg: &TunnelConfig, record: Option<&PairingRecord>) -> PairingCheck {
     let Some(record) = record else {
         return PairingCheck::Missing;
@@ -73,6 +103,30 @@ pub fn check(cfg: &TunnelConfig, record: Option<&PairingRecord>) -> PairingCheck
         Some(own) if own == *record => PairingCheck::Confirmed,
         _ => PairingCheck::Changed,
     }
+}
+
+/// Reads the record for the config file at `config` from `store` and compares it with the
+/// config's pairing `cfg` (see [`check`]). Without a record, a record this Windows user has
+/// for another config file makes it [`PairingCheck::OtherFile`]. Also returns the record.
+pub fn look_up(
+    store: &dyn PairingStore,
+    config: &Path,
+    cfg: &TunnelConfig,
+) -> io::Result<(PairingCheck, Option<PairingRecord>)> {
+    let record = store.read(config)?;
+    let found = match check(cfg, record.as_ref()) {
+        PairingCheck::Missing => match store.other_file(config)? {
+            Some(path) => PairingCheck::OtherFile { path },
+            None => PairingCheck::Missing,
+        },
+        other => other,
+    };
+    Ok((found, record))
+}
+
+/// Whether two SIDs are the same user (Windows writes them in capitals; case is ignored).
+fn same_user(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// The record's name for the config file at `config`: lower-case hex of the BLAKE2s-128 hash
@@ -89,46 +143,95 @@ pub fn record_name(config: &Path) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A record as a [`MemoryStore`] keeps it.
+#[derive(Debug, Clone)]
+struct Kept {
+    record: PairingRecord,
+    /// The config file's full path.
+    config: PathBuf,
+    /// The Windows user it was written for; `None`: no one's.
+    user: Option<String>,
+}
+
 /// Records in memory, by [`record_name`]: for tests, and where there is no registry.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    records: Mutex<BTreeMap<String, PairingRecord>>,
+    /// The Windows user records are written for; `None`: not known.
+    user: Option<String>,
+    records: Mutex<BTreeMap<String, Kept>>,
 }
 
 impl MemoryStore {
+    /// A store that doesn't know the Windows user: records are no one's.
     pub fn new() -> MemoryStore {
         MemoryStore::default()
+    }
+
+    /// A store whose records are written for the Windows user `sid`.
+    pub fn for_user(sid: &str) -> MemoryStore {
+        MemoryStore { user: Some(sid.to_string()), ..MemoryStore::default() }
+    }
+
+    /// Keeps `record` for the config file at `config` as written for the Windows user `user`
+    /// (`None`: as a 0.7 build before records had a user wrote it). For tests.
+    pub fn write_as(&self, config: &Path, record: &PairingRecord, user: Option<&str>) {
+        let full = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let kept = Kept { record: *record, config: full, user: user.map(str::to_string) };
+        self.records.lock().unwrap_or_else(PoisonError::into_inner).insert(record_name(config), kept);
     }
 }
 
 impl PairingStore for MemoryStore {
     fn read(&self, config: &Path) -> io::Result<Option<PairingRecord>> {
         let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(records.get(&record_name(config)).copied())
+        Ok(records.get(&record_name(config)).map(|k| k.record))
     }
 
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()> {
-        let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        records.insert(record_name(config), *record);
+        self.write_as(config, record, self.user.as_deref());
         Ok(())
+    }
+
+    fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>> {
+        let Some(user) = self.user.as_deref() else { return Ok(None) };
+        let own = record_name(config);
+        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = records
+            .iter()
+            .find(|(name, k)| **name != own && k.user.as_deref().is_some_and(|u| same_user(u, user)))
+            .map(|(_, k)| k.config.clone());
+        Ok(other)
     }
 }
 
 /// The registry key under `HKEY_LOCAL_MACHINE` that holds the records, one subkey each.
 pub const REGISTRY_KEY: &str = r"SOFTWARE\LinkFuse\Pairing";
 
-/// Records in `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse\Pairing\<record name>` (see
-/// [`record_name`]), with the values `Config` (the config file's path, for people reading the
-/// registry), `Server` (`ip:port`) and `ServerKey` (base64). Only administrators can write
-/// there; anyone can read. Not tested automatically: tests never touch the real registry.
+/// The most records [`RegistryStore::other_file`] looks at.
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RegistryStore;
+const MAX_RECORDS: usize = 1024;
+
+/// Records in `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse\Pairing\<record name>` (see
+/// [`record_name`]), with the values `Config` (the config file's full path), `Server`
+/// (`ip:port`), `ServerKey` (base64) and `User` (the Windows user's SID, from
+/// `linkfuse_core::hardening::current_user_sid`). Only administrators can write there; anyone
+/// can read. Not tested automatically: tests never touch the real registry or run `whoami`.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct RegistryStore {
+    /// This Windows user's SID: asked from Windows the first time it is needed (never at
+    /// start, so tests that only make the store never run `whoami`).
+    user: std::sync::OnceLock<Option<String>>,
+}
 
 #[cfg(windows)]
 impl RegistryStore {
     fn path(config: &Path) -> String {
         format!(r"{REGISTRY_KEY}\{}", record_name(config))
+    }
+
+    fn user(&self) -> Option<&str> {
+        self.user.get_or_init(linkfuse_core::hardening::current_user_sid).as_deref()
     }
 }
 
@@ -182,8 +285,48 @@ impl PairingStore for RegistryStore {
         reg(key.set_string("Config", full.to_string_lossy()))?;
         reg(key.set_string("Server", record.server.to_string()))?;
         reg(key.set_string("ServerKey", record.server_key.to_base64()))?;
+        match self.user() {
+            Some(user) => reg(key.set_string("User", user))?,
+            None => tracing::warn!("this Windows user is not known, so the pairing record is kept without it"),
+        }
         drop(key);
         reg(tx.commit())
+    }
+
+    fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>> {
+        let Some(user) = self.user() else { return Ok(None) };
+        let root = match reg(windows_registry::LOCAL_MACHINE.open(REGISTRY_KEY)) {
+            Ok(key) => key,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let own = record_name(config);
+        for name in reg(root.keys())?.take(MAX_RECORDS) {
+            if name.eq_ignore_ascii_case(&own) {
+                continue;
+            }
+            // A value or key that is gone (removed meanwhile, or never written) counts for no one.
+            let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+            let key = match reg(root.open(&name)) {
+                Ok(key) => key,
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            let owner = match reg(key.get_string("User")) {
+                Ok(owner) => owner,
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if !same_user(&owner, user) {
+                continue;
+            }
+            match reg(key.get_string("Config")) {
+                Ok(path) => return Ok(Some(PathBuf::from(path))),
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -265,5 +408,81 @@ mod tests {
         for cfg in [no_key, bad_key, no_server] {
             assert_eq!(check(&cfg, Some(&record)), PairingCheck::Changed, "{cfg:?}");
         }
+    }
+
+    // ---- the record's Windows user (final review, item 2) ----
+
+    const ME: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+    const SOMEONE_ELSE: &str = "S-1-5-21-1004336348-1177238915-682003330-1002";
+
+    fn own_file() -> &'static Path {
+        Path::new(r"C:\Users\Someone\AppData\Roaming\LinkFuse\linkfuse.toml")
+    }
+
+    fn copied_file() -> &'static Path {
+        Path::new(r"C:\Users\Someone\AppData\Local\Temp\x\LinkFuse\linkfuse.toml")
+    }
+
+    fn record_for(server: &str) -> PairingRecord {
+        PairingRecord { server: server.parse().expect("addr"), server_key: PublicKey([7; 32]) }
+    }
+
+    #[test]
+    fn a_record_of_this_user_for_another_file_is_other_file() {
+        // The user paired their own settings file; another program copied it elsewhere and
+        // pointed it at its own server. The copy has no record.
+        let store = MemoryStore::for_user(ME);
+        store.write(own_file(), &record_for("203.0.113.9:443")).expect("write");
+        let copy = paired("198.51.100.66:443", KEY);
+        let (found, record) = look_up(&store, copied_file(), &copy).expect("look up");
+        assert_eq!(found, PairingCheck::OtherFile { path: own_file().to_path_buf() });
+        assert_eq!(record, None);
+        // Also with the same pairing as the record (settings moved by hand): still not confirmed.
+        let moved = paired("203.0.113.9:443", KEY);
+        assert_eq!(
+            look_up(&store, copied_file(), &moved).expect("look up").0,
+            PairingCheck::OtherFile { path: own_file().to_path_buf() }
+        );
+        // The user's own file is still confirmed, and a changed one still changed.
+        assert_eq!(look_up(&store, own_file(), &moved).expect("look up").0, PairingCheck::Confirmed);
+        assert_eq!(look_up(&store, own_file(), &copy).expect("look up").0, PairingCheck::Changed);
+        // Another spelling of the own file is the own file.
+        let upper = Path::new(r"C:\USERS\SOMEONE\APPDATA\ROAMING\LINKFUSE\LINKFUSE.TOML");
+        assert_eq!(store.other_file(upper).expect("other"), None);
+    }
+
+    #[test]
+    fn another_users_record_or_one_without_a_user_is_not_other_file() {
+        let copy = paired("198.51.100.66:443", KEY);
+        // Another Windows user's record (their own settings file).
+        let store = MemoryStore::for_user(ME);
+        store.write_as(own_file(), &record_for("203.0.113.9:443"), Some(SOMEONE_ELSE));
+        assert_eq!(look_up(&store, copied_file(), &copy).expect("look up").0, PairingCheck::Missing);
+        // A record written by a 0.7 build before records had a user: no one's.
+        let old = MemoryStore::for_user(ME);
+        old.write_as(own_file(), &record_for("203.0.113.9:443"), None);
+        assert_eq!(look_up(&old, copied_file(), &copy).expect("look up").0, PairingCheck::Missing);
+        // A store that doesn't know this user finds no other file.
+        let unknown = MemoryStore::new();
+        unknown.write_as(own_file(), &record_for("203.0.113.9:443"), Some(ME));
+        assert_eq!(look_up(&unknown, copied_file(), &copy).expect("look up").0, PairingCheck::Missing);
+        // No records at all (as after an update from 0.6): missing.
+        let empty = MemoryStore::for_user(ME);
+        assert_eq!(look_up(&empty, own_file(), &copy).expect("look up").0, PairingCheck::Missing);
+        // The SID's letter case doesn't matter.
+        let lower = MemoryStore::for_user(ME);
+        lower.write_as(own_file(), &record_for("203.0.113.9:443"), Some(&ME.to_lowercase()));
+        assert!(matches!(look_up(&lower, copied_file(), &copy).expect("look up").0, PairingCheck::OtherFile { .. }));
+    }
+
+    #[test]
+    fn the_texts_are_console_worded() {
+        assert!(MISSING_TEXT.contains("`linkfuse server confirm`") && MISSING_TEXT.contains("`linkfuse server pair`"));
+        assert!(!MISSING_TEXT.contains("Settings"), "{MISSING_TEXT}");
+        let text = other_file_text(own_file());
+        assert!(text.starts_with(OTHER_FILE_LEAD), "{text}");
+        assert!(text.contains(&own_file().display().to_string()), "{text}");
+        assert!(text.contains("Don't confirm this one unless you moved your settings"), "{text}");
+        assert!(text.contains("`linkfuse server pair`"), "{text}");
     }
 }

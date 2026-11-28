@@ -89,7 +89,7 @@ impl EngineOptions {
 /// The pairing records the apps use: in the registry on Windows, none elsewhere.
 pub fn user_pairing_store() -> Option<Arc<dyn pairing_record::PairingStore>> {
     #[cfg(windows)]
-    return Some(Arc::new(pairing_record::RegistryStore));
+    return Some(Arc::new(pairing_record::RegistryStore::default()));
     #[cfg(not(windows))]
     None
 }
@@ -276,12 +276,12 @@ impl Engine {
         // new key (or record) is picked up.
         let (setup, why) =
             tunnel::prepare(&config.tunnel, system, &record, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
-        if let Some(why) = why {
-            tracing::warn!("{why}");
+        if let Some(why) = &why {
+            tracing::warn!("the tunnel can't start: {why}. Running without the tunnel");
         }
         let rules = setup.as_ref().map(|s| Arc::clone(&s.rules));
         #[cfg(not(windows))]
-        drop((setup, rules));
+        drop((setup, rules, why));
         if system {
             #[cfg(windows)]
             match linkfuse_tun::start(Arc::clone(&table), setup).await {
@@ -292,7 +292,10 @@ impl Engine {
                     let slot = s.tunnel();
                     let rules = if slot.is_some() { rules } else { None };
                     let refused = s.tunnel_refused().map(str::to_string);
-                    engine.tunnel = tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, record, refused };
+                    // Kept for the window and the tray, which show why.
+                    let warning = tunnel::start_warning(why, refused.as_deref());
+                    engine.tunnel =
+                        tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, record, refused, warning };
                     engine.system_mode = Some(s);
                 }
                 Err(e) => {

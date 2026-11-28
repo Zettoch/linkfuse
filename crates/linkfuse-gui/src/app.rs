@@ -790,6 +790,8 @@ impl LinkFuseApp {
             autostart: self.autostart.as_ref(),
             autostart_busy: self.autostart_job.is_some(),
             in_setup: self.setup.is_some(),
+            tunnel_off: s.tunnel_off(),
+            tunnel_problem: s.tunnel_problem.as_deref(),
         })
     }
 

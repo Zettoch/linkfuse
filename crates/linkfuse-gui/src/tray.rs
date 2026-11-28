@@ -4,7 +4,7 @@
 //! while it starts or stops, and white (dark taskbar) or grey (light taskbar) when it's stopped.
 //! A left click opens the window. The right-click menu starts and stops LinkFuse, switches the
 //! main settings (also the tunnel's mode), and has the only Quit (the window's X just hides the
-//! window).
+//! window). While the tunnel should run but doesn't, a line under the status says why.
 //!
 //! [`TrayModel::new`] works out everything the tray shows from the app's state (tested without a
 //! tray); [`Tray::show`] puts it on screen, changing only what changed.
@@ -46,6 +46,7 @@ pub enum TrayAction {
 /// Menu item ids.
 mod id {
     pub const STATUS: &str = "status";
+    pub const TUNNEL_STATUS: &str = "tunnel-status";
     pub const SHOW: &str = "show";
     pub const START: &str = "start";
     pub const STOP: &str = "stop";
@@ -187,6 +188,9 @@ pub struct TrayModel {
     pub tunnel: Option<TunnelMode>,
     /// The tunnel's modes can be picked: paired, whole-system mode, and settings can change.
     pub tunnel_enabled: bool,
+    /// The greyed-out line under the status while the tunnel should run but doesn't, with a
+    /// short reason, like "Tunnel off: pairing not confirmed".
+    pub tunnel_line: Option<String>,
 }
 
 /// The app state a [`TrayModel`] is made from.
@@ -207,10 +211,34 @@ pub struct TrayInput<'a> {
     pub autostart_busy: bool,
     /// The first-run setup is open: nothing can start or change until it is finished.
     pub in_setup: bool,
+    /// The tunnel should run but doesn't (see `Shared::tunnel_off`).
+    pub tunnel_off: bool,
+    /// Why, as the window says it (see `Shared::tunnel_problem`).
+    pub tunnel_problem: Option<&'a str>,
 }
 
 fn connections(n: usize) -> String {
     if n == 1 { "1 connection".into() } else { format!("{n} connections") }
+}
+
+/// The tray's line for a tunnel that should run but doesn't: why, in a few words (`problem`: the
+/// window's text, if known).
+fn tunnel_off_line(problem: Option<&str>) -> String {
+    let has = |text: &str| problem.is_some_and(|p| p.contains(text));
+    let why = if has("isn't confirmed") {
+        "pairing not confirmed"
+    } else if has(linkfuse_engine::pairing_record::OTHER_FILE_LEAD) {
+        "pairing is for another settings file"
+    } else if has("changed outside LinkFuse") {
+        "pairing changed outside LinkFuse"
+    } else if has("pairing record") {
+        "pairing record can't be used"
+    } else if has("tunnel key") {
+        "this PC's key can't be used"
+    } else {
+        "open LinkFuse to see why"
+    };
+    format!("Tunnel off: {why}")
 }
 
 impl TrayModel {
@@ -232,6 +260,9 @@ impl TrayModel {
             ),
             (Phase::Stopped, _) => (TrayState::Stopped, "Stopped".into(), "LinkFuse: stopped".into()),
         };
+        let tunnel_off = i.phase == Phase::Running && i.tunnel_off && !i.in_setup;
+        let tunnel_line = tunnel_off.then(|| tunnel_off_line(i.tunnel_problem));
+        let tooltip = if tunnel_line.is_some() { format!("{tooltip}, tunnel off") } else { tooltip };
         let idle = matches!(i.phase, Phase::Running | Phase::Stopped);
         let paired = i.settings.is_some_and(|s| s.tunnel_server.is_some() && s.tunnel_server_key.is_some());
         // While running, the mode it runs in; while stopped, the one it will start in.
@@ -261,13 +292,18 @@ impl TrayModel {
             links: i.settings.map(|s| connection_items(i.adapters, s, i.include)).unwrap_or_default(),
             tunnel: i.settings.map(|s| if paired { s.tunnel_mode } else { TunnelMode::Off }),
             tunnel_enabled: idle && paired && whole_system,
+            tunnel_line,
         }
     }
 }
 
 /// The menu items that change.
 struct Items {
+    /// The whole menu, for the tunnel's line, which comes and goes.
+    menu: Menu,
     status: MenuItem,
+    /// Under `status` while the tunnel is off (see [`TrayModel::tunnel_line`]).
+    tunnel_line: Option<MenuItem>,
     start: MenuItem,
     stop: MenuItem,
     system: CheckMenuItem,
@@ -343,8 +379,11 @@ impl Tray {
         for (_, i) in &tunnel_modes {
             tunnel.append(i)?;
         }
+        let menu = Menu::new();
         let items = Items {
+            menu: menu.clone(),
             status: item(id::STATUS, "LinkFuse", false),
+            tunnel_line: None,
             start: item(id::START, "Start", false),
             stop: item(id::STOP, "Stop", false),
             system: check(id::SYSTEM, "Whole-system mode (all apps)"),
@@ -382,7 +421,6 @@ impl Tray {
         ];
         settings_menu.append_items(&settings_entries)?;
 
-        let menu = Menu::new();
         let show = item(id::SHOW, "Open LinkFuse", true);
         let quit = item(id::QUIT, "Quit LinkFuse", true);
         let entries: [&dyn IsMenuItem; 11] = [
@@ -464,6 +502,7 @@ impl Tray {
         }
         let it = &mut self.items;
         it.status.set_text(label(&model.status));
+        show_tunnel_line(it, model.tunnel_line.as_deref());
         it.start.set_enabled(model.can_start);
         it.stop.set_enabled(model.can_stop);
         it.system.set_checked(model.system);
@@ -498,6 +537,24 @@ fn show_choices<T: PartialEq + Copy>(items: &[(T, CheckMenuItem)], current: Opti
     for (value, item) in items {
         item.set_checked(current == Some(*value));
         item.set_enabled(enabled);
+    }
+}
+
+/// Show the tunnel's line under the status (`None`: no line).
+fn show_tunnel_line(it: &mut Items, text: Option<&str>) {
+    match (text, &it.tunnel_line) {
+        (Some(text), Some(item)) => item.set_text(label(text)),
+        (Some(text), None) => {
+            let item = MenuItem::with_id(id::TUNNEL_STATUS, label(text), false, None);
+            if it.menu.insert(&item, 1).is_ok() {
+                it.tunnel_line = Some(item);
+            }
+        }
+        (None, Some(item)) => {
+            let _ = it.menu.remove(item);
+            it.tunnel_line = None;
+        }
+        (None, None) => {}
     }
 }
 
@@ -570,6 +627,8 @@ mod tests {
             autostart: None,
             autostart_busy: false,
             in_setup: false,
+            tunnel_off: false,
+            tunnel_problem: None,
         }
     }
 
@@ -711,6 +770,49 @@ mod tests {
         assert_eq!(action_for("tunnel-only-listed"), Some(TrayAction::TunnelMode(TunnelMode::OnlyListed)));
         assert_eq!(action_for("tunnel-all-except"), Some(TrayAction::TunnelMode(TunnelMode::AllExcept)));
         assert_eq!(action_for("tunnel-menu"), None);
+    }
+
+    #[test]
+    fn the_tray_says_when_and_why_the_tunnel_is_off() {
+        use linkfuse_engine::pairing_record::{MISSING_TEXT, other_file_text};
+        let a = names(&["Ethernet 2"]);
+        let s = settings(&[]);
+        let window = |text: &str| crate::controller::tunnel_problem_text(text);
+        let off = |problem: Option<&str>| {
+            let mut i = input(Phase::Running, Some(&s), &a);
+            i.tunnel_off = true;
+            i.tunnel_problem = problem;
+            TrayModel::new(&i)
+        };
+        let m = off(Some(&window(MISSING_TEXT)));
+        assert_eq!(m.tunnel_line.as_deref(), Some("Tunnel off: pairing not confirmed"));
+        assert_eq!(m.tooltip, "LinkFuse: running, 2 connections up, tunnel off");
+        let file = std::path::Path::new(r"C:\Users\me\AppData\Roaming\LinkFuse\linkfuse.toml");
+        let other = window(&other_file_text(file));
+        assert_eq!(off(Some(&other)).tunnel_line.as_deref(), Some("Tunnel off: pairing is for another settings file"));
+        let changed = window(linkfuse_engine::pairing_record::CHANGED_TEXT);
+        assert_eq!(off(Some(&changed)).tunnel_line.as_deref(), Some("Tunnel off: pairing changed outside LinkFuse"));
+        let key = window("this PC has no tunnel key (C:\\x\\tunnel-key.bin is missing). Run `linkfuse server pair`");
+        assert_eq!(off(Some(&key)).tunnel_line.as_deref(), Some("Tunnel off: this PC's key can't be used"));
+        let record = window("the pairing record can't be read (access denied). Pair again");
+        assert_eq!(off(Some(&record)).tunnel_line.as_deref(), Some("Tunnel off: pairing record can't be used"));
+        for unknown in [None, Some("the adapter refused it")] {
+            assert_eq!(off(unknown).tunnel_line.as_deref(), Some("Tunnel off: open LinkFuse to see why"));
+        }
+        // Every line fits a menu item, and the item only shows something.
+        assert!(off(Some(&other)).tunnel_line.is_some_and(|l| l.len() < 60));
+        assert_eq!(action_for("tunnel-status"), None);
+
+        // The tunnel runs (or isn't asked for), or LinkFuse doesn't run: no line.
+        let mut i = input(Phase::Running, Some(&s), &a);
+        i.tunnel_problem = Some("stale");
+        assert_eq!(TrayModel::new(&i).tunnel_line, None);
+        assert_eq!(TrayModel::new(&i).tooltip, "LinkFuse: running, 2 connections up");
+        for phase in [Phase::Stopped, Phase::Starting, Phase::Stopping] {
+            let mut i = input(phase, Some(&s), &a);
+            i.tunnel_off = true;
+            assert_eq!(TrayModel::new(&i).tunnel_line, None, "{phase:?}");
+        }
     }
 
     #[test]

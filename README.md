@@ -235,10 +235,11 @@ stops pairing with nothing saved in the config file (the PC's key file may alrea
 `server pair` needs a console started as administrator; without one it says so and does
 nothing.
 
-`server confirm` shows the server and its key's fingerprint from the config file and asks
-before it saves them in the pairing record; Enter means no. It only confirms a pairing that
-has no record yet. If the record holds another server or key, it says so and saves nothing:
-pair again.
+`server confirm` shows the config file's full path, the server and its key's fingerprint, and
+asks before it saves them in the pairing record; Enter means no. It only confirms a pairing
+that has no record yet. If the record holds another server or key, it says so and saves
+nothing: pair again. It also refuses when you confirmed a pairing for another config file
+(see [the pairing record](#pairing)).
 
 The PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows for
 your user account (see [The key](#the-key)). If the file can't be read, LinkFuse says so and
@@ -509,10 +510,15 @@ and in `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse\Pairing`, where only administrators
 There is one record per config file. Each start of the tunnel compares the two. If they
 differ, or there is no record, the tunnel stays off and new connections go direct (the
 window, the tray and the log say why): a program running as you can change `linkfuse.toml`,
-but not the record, so it can't point the tunnel at another server. A pairing made with 0.6
-has no record. Check the server and key fingerprint shown, then confirm it: the install
-script asks, or press *Confirm* under *Settings → Tunnel*, or run `linkfuse server confirm`.
-Nothing confirms a pairing without asking you.
+but not the record, so it can't point the tunnel at another server without you confirming a
+pairing as administrator. A pairing made with 0.6 has no record. Check the settings file's
+path, the server and the key fingerprint shown, then confirm it: the install script asks, or
+press *Confirm* under *Settings → Tunnel*, or run `linkfuse server confirm`. Nothing confirms
+a pairing without asking you.
+Each record also keeps your Windows user. Such a program could copy your settings to another
+folder and make LinkFuse read the copy (by changing `APPDATA`). The copy has no record. When
+you confirmed a pairing for another settings file, LinkFuse says so, names that file, and
+offers only *Pair again…*, no *Confirm*: don't pair the copy unless you moved your settings.
 If the settings file was changed outside LinkFuse, *Pair again…* starts with the pairing you
 confirmed. Proxy mode doesn't use the tunnel, so it doesn't need the record.
 
@@ -684,9 +690,12 @@ way. Its config file has its own pairing record.
   `linkfuse.toml`, which any program running as you can change. So they are also kept in a
   [pairing record](#pairing) that only an administrator can write, and the tunnel doesn't start
   when the two differ. Pairing, and confirming a pairing, need LinkFuse running as
-  administrator. Such a program can still read or replace this PC's key file (DPAPI doesn't
-  stop it, see [The key](#the-key)), which breaks the tunnel but doesn't move it to another
-  server. Keep programs you don't trust off your account.
+  administrator, so such a program can't move the tunnel to another server without you
+  confirming a pairing as administrator. LinkFuse warns when you confirmed a pairing for
+  another settings file, and doesn't offer to confirm the one it reads. Such a program can
+  still read or replace this PC's key file (DPAPI doesn't stop it, see [The key](#the-key)),
+  which breaks the tunnel but doesn't move it to another server. Keep programs you don't trust
+  off your account.
 - **The tunnel is not a privacy guarantee for every address.** One address can serve several
   names, and a listed name wins (see [Which connections use it](#which-connections-use-it)).
   In *All except listed*, a connection to an address that was also looked up as a listed name

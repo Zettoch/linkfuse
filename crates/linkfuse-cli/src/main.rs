@@ -493,10 +493,12 @@ fn record_text(record: &PairingRecord) -> String {
 }
 
 /// `linkfuse server confirm`: shows the pairing in the config file at `cfg_path` (the one
-/// the engine reads) and, once the user agrees, saves it in the pairing record. It always asks:
-/// Enter, any other answer or closed input is no. Only a pairing without a record is confirmed,
-/// so it only asks then: a record with another server or key means the pairing was changed
-/// outside LinkFuse, and needs pairing again.
+/// the engine reads, by its full path) and, once the user agrees, saves it in the pairing
+/// record. It always asks: Enter, any other answer or closed input is no. Only a pairing
+/// without a record is confirmed, so it only asks then: a record with another server or key
+/// means the pairing was changed outside LinkFuse, and needs pairing again. So does a config
+/// file without a record when this Windows user confirmed another one (the settings may have
+/// been copied by another program).
 fn confirm(
     cfg: &Config,
     cfg_path: Option<&Path>,
@@ -509,6 +511,8 @@ fn confirm(
         writeln!(out, "There is no config file, so there is no pairing to confirm.")?;
         return Ok(());
     };
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = full.as_path();
     let t = &cfg.tunnel;
     if t.server.is_none() && t.server_key.is_none() {
         writeln!(out, "{} has no tunnel pairing, so there is nothing to confirm.", path.display())?;
@@ -520,8 +524,8 @@ fn confirm(
             path.display()
         );
     };
-    let record = store.read(path).context("reading the pairing record")?;
-    match (pairing_record::check(t, record.as_ref()), record) {
+    let looked_up = pairing_record::look_up(store, path, t).context("reading the pairing record")?;
+    match looked_up {
         (PairingCheck::Confirmed, _) => {
             writeln!(out, "The pairing in {} is already confirmed:\n{}", path.display(), record_text(&own))?;
             return Ok(());
@@ -533,6 +537,13 @@ fn confirm(
             path.display(),
             record_text(&own),
             record_text(&record),
+        ),
+        (PairingCheck::OtherFile { path: other }, _) => bail!(
+            "{} ({}), not for {}. Don't confirm this one unless you moved your settings. Nothing was saved. If you \
+             moved them, pair again with `linkfuse server pair`",
+            pairing_record::OTHER_FILE_LEAD,
+            other.display(),
+            path.display(),
         ),
         _ => {}
     }
@@ -576,9 +587,9 @@ fn record_state(t: &TunnelConfig, cfg_path: Option<&Path>, store: Option<&dyn Pa
     let (Some(path), Some(store)) = (cfg_path, store) else {
         return "missing (there is no place for it)".into();
     };
-    match store.read(path) {
+    match pairing_record::look_up(store, path, t) {
         Err(e) => format!("can't be read: {e}"),
-        Ok(record) => match pairing_record::check(t, record.as_ref()) {
+        Ok((found, _)) => match found {
             PairingCheck::Confirmed => "confirmed".into(),
             PairingCheck::Missing => {
                 "missing: the tunnel stays off. Run `linkfuse server confirm` as administrator".into()
@@ -586,6 +597,11 @@ fn record_state(t: &TunnelConfig, cfg_path: Option<&Path>, store: Option<&dyn Pa
             PairingCheck::Changed => {
                 "doesn't match: the pairing was changed outside LinkFuse, so the tunnel stays off. Pair again".into()
             }
+            PairingCheck::OtherFile { path } => format!(
+                "missing: the tunnel stays off. {} ({}). Don't confirm this one unless you moved your settings",
+                pairing_record::OTHER_FILE_LEAD,
+                path.display()
+            ),
         },
     }
 }
@@ -1216,6 +1232,63 @@ mod record_tests {
         assert!(confirm(&bad, Some(&path), &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).is_err());
         assert_eq!(empty.read(&path).expect("read"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ME: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+
+    #[test]
+    fn confirm_refuses_when_this_user_confirmed_another_settings_file() {
+        // The user's own file has a record; another program copied the settings elsewhere and
+        // pointed APPDATA there. The copy has no record: confirming it is refused.
+        let dir = tmp_dir("other-file");
+        let (own, copy) = (dir.join("own").join("linkfuse.toml"), dir.join("copy").join("linkfuse.toml"));
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let store = MemoryStore::for_user(ME);
+        store.write(&own, &record("203.0.113.7:443", server)).expect("write");
+        let mut cfg = Config::default();
+        cfg.tunnel.server = Some("198.51.100.66:443".parse().expect("addr"));
+        cfg.tunnel.server_key = Some(server.to_base64());
+        let mut out = Vec::new();
+        let err = confirm(&cfg, Some(&copy), &store, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
+            .expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(text.contains(pairing_record::OTHER_FILE_LEAD), "{text}");
+        assert!(text.contains(&own.display().to_string()), "names the confirmed file: {text}");
+        assert!(text.contains("Don't confirm this one unless you moved your settings"), "{text}");
+        assert!(text.contains("Nothing was saved"), "{text}");
+        assert!(!String::from_utf8_lossy(&out).contains("(y/N)"), "nothing asked");
+        assert_eq!(store.read(&copy).expect("read"), None, "nothing written");
+        // `tunnel status` says the same.
+        let state = record_state(&cfg.tunnel, Some(&copy), Some(&store));
+        assert!(state.contains(pairing_record::OTHER_FILE_LEAD), "{state}");
+        assert!(state.contains(&own.display().to_string()), "{state}");
+
+        // Another Windows user's record, or one without a user (an early 0.7 build): it asks.
+        for user in [Some("S-1-5-21-1004336348-1177238915-682003330-1002"), None] {
+            let store = MemoryStore::for_user(ME);
+            store.write_as(&own, &record("203.0.113.7:443", server), user);
+            let mut out = Vec::new();
+            confirm(&cfg, Some(&copy), &store, &yes, &mut Cursor::new(b"y\n".to_vec()), &mut out).expect("confirmed");
+            assert!(String::from_utf8_lossy(&out).contains("(y/N)"), "{user:?}");
+            assert_eq!(store.read(&copy).expect("read"), Some(record("198.51.100.66:443", server)), "{user:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_shows_the_settings_files_full_path() {
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let mut cfg = Config::default();
+        cfg.tunnel.server = Some("203.0.113.7:443".parse().expect("addr"));
+        cfg.tunnel.server_key = Some(server.to_base64());
+        // As with `--config linkfuse-test\linkfuse.toml`: a relative path (never read here).
+        let relative = Path::new(r"linkfuse-test-relative\linkfuse.toml");
+        let full = std::path::absolute(relative).expect("absolute");
+        let mut out = Vec::new();
+        let store = MemoryStore::new();
+        assert!(confirm(&cfg, Some(relative), &store, &yes, &mut Cursor::new(b"n\n".to_vec()), &mut out).is_err());
+        let shown = String::from_utf8(out).expect("utf-8");
+        assert!(shown.contains(&format!("The pairing in {}:", full.display())), "{shown}");
     }
 
     #[test]

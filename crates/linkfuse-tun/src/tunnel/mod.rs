@@ -22,7 +22,8 @@
 //! The tunnel is `Unavailable` after 5 s without a valid packet on any path, or when a
 //! handshake round fails. The caller then sends new flows directly (fail-open). Handshakes are
 //! retried after 1, 2, 4 … 30 s. One try on a path waits 1 s for the answer, 2 s after a failed
-//! try on that path, and 3 s after two or more (see [`handshake_wait`]). Sessions are rekeyed when `Session::needs_rekey` says so.
+//! try on that path, and 3 s after two or more (see [`handshake_wait`]). Sessions are rekeyed
+//! when `Session::needs_rekey` says so.
 //!
 //! Every datagram sent or received, keep-alives included, counts as data use of its link. The
 //! IP packets carried (without the tunnel's headers and keep-alives) are counted apart in

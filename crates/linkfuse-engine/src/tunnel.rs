@@ -3,8 +3,9 @@
 //! At start ([`prepare`]): in whole-system mode with a server and server key set (paired),
 //! the pairing is checked against its record (see [`crate::pairing_record`]) and this PC's key
 //! is loaded (never created here). A missing or changed record, or a missing or damaged key, is
-//! a warning, and whole-system mode starts without the tunnel (fail-open). In proxy mode there
-//! is no tunnel, and the record isn't read.
+//! a warning, and whole-system mode starts without the tunnel (fail-open). The engine keeps it
+//! ([`Engine::tunnel_warning`]) for the window and the tray. In proxy mode there is no tunnel,
+//! and the record isn't read.
 //!
 //! While running, the tunnel can change without restarting whole-system mode:
 //!
@@ -87,6 +88,14 @@ pub(crate) struct TunnelPart {
     /// The `[system]` settings only change with a restart. A restart refuses a bad address
     /// again; after a lookup thread that couldn't start, it may help (the text says so).
     pub(crate) refused: Option<String>,
+    /// Why the tunnel was asked for at start but isn't used (see [`start_warning`]).
+    pub(crate) warning: Option<String>,
+}
+
+/// Why a whole-system start runs without the tunnel it was asked for: `why` from [`prepare`]
+/// (the pairing record, or this PC's key), else why whole-system mode refused it.
+pub(crate) fn start_warning(why: Option<String>, refused: Option<&str>) -> Option<String> {
+    why.or_else(|| refused.map(str::to_string))
 }
 
 impl TunnelPart {
@@ -131,15 +140,18 @@ impl RecordSource {
         let Some(store) = &self.store else {
             return Err("there is no pairing record to check it against".into());
         };
-        let record = match &self.config {
+        let found = match &self.config {
             Some(config) => {
-                store.read(config).map_err(|e| format!("the pairing record can't be read ({e}). Pair again"))?
+                pairing_record::look_up(store.as_ref(), config, cfg)
+                    .map_err(|e| format!("the pairing record can't be read ({e}). Pair again"))?
+                    .0
             }
-            None => None,
+            None => PairingCheck::Missing,
         };
-        match pairing_record::check(cfg, record.as_ref()) {
+        match found {
             PairingCheck::Confirmed => Ok(()),
             PairingCheck::Missing => Err(pairing_record::MISSING_TEXT.into()),
+            PairingCheck::OtherFile { path } => Err(pairing_record::other_file_text(&path)),
             PairingCheck::Changed => Err(pairing_record::CHANGED_TEXT.into()),
         }
     }
@@ -171,8 +183,8 @@ fn load_params(cfg: &TunnelConfig, record: &RecordSource, key_path: Option<&Path
 
 /// The tunnel for a start: `Some` in whole-system mode when paired, the pairing record holds
 /// the same pairing, and this PC's key can be loaded (with no client while the mode is Off).
-/// The second value is a warning to log when the tunnel was asked for but can't be used. Logs
-/// once in proxy mode when paired.
+/// The second value is why the tunnel was asked for but can't be used, with what to do (as in
+/// [`TunnelChange::Unavailable`]). Logs once in proxy mode when paired.
 pub(crate) fn prepare(
     cfg: &TunnelConfig,
     system: bool,
@@ -194,11 +206,18 @@ pub(crate) fn prepare(
             let rules = Arc::new(LiveRules::new(rules_for(cfg)));
             (Some(TunnelSetup { params, server, rules, day_bytes: Some(day_bytes) }), None)
         }
-        Err(why) => (None, Some(format!("the tunnel can't start: {why}. Running without the tunnel"))),
+        Err(why) => (None, Some(why)),
     }
 }
 
 impl Engine {
+    /// Why this whole-system run doesn't use the tunnel it was asked for (the PC is paired; also
+    /// with the mode Off), as found at start, with what to do. Console wording, as logged; the
+    /// window rewords it. `None` when the tunnel was set up, or wasn't asked for.
+    pub fn tunnel_warning(&self) -> Option<&str> {
+        self.tunnel.warning.as_deref()
+    }
+
     /// Tunnel mode or list edits, applied to new connections at once (see the module notes).
     /// Also keeps `cfg` as the engine's tunnel config.
     pub async fn set_tunnel_rules(&mut self, cfg: &TunnelConfig) -> TunnelChange {
@@ -408,7 +427,8 @@ mod tests {
         let config = Config { tunnel: cfg.clone(), ..Config::default() };
         let mut e = Engine::bare(Arc::new(LinkTable::new(config)), tracker);
         e.system = true;
-        e.tunnel = TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, record, refused: None };
+        e.tunnel =
+            TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, record, refused: None, warning: None };
         (e, fakes)
     }
 
@@ -1007,6 +1027,60 @@ mod tests {
         assert_eq!(e.status().tunnel.expect("still shown").state, None);
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_record_for_another_settings_file_keeps_the_tunnel_off_with_its_text() {
+        // This Windows user confirmed a pairing for their own settings file; the engine now
+        // reads a copy elsewhere (APPDATA pointed at another folder) that has no record.
+        const ME: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let dir = tmp_dir("record-other-file");
+        let key = key_in(&dir);
+        let cfg = paired(TunnelMode::All, &[]);
+        let own = PathBuf::from(r"C:\LinkFuse-test\own\linkfuse.toml");
+        let store = Arc::new(MemoryStore::for_user(ME));
+        store.write(&own, &PairingRecord::from_config(&cfg).expect("pairing")).expect("write");
+        let copy = PathBuf::from(r"C:\LinkFuse-test\copy\linkfuse.toml");
+        let record = RecordSource { store: Some(store), config: Some(copy) };
+        let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::default());
+        assert!(setup.is_none(), "no tunnel");
+        let full = std::path::absolute(&own).expect("absolute");
+        assert_eq!(why, Some(crate::pairing_record::other_file_text(&full)));
+
+        // While running without the tunnel: no restart, the same text.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key);
+        e.tunnel.record = record;
+        for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
+            assert_eq!(change, TunnelChange::Unavailable(crate::pairing_record::other_file_text(&full)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_warning_is_the_reason_itself_and_the_engine_keeps_it() {
+        // `prepare` gives the reason as the window shows it, without the log's frame.
+        let dir = tmp_dir("start-warning");
+        let key = key_in(&dir);
+        let (_, why) = prepare(&paired(TunnelMode::All, &[]), true, &no_record(), Some(&key), Arc::default());
+        assert_eq!(why.as_deref(), Some(MISSING_TEXT));
+        // The engine keeps it for the window and the tray; none without one.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        assert_eq!(e.tunnel_warning(), None);
+        e.tunnel.warning = why;
+        assert_eq!(e.tunnel_warning(), Some(MISSING_TEXT));
+        // A stop forgets it (the next start finds its own).
+        e.stop_inner(false);
+        assert_eq!(e.tunnel_warning(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_warning_is_the_record_or_key_reason_else_why_whole_system_mode_refused_it() {
+        assert_eq!(start_warning(Some("a".into()), Some("b")), Some("a".to_string()));
+        assert_eq!(start_warning(None, Some("b")), Some("b".to_string()));
+        assert_eq!(start_warning(None, None), None);
     }
 
     #[tokio::test]

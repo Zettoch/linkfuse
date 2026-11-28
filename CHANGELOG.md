@@ -18,6 +18,8 @@ the tunnel stays off until you confirm the pairing (see *Security*).
   confirm`, *Settings → Tunnel → Confirm* and the install script show the server and its key's
   fingerprint and ask (the default is no). Nothing confirms a pairing without asking. *Pair
   again…* starts with the pairing you confirmed. The uninstall script removes the records.
+  When the tunnel stays off, the Overview and the tray say why ("Tunnel off: pairing not
+  confirmed").
 - **Install checks the build**: `scripts\install.ps1` compares the programs in `target\release`
   with the source files by file times (no git, no other program) and asks before it installs a
   stale build. `-CheckOnly` runs the check without installing.
@@ -49,7 +51,10 @@ the tunnel stays off until you confirm the pairing (see *Security*).
 ### Security
 
 - The pairing record above: a program running as you can change `linkfuse.toml`, but not the
-  record, so it can't point the tunnel at another server.
+  record, so it can't point the tunnel at another server without you confirming a pairing as
+  administrator. Each record keeps your Windows user: when you confirmed a pairing for another
+  settings file (as when such a program makes LinkFuse read a copy of your settings), LinkFuse
+  warns, names that file, and offers only *Pair again…*; `linkfuse server confirm` refuses.
 - The `chacha20` crate's NEON code is turned on for the arm64 server build
   (`.cargo/config.toml`); it is the same RustCrypto code, not new cryptography.
 

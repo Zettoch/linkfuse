@@ -1276,6 +1276,35 @@ mod record_tests {
     }
 
     #[test]
+    fn an_unknown_windows_user_saves_no_record_and_says_why() {
+        // `whoami` failed: LinkFuse can't tell whether the settings were copied (audit 4, L1).
+        let dir = tmp_dir("unknown-user");
+        let (cfg_path, key_path) = (dir.join("linkfuse.toml"), dir.join("tunnel-key.bin"));
+        let store = MemoryStore::unknown_user();
+        let server = StaticKeypair::from_private([4; 32]).public;
+        // Pair: the config file is saved, the record isn't, and the error says why.
+        let mut input = Cursor::new(format!("203.0.113.7\n{}\n", server.to_base64()).into_bytes());
+        let err = pair_with(&cfg_path, &key_path, false, &store, &yes, &mut input, &mut Vec::new())
+            .expect_err("no record");
+        let text = format!("{err:#}");
+        assert!(text.contains("the pairing record could not be saved"), "{text}");
+        assert!(text.contains(pairing_record::UNKNOWN_USER_TEXT), "{text}");
+        assert_eq!(store.read(&cfg_path).expect("read"), None);
+        // Confirm: refused before asking, nothing saved.
+        let cfg = Config::load(&cfg_path).expect("saved");
+        let mut out = Vec::new();
+        let err = confirm(&cfg, Some(&cfg_path), &store, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
+            .expect_err("refused");
+        assert!(format!("{err:#}").contains(pairing_record::UNKNOWN_USER_TEXT), "{err:#}");
+        assert!(!String::from_utf8_lossy(&out).contains("(y/N)"), "nothing asked");
+        assert_eq!(store.read(&cfg_path).expect("read"), None);
+        // `tunnel status` says the same.
+        let state = record_state(&cfg.tunnel, Some(&cfg_path), Some(&store));
+        assert!(state.contains(pairing_record::UNKNOWN_USER_TEXT), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn confirm_shows_the_settings_files_full_path() {
         let server = StaticKeypair::from_private([4; 32]).public;
         let mut cfg = Config::default();

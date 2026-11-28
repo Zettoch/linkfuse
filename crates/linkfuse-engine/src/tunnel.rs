@@ -1058,6 +1058,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn an_unknown_windows_user_keeps_the_tunnel_off() {
+        // `whoami` failed, and the config file has no record: LinkFuse can't tell whether the
+        // settings were copied, so the tunnel stays off (fail closed), and the text says why.
+        let dir = tmp_dir("record-unknown-user");
+        let key = key_in(&dir);
+        let cfg = paired(TunnelMode::All, &[]);
+        let record = RecordSource { store: Some(Arc::new(MemoryStore::unknown_user())), ..no_record() };
+        let (setup, why) = prepare(&cfg, true, &record, Some(&key), Arc::default());
+        assert!(setup.is_none(), "no tunnel");
+        let why = why.expect("a warning");
+        assert!(why.contains(crate::pairing_record::UNKNOWN_USER_TEXT) && why.contains("Pair again"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_start_warning_is_the_reason_itself_and_the_engine_keeps_it() {
         // `prepare` gives the reason as the window shows it, without the log's frame.

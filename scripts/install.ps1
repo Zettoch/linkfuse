@@ -15,7 +15,10 @@
     Cargo.lock, the .rs and Cargo.toml files under crates, and assets\icons. If something is off,
     it shows what and asks before it installs. The answer is no by default.
 
-    After copying, it runs the installed linkfuse.exe server confirm. Only if your config file
+    After copying, it gives HKLM\SOFTWARE\LinkFuse, where the pairing records are, its own
+    permissions: SYSTEM and Administrators can change it, Users can only read it.
+
+    Then it runs the installed linkfuse.exe server confirm. Only if your config file
     has a tunnel pairing without a pairing record (as after an update from 0.6), that shows the
     server and its key's fingerprint and asks "Confirm? (y/N)". The answer is no by default;
     yes saves the record. A record that holds another pairing is never replaced.
@@ -216,6 +219,45 @@ try {
         $bytes[0x15] = $bytes[0x15] -bor 0x20
         [IO.File]::WriteAllBytes($lnk, $bytes)
         Write-Host "  shortcut $lnk"
+    }
+
+    # The pairing records live under HKLM\SOFTWARE\LinkFuse. Give that key its own permissions,
+    # not the ones of HKLM\SOFTWARE: SYSTEM and Administrators may change it, Users may only read
+    # it, for it and every key below it. Owner: Administrators. Otherwise a Windows setting
+    # (objects owned by their creator) could let your own programs change the records. In the
+    # 64-bit view, the one LinkFuse reads. If this fails, the records still work as before.
+    $hklm = $null
+    $key = $null
+    try {
+        $view = [Microsoft.Win32.RegistryView]::Registry64
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+        $check = [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree
+        $hklm.CreateSubKey('SOFTWARE\LinkFuse', $check).Dispose()
+        # Opened again with the rights to change its permissions and owner.
+        $open = [Security.AccessControl.RegistryRights]'ReadKey, ChangePermissions, TakeOwnership'
+        $key = $hklm.OpenSubKey('SOFTWARE\LinkFuse', $check, $open)
+        if ($null -eq $key) { throw 'the key was not found after it was made' }
+        $sid = { param($type) New-Object Security.Principal.SecurityIdentifier ([Security.Principal.WellKnownSidType]$type, $null) }
+        $admins = & $sid 'BuiltinAdministratorsSid'
+        $acl = New-Object Security.AccessControl.RegistrySecurity
+        # Protected: no permissions inherited from HKLM\SOFTWARE.
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetOwner($admins)
+        $full = [Security.AccessControl.RegistryRights]::FullControl
+        $read = [Security.AccessControl.RegistryRights]::ReadKey
+        foreach ($rule in @(@((& $sid 'LocalSystemSid'), $full), @($admins, $full), @((& $sid 'BuiltinUsersSid'), $read))) {
+            # For this key and every key below it.
+            $acl.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule ($rule[0], $rule[1],
+                [Security.AccessControl.InheritanceFlags]::ContainerInherit, [Security.AccessControl.PropagationFlags]::None,
+                [Security.AccessControl.AccessControlType]::Allow)))
+        }
+        $key.SetAccessControl($acl)
+        Write-Host '  pairing records: only administrators can change HKLM\SOFTWARE\LinkFuse'
+    } catch {
+        Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse could not be set ($($_.Exception.Message)). The pairing records still work." -ForegroundColor Yellow
+    } finally {
+        if ($key) { $key.Dispose() }
+        if ($hklm) { $hklm.Dispose() }
     }
 
     # A pairing made with 0.6 has no pairing record yet, and the tunnel stays off without one.

@@ -66,6 +66,9 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
   administrator;
+- gives `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse` (where the [pairing records](#pairing) are) its
+  own permissions: SYSTEM and Administrators can change it, Users can only read it. If that
+  fails, it says so, and the records still work;
 - runs the installed `linkfuse.exe server confirm`. Only if your config file has a tunnel
   pairing without a [pairing record](#pairing) (as after an update from 0.6), it shows the
   server and its key's fingerprint and asks "Confirm? (y/N)". Answer yes only if that is your
@@ -519,8 +522,11 @@ Each record also keeps your Windows user. Such a program could copy your setting
 folder and make LinkFuse read the copy (by changing `APPDATA`). The copy has no record. When
 you confirmed a pairing for another settings file, LinkFuse says so, names that file, and
 offers only *Pair again…*, no *Confirm*: don't pair the copy unless you moved your settings.
-If the settings file was changed outside LinkFuse, *Pair again…* starts with the pairing you
-confirmed. Proxy mode doesn't use the tunnel, so it doesn't need the record.
+The warning stays while you pair. If the settings file was changed outside LinkFuse, or is
+another one than you confirmed, *Pair again…* starts with the pairing you confirmed (or empty,
+if that record can't be read), never with the one in the file. If Windows can't say which user
+you are, LinkFuse can't check this: the tunnel stays off, and pairing saves no record until
+it can. Proxy mode doesn't use the tunnel, so it doesn't need the record.
 
 ### Which connections use it
 
@@ -692,8 +698,11 @@ way. Its config file has its own pairing record.
   when the two differ. Pairing, and confirming a pairing, need LinkFuse running as
   administrator, so such a program can't move the tunnel to another server without you
   confirming a pairing as administrator. LinkFuse warns when you confirmed a pairing for
-  another settings file, and doesn't offer to confirm the one it reads. Such a program can
-  still read or replace this PC's key file (DPAPI doesn't stop it, see [The key](#the-key)),
+  another settings file, and doesn't offer to confirm the one it reads, or fill in its server.
+  The install script sets the record key's permissions itself (only SYSTEM and Administrators
+  can change it), so they don't depend on those of `HKEY_LOCAL_MACHINE\SOFTWARE`. Such a
+  program can still read or replace this PC's key file (DPAPI doesn't stop it, see
+  [The key](#the-key)),
   which breaks the tunnel but doesn't move it to another server. Keep programs you don't trust
   off your account.
 - **The tunnel is not a privacy guarantee for every address.** One address can serve several

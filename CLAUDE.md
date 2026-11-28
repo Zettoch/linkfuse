@@ -161,6 +161,10 @@ agents that edit files never work on the same files at once.
   run and fail if they can't make a link (`skip_or_fail` in the test code).
 - To try the GUI without touching the real install: run `linkfuse-gui.exe --proxy` (no admin)
   with `APPDATA`/`LOCALAPPDATA` pointed at temp folders and a test config on other ports.
+  It still reads the real pairing records in `HKLM\SOFTWARE\LinkFuse\Pairing` (and writes them
+  when run as administrator), so a paired test profile shows "another settings file". Remove
+  test records afterwards with `reg delete HKLM\SOFTWARE\LinkFuse\Pairing\<name>` (as
+  administrator) or by uninstalling.
 - `ipstack` logs harmless races as WARN/ERROR; the default log filter turns it off
   (`RUST_LOG=info,ipstack=debug` to see them).
 - `.cargo/config.toml` sets `--cfg chacha20_force_neon` for `aarch64-unknown-linux-gnu` only:

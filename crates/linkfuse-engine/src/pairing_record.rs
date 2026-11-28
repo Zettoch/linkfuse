@@ -12,6 +12,8 @@
 //! could copy `%APPDATA%\LinkFuse` elsewhere and point `APPDATA` there: the copy has no record.
 //! When this user has a record for another config file, the check says so
 //! ([`PairingCheck::OtherFile`]), and confirming the copy is refused: only pairing again works.
+//! When Windows can't say who the user is, a config file without a record can't be checked,
+//! and no record is saved: both are errors ([`UNKNOWN_USER_TEXT`]), so the tunnel stays off.
 //!
 //! The engine reads the record through a [`PairingStore`], so tests use a [`MemoryStore`] and
 //! never touch the real registry.
@@ -46,6 +48,20 @@ pub fn other_file_text(other: &Path) -> String {
     )
 }
 
+/// Why a pairing record can't be checked or saved when Windows can't say who this user is
+/// (`whoami` failed, or its answer wasn't understood).
+pub const UNKNOWN_USER_TEXT: &str = "the Windows user couldn't be found";
+
+/// The error for a check that needs this Windows user while it isn't known.
+fn unknown_user() -> io::Error {
+    io::Error::other(UNKNOWN_USER_TEXT)
+}
+
+/// The error for a record that would be saved without this Windows user.
+fn unsaved_without_user() -> io::Error {
+    io::Error::other(format!("{UNKNOWN_USER_TEXT}, and a pairing record is only saved with it"))
+}
+
 /// A pairing as the record keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingRecord {
@@ -69,11 +85,12 @@ pub trait PairingStore: Send + Sync {
     /// The record for the config file at `config`; `None` when there is none.
     fn read(&self, config: &Path) -> io::Result<Option<PairingRecord>>;
     /// Keeps `record` for the config file at `config`, for this Windows user (replaces an older
-    /// one).
+    /// one). An error when this user isn't known: a record is never saved without it.
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()>;
     /// The config file of a record this Windows user has for another config file than
     /// `config`; `None` when there is none. A record without a user (written by a 0.7 build
-    /// before records had one) is no one's. `None` too when this user isn't known.
+    /// before records had one) is no one's. An error ([`UNKNOWN_USER_TEXT`]) when this user
+    /// isn't known: then LinkFuse can't tell whether the settings were copied (fail closed).
     fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>>;
 }
 
@@ -153,23 +170,38 @@ struct Kept {
     user: Option<String>,
 }
 
+/// The Windows user of a [`MemoryStore::new`] store: a made-up SID.
+pub const TEST_USER: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
 /// Records in memory, by [`record_name`]: for tests, and where there is no registry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryStore {
     /// The Windows user records are written for; `None`: not known.
     user: Option<String>,
     records: Mutex<BTreeMap<String, Kept>>,
 }
 
+impl Default for MemoryStore {
+    fn default() -> MemoryStore {
+        MemoryStore::new()
+    }
+}
+
 impl MemoryStore {
-    /// A store that doesn't know the Windows user: records are no one's.
+    /// A store whose records are written for the made-up Windows user [`TEST_USER`].
     pub fn new() -> MemoryStore {
-        MemoryStore::default()
+        MemoryStore::for_user(TEST_USER)
     }
 
     /// A store whose records are written for the Windows user `sid`.
     pub fn for_user(sid: &str) -> MemoryStore {
-        MemoryStore { user: Some(sid.to_string()), ..MemoryStore::default() }
+        MemoryStore { user: Some(sid.to_string()), records: Mutex::default() }
+    }
+
+    /// A store that can't find out the Windows user, as when `whoami` fails: like
+    /// [`RegistryStore`], it can't tell whether the settings were copied, and saves nothing.
+    pub fn unknown_user() -> MemoryStore {
+        MemoryStore { user: None, records: Mutex::default() }
     }
 
     /// Keeps `record` for the config file at `config` as written for the Windows user `user`
@@ -188,12 +220,13 @@ impl PairingStore for MemoryStore {
     }
 
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()> {
-        self.write_as(config, record, self.user.as_deref());
+        let user = self.user.as_deref().ok_or_else(unsaved_without_user)?;
+        self.write_as(config, record, Some(user));
         Ok(())
     }
 
     fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>> {
-        let Some(user) = self.user.as_deref() else { return Ok(None) };
+        let user = self.user.as_deref().ok_or_else(unknown_user)?;
         let own = record_name(config);
         let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let other = records
@@ -215,23 +248,53 @@ const MAX_RECORDS: usize = 1024;
 /// [`record_name`]), with the values `Config` (the config file's full path), `Server`
 /// (`ip:port`), `ServerKey` (base64) and `User` (the Windows user's SID, from
 /// `linkfuse_core::hardening::current_user_sid`). Only administrators can write there; anyone
-/// can read. Not tested automatically: tests never touch the real registry or run `whoami`.
+/// can read. Tests never touch the real registry or run `whoami`: only the cases that fail
+/// before the registry is opened are tested, with a made-up user lookup
+/// ([`RegistryStore::with_lookup`]).
 #[cfg(windows)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RegistryStore {
-    /// This Windows user's SID: asked from Windows the first time it is needed (never at
-    /// start, so tests that only make the store never run `whoami`).
-    user: std::sync::OnceLock<Option<String>>,
+    user: UserSid,
+}
+
+#[cfg(windows)]
+impl Default for RegistryStore {
+    fn default() -> RegistryStore {
+        RegistryStore::with_lookup(linkfuse_core::hardening::current_user_sid)
+    }
 }
 
 #[cfg(windows)]
 impl RegistryStore {
+    /// A store that finds out the Windows user with `lookup` (`None`: it can't). The real one
+    /// is [`linkfuse_core::hardening::current_user_sid`].
+    pub fn with_lookup(lookup: fn() -> Option<String>) -> RegistryStore {
+        RegistryStore { user: UserSid { lookup, sid: std::sync::OnceLock::new() } }
+    }
+
     fn path(config: &Path) -> String {
         format!(r"{REGISTRY_KEY}\{}", record_name(config))
     }
+}
 
-    fn user(&self) -> Option<&str> {
-        self.user.get_or_init(linkfuse_core::hardening::current_user_sid).as_deref()
+/// This Windows user's SID, asked the first time it is needed (never when the store is made, so
+/// tests that only make a store never run `whoami`). Only an answer is kept: when Windows
+/// can't tell, it is asked again the next time.
+#[cfg(windows)]
+#[derive(Debug)]
+struct UserSid {
+    lookup: fn() -> Option<String>,
+    sid: std::sync::OnceLock<String>,
+}
+
+#[cfg(windows)]
+impl UserSid {
+    fn get(&self) -> io::Result<&str> {
+        if let Some(sid) = self.sid.get() {
+            return Ok(sid);
+        }
+        let sid = (self.lookup)().ok_or_else(unknown_user)?;
+        Ok(self.sid.get_or_init(|| sid))
     }
 }
 
@@ -275,8 +338,10 @@ impl PairingStore for RegistryStore {
         Ok(Some(PairingRecord { server, server_key }))
     }
 
-    /// In one registry transaction, so a record is never left half written.
+    /// In one registry transaction, so a record is never left half written. Never without this
+    /// Windows user: that is asked first, before the registry is opened.
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()> {
+        let user = self.user.get().map_err(|_| unsaved_without_user())?;
         let tx = reg(windows_registry::Transaction::new())?;
         let key = reg(
             windows_registry::LOCAL_MACHINE.options().read().write().create().transaction(&tx).open(Self::path(config)),
@@ -285,16 +350,14 @@ impl PairingStore for RegistryStore {
         reg(key.set_string("Config", full.to_string_lossy()))?;
         reg(key.set_string("Server", record.server.to_string()))?;
         reg(key.set_string("ServerKey", record.server_key.to_base64()))?;
-        match self.user() {
-            Some(user) => reg(key.set_string("User", user))?,
-            None => tracing::warn!("this Windows user is not known, so the pairing record is kept without it"),
-        }
+        reg(key.set_string("User", user))?;
         drop(key);
         reg(tx.commit())
     }
 
     fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>> {
-        let Some(user) = self.user() else { return Ok(None) };
+        // Fail closed: without the user, LinkFuse can't tell whether the settings were copied.
+        let user = self.user.get()?;
         let root = match reg(windows_registry::LOCAL_MACHINE.open(REGISTRY_KEY)) {
             Ok(key) => key,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -462,10 +525,6 @@ mod tests {
         let old = MemoryStore::for_user(ME);
         old.write_as(own_file(), &record_for("203.0.113.9:443"), None);
         assert_eq!(look_up(&old, copied_file(), &copy).expect("look up").0, PairingCheck::Missing);
-        // A store that doesn't know this user finds no other file.
-        let unknown = MemoryStore::new();
-        unknown.write_as(own_file(), &record_for("203.0.113.9:443"), Some(ME));
-        assert_eq!(look_up(&unknown, copied_file(), &copy).expect("look up").0, PairingCheck::Missing);
         // No records at all (as after an update from 0.6): missing.
         let empty = MemoryStore::for_user(ME);
         assert_eq!(look_up(&empty, own_file(), &copy).expect("look up").0, PairingCheck::Missing);
@@ -473,6 +532,70 @@ mod tests {
         let lower = MemoryStore::for_user(ME);
         lower.write_as(own_file(), &record_for("203.0.113.9:443"), Some(&ME.to_lowercase()));
         assert!(matches!(look_up(&lower, copied_file(), &copy).expect("look up").0, PairingCheck::OtherFile { .. }));
+    }
+
+    // ---- an unknown Windows user fails closed (audit 4, L1) ----
+
+    #[test]
+    fn an_unknown_user_fails_closed() {
+        // `whoami` failed: LinkFuse can't tell whether the settings were copied.
+        let store = MemoryStore::unknown_user();
+        store.write_as(own_file(), &record_for("203.0.113.9:443"), Some(ME));
+        let copy = paired("198.51.100.66:443", KEY);
+        let err = look_up(&store, copied_file(), &copy).expect_err("can't tell: an error, not Missing");
+        assert_eq!(err.to_string(), UNKNOWN_USER_TEXT);
+        assert!(store.other_file(copied_file()).is_err());
+        // Also without any record (as after an update from 0.6).
+        assert!(look_up(&MemoryStore::unknown_user(), own_file(), &copy).is_err());
+        // Nothing is saved without the user, and the error says why.
+        let err = store.write(copied_file(), &record_for("198.51.100.66:443")).expect_err("not saved");
+        assert!(err.to_string().starts_with(UNKNOWN_USER_TEXT), "{err}");
+        assert!(err.to_string().contains("only saved with it"), "{err}");
+        assert_eq!(store.read(copied_file()).expect("read"), None);
+        // A record that holds the file's pairing doesn't need the user: still confirmed.
+        let own = paired("203.0.113.9:443", KEY);
+        assert_eq!(look_up(&store, own_file(), &own).expect("look up").0, PairingCheck::Confirmed);
+        assert_eq!(look_up(&store, own_file(), &copy).expect("look up").0, PairingCheck::Changed);
+        // A store that knows its user (the default for tests) saves records with it.
+        let known = MemoryStore::new();
+        known.write(own_file(), &record_for("203.0.113.9:443")).expect("write");
+        assert_eq!(MemoryStore::for_user(TEST_USER).other_file(copied_file()).expect("other"), None);
+        assert_eq!(known.other_file(copied_file()).expect("other"), Some(own_file().to_path_buf()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_registry_store_without_its_user_fails_before_the_registry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn fails() -> Option<String> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        // The user is asked for before the registry is opened, so this never touches it.
+        let store = RegistryStore::with_lookup(fails);
+        let err = store.other_file(copied_file()).expect_err("fail closed");
+        assert_eq!(err.to_string(), UNKNOWN_USER_TEXT);
+        let err = store.write(copied_file(), &record_for("198.51.100.66:443")).expect_err("not saved");
+        assert!(err.to_string().starts_with(UNKNOWN_USER_TEXT), "{err}");
+        assert!(store.other_file(copied_file()).is_err());
+        assert_eq!(ASKED.load(Ordering::SeqCst), 3, "a failure is never kept: asked again each time");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_user_is_kept_once_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn found() -> Option<String> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Some(ME.into())
+        }
+        let store = RegistryStore::with_lookup(found);
+        for _ in 0..3 {
+            assert_eq!(store.user.get().expect("found"), ME);
+        }
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
     }
 
     #[test]

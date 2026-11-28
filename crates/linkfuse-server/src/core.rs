@@ -15,7 +15,20 @@
 //!   to the path of the last authenticated packet.
 //! - A session older than 180 s is never used again; the client must handshake again.
 //!
-//! The loop works in batches (`batch`): many datagrams per system call. Each datagram and each
+//! The server has two loops, one per direction. The daemon runs each on its own thread, with
+//! its own current-thread runtime (`run_threads`):
+//! - The *upload* loop receives datagrams and does everything that decides: handshakes, rate
+//!   limits, paths and roaming, replay checks, opening, and writing to the device. It alone owns
+//!   the sessions and the paths (`Server`).
+//! - The *download* loop reads the device, checks each packet, seals it and sends it. It only
+//!   uses what the upload loop publishes (`SendSide`): the send half of the session that seals
+//!   now, and the path and address to send to. The upload loop publishes it whenever it changes
+//!   (a new session, a confirmed rotation, an expired session, a roam), before the replies and
+//!   device writes of that batch go out. The download loop reads it once per batch, and also
+//!   while no packets come, so it never keeps a send key the upload loop has dropped. It refuses
+//!   a send half whose session has expired on its own, without waiting for the upload loop.
+//!
+//! Both loops work in batches (`batch`): many datagrams per system call. Each datagram and each
 //! device packet still goes through the checks above on its own, in order. The device is read
 //! and written by two tasks with fixed sets of buffers, so no packet costs an allocation and a
 //! slow device write does not hold up the socket.
@@ -36,10 +49,10 @@ use linkfuse_wire::NEVER_TUNNELLED;
 use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::{
-    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating,
+    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating, Sealer,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -172,7 +185,8 @@ impl Ipv4Net {
 /// The time source. Tests move it forward.
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
-/// Runs the server until the socket or the device fails.
+/// Runs the server until the socket or the device fails. Both loops run on the current runtime,
+/// as tasks; the daemon uses `run_threads` instead, one thread per direction.
 pub async fn run<D: PacketDevice + 'static>(
     cfg: ServerConfig,
     socket: UdpSocket,
@@ -181,10 +195,82 @@ pub async fn run<D: PacketDevice + 'static>(
     run_with_clock(cfg, socket, dev, Arc::new(Instant::now)).await
 }
 
-/// Aborts the task when dropped, so the device reader and writer stop with the server.
-struct AbortOnDrop(JoinHandle<()>);
+/// Runs the server on two threads until the socket or the device fails: the upload loop on the
+/// calling thread, the download loop on a new one. Each has a current-thread runtime of its
+/// own. `download` is the download thread's runtime: open the device in it
+/// (`download.enter()`), so the device's reads wake that thread. The upload thread writes to
+/// the device too.
+///
+/// The socket is one handle in the upload thread's runtime, which waits for its datagrams. The
+/// download thread sends on the same handle; only when the socket is full does it wait for the
+/// upload thread's runtime to see it has room again. (A second handle in the download runtime,
+/// from `try_clone`, would wake the download thread for every datagram that arrives.)
+///
+/// When one loop stops, the other stops too, and the first error is returned.
+pub fn run_threads<D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    socket: std::net::UdpSocket,
+    dev: Arc<D>,
+    download: tokio::runtime::Runtime,
+) -> io::Result<()> {
+    let clock: Clock = Arc::new(Instant::now);
+    socket.set_nonblocking(true)?;
+    let upload = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let socket = {
+        let _upload_runtime = upload.enter();
+        UdpIo::new(UdpSocket::from_std(socket)?)
+    };
+    let download_socket = BatchSocket::send_only(socket.shared());
+    let (publish, published) = watch::channel(SendSide::default());
+    let (stopped, download_stopped) = oneshot::channel::<io::Error>();
+    let download_dev = dev.clone();
+    let download_clock = clock.clone();
+    let thread = std::thread::Builder::new()
+        .name("download".to_string())
+        .spawn(move || {
+            let result = download.block_on(download_loop(
+                download_socket,
+                download_dev,
+                download_clock,
+                published,
+            ));
+            // Ok only when the upload loop has stopped first; it has its own error then.
+            if let Err(e) = result {
+                let _ = stopped.send(e);
+            }
+        })?;
+    let result = upload.block_on(async move {
+        let download_stopped = async move {
+            download_stopped
+                .await
+                .unwrap_or_else(|_| io::Error::other("the download thread stopped"))
+        };
+        upload_loop(
+            cfg,
+            BatchSocket::new(socket),
+            dev,
+            clock,
+            publish,
+            download_stopped,
+        )
+        .await
+    });
+    // The upload loop has dropped its side of the published state, so the download loop ends.
+    // The upload runtime goes first: a download send that waits for room on the socket then
+    // ends with an error instead of waiting for a runtime that no longer runs.
+    drop(upload);
+    if thread.join().is_err() {
+        warn!("the download thread panicked");
+    }
+    result
+}
 
-impl Drop for AbortOnDrop {
+/// Aborts the task when dropped, so the device reader and writer stop with the server.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -196,29 +282,66 @@ pub(crate) async fn run_with_clock<D: PacketDevice + 'static>(
     dev: Arc<D>,
     clock: Clock,
 ) -> io::Result<()> {
-    run_on(cfg, BatchSocket::new(UdpIo::new(socket)), dev, clock).await
+    // One runtime: both loops use the same socket.
+    let upload = UdpIo::new(socket);
+    let download = upload.shared();
+    run_on(
+        cfg,
+        BatchSocket::new(upload),
+        BatchSocket::send_only(download),
+        dev,
+        clock,
+    )
+    .await
 }
 
-/// The loop. Each wake handles a batch: up to `BATCH` datagrams from the socket, or up to
-/// `BATCH` packets from the device. Each datagram or packet goes through `Server` on its own,
-/// in order, exactly as one at a time; only the replies wait in the queue until the batch is
-/// done, then go out in one flush. Packets for the device go to the writer task, so a slow
-/// device write never holds up the socket.
-pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
+/// Both loops on the current runtime: the download loop as a task of its own, the upload loop
+/// in this future.
+pub(crate) async fn run_on<I: DatagramIo, J: DatagramIo + 'static, D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    upload: BatchSocket<I>,
+    download: BatchSocket<J>,
+    dev: Arc<D>,
+    clock: Clock,
+) -> io::Result<()> {
+    let (publish, published) = watch::channel(SendSide::default());
+    let mut download = AbortOnDrop(tokio::spawn(download_loop(
+        download,
+        dev.clone(),
+        clock.clone(),
+        published,
+    )));
+    let download_stopped = async move {
+        match (&mut download.0).await {
+            Ok(Err(e)) => e,
+            Ok(Ok(())) => io::Error::other("the download loop stopped"),
+            Err(e) => io::Error::other(e),
+        }
+    };
+    upload_loop(cfg, upload, dev, clock, publish, download_stopped).await
+}
+
+/// The upload loop. Each wake handles a batch of up to `BATCH` datagrams from the socket. Each
+/// goes through `Server` on its own, in order, exactly as one at a time; only the replies wait
+/// in the queue until the batch is done, then go out in one flush. Packets for the device go to
+/// the writer task, so a slow device write never holds up the socket. Returns when the socket
+/// or the device writer fails, or with the error that stopped the download loop.
+async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     cfg: ServerConfig,
     mut socket: BatchSocket<I>,
     dev: Arc<D>,
     clock: Clock,
+    publish: watch::Sender<SendSide>,
+    download_stopped: impl Future<Output = io::Error>,
 ) -> io::Result<()> {
-    // The device is read and written in tasks of its own, so the loop below only waits on
-    // cancel-safe futures (socket receive, channel receive, timer).
-    let mut reader = DeviceReader::spawn(dev.clone());
+    // The device is written in a task of its own, so the loop below only waits on cancel-safe
+    // futures (socket receive, timer, the download loop's end).
     let mut writer = DeviceWriter::spawn(dev);
     let mut server = Server::new(cfg, clock);
     let mut datagrams = Vec::with_capacity(BATCH);
-    let mut packets = Vec::with_capacity(BATCH);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut download_stopped = std::pin::pin!(download_stopped);
     loop {
         // True after a full batch: more may be waiting.
         let mut full = false;
@@ -238,6 +361,9 @@ pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
                             }
                         }
                     }
+                    // Before anything of this batch goes out: once a reply or a written packet
+                    // is seen, the download loop can see the change too.
+                    server.publish(&publish);
                     socket.flush().await;
                     if let Some(e) = failed {
                         return Err(e);
@@ -248,17 +374,57 @@ pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
                 }
                 Err(e) => return Err(e),
             },
+            _ = tick.tick() => {
+                let now = (server.clock)();
+                server.drop_expired(now);
+                server.publish(&publish);
+            }
+            e = &mut download_stopped => return Err(e),
+        }
+        // Let the device writer run before the next batch: after a full batch, and while it has
+        // `BATCH` or more packets queued. It shares this thread, and a busy socket would
+        // otherwise keep it waiting: packets for the device would be dropped.
+        if full || writer.queued() >= BATCH {
+            writer_catch_up(&writer).await;
+        }
+    }
+}
+
+/// The download loop. Each wake handles a batch of up to `BATCH` packets from the device: the
+/// published state is read once, then each packet is checked and sealed on its own, in order,
+/// and the batch goes out in one flush. Returns `Ok` when the upload loop has stopped, and an
+/// error when the device or its reader fails.
+async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
+    mut socket: BatchSocket<I>,
+    dev: Arc<D>,
+    clock: Clock,
+    mut published: watch::Receiver<SendSide>,
+) -> io::Result<()> {
+    // The device is read in a task of its own, so the loop below only waits on cancel-safe
+    // futures (channel receive, the published state).
+    let mut reader = DeviceReader::spawn(dev);
+    let mut down = Download::new(clock);
+    let mut packets = Vec::with_capacity(BATCH);
+    loop {
+        tokio::select! {
+            // Packets first: the published state is read with each batch anyway, and the wait
+            // for a change is only set up when no packets are there.
+            biased;
             n = reader.packets.recv_many(&mut packets, BATCH) => {
                 if n == 0 {
                     return Err(io::Error::other("the device reader stopped"));
                 }
-                full = n >= BATCH;
+                match published.has_changed() {
+                    Ok(true) => down.side = published.borrow_and_update().clone(),
+                    Ok(false) => {}
+                    Err(_) => return Ok(()),
+                }
                 let mut failed = None;
                 for packet in packets.drain(..) {
                     match packet {
                         Ok(packet) => {
-                            if let Some(to) = server.on_device_packet(packet.bytes()) {
-                                socket.queue(to, &server.out);
+                            if let Some(to) = down.seal(packet.bytes()) {
+                                socket.queue(to, &down.out);
                             }
                             reader.give_back(packet.buf);
                         }
@@ -273,18 +439,15 @@ pub(crate) async fn run_on<I: DatagramIo, D: PacketDevice + 'static>(
                 if let Some(e) = failed {
                     return Err(e);
                 }
-            },
-            _ = tick.tick() => {
-                let now = (server.clock)();
-                server.drop_expired(now);
             }
-        }
-        // Let the device reader and writer run before the next batch: after a full batch, and
-        // while the writer has `BATCH` or more packets queued. They share this thread, and a
-        // busy socket would otherwise keep them waiting: the device side would fall behind,
-        // and packets for the device would be dropped.
-        if full || writer.queued() >= BATCH {
-            writer_catch_up(&writer).await;
+            // A change while no packets come: take it now, so a send key that the upload loop
+            // has dropped is not kept here.
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                down.side = published.borrow_and_update().clone();
+            }
         }
     }
 }
@@ -349,7 +512,7 @@ pub(crate) struct DeviceReader {
     /// The packets, in order. After an error nothing more comes.
     pub(crate) packets: mpsc::Receiver<io::Result<DevicePacket>>,
     free: mpsc::Sender<Vec<u8>>,
-    _task: AbortOnDrop,
+    _task: AbortOnDrop<()>,
 }
 
 impl DeviceReader {
@@ -420,7 +583,7 @@ struct DeviceWriter {
     /// How many times the runtime has run the writer task. It does not change while the
     /// writer waits for the device (or for packets).
     runs: Arc<AtomicU64>,
-    _task: AbortOnDrop,
+    _task: AbortOnDrop<()>,
 }
 
 impl DeviceWriter {
@@ -831,24 +994,124 @@ impl Server {
             .or_else(|| self.last.and_then(known))
     }
 
-    /// Seals a packet from the device into `out`. Returns where to send it.
-    fn on_device_packet(&mut self, packet: &[u8]) -> Option<SocketAddr> {
+    /// What the download loop needs now: the send halves and the return path.
+    fn send_side(&self) -> SendSide {
+        let (current, previous) = match self.sessions.as_ref() {
+            None => (None, None),
+            Some(sessions) => {
+                let current = sessions.current().sealer();
+                // `Rotating::sealer` is the previous session's while the current one is not
+                // confirmed.
+                let sending = sessions.sealer();
+                let previous = (!Arc::ptr_eq(&sending, &current)).then_some(sending);
+                (Some(current), previous)
+            }
+        };
+        SendSide {
+            current,
+            previous,
+            to: self.return_path(),
+        }
+    }
+
+    /// Publishes `send_side` for the download loop when it has changed.
+    fn publish(&self, to: &watch::Sender<SendSide>) {
+        let side = self.send_side();
+        to.send_if_modified(|published| {
+            if *published == side {
+                return false;
+            }
+            *published = side;
+            true
+        });
+    }
+}
+
+/// What the download loop sends with, as the upload loop last published it. It holds the send
+/// halves only: the receive keys, the replay windows and the paths stay with `Server`.
+#[derive(Debug, Clone, Default)]
+struct SendSide {
+    /// The current session's send half. `None` without a session.
+    current: Option<Arc<Sealer>>,
+    /// The previous session's send half while it is the one that seals: the client has not
+    /// used the current session yet (`Rotating::sealer`).
+    previous: Option<Arc<Sealer>>,
+    /// The path to send on and its address (`Server::return_path`).
+    to: Option<(u8, SocketAddr)>,
+}
+
+/// The same send half, not just an equal one.
+fn same_sealer(a: &Option<Arc<Sealer>>, b: &Option<Arc<Sealer>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+impl PartialEq for SendSide {
+    fn eq(&self, other: &SendSide) -> bool {
+        same_sealer(&self.current, &other.current)
+            && same_sealer(&self.previous, &other.previous)
+            && self.to == other.to
+    }
+}
+
+impl SendSide {
+    /// Lets go of expired send halves, as `Server::drop_expired` does with the sessions: the
+    /// previous one once it has expired (then the current one seals), and both once the current
+    /// one has expired. The download loop does this itself before each packet, so it never
+    /// seals under an expired session, even before the upload loop has published the change.
+    fn release_expired(&mut self, now: Instant) {
+        if self.current.as_ref().is_some_and(|c| c.is_expired(now)) {
+            self.current = None;
+            self.previous = None;
+        }
+        if self.previous.as_ref().is_some_and(|p| p.is_expired(now)) {
+            self.previous = None;
+        }
+    }
+
+    /// The send half that seals now, as `Rotating::sealer`.
+    fn sealer(&self) -> Option<&Sealer> {
+        self.previous.as_deref().or(self.current.as_deref())
+    }
+}
+
+/// The download loop's state: the published `SendSide` and the datagram to send.
+struct Download {
+    side: SendSide,
+    clock: Clock,
+    /// The datagram to send.
+    out: Vec<u8>,
+}
+
+impl Download {
+    fn new(clock: Clock) -> Download {
+        Download {
+            side: SendSide::default(),
+            clock,
+            out: Vec::with_capacity(MAX_DATAGRAM),
+        }
+    }
+
+    /// Seals a packet from the device into `out`. Returns where to send it. The checks and
+    /// their order are those of the single loop before: the packet, the session's age, the
+    /// return path, then the session.
+    fn seal(&mut self, packet: &[u8]) -> Option<SocketAddr> {
         let now = (self.clock)();
         if packet.len() > MAX_INNER || !is_ipv4(packet) {
             debug!(len = packet.len(), "dropped a device packet: too long or not IPv4");
             return None;
         }
-        self.drop_expired(now);
-        let (path, to) = self.return_path()?;
-        seal(
-            &mut self.sessions,
-            now,
-            Kind::Data,
-            path,
-            packet,
-            &mut self.out,
-        )
-        .then_some(to)
+        self.side.release_expired(now);
+        let (path, to) = self.side.to?;
+        let sealer = self.side.sealer()?;
+        if let Err(e) = sealer.seal(Kind::Data, path, packet, &mut self.out) {
+            debug!(error = %e, "could not seal a packet");
+            return None;
+        }
+        Some(to)
     }
 }
 

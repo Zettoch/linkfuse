@@ -43,9 +43,9 @@ see where packets were lost.
 
 ## What it does
 
-`crates/linkfuse-server/examples/bench.rs` runs `linkfuse_server::run` on one thread (a
-current-thread runtime, like the daemon) with an in-memory packet device, and a client on
-loopback that does the same handshake as the PC. Every inner packet is 1,420 bytes, the biggest
+`crates/linkfuse-server/examples/bench.rs` runs `linkfuse_server::run_threads` on two
+threads, one per direction (each with a current-thread runtime, like the daemon), with an
+in-memory packet device, and a client on loopback that does the same handshake as the PC. Every inner packet is 1,420 bytes, the biggest
 the tunnel carries.
 
 - **down** (from the internet to the PC): the device makes packets as fast as the server takes
@@ -62,7 +62,7 @@ cannot take.
 
 - Only compare runs on the same PC, with the same Docker settings, and with little else
   running. Numbers differ by 5 to 10 percent from run to run.
-- The server runs on one thread, so a PC with fewer cores than the client threads and the
+- The server runs on two threads, so a PC with fewer cores than the client threads and the
   server need gives lower numbers.
 - On loopback, sending a packet also does the receiving side's work in the sender's thread.
   So `down` is slower than `up` here. This is true of the test, not necessarily of a real

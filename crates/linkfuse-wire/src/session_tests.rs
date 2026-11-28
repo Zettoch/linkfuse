@@ -1107,6 +1107,29 @@ fn the_send_key_is_wiped_when_the_last_sealer_drops() {
     assert_eq!(take_dropped_keys(), vec![[0u8; 32]]);
 }
 
+#[test]
+fn a_sealer_expires_with_its_session() {
+    let now = Instant::now();
+    let session = Session::from_keys(1, &[1; 32], &[2; 32], false, now);
+    let sealer = session.sealer();
+    for at in [
+        now,
+        now + REJECT_AFTER_TIME - Duration::from_millis(1),
+        now + REJECT_AFTER_TIME,
+        now + REJECT_AFTER_TIME + Duration::from_secs(1),
+        // A clock that went back.
+        now - Duration::from_secs(1),
+    ] {
+        assert_eq!(sealer.is_expired(at), session.is_expired(at), "{at:?}");
+    }
+    assert!(!sealer.is_expired(now + REJECT_AFTER_TIME - Duration::from_millis(1)));
+    assert!(sealer.is_expired(now + REJECT_AFTER_TIME));
+    // The session drops; its sealer keeps its own time.
+    drop(session);
+    assert!(sealer.is_expired(now + REJECT_AFTER_TIME));
+    assert!(!sealer.is_expired(now));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tester additions (task 3): security edges of the transport.
 // ---------------------------------------------------------------------------------------------

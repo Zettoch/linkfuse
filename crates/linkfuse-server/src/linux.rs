@@ -9,7 +9,7 @@
 //! make a restart loop.
 
 use std::io::{self, IoSlice};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,7 +23,6 @@ use linkfuse_server::{
 };
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::MAX_INNER;
-use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 // The offload parts of tun-rs are public but hidden from its docs. If an update moves them,
 // the build fails; nothing changes quietly.
@@ -189,11 +188,12 @@ fn run(path: &Path, debug: bool) -> Result<(), Failure> {
             "client_key is the server's own key. Set the PC's key with set-client",
         ));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // The download thread's runtime. The upload thread's is made by `run_threads`.
+    let download = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Failure::runtime(format!("could not start: {e}")))?;
-    runtime.block_on(serve(cfg, keypair, client))
+    serve(cfg, keypair, client, download)
 }
 
 /// An error that stopped the running server, logged. systemd starts it again.
@@ -214,8 +214,25 @@ fn check_mtu(device: &str, mtu: u16) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result<(), Failure> {
-    let device = Tun::open(&cfg.tun_name).map_err(|e| {
+/// Runs the server on two threads, one per direction (`linkfuse_server::run_threads`).
+///
+/// The device is one file handle, shared by both threads. It is opened in the download
+/// thread's runtime, as that thread waits for its reads. The upload thread only writes to it,
+/// and a write to a TUN device does not wait: the kernel takes the packet at once. So there is
+/// one queue, as before (no multi-queue device), and offload keeps working. The socket is
+/// shared the other way round: one handle in the upload thread's runtime, which waits for its
+/// datagrams, and the download thread sends on it too.
+fn serve(
+    cfg: Config,
+    keypair: StaticKeypair,
+    client: PublicKey,
+    download: tokio::runtime::Runtime,
+) -> Result<(), Failure> {
+    let opened = {
+        let _download_runtime = download.enter();
+        Tun::open(&cfg.tun_name)
+    };
+    let device = opened.map_err(|e| {
         stopped(io::Error::new(
             e.kind(),
             format!(
@@ -226,7 +243,6 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result
     })?;
     check_mtu(&cfg.tun_name, device.dev.mtu().map_err(stopped)?)?;
     let socket = UdpSocket::bind(SocketAddr::V4(cfg.listen))
-        .await
         .map_err(|e| {
             stopped(io::Error::new(
                 e.kind(),
@@ -245,9 +261,7 @@ async fn serve(cfg: Config, keypair: StaticKeypair, client: PublicKey) -> Result
         client,
         client_inner: DEFAULT_CLIENT_INNER,
     };
-    linkfuse_server::run(server_cfg, socket, Arc::new(device))
-        .await
-        .map_err(stopped)
+    linkfuse_server::run_threads(server_cfg, socket, Arc::new(device), download).map_err(stopped)
 }
 
 /// The most packets one offload read may hold. The service sets the device's `gso_max_segs`

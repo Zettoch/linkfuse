@@ -1,8 +1,9 @@
 //! A loopback throughput benchmark of the server core. Dev only: it is not shipped and not part
 //! of LinkFuse. See tests/docker/bench/README.md.
 //!
-//! It runs `linkfuse_server::run` on one thread (a current-thread runtime, as the daemon does)
-//! with an in-memory device, and a client on loopback that does the same handshake as the PC.
+//! It runs `linkfuse_server::run_threads` (two threads, one per direction, each with a
+//! current-thread runtime, as the daemon does) with an in-memory device, and a client on
+//! loopback that does the same handshake as the PC.
 //! The numbers are for comparing one version of the server with another on the same machine,
 //! not for judging a network. The server runs on Linux in the real world, so run the benchmark
 //! on Linux (tests/docker/bench/run.sh does that in Docker).
@@ -196,14 +197,12 @@ fn run(opts: &Options) -> io::Result<bool> {
         client: client_pair.public,
         client_inner: DEFAULT_CLIENT_INNER,
     };
+    // Two threads, one per direction, as the daemon runs it.
     let server = thread::spawn(move || -> io::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let download = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async move {
-            let socket = tokio::net::UdpSocket::from_std(server_socket)?;
-            linkfuse_server::run(cfg, socket, device).await
-        })
+        linkfuse_server::run_threads(cfg, server_socket, device, download)
     });
 
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;

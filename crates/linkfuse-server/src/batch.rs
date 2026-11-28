@@ -1,4 +1,5 @@
-//! The UDP socket of the server loop, in batches: many datagrams per system call.
+//! The UDP socket of the server loops, in batches: many datagrams per system call. The upload
+//! loop receives and sends; the download loop only sends (`BatchSocket::send_only`).
 //!
 //! Receiving: on Linux one `recvmmsg` call takes up to `BATCH` messages, and UDP GRO lets the
 //! kernel hand over a run of datagrams from one sender as one message, which is split here at
@@ -17,6 +18,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Range;
+use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 use tracing::debug;
@@ -116,6 +118,22 @@ impl<I: DatagramIo> BatchSocket<I> {
         }
     }
 
+    /// A socket that only sends: the download loop's. It has no receive buffers, so
+    /// `recv_batch` refuses.
+    pub(crate) fn send_only(io: I) -> BatchSocket<I> {
+        BatchSocket {
+            io,
+            recv_buf: Vec::new(),
+            recv_meta: Vec::new(),
+            filled: 0,
+            next: 0,
+            offset: 0,
+            send_buf: Vec::new(),
+            queued: Vec::with_capacity(BATCH),
+            gso: true,
+        }
+    }
+
     /// Receives the next datagrams: at most `BATCH`, each as its source and its bytes in the
     /// receive buffer (see `received`). Waits when there are none. A GRO run longer than what
     /// is left of the batch is given out over several calls. Cancel-safe: nothing changes
@@ -125,6 +143,12 @@ impl<I: DatagramIo> BatchSocket<I> {
         out: &mut Vec<(SocketAddr, Range<usize>)>,
     ) -> io::Result<()> {
         out.clear();
+        if self.recv_meta.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this socket only sends",
+            ));
+        }
         if self.next >= self.filled {
             loop {
                 self.io.readable().await?;
@@ -288,7 +312,7 @@ fn refuses_gso(e: &io::Error) -> bool {
 
 /// The real UDP socket.
 pub(crate) struct UdpIo {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     max_segments: usize,
 }
 
@@ -301,8 +325,16 @@ impl UdpIo {
         #[cfg(not(target_os = "linux"))]
         let max_segments = 1;
         UdpIo {
-            socket,
+            socket: Arc::new(socket),
             max_segments,
+        }
+    }
+
+    /// The same socket, for the other loop on the same runtime.
+    pub(crate) fn shared(&self) -> UdpIo {
+        UdpIo {
+            socket: Arc::clone(&self.socket),
+            max_segments: self.max_segments,
         }
     }
 }
@@ -927,6 +959,25 @@ mod tests {
         s.flush().await;
         assert_eq!(net.sent().len(), 6);
         assert!(net.sends().iter().all(|c| c.segment.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_send_only_socket_sends_and_refuses_to_receive() {
+        let net = FakeNet::new(64);
+        let mut s = BatchSocket::send_only(FakeIo(net.clone()));
+        net.push_one(addr(1), &[1]);
+        let mut out = Vec::new();
+        let err = s.recv_batch(&mut out).await.expect_err("no receive");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(out.is_empty());
+        // The datagram is still there for the socket that receives.
+        let mut r = BatchSocket::new(FakeIo(net.clone()));
+        assert_eq!(batch(&mut r).await, vec![(addr(1), vec![1])]);
+        for tag in 0..3 {
+            s.queue(addr(2), &datagram(tag, 10));
+        }
+        s.flush().await;
+        assert_eq!(net.sent().len(), 3);
     }
 
     #[tokio::test]

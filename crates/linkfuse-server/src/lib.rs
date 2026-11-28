@@ -12,7 +12,7 @@ pub mod keyfile;
 pub mod testing;
 
 pub use crate::core::{
-    DEFAULT_CLIENT_INNER, Ipv4Net, MAX_READ_BATCH, PacketDevice, ServerConfig, run,
+    DEFAULT_CLIENT_INNER, Ipv4Net, MAX_READ_BATCH, PacketDevice, ServerConfig, run, run_threads,
 };
 
 /// Checks the length of one read from a packet device. A read of 0 bytes means the device is

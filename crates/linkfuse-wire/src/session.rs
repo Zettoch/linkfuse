@@ -711,6 +711,13 @@ impl Sealer {
             .ok()
     }
 
+    /// True once the session of this sealer is 180 s old: it must not seal any more. The same
+    /// rule as `Session::is_expired`. A holder on another thread checks this itself, so it never
+    /// seals under an old session while it waits for news from the session's owner.
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created) >= REJECT_AFTER_TIME
+    }
+
     /// Seals `payload` into one datagram, written to `out` (cleared first).
     pub fn seal(
         &self,
@@ -864,6 +871,9 @@ impl Session {
     }
 
     /// True once a new handshake is due: the session is 120 s old, or has sent 2^60 messages.
+    /// The message count is read with a Relaxed load, so it may lag a little while another
+    /// thread seals with the same `Sealer`. The limit itself is still kept: `take_counter`
+    /// refuses the counter at the limit.
     pub fn needs_rekey(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.sealer.created) >= REKEY_AFTER_TIME
             || self.sealer.next_counter() >= REKEY_AFTER_MESSAGES
@@ -871,7 +881,7 @@ impl Session {
 
     /// True once the session is 180 s old and must not be used any more.
     pub fn is_expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.sealer.created) >= REJECT_AFTER_TIME
+        self.sealer.is_expired(now)
     }
 }
 

@@ -20,8 +20,8 @@ use tracing::{debug, info, warn};
 
 use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
-    BACKOFF_FIRST, BACKOFF_MAX, HANDSHAKE_TIMEOUT, Net, PathSocket, Shared, TunnelParams,
-    TunnelState, UNAVAILABLE_AFTER, is_transient,
+    BACKOFF_FIRST, BACKOFF_MAX, Net, PathSocket, Shared, TunnelParams, TunnelState,
+    UNAVAILABLE_AFTER, handshake_wait, is_transient,
 };
 
 /// Batches from the reader tasks that wait for the client task. With `RECV_BATCH`, at most
@@ -90,6 +90,9 @@ struct Path<S> {
     reopen_at: Instant,
     /// Whether it was dead at the last check, to report the change once.
     was_dead: bool,
+    /// Handshake attempts on this path that got no answer, since the last one that did. It
+    /// sets how long the next attempt waits (`handshake_wait`).
+    handshakes_failed: u32,
 }
 
 impl<S> Path<S> {
@@ -324,8 +327,13 @@ impl<N: Net> Client<N> {
             self.set_unavailable(now);
         }
 
-        if self.handshake.as_ref().is_some_and(|h| now >= h.deadline) {
+        if let Some(h) = self.handshake.as_ref().filter(|h| now >= h.deadline) {
             debug!("no answer to the tunnel handshake on this path");
+            // The next try on this path waits longer.
+            let link = h.link;
+            if let Some(i) = self.path_index(link) {
+                self.paths[i].handshakes_failed = self.paths[i].handshakes_failed.saturating_add(1);
+            }
             self.handshake = None;
             self.next_attempt(now);
         }
@@ -487,6 +495,7 @@ impl<N: Net> Client<N> {
                 health: Health::default(),
                 reopen_at: now,
                 was_dead: false,
+                handshakes_failed: 0,
             });
             self.next_choose = now;
         }
@@ -706,7 +715,7 @@ impl<N: Net> Client<N> {
                 self.handshake = Some(Handshake {
                     init,
                     link,
-                    deadline: now + HANDSHAKE_TIMEOUT,
+                    deadline: now + handshake_wait(self.paths[i].handshakes_failed),
                 });
                 return;
             }
@@ -750,6 +759,7 @@ impl<N: Net> Client<N> {
             None => self.sessions = Some(Rotating::new(session)),
         }
         self.paths[i].health.on_valid();
+        self.paths[i].handshakes_failed = 0;
         self.last_valid = Some(now);
         self.backoff = BACKOFF_FIRST;
         self.next_round = now;

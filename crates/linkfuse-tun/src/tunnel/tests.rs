@@ -63,6 +63,8 @@ struct ShimState {
     lose_path_actives: AtomicUsize,
     /// Links whose sends the system refuses with `WouldBlock` (a full socket buffer).
     refused: Mutex<HashSet<Ipv4Addr>>,
+    /// Handshake responses on these links reach the client this much later.
+    slow_responses: Mutex<HashMap<Ipv4Addr, Duration>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,6 +177,11 @@ impl ShimNet {
         } else {
             r.remove(&ip);
         }
+    }
+
+    /// Handshake responses on `ip` reach the client `by` later (a phone whose upload is full).
+    fn slow_responses(&self, ip: Ipv4Addr, by: Duration) {
+        self.state.slow_responses.lock().expect("lock").insert(ip, by);
     }
 
     /// Every socket open now fails from now on, the way sockets do after the PC slept.
@@ -300,27 +307,38 @@ impl PathSocket for ShimSocket {
         let serial = self.serial;
         loop {
             let mut forged = self.forged_rx.lock().await;
-            tokio::select! {
+            // The arms only decide; the late delivery below waits outside the `select!`.
+            let n = tokio::select! {
                 biased;
                 f = forged.recv() => {
                     if let Some(d) = f {
                         buf[..d.len()].copy_from_slice(&d);
                         return Ok(d.len());
                     }
+                    continue;
                 }
                 got = self.inner.recv(buf) => {
                     let n = got?;
                     if self.is_broken() {
                         return Err(broken_pipe());
                     }
-                    if !self.is_dropped() {
-                        let mut got = self.state.received.lock().expect("lock");
-                        *got.entry(self.local).or_default() += n as u64;
-                        return Ok(n);
+                    if self.is_dropped() {
+                        continue;
                     }
+                    n
                 }
                 _ = broken.wait_for(|&b| b > serial) => return Err(broken_pipe()),
+            };
+            drop(forged);
+            let slow = (buf.get(1) == Some(&(Kind::HandshakeResp as u8)))
+                .then(|| self.state.slow_responses.lock().expect("lock").get(&self.local).copied())
+                .flatten();
+            if let Some(by) = slow {
+                tokio::time::sleep(by).await;
             }
+            let mut got = self.state.received.lock().expect("lock");
+            *got.entry(self.local).or_default() += n as u64;
+            return Ok(n);
         }
     }
 
@@ -1057,7 +1075,7 @@ async fn handshake_backoff_is_1_2_4_8_16_30_30_seconds() {
     r.net.drop_link(PHONE, true);
     let t0 = Instant::now();
     let mut states = Vec::new();
-    while t0.elapsed() < 110 * SEC {
+    while t0.elapsed() < 140 * SEC {
         r.step(Duration::from_millis(50)).await;
         let at = t0.elapsed();
         if at == Duration::from_millis(1500) || at == Duration::from_millis(2100) {
@@ -1067,21 +1085,29 @@ async fn handshake_backoff_is_1_2_4_8_16_30_30_seconds() {
     assert_eq!(states[0], TunnelState::Connecting);
     assert!(matches!(states[1], TunnelState::Unavailable { .. }), "{:?}", states[1]);
 
-    // A round tries home, then (1 s later) the phone; it fails 2 s after it began. The next
-    // round starts after the backoff: rounds begin at 0, 3, 7, 13, 23, 41, 73, 105 s.
+    // A round tries home, then the phone right after home's wait ran out. Each path waits
+    // 1 s on its first try, 2 s on its second and 3 s from the third on, so a round lasts 2,
+    // 4, then 6 s. The next round starts after the backoff: rounds begin at 0, 3, 9, 19, 33,
+    // 55, 91, 127 s.
     let tol = Duration::from_millis(60);
     let starts = init_times(&r.net, HOME, t0);
-    let expected_secs = [0, 3, 7, 13, 23, 41, 73, 105];
+    let expected_secs = [0, 3, 9, 19, 33, 55, 91, 127];
     assert_eq!(starts.len(), expected_secs.len(), "{starts:?}");
     for (got, want) in starts.iter().zip(expected_secs) {
         assert!(near(*got, Duration::from_secs(want), tol), "{starts:?}");
     }
     let phone = init_times(&r.net, PHONE, t0);
-    assert_eq!(phone.len(), expected_secs.len(), "{phone:?}");
-    for (got, want) in phone.iter().zip(expected_secs) {
-        assert!(near(*got, Duration::from_secs(want + 1), tol), "{phone:?}");
+    let expected_phone_secs = [1, 5, 12, 22, 36, 58, 94, 130];
+    assert_eq!(phone.len(), expected_phone_secs.len(), "{phone:?}");
+    for (got, want) in phone.iter().zip(expected_phone_secs) {
+        assert!(near(*got, Duration::from_secs(want), tol), "{phone:?}");
     }
-    let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs() - 2).collect();
+    let round_secs = [2, 4, 6, 6, 6, 6, 6];
+    let gaps: Vec<u64> = starts
+        .windows(2)
+        .zip(round_secs)
+        .map(|(w, round)| (w[1] - w[0]).as_secs() - round)
+        .collect();
     assert_eq!(gaps, vec![1, 2, 4, 8, 16, 30, 30]);
 }
 
@@ -1091,8 +1117,9 @@ async fn a_completed_handshake_resets_the_backoff() {
     r.net.drop_link(HOME, true);
     r.net.drop_link(PHONE, true);
     let t0 = Instant::now();
-    // Rounds at 0 and 3 s failed, the one at 7 s fails at 9 s: the wait is 4 s now.
-    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    // Rounds at 0 and 3 s failed (the second at 7 s): the wait is 2 s now, and the next round
+    // starts at 9 s.
+    r.run_for(8 * SEC, Duration::from_millis(50)).await;
     r.net.drop_link(HOME, false);
     r.net.drop_link(PHONE, false);
     r.wait_up_on("home", 10 * SEC).await;
@@ -1104,10 +1131,81 @@ async fn a_completed_handshake_resets_the_backoff() {
     r.run_for(25 * SEC, Duration::from_millis(50)).await;
     let after: Vec<Duration> = init_times(&r.net, HOME, t0).into_iter().filter(|t| *t > up_at).collect();
     assert!(after.len() >= 2, "{after:?}");
-    // The round after the failed one starts 2 s (the round) + 1 s (the first backoff) later,
-    // not after the 8 s the old backoff would have reached.
+    // The round after the failed one starts 4 s (home waits 1 s again, the phone 3 s: it never
+    // answered) + 1 s (the first backoff) later, not after the 8 s the old backoff would have
+    // reached.
     let gap = after[1] - after[0];
-    assert!(near(gap, 3 * SEC, Duration::from_millis(60)), "{after:?}");
+    assert!(near(gap, 5 * SEC, Duration::from_millis(60)), "{after:?}");
+}
+
+#[test]
+fn handshake_wait_steps_are_1_2_3_seconds() {
+    assert_eq!(handshake_wait(0), SEC);
+    assert_eq!(handshake_wait(1), 2 * SEC);
+    assert_eq!(handshake_wait(2), 3 * SEC);
+    assert_eq!(handshake_wait(3), 3 * SEC);
+    assert_eq!(handshake_wait(u32::MAX), 3 * SEC);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_answer_after_two_failures_is_still_accepted() {
+    let mut r = Rig::new().await;
+    // Home answers 2.5 s late; the phone does not answer at all. Home's tries wait 1 s, then
+    // 2 s (both too short), then 3 s: the third try at 9 s gets its answer at 11.5 s.
+    r.net.slow_responses(HOME, Duration::from_millis(2500));
+    r.net.drop_link(PHONE, true);
+    r.wait_up_on("home", 13 * SEC).await;
+    assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 3, "up on the third try");
+    assert!(r.both_ways(1, 2 * SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_resets_the_wait() {
+    let mut r = Rig::new().await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let t0 = Instant::now();
+    // Round 3 (home at 9 s) waits 3 s on each path.
+    r.run_for(13 * SEC, Duration::from_millis(50)).await;
+    let tol = Duration::from_millis(60);
+    let (home, phone) = (init_times(&r.net, HOME, t0), init_times(&r.net, PHONE, t0));
+    assert!(near(phone[2] - home[2], 3 * SEC, tol), "{home:?} {phone:?}");
+
+    // Only home comes back: its next try is answered, and its wait is 1 s again. The phone
+    // never answered, so it keeps waiting 3 s.
+    r.net.drop_link(HOME, false);
+    r.wait_up_on("home", 15 * SEC).await;
+    let up_at = Instant::now() - t0;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    r.net.drop_link(HOME, true);
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    let home: Vec<Duration> = init_times(&r.net, HOME, t0).into_iter().filter(|t| *t > up_at).collect();
+    let phone: Vec<Duration> = init_times(&r.net, PHONE, t0).into_iter().filter(|t| *t > up_at).collect();
+    assert!(!home.is_empty() && !phone.is_empty(), "{home:?} {phone:?}");
+    assert!(near(phone[0] - home[0], SEC, tol), "{home:?} {phone:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fail_open_still_comes_after_5_s() {
+    let r = Rig::new().await;
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    let t0 = Instant::now();
+    let mut unavailable_at = None;
+    while t0.elapsed() < 20 * SEC {
+        r.step(Duration::from_millis(50)).await;
+        let unavailable = matches!(r.state(), TunnelState::Unavailable { .. });
+        match (unavailable, unavailable_at) {
+            (true, None) => unavailable_at = Some(t0.elapsed()),
+            // Once unavailable it stays so, through the longer tries of later rounds.
+            (false, Some(at)) => panic!("available again after {at:?}: {:?}", r.state()),
+            _ => {}
+        }
+    }
+    // The first round (1 s per path) ends at 2 s, as in 0.6, well before 5 s.
+    let at = unavailable_at.expect("unavailable");
+    assert!(near(at, 2 * SEC, Duration::from_millis(100)), "{at:?}");
+    assert!(at <= 5 * SEC);
 }
 
 #[tokio::test(start_paused = true)]

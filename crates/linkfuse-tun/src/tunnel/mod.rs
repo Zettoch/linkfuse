@@ -21,7 +21,8 @@
 //!
 //! The tunnel is `Unavailable` after 5 s without a valid packet on any path, or when a
 //! handshake round fails. The caller then sends new flows directly (fail-open). Handshakes are
-//! retried after 1, 2, 4 … 30 s. Sessions are rekeyed when `Session::needs_rekey` says so.
+//! retried after 1, 2, 4 … 30 s. One try on a path waits 1 s for the answer, 2 s after a failed
+//! try on that path, and 3 s after two or more (see [`handshake_wait`]). Sessions are rekeyed when `Session::needs_rekey` says so.
 //!
 //! Every datagram sent or received, keep-alives included, counts as data use of its link. The
 //! IP packets carried (without the tunnel's headers and keep-alives) are counted apart in
@@ -55,8 +56,14 @@ pub use self::slot::{STOP_WAIT, SlotClient, StartClient, TunnelCounters, TunnelS
 /// No valid packet on any path for this long: the tunnel is unavailable.
 pub const UNAVAILABLE_AFTER: Duration = Duration::from_secs(5);
 
-/// How long one handshake attempt on one path waits for the server's answer.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long one handshake attempt on a path waits for the server's answer, after
+/// `failed_in_a_row` attempts on that path got none: 1 s, then 2 s, then 3 s. A phone whose
+/// upload is full can need more than 1 s a few times in a row. Only the wait of one try grows:
+/// the tunnel still counts as unavailable when the round fails or after 5 s without a valid
+/// packet.
+pub fn handshake_wait(failed_in_a_row: u32) -> Duration {
+    Duration::from_secs(u64::from(failed_in_a_row.min(2)) + 1)
+}
 
 /// The first wait after a failed handshake round. It doubles after each failed round.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);

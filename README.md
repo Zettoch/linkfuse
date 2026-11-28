@@ -67,8 +67,10 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
   administrator;
 - gives `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse` (where the [pairing records](#pairing) are) its
-  own permissions: SYSTEM and Administrators can change it, Users can only read it. If that
-  fails, it says so, and the records still work;
+  own permissions: SYSTEM and Administrators can change it, Users can only read it, and so can
+  a key's owner. It does this on every install. If that fails, it says so, and the records
+  still work. Only the install sets them: a build run from `target\` keeps the permissions of
+  `HKEY_LOCAL_MACHINE\SOFTWARE`;
 - runs the installed `linkfuse.exe server confirm`. Only if your config file has a tunnel
   pairing without a [pairing record](#pairing) (as after an update from 0.6), it shows the
   server and its key's fingerprint and asks "Confirm? (y/N)". Answer yes only if that is your

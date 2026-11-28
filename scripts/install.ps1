@@ -16,7 +16,8 @@
     it shows what and asks before it installs. The answer is no by default.
 
     After copying, it gives HKLM\SOFTWARE\LinkFuse, where the pairing records are, its own
-    permissions: SYSTEM and Administrators can change it, Users can only read it.
+    permissions: SYSTEM and Administrators can change it, Users can only read it, and the owner
+    of a key below it can only read it too. This is done on every install.
 
     Then it runs the installed linkfuse.exe server confirm. Only if your config file
     has a tunnel pairing without a pairing record (as after an update from 0.6), that shows the
@@ -224,8 +225,10 @@ try {
     # The pairing records live under HKLM\SOFTWARE\LinkFuse. Give that key its own permissions,
     # not the ones of HKLM\SOFTWARE: SYSTEM and Administrators may change it, Users may only read
     # it, for it and every key below it. Owner: Administrators. Otherwise a Windows setting
-    # (objects owned by their creator) could let your own programs change the records. In the
-    # 64-bit view, the one LinkFuse reads. If this fails, the records still work as before.
+    # (objects owned by their creator) could let your own programs change the records. OWNER
+    # RIGHTS may only read: a key's owner (you, under that setting) gets no hidden right to change
+    # its permissions. Set on every install, also when the key is already there. In the 64-bit
+    # view, the one LinkFuse reads. If this fails, the records still work as before.
     $hklm = $null
     $key = $null
     try {
@@ -237,7 +240,10 @@ try {
         $open = [Security.AccessControl.RegistryRights]'ReadKey, ChangePermissions, TakeOwnership'
         $key = $hklm.OpenSubKey('SOFTWARE\LinkFuse', $check, $open)
         if ($null -eq $key) { throw 'the key was not found after it was made' }
-        $sid = { param($type) New-Object Security.Principal.SecurityIdentifier ([Security.Principal.WellKnownSidType]$type, $null) }
+        $sid = {
+            param($type)
+            New-Object Security.Principal.SecurityIdentifier ([Security.Principal.WellKnownSidType]$type, $null)
+        }
         $admins = & $sid 'BuiltinAdministratorsSid'
         $acl = New-Object Security.AccessControl.RegistrySecurity
         # Protected: no permissions inherited from HKLM\SOFTWARE.
@@ -245,16 +251,27 @@ try {
         $acl.SetOwner($admins)
         $full = [Security.AccessControl.RegistryRights]::FullControl
         $read = [Security.AccessControl.RegistryRights]::ReadKey
-        foreach ($rule in @(@((& $sid 'LocalSystemSid'), $full), @($admins, $full), @((& $sid 'BuiltinUsersSid'), $read))) {
+        # OWNER RIGHTS (S-1-3-4) has no WellKnownSidType name.
+        $ownerRights = New-Object Security.Principal.SecurityIdentifier 'S-1-3-4'
+        $rules = @(
+            @((& $sid 'LocalSystemSid'), $full),
+            @($admins, $full),
+            @((& $sid 'BuiltinUsersSid'), $read),
+            @($ownerRights, $read)
+        )
+        foreach ($rule in $rules) {
             # For this key and every key below it.
             $acl.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule ($rule[0], $rule[1],
-                [Security.AccessControl.InheritanceFlags]::ContainerInherit, [Security.AccessControl.PropagationFlags]::None,
+                [Security.AccessControl.InheritanceFlags]::ContainerInherit,
+                [Security.AccessControl.PropagationFlags]::None,
                 [Security.AccessControl.AccessControlType]::Allow)))
         }
         $key.SetAccessControl($acl)
         Write-Host '  pairing records: only administrators can change HKLM\SOFTWARE\LinkFuse'
     } catch {
-        Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse could not be set ($($_.Exception.Message)). The pairing records still work." -ForegroundColor Yellow
+        $why = $_.Exception.Message
+        Write-Host "  The permissions of HKLM\SOFTWARE\LinkFuse could not be set ($why)." -ForegroundColor Yellow
+        Write-Host '  The pairing records still work.' -ForegroundColor Yellow
     } finally {
         if ($key) { $key.Dispose() }
         if ($hklm) { $hklm.Dispose() }

@@ -50,7 +50,9 @@ triggers narrow. Install with `scripts\install.cmd` (self-elevates, checks the w
 SHA-256, checks a `target\release` build against the source file times (no git;
 `install.ps1 -CheckOnly` tries the check without installing; edits to test code, the server or
 icongen also flag it, and a rebuild can't clear that), copies to `C:\Program Files\LinkFuse`,
-makes run-as-admin shortcuts); remove with `scripts\uninstall.cmd`.
+makes run-as-admin shortcuts, sets a protected DACL on `HKLM\SOFTWARE\LinkFuse` on every install:
+`O:BAD:P(A;CI;KR;;;OW)(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)`; only the install sets it, so a build
+run from `target\` keeps the inherited ACL); remove with `scripts\uninstall.cmd`.
 
 Running whole-system mode needs `wintun.dll` 0.14.1 amd64 next to the exe (its SHA-256 is pinned
 in `crates/linkfuse-tun/src/dll.rs`). For development it lives in `third_party/wintun/`

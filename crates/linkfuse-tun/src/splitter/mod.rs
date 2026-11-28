@@ -28,9 +28,9 @@
 //! next segment gets a reset ([`Verdict::RefuseTcp`]) and the program reconnects at once:
 //! forgotten connections are remembered for [`FORGOTTEN_TCP_TTL`] (see [`FlowTable`]). A flow
 //! that never had a reply has nothing to keep and is forgotten at once. When the tunnel client
-//! is stopped (mode Off, a new server), [`Splitter::forget_tunnel_flows`] forgets them at once:
-//! there is no tunnel to wait for. It forgets the direct TCP connections too: in mode Off their
-//! end would go unseen.
+//! is stopped (mode Off, a new server), [`Splitter::forget_flows_of_stopped_client`] forgets
+//! them at once: there is no tunnel to wait for. It forgets the direct TCP connections too: in
+//! mode Off their end would go unseen.
 //!
 //! Finding a flow's program is slow (a blocking system call). It is asked only when it can
 //! change the route: mode Only listed or All except, an app list with entries, and no listed
@@ -1093,13 +1093,15 @@ impl Splitter {
         }
     }
 
-    /// Forgets every flow that goes through the tunnel (call it when the tunnel client stops:
-    /// mode Off, a new server). Returns how many. A UDP flow's next packet is decided again; a
-    /// TCP connection's next packet gets a reset ([`Verdict::RefuseTcp`]), so its program
-    /// reconnects (see [`FlowTable`]). Waiting flows are left alone: they are decided with the
-    /// tunnel state at their answer. Direct TCP connections are forgotten too (see
-    /// [`FlowTable::forget_tunnel_and_direct_tcp_flows`]); they are not counted.
-    pub fn forget_tunnel_flows(&mut self, now: Instant) -> usize {
+    /// Call it when the tunnel client stops (mode Off, a new server): it forgets every flow that
+    /// goes through the tunnel, and the direct TCP connections too. Returns how many tunnel
+    /// flows were forgotten (the direct TCP connections are not counted). A UDP flow's next
+    /// packet is decided again; a tunnel TCP connection's next packet gets a reset
+    /// ([`Verdict::RefuseTcp`]), so its program reconnects (see [`FlowTable`]). A direct TCP
+    /// connection that goes on is stored again, direct, by its next packet (see
+    /// [`FlowTable::forget_tunnel_and_direct_tcp_flows`]). Waiting flows are left alone: they
+    /// are decided with the tunnel state at their answer.
+    pub fn forget_flows_of_stopped_client(&mut self, now: Instant) -> usize {
         self.flows.forget_tunnel_and_direct_tcp_flows(now)
     }
 
@@ -1155,7 +1157,8 @@ impl Splitter {
 
     /// Follows the tunnel's state; call it every tick (100 ms or so). Once the tunnel has been
     /// down for [`TUNNEL_DOWN_GRACE`], its flows are forgotten, once per outage, as with
-    /// [`Splitter::forget_tunnel_flows`]. Returns how many were forgotten then.
+    /// [`Splitter::forget_flows_of_stopped_client`] (but the direct TCP connections stay).
+    /// Returns how many were forgotten then.
     pub fn watch_tunnel(&mut self, now: Instant) -> Option<usize> {
         self.tunnel_is_up(now);
         if !self.grace_over(now) {

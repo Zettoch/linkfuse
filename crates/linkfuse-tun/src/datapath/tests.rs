@@ -708,7 +708,7 @@ async fn mode_off_with_forgotten_connections_stores_no_direct_tcp() {
     assert!(rig.dispatch.ipv4(&tunnel_open, t0).await);
     rig.dispatch.note_written(&reply_to(&tunnel_open, |b| b.syn().ack(1_001)), t0);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     // The direct connection's packets now pass the splitter: to the stack, nothing stored.
     assert!(!rig.dispatch.skips_splitter(&direct_data));
     for p in [&direct_data, &direct_fin] {
@@ -754,7 +754,7 @@ fn only_non_udp_ipv4_in_mode_off_skips_the_splitter() {
     let t0 = Instant::now();
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     assert_eq!(lock(&rig.dispatch.splitter).route(&syn(2, SITE, 443), t0), crate::splitter::Verdict::Tunnel);
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert!(!rig.dispatch.skips_splitter(&syn(1, SITE, 443)));
     assert!(!rig.dispatch.skips_splitter(&reply_to(&syn(1, SITE, 443), |b| b.ack(1))));
@@ -2211,7 +2211,7 @@ async fn reply_on_a_tunnel_flow_passes() {
     let replies = [reply_to(&out, |b| b.syn().ack(1)), reply_to(&out, |b| b.ack(1)), reply_to(&out, |b| b.ack(1).fin())];
     assert_eq!(through_downstream(s.clone(), &replies).await, replies.to_vec());
     // Once the tunnel's flows are forgotten (it went down), their replies are dropped too.
-    lock(&s).forget_tunnel_flows(now);
+    lock(&s).forget_flows_of_stopped_client(now);
     assert!(through_downstream(s, &replies).await.is_empty());
 }
 
@@ -2298,7 +2298,7 @@ async fn fragments_of_a_reply_pass_after_their_first_fragment() {
     assert_eq!(through_downstream(s.clone(), &[rest.clone(), other_id.clone()]).await, Vec::<Vec<u8>>::new());
     assert_eq!(through_downstream(s.clone(), &[first.clone(), rest.clone(), other_id]).await, vec![first.clone(), rest.clone()]);
     // A fragment of a datagram for a direct flow, or of a flow that was forgotten, is dropped.
-    lock(&s).forget_tunnel_flows(now);
+    lock(&s).forget_flows_of_stopped_client(now);
     assert!(through_downstream(s.clone(), std::slice::from_ref(&rest)).await.is_empty());
     assert!(through_downstream(s.clone(), &[first, rest]).await.is_empty());
     assert!(lock(&s).reply_fragments_len() <= crate::splitter::FRAGMENTS_MAX);
@@ -2803,7 +2803,7 @@ fn seg_with(payload: &[u8], seq: u32, flags: impl FnOnce(PacketBuilderStep<TcpHe
 async fn every_reset_is_a_valid_packet_with_the_right_sequence_and_ack_numbers() {
     let t0 = Instant::now();
     let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     let big = [9u8; 1400];
     let mut with_trailing = seg_with(&[1, 2], 7_000, |b| b.psh());
     with_trailing.extend_from_slice(&[0xee; 6]);
@@ -2849,7 +2849,7 @@ async fn every_reset_is_a_valid_packet_with_the_right_sequence_and_ack_numbers()
 async fn the_program_gets_one_reset_per_segment_and_a_remote_party_gets_none() {
     let t0 = Instant::now();
     let (mut rig, open, data) = rig_with_tunnel_connection(t0).await;
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     // Ten segments, ten resets: never more per segment.
     for _ in 0..10 {
         assert!(rig.dispatch.ipv4(&data, t0 + secs(1)).await);
@@ -2889,7 +2889,7 @@ async fn the_program_gets_one_reset_per_segment_and_a_remote_party_gets_none() {
 async fn a_full_reset_queue_never_blocks_the_reader_and_the_next_segment_gets_one() {
     let t0 = Instant::now();
     let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     let (tx, mut rx) = mpsc::channel(1);
     rig.dispatch.replies = tx;
     for _ in 0..5 {
@@ -2910,7 +2910,7 @@ async fn a_full_reset_queue_never_blocks_the_reader_and_the_next_segment_gets_on
 async fn ipv6_is_untouched_by_the_record() {
     let t0 = Instant::now();
     let (mut rig, _, _) = rig_with_tunnel_connection(t0).await;
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     let mut v6 = Vec::new();
     PacketBuilder::ipv6([0x20; 16], [0x30; 16], 64).tcp(40_100, 443, 1, 100).ack(6).write(&mut v6, &[1]).expect("build");
     assert_eq!(lock(&rig.dispatch.splitter).route(&v6, t0), crate::splitter::Verdict::Stack);
@@ -2938,7 +2938,7 @@ async fn no_false_resets_for_live_tunnel_flows_direct_flows_and_flows_decided_ag
         rig.dispatch.note_written(&reply_to(p, |x| x.syn().ack(1_001)), t0);
     }
     let data = |sport: u16, dst: Ipv4Addr| tcp(sport, dst, 443, |x| x.ack(6).psh());
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     // B reconnects with a bare SYN: a new flow, decided again (the tunnel is up).
     assert!(rig.dispatch.ipv4(&b, t0 + secs(1)).await);
     assert_eq!(rig.tunnel.sent().len(), 3);
@@ -2972,7 +2972,7 @@ async fn a_forgotten_connection_is_reset_until_30_min_after_it_was_forgotten_not
     let t0 = Instant::now();
     let (mut rig, _, data) = rig_with_tunnel_connection(t0).await;
     // The connection idles for 100 s, then is forgotten.
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0 + secs(100));
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0 + secs(100));
     // An idle SSH or IMAP IDLE keepalive about 29 minutes later still gets its reset.
     for at in [100, 100 + 29 * 60, 100 + 30 * 60 - 1] {
         assert!(rig.dispatch.ipv4(&data, t0 + secs(at)).await);
@@ -2991,7 +2991,7 @@ async fn a_first_fragment_of_a_forgotten_connection_is_dropped_quietly_and_so_is
     let whole = seg_with(&[1, 2], 1_000, |b| b.ack(6));
     let first = as_fragment(&whole, 21, true, 0);
     let rest = as_fragment(&whole[..28], 21, false, 3);
-    lock(&rig.dispatch.splitter).forget_tunnel_flows(t0);
+    lock(&rig.dispatch.splitter).forget_flows_of_stopped_client(t0);
     assert!(rig.dispatch.ipv4(&first, t0).await);
     assert!(rig.dispatch.ipv4(&rest, t0).await);
     assert!(rig.stack_got().is_empty(), "neither fragment reaches the stack (it would drop the connection silently anyway)");

@@ -395,7 +395,7 @@ fn forget_tunnel_flows_resets_their_connections_and_decides_udp_again() {
     assert_eq!(rig.route(&syn(46_002, BANK, 443), now), Verdict::Stack);
     // The tunnel client stops (mode Off, a new server).
     rig.up.store(false, Ordering::Relaxed);
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 2);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 2);
     assert_eq!(rig.splitter.flows().len(), 0, "the direct TCP connection goes too (not counted)");
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1, "only the TCP connection is remembered");
     assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::RefuseTcp, "a reset: the app reconnects");
@@ -431,9 +431,9 @@ fn a_tcp_packet_without_a_flow_never_starts_a_tunnel_flow_mid_stream() {
     {
         assert_eq!(rig.route(pkt, late), Verdict::Stack, "case {i}");
     }
-    // After forget_tunnel_flows, even with the tunnel back up at once: a reset, never the tunnel.
+    // After forget_flows_of_stopped_client, even with the tunnel back up at once: a reset, never the tunnel.
     assert_eq!(rig.route(&syn(56_010, SITE, 443), late), Verdict::Tunnel);
-    rig.splitter.forget_tunnel_flows(late);
+    rig.splitter.forget_flows_of_stopped_client(late);
     assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::RefuseTcp);
     assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::RefuseTcp);
     // No app lookup for them either.
@@ -603,7 +603,7 @@ fn forget_tunnel_flows_leaves_pending_flows_alone() {
     let pkt = syn(52_000, SITE, 443);
     assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
     rig.up.store(false, Ordering::Relaxed);
-    rig.splitter.forget_tunnel_flows(now);
+    rig.splitter.forget_flows_of_stopped_client(now);
     assert_eq!(rig.splitter.resolve_app(key_of(&pkt), Some("discord.exe"), now).expect("pending").route, Route::Direct);
 }
 
@@ -998,8 +998,8 @@ fn forget_tunnel_flows_decides_udp_again_and_keeps_direct_flows() {
     rig.up.store(false, Ordering::Relaxed);
     let direct = udp(48_001, SITE, 443);
     assert_eq!(rig.route(&direct, now), Verdict::Stack);
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 1);
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 0);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 1);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 0);
     assert_eq!(rig.route(&tun, now), Verdict::Stack, "decided again: tunnel is down");
     assert_eq!(rig.route(&direct, now), Verdict::Stack);
     rig.up.store(true, Ordering::Relaxed);
@@ -1020,7 +1020,7 @@ fn a_direct_tcp_connection_from_before_mode_off_does_not_hold_its_ports_direct()
     // Mode Off: the client stops, and the slot's on_stop forgets the flows. Only the tunnel's
     // are counted; the direct TCP ones go too, the direct UDP one stays.
     rig.rules.replace(rules(TunnelMode::Off, &[], &["bank.example"]));
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 1);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 1);
     assert_eq!(rig.splitter.flows().len(), 1, "the UDP flow");
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1, "only the tunnel's connection is remembered for a reset");
     // While Off, TCP goes past the splitter: 50_100's end is never seen. Back to All: a new
@@ -1056,10 +1056,10 @@ fn stopping_the_client_forgets_many_direct_tcp_flows_and_keeps_the_table_consist
     }
     assert_eq!(rig.splitter.flows().len(), 58);
     // The count is the tunnel's flows only; the direct TCP ones go quietly, UDP stays.
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 5);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 5);
     assert_eq!(rig.splitter.flows().len(), 3);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 5, "the tunnel's open connections, not the 50 direct ones");
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 0, "nothing more to forget");
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 0, "nothing more to forget");
     // The answered connection gets a reset; a direct one that still runs stays direct.
     assert_eq!(rig.route(&ack(52_000, SITE, 443), now), Verdict::RefuseTcp);
     assert_eq!(rig.route(&ack(51_007, BANK, 443), now), Verdict::Stack);
@@ -1080,7 +1080,7 @@ fn a_stale_direct_tuple_is_not_left_when_the_mode_goes_off_and_on_in_each_mode()
         let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &[]));
         assert_eq!(rig.route(&syn(55_000, SITE, 443), now), Verdict::Stack, "unlisted: direct");
         rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-        assert_eq!(rig.splitter.forget_tunnel_flows(now), 0);
+        assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 0);
         assert!(rig.splitter.flows().is_empty(), "{on:?}: the direct entry is gone");
         rig.rules.replace(rules(on, &[], &[]));
         assert_eq!(rig.route(&syn(55_000, SITE, 443), now), Verdict::Tunnel, "{on:?}");
@@ -1491,7 +1491,7 @@ fn fragment_edges() {
     // After the tunnel flows are forgotten and the tunnel is down, the tail goes to the stack.
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     assert_eq!(rig.route(&first, now), Verdict::Tunnel);
-    rig.splitter.forget_tunnel_flows(now);
+    rig.splitter.forget_flows_of_stopped_client(now);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.route(&rest, now), Verdict::Stack);
 }
@@ -1911,7 +1911,7 @@ fn a_reply_is_dropped_once_its_flow_expired_or_the_tunnel_flows_are_forgotten() 
     assert!(!rig.splitter.is_tunnel_reply(&back, now));
     // The tunnel went unavailable: every tunnel flow is gone, TCP too.
     assert!(rig.splitter.is_tunnel_reply(&tcp_back, now));
-    assert_eq!(rig.splitter.forget_tunnel_flows(now), 1);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 1);
     assert!(!rig.splitter.is_tunnel_reply(&tcp_back, now));
     // And a new decision (the tunnel is up again) makes the reply valid again.
     assert_eq!(rig.route(&syn(50_001, SITE, 443), now), Verdict::Tunnel);
@@ -2113,7 +2113,7 @@ fn icmp_errors_about_the_wrong_thing_are_dropped() {
         assert!(!rig.splitter.is_tunnel_reply(&short, now), "cut {cut}");
     }
     // Once the flow is forgotten, its errors are dropped too.
-    rig.splitter.forget_tunnel_flows(now);
+    rig.splitter.forget_flows_of_stopped_client(now);
     assert!(!rig.splitter.is_tunnel_reply(&err, now));
 }
 
@@ -2335,7 +2335,7 @@ fn a_new_syn_on_a_reset_connections_ports_is_a_new_flow() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
     rig.up.store(false, Ordering::Relaxed);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&data, t0), Verdict::RefuseTcp);
     // The program reconnects from the same port: decided as usual, direct while the tunnel is down.
     assert_eq!(rig.route(&syn(60_000, SITE, 443), t0), Verdict::Stack);
@@ -2343,7 +2343,7 @@ fn a_new_syn_on_a_reset_connections_ports_is_a_new_flow() {
     assert_eq!(rig.route(&data, t0), Verdict::Stack, "the new connection's own segments");
     // A SYN with the tunnel up goes through it.
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&syn(60_000, SITE, 443), t0), Verdict::Tunnel);
     assert_eq!(rig.route(&data, t0), Verdict::Tunnel);
 }
@@ -2353,7 +2353,7 @@ fn tcp_that_never_went_through_the_tunnel_still_goes_to_the_stack() {
     let t0 = Instant::now();
     let (mut rig, _) = rig_with_answered_tunnel_flow(t0);
     rig.up.store(false, Ordering::Relaxed);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     // Another port, another site, a direct flow: as before.
     assert_eq!(rig.route(&ack(60_001, SITE, 443), t0), Verdict::Stack);
     assert_eq!(rig.route(&ack(60_000, BANK, 443), t0), Verdict::Stack);
@@ -2367,7 +2367,7 @@ fn tcp_that_never_went_through_the_tunnel_still_goes_to_the_stack() {
 fn the_programs_own_reset_ends_the_record_and_goes_to_the_stack() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.rst()), t0), Verdict::Stack);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 0);
     assert!(rig.splitter.flows().is_empty(), "a reset is not stored");
@@ -2382,7 +2382,7 @@ fn a_later_fragment_of_a_forgotten_connection_is_dropped() {
     let first = as_fragment(&whole, 11, true, 0);
     let rest = as_fragment(&whole[..28], 11, false, 3);
     assert_eq!(rig.route(&first, t0), Verdict::Tunnel);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&rest, t0), Verdict::Drop, "no reset (no TCP header), not the stack");
     // Through the tunnel's refusal after the grace, too.
     let (mut rig, _) = rig_with_answered_tunnel_flow(t0);
@@ -2412,7 +2412,7 @@ fn closed_or_reset_connections_are_not_remembered() {
     rig.splitter.note_reply(&reply_to(&c, |b| b.rst()), t0);
     // Still open.
     assert_eq!(rig.route(&syn(60_043, SITE, 443), t0), Verdict::Tunnel);
-    assert_eq!(rig.splitter.forget_tunnel_flows(t0), 4);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(t0), 4);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
     assert_eq!(rig.route(&ack(60_040, SITE, 443), t0), Verdict::Stack);
     assert_eq!(rig.route(&ack(60_043, SITE, 443), t0), Verdict::RefuseTcp);
@@ -2481,7 +2481,7 @@ fn the_count_of_forgotten_connections_can_be_read_without_the_splitter() {
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
     let count = rig.splitter.forgotten_tcp_count();
     assert_eq!(count.load(Ordering::Relaxed), 0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(rig.route(&data, t0), Verdict::RefuseTcp);
     rig.splitter.sweep(t0 + FORGOTTEN_TCP_TTL);
@@ -2490,7 +2490,7 @@ fn the_count_of_forgotten_connections_can_be_read_without_the_splitter() {
     // A new SYN clears it too.
     let (mut rig, _) = rig_with_answered_tunnel_flow(t0);
     let count = rig.splitter.forgotten_tcp_count();
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     rig.route(&syn(60_000, SITE, 443), t0);
     assert_eq!(count.load(Ordering::Relaxed), 0);
 }
@@ -2566,9 +2566,9 @@ fn the_oldest_forgotten_connection_makes_room_and_each_ages_from_its_own_forgett
 fn a_reset_does_not_extend_the_record_and_a_second_forget_does_not_refresh_it() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     // A later round that finds no flows doesn't refresh the entry.
-    assert_eq!(rig.splitter.forget_tunnel_flows(t0 + Duration::from_secs(200)), 0);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(t0 + Duration::from_secs(200)), 0);
     // Resets sent late don't refresh it either.
     assert_eq!(rig.route(&data, t0 + FORGOTTEN_TCP_TTL - Duration::from_millis(1)), Verdict::RefuseTcp);
     assert_eq!(rig.route(&data, t0 + FORGOTTEN_TCP_TTL), Verdict::Stack, "FORGOTTEN_TCP_TTL after it was forgotten: expired");
@@ -2592,7 +2592,7 @@ fn a_connection_half_closed_by_one_side_is_still_remembered_and_a_closed_one_is_
     assert_eq!(rig.route(&c, t0), Verdict::Tunnel);
     rig.splitter.note_reply(&reply_to(&c, |x| x.fin().ack(1)), t0);
     assert_eq!(rig.route(&tcp_with(64_102, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
-    assert_eq!(rig.splitter.forget_tunnel_flows(t0), 3);
+    assert_eq!(rig.splitter.forget_flows_of_stopped_client(t0), 3);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 2);
     assert_eq!(rig.route(&ack(64_100, SITE, 443), t0), Verdict::RefuseTcp);
     assert_eq!(rig.route(&ack(64_101, SITE, 443), t0), Verdict::RefuseTcp);
@@ -2603,7 +2603,7 @@ fn a_connection_half_closed_by_one_side_is_still_remembered_and_a_closed_one_is_
 fn replies_do_not_touch_the_record_and_a_forgotten_connections_replies_are_dropped() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     let count = rig.splitter.forgotten_tcp_count();
     for flags in 0..4 {
         let r = reply_to(&data, |b| match flags {
@@ -2624,7 +2624,7 @@ fn replies_do_not_touch_the_record_and_a_forgotten_connections_replies_are_dropp
 fn a_syn_with_ack_does_not_end_the_record_but_an_ecn_syn_does() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     // SYN+ACK is not a new connection from the program.
     assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.syn().ack(1)), t0), Verdict::RefuseTcp);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
@@ -2640,7 +2640,7 @@ fn a_reconnected_connection_is_forgotten_and_reset_again_in_every_cycle() {
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
     let mut now = t0;
     for cycle in 0..5u64 {
-        rig.splitter.forget_tunnel_flows(now);
+        rig.splitter.forget_flows_of_stopped_client(now);
         assert_eq!(rig.route(&data, now), Verdict::RefuseTcp, "cycle {cycle}");
         // Reconnect while the tunnel is up: the new connection is a tunnel connection again.
         now += Duration::from_secs(5);
@@ -2657,7 +2657,7 @@ fn a_first_fragment_of_a_forgotten_connection_is_refused_and_later_ones_are_drop
     let whole = tcp_with(60_000, SITE, 443, |b| b.ack(1));
     let first = as_fragment(&whole, 31, true, 0);
     let rest = as_fragment(&whole[..28], 31, false, 3);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     // A first fragment has the TCP header: refused (the datapath may find nothing to answer).
     assert_eq!(rig.route(&first, t0), Verdict::RefuseTcp);
     assert_eq!(rig.route(&rest, t0), Verdict::Drop);
@@ -2682,7 +2682,7 @@ fn a_record_of_other_connections_never_touches_live_tunnel_flows_direct_flows_or
     let quic = udp(64_200, SITE, 443);
     assert_eq!(rig.route(&quic, t0), Verdict::Tunnel);
     // Forget only `gone` (and `live` with it: everything in the tunnel), then `live` reconnects.
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&live, t0), Verdict::Tunnel);
     assert_eq!(rig.route(&ack(64_201, SITE, 443), t0), Verdict::Stack, "a direct flow's segment");
     assert_eq!(rig.route(&ack(64_202, SITE, 443), t0), Verdict::Tunnel, "a live tunnel flow's segment");
@@ -2715,7 +2715,7 @@ fn a_remote_reset_forgotten_connection_is_not_remembered() {
     let open = syn(64_400, SITE, 443);
     assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
     rig.splitter.note_reply(&reply_to(&open, |b| b.rst()), t0);
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 0);
     assert_eq!(rig.route(&ack(64_400, SITE, 443), t0), Verdict::Stack);
 }
@@ -2782,7 +2782,7 @@ proptest! {
                     let _ = rig.splitter.watch_tunnel(now);
                 }
                 12 => {
-                    rig.splitter.forget_tunnel_flows(now);
+                    rig.splitter.forget_flows_of_stopped_client(now);
                 }
                 _ => rig.splitter.sweep(now),
             }
@@ -2806,7 +2806,7 @@ fn in_mode_off_tcp_without_a_flow_is_never_stored() {
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
     // The mode goes Off: the client stops and its connection is remembered.
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    rig.splitter.forget_tunnel_flows(t0);
+    rig.splitter.forget_flows_of_stopped_client(t0);
     // A direct connection opened while TCP went past the splitter, and a new one: to the stack,
     // nothing stored (their ends would go unseen once TCP skips the splitter again).
     assert_eq!(rig.route(&ack(60_100, SITE, 443), t0), Verdict::Stack);

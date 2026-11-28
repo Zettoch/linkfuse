@@ -513,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_tunnel_replaces_an_unavailable_client_even_with_the_same_pairing() {
-        // The server was down, then fixed: a Save with the same pairing reconnects at once
+        // The server was down, then fixed: pairing again with the same server reconnects at once
         // instead of waiting for the old client's next try (up to 30 s).
         let dir = tmp_dir("restart-unavailable");
         let b = paired(TunnelMode::All, &[]);

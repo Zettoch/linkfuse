@@ -416,21 +416,45 @@ pub fn save(path: &Path, s: &Settings) -> Result<Config> {
     Config::from_toml(&text).context("re-reading the saved config")
 }
 
-/// [`save`] for a settings form: the tunnel's server and key come from the file as it is now,
-/// not from `s`. Only pairing changes them, and pairing saves at once, so a form loaded before
-/// a pairing made elsewhere (`linkfuse server pair`) can't undo it. With no file, there is no
-/// pairing. Returns the new config.
-pub fn save_keeping_pairing(path: &Path, s: &Settings) -> Result<Config> {
+/// `s`, but with the file's value (`file`) for every setting that `s` has as `loaded` had it:
+/// the user didn't change those. The tunnel's server and key always come from `file`: only
+/// pairing changes them.
+fn merge_changes(file: &Settings, loaded: &Settings, s: &Settings) -> Settings {
+    fn pick<T: Clone + PartialEq>(file: &T, loaded: &T, s: &T) -> T {
+        if s == loaded { file.clone() } else { s.clone() }
+    }
+    Settings {
+        ipv6: pick(&file.ipv6, &loaded.ipv6, &s.ipv6),
+        game_enabled: pick(&file.game_enabled, &loaded.game_enabled, &s.game_enabled),
+        auto_weights: pick(&file.auto_weights, &loaded.auto_weights, &s.auto_weights),
+        data_saver: pick(&file.data_saver, &loaded.data_saver, &s.data_saver),
+        data_caps: pick(&file.data_caps, &loaded.data_caps, &s.data_caps),
+        excluded: pick(&file.excluded, &loaded.excluded, &s.excluded),
+        notifications: pick(&file.notifications, &loaded.notifications, &s.notifications),
+        tunnel_mode: pick(&file.tunnel_mode, &loaded.tunnel_mode, &s.tunnel_mode),
+        tunnel_server: file.tunnel_server,
+        tunnel_server_key: file.tunnel_server_key.clone(),
+        tunnel_apps: pick(&file.tunnel_apps, &loaded.tunnel_apps, &s.tunnel_apps),
+        tunnel_domains: pick(&file.tunnel_domains, &loaded.tunnel_domains, &s.tunnel_domains),
+    }
+}
+
+/// [`save`] for a settings form that was filled from `loaded`: only the settings in `s` that
+/// differ from `loaded` are written. The rest stay as the file has them now, so a form loaded
+/// before another program changed the file (`linkfuse server pair`, a mode set by hand) can't undo
+/// that. The tunnel's server and key always stay as the file has them. With no file, all of `s`
+/// is written. Returns the new config.
+pub fn save_changes(path: &Path, loaded: &Settings, s: &Settings) -> Result<Config> {
     let existing = read(path)?;
-    let mut s = s.clone();
-    let paired = match &existing {
-        Some(text) => Settings::from_config(&Config::from_toml(text).with_context(|| format!("reading {}", path.display()))?),
-        None => Settings::from_config(&Config::default()),
+    let merged = match &existing {
+        Some(text) => {
+            let file = Settings::from_config(&Config::from_toml(text).with_context(|| format!("reading {}", path.display()))?);
+            merge_changes(&file, loaded, s)
+        }
+        None => Settings { tunnel_server: None, tunnel_server_key: None, ..s.clone() },
     };
-    s.tunnel_server = paired.tunnel_server;
-    s.tunnel_server_key = paired.tunnel_server_key;
     let original = existing.clone().unwrap_or_else(|| format!("{NEW_FILE_HEADER}\n"));
-    let text = apply(&original, &s)?;
+    let text = apply(&original, &merged)?;
     write(path, existing.as_deref(), &text)?;
     Config::from_toml(&text).context("re-reading the saved config")
 }
@@ -651,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn save_keeping_pairing_takes_the_server_and_key_from_the_file() {
+    fn save_changes_takes_the_server_and_key_from_the_file() {
         let dir = std::env::temp_dir().join(format!("linkfuse-settings-keep-pair-{}", std::process::id()));
         let path = dir.join("linkfuse.toml");
         let _ = std::fs::remove_dir_all(&dir);
@@ -659,17 +683,47 @@ mod tests {
         let mut s = wanted();
         s.tunnel_server = Some(server());
         s.tunnel_server_key = Some(KEY.into());
-        let cfg = save_keeping_pairing(&path, &s).expect("save");
+        let loaded = s.clone();
+        let cfg = save_changes(&path, &loaded, &s).expect("save");
         assert_eq!((cfg.tunnel.server, cfg.tunnel.server_key), (None, None));
+        assert_eq!(cfg.game.enabled, s.game_enabled, "with no file, all of the settings are written");
         // Paired in the file (elsewhere): kept, and the other settings are saved.
         save_pairing(&path, server(), OTHER_KEY).expect("paired");
         s.tunnel_server = None;
         s.tunnel_server_key = Some(KEY.into());
         s.game_enabled = !s.game_enabled;
-        let cfg = save_keeping_pairing(&path, &s).expect("save");
+        let cfg = save_changes(&path, &loaded, &s).expect("save");
         assert_eq!((cfg.tunnel.server, cfg.tunnel.server_key.as_deref()), (Some(server()), Some(OTHER_KEY)));
         assert_eq!(cfg.game.enabled, s.game_enabled);
         assert_eq!(Config::from_toml(&std::fs::read_to_string(&path).expect("read")).expect("valid").tunnel, cfg.tunnel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_changes_writes_only_what_differs_from_the_loaded_settings() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-changes-{}", std::process::id()));
+        let path = dir.join("linkfuse.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&path, &wanted()).expect("first save");
+        let loaded = Settings::from_config(&Config::load(&path).expect("valid"));
+        // Another program changes a cap, the mode and a list.
+        let mut outside = loaded.clone();
+        outside.data_caps.insert("Phone".into(), 77);
+        outside.tunnel_mode = TunnelMode::All;
+        outside.tunnel_apps = vec!["a.exe".into()];
+        save(&path, &outside).expect("outside");
+        // The form changes only game mode.
+        let mut edit = loaded.clone();
+        edit.game_enabled = !edit.game_enabled;
+        let cfg = save_changes(&path, &loaded, &edit).expect("save");
+        let now = Settings::from_config(&cfg);
+        assert_eq!(now.game_enabled, edit.game_enabled);
+        assert_eq!((now.tunnel_mode, now.tunnel_apps.as_slice()), (TunnelMode::All, &["a.exe".to_string()][..]));
+        assert_eq!(now.data_caps.get("Phone"), Some(&77));
+        // A setting the form did change wins over the file.
+        edit.tunnel_mode = TunnelMode::OnlyListed;
+        let cfg = save_changes(&path, &loaded, &edit).expect("save");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::OnlyListed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -106,9 +106,10 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
     let restart_needed = needs_restart(&form.edit, &form.saved);
     let was_on = form.saved.notifications;
     let before = form.saved.clone();
-    // The server and key stay as the file has them: only pairing changes them.
+    // Only what the user changed is written: the rest stays as the file has it now (a pairing or
+    // a mode written outside the window). The server and key are only changed by pairing.
     let result = match path {
-        Some(p) => settings::save_keeping_pairing(p, &form.edit),
+        Some(p) => settings::save_changes(p, &before, &form.edit),
         None => Err(anyhow::anyhow!("%APPDATA% is not set")),
     };
     let mut commands = Vec::new();
@@ -120,8 +121,8 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
             if let Some(c) = &changed {
                 tracing::warn!("{}", c.log);
             }
-            form.edit.tunnel_server = cfg.tunnel.server;
-            form.edit.tunnel_server_key.clone_from(&cfg.tunnel.server_key);
+            // The form now shows the file: what the user changed, and what others changed.
+            form.edit = Settings::from_config(&cfg);
             form.saved = form.edit.clone();
             let on = form.saved.notifications;
             commands.push(Command::SetNotifications { on, announce: on && !was_on });
@@ -138,7 +139,12 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
                 "Saved. LinkFuse is restarting with the new settings."
             } else if phase == Phase::Running && restart_needed {
                 "Saved. The new settings apply the next time LinkFuse starts."
-            } else if phase == Phase::Running && system && tunnel.is_some() && tunnel_card::is_paired(&form.saved) {
+            } else if phase == Phase::Running
+                && system
+                && tunnel.is_some()
+                && form.saved.tunnel_mode != TunnelMode::Off
+                && tunnel_card::is_paired(&form.saved)
+            {
                 "Saved. New connections follow the new tunnel settings."
             } else {
                 "Saved."
@@ -175,10 +181,18 @@ fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool) -> Option
     Some(match (file.server, key) {
         (Some(server), Some(key)) => {
             let fp = linkfuse_engine::pairing::fingerprint(&key);
-            let then = if live { "the tunnel now uses it" } else { "LinkFuse keeps it" };
+            let then = if file.mode == TunnelMode::Off {
+                "LinkFuse keeps the pairing and the tunnel stays off"
+            } else if live {
+                "the tunnel now uses it"
+            } else {
+                "LinkFuse keeps it"
+            };
             PairingChange {
                 message: format!("The pairing in the settings file changed to {server} (key {fp}); {then}."),
-                log: format!("the settings file was paired with another tunnel server (key {fp}) since the window read it"),
+                log: format!(
+                    "the settings file was paired with another tunnel server (key {fp}) since the window read it"
+                ),
             }
         }
         _ => PairingChange {
@@ -368,7 +382,9 @@ impl LinkFuseApp {
                 (None, hidden)
             }
             StartupAction::ShowSetup => {
-                tracing::info!("no settings file yet: showing the first-run setup; LinkFuse starts when it is finished");
+                tracing::info!(
+                    "no settings file yet: showing the first-run setup; LinkFuse starts when it is finished"
+                );
                 (Some(Setup::default()), false)
             }
         };
@@ -491,7 +507,9 @@ impl LinkFuseApp {
                     // only once its status is known, which ends that job. So none runs here.
                     debug_assert!(self.autostart_job.is_none(), "a \"Start when I log in\" job is under way");
                     if self.autostart_job.is_some() {
-                        tracing::warn!("first-run setup: \"Start when I log in\" was not changed: a check of it was under way");
+                        tracing::warn!(
+                            "first-run setup: \"Start when I log in\" was not changed: a check of it was under way"
+                        );
                     }
                     self.start_autostart_job(ctx, Some(on));
                 }
@@ -628,7 +646,9 @@ impl LinkFuseApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("autostart".into()).spawn(move || {
-            let result = change.map(|on| (if on { autostart::enable() } else { autostart::disable() }).map_err(|e| format!("{e:#}")));
+            let result = change.map(|on| {
+                (if on { autostart::enable() } else { autostart::disable() }).map_err(|e| format!("{e:#}"))
+            });
             let _ = tx.send((result, autostart::status()));
             ctx.request_repaint();
         });
@@ -925,7 +945,8 @@ impl Change {
             TrayAction::DataSaver(mode) if *mode != now.data_saver => Change::DataSaver(*mode),
             TrayAction::Ipv6(mode) if *mode != now.ipv6 => Change::Ipv6(*mode),
             TrayAction::ToggleLink(name) => {
-                let item = connection_items(adapters, now, include).into_iter().find(|l| l.name.eq_ignore_ascii_case(name))?;
+                let item =
+                    connection_items(adapters, now, include).into_iter().find(|l| l.name.eq_ignore_ascii_case(name))?;
                 if !item.enabled {
                     return None;
                 }
@@ -1302,7 +1323,9 @@ mod tests {
         for config in [ConfigFile::Found, ConfigFile::Missing, ConfigFile::NoPath] {
             for tray in [false, true] {
                 match startup_action(config, tray) {
-                    StartupAction::ShowSetup => assert_eq!(config, ConfigFile::Missing, "setup only without a settings file"),
+                    StartupAction::ShowSetup => {
+                        assert_eq!(config, ConfigFile::Missing, "setup only without a settings file");
+                    }
                     StartupAction::Start { hidden } => {
                         assert!(config != ConfigFile::Missing && hidden == tray, "config {config:?}, --tray {tray}")
                     }
@@ -1361,7 +1384,8 @@ mod tests {
         let sent = tunnel_commands(&cmds);
         assert_eq!(sent.len(), 1, "{cmds:?}");
         assert_eq!(sent[0].0, "rules");
-        assert_eq!((sent[0].1.mode, sent[0].1.apps.as_slice()), (TunnelMode::OnlyListed, &["discord.exe".to_string()][..]));
+        let want_apps = &["discord.exe".to_string()][..];
+        assert_eq!((sent[0].1.mode, sent[0].1.apps.as_slice()), (TunnelMode::OnlyListed, want_apps));
         assert_eq!(sent[0].1.server, cfg.tunnel.server, "the whole saved [tunnel] goes along");
         assert_eq!(restarts(&cmds), 0);
         assert_eq!(f.saved, f.edit);
@@ -1410,13 +1434,20 @@ mod tests {
         let now = s();
         assert_eq!(Change::from_action(&TrayAction::ToggleGame, &now, &[], &[]), Some(Change::Game(false)));
         assert_eq!(now.data_saver, DataSaver::Backup);
-        assert_eq!(Change::from_action(&TrayAction::DataSaver(DataSaver::Backup), &now, &[], &[]), None, "already Backup");
+        assert_eq!(
+            Change::from_action(&TrayAction::DataSaver(DataSaver::Backup), &now, &[], &[]),
+            None,
+            "already Backup"
+        );
         assert_eq!(
             Change::from_action(&TrayAction::DataSaver(DataSaver::WhenFull), &now, &[], &[]),
             Some(Change::DataSaver(DataSaver::WhenFull))
         );
         assert_eq!(Change::from_action(&TrayAction::Ipv6(Ipv6Mode::Route), &now, &[], &[]), None, "already Route");
-        assert_eq!(Change::from_action(&TrayAction::Ipv6(Ipv6Mode::Block), &now, &[], &[]), Some(Change::Ipv6(Ipv6Mode::Block)));
+        assert_eq!(
+            Change::from_action(&TrayAction::Ipv6(Ipv6Mode::Block), &now, &[], &[]),
+            Some(Change::Ipv6(Ipv6Mode::Block))
+        );
         let adapters = ["Ethernet 2".to_string(), "Ethernet 3".to_string()];
         let off = Change::from_action(&TrayAction::ToggleLink("ethernet 3".into()), &now, &adapters, &[]);
         assert_eq!(off, Some(Change::Link { name: "Ethernet 3".into(), on: false }));
@@ -1463,7 +1494,8 @@ mod tests {
             let cmds = save_form(&mut f, Some(&path), restart, phase, system);
             assert_eq!(tunnel_commands(&cmds).len(), rules, "{phase:?} system={system} restart={restart}: {cmds:?}");
             assert_eq!(restarts_of(&cmds), restarts, "{phase:?} system={system} restart={restart}: {cmds:?}");
-            assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(text), "{phase:?} system={system} restart={restart}");
+            let got = f.message.as_ref().map(|m| m.1.as_str());
+            assert_eq!(got, Some(text), "{phase:?} system={system} restart={restart}");
             assert!(matches!(cmds[0], Command::SetNotifications { .. }), "notifications always go first: {cmds:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1522,6 +1554,50 @@ mod tests {
             assert!(!f.message.clone().expect("message").1.contains("pairing"), "{:?}", f.message);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn save_message_fits_mode_off() {
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let fp = linkfuse_engine::pairing::fingerprint(&other);
+        for (phase, system) in [(Phase::Running, true), (Phase::Running, false), (Phase::Stopped, true)] {
+            let (dir, path, _) = saved_form("tunnel-off", paired_settings(TunnelMode::All));
+            // The file says "off" outright, then it is paired again elsewhere.
+            settings::save(&path, &paired_settings(TunnelMode::Off)).expect("mode off");
+            let loaded = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));
+            assert_eq!(loaded.tunnel_mode, TunnelMode::Off);
+            let mut f = form(loaded);
+            settings::save_pairing(&path, b, OTHER_KEY).expect("paired again");
+            f.edit.tunnel_apps = vec!["discord.exe".into()];
+            let _ = save_form(&mut f, Some(&path), false, phase, system);
+            let (ok, text) = f.message.clone().expect("message");
+            assert!(ok, "{text}");
+            let tail = format!(
+                "The pairing in the settings file changed to 198.51.100.5:8443 (key {fp}); \
+                 LinkFuse keeps the pairing and the tunnel stays off."
+            );
+            assert!(text.ends_with(&tail), "{phase:?} system={system}: {text}");
+            assert!(!text.contains("now uses it"), "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn save_keeps_a_mode_written_outside_the_window() {
+        let (dir, path, mut f) = saved_form("tunnel-mode-outside", paired_settings(TunnelMode::OnlyListed));
+        // `linkfuse` (CLI) or another program writes the mode while the window is open.
+        settings::save(&path, &paired_settings(TunnelMode::All)).expect("written outside");
+        // The window saves something else; its mode is as it loaded.
+        f.edit.notifications = !f.edit.notifications;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Stopped, false);
+        assert_eq!(f.message.as_ref().map(|m| m.0), Some(true), "{:?}", f.message);
+        let file = linkfuse_core::Config::load(&path).expect("saved");
+        assert_eq!(file.tunnel.mode, TunnelMode::All, "the mode in the file is kept");
+        assert_eq!(file.notifications.enabled, f.edit.notifications, "the change is saved");
+        assert_eq!(f.edit.tunnel_mode, TunnelMode::All, "the form takes the file's mode");
+        assert_eq!(f.edit, f.saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1594,7 +1670,8 @@ mod tests {
         assert_ne!(f.edit, f.saved, "the form is not marked saved");
         assert_eq!(f.tunnel.new_app, "C:\\Games\\game.exe", "the refused text stays");
         let mut list = Vec::new();
-        let want = tunnel_card::add_entry(&mut list, &f.tunnel.new_app, tunnel_card::ListKind::Apps).expect_err("refused");
+        let new_app = &f.tunnel.new_app;
+        let want = tunnel_card::add_entry(&mut list, new_app, tunnel_card::ListKind::Apps).expect_err("refused");
         assert_eq!(f.tunnel.app_error.as_deref(), Some(want.as_str()), "the field shows Add's message");
         // The valid site was added to the form (not saved yet); fixing the app saves both.
         assert_eq!(f.edit.tunnel_domains.iter().filter(|d| *d == "example.com").count(), 1);
@@ -1716,7 +1793,9 @@ mod tests {
 
     #[test]
     fn typed_text_is_added_by_save_and_restart_and_in_every_phase() {
-        for (phase, system, restart) in [(Phase::Running, true, true), (Phase::Stopped, false, false), (Phase::Running, false, false)] {
+        for (phase, system, restart) in
+            [(Phase::Running, true, true), (Phase::Stopped, false, false), (Phase::Running, false, false)]
+        {
             let (dir, path, mut f) = saved_form("pending-phases", paired_settings(TunnelMode::AllExcept));
             f.tunnel.new_site = "example.com".into();
             let cmds = save_form(&mut f, Some(&path), restart, phase, system);
@@ -1749,7 +1828,8 @@ mod tests {
         f.edit.notifications = !f.edit.notifications;
         let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
         let (_, text) = f.message.clone().expect("message");
-        let fp = linkfuse_engine::pairing::fingerprint(&linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key"));
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let fp = linkfuse_engine::pairing::fingerprint(&other);
         assert!(text.contains(&format!("changed to 203.0.113.9:443 (key {fp})")), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1809,7 +1889,8 @@ mod tests {
             let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
             let _ = std::fs::remove_dir_all(&dir);
         });
-        let fp = linkfuse_engine::pairing::fingerprint(&linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key"));
+        let other = linkfuse_engine::pairing::PublicKey::from_base64(OTHER_KEY).expect("key");
+        let fp = linkfuse_engine::pairing::fingerprint(&other);
         assert!(log.contains("WARN"), "{log}");
         assert!(log.contains(&fp), "{log}");
         for leak in ["198.51.100.5", "8443", OTHER_KEY, "203.0.113.9"] {
@@ -1846,7 +1927,8 @@ mod tests {
         f.edit.game_enabled = !f.edit.game_enabled; // needs a restart
         assert!(needs_restart(&f.edit, &f.saved));
         let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
-        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved. The new settings apply the next time LinkFuse starts."));
+        let want = "Saved. The new settings apply the next time LinkFuse starts.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(want));
         assert_eq!(tunnel_commands(&cmds).len(), 1, "the tunnel mode applies at once even so: {cmds:?}");
         assert_eq!(restarts_of(&cmds), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1896,7 +1978,10 @@ mod tests {
         let key_text = SERVER_KEY;
         std::fs::write(
             &path,
-            format!("# my notes\n[tunnel]\n# the mode\nmode = \"all\" # inline\nserver = \"203.0.113.9:443\"\nserver_key = \"{key_text}\"\n"),
+            format!(
+                "# my notes\n[tunnel]\n# the mode\nmode = \"all\" # inline\nserver = \"203.0.113.9:443\"\n\
+                 server_key = \"{key_text}\"\n"
+            ),
         )
         .expect("write");
         let saved = Settings::from_config(&linkfuse_core::Config::load(&path).expect("valid"));

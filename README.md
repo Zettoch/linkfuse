@@ -478,12 +478,15 @@ enter the server's address and paste its public key here. The first pairing sets
 | **All except listed** (after pairing) | `"all_except"` | all except those of the listed apps or to the listed sites |
 
 - **Apps** are listed by program file name, ending in `.exe`, like `discord.exe`. A file name
-  only: a folder is refused (`\`, `/` and `:` can't be used). Case doesn't matter.
+  only: a folder is refused (`\`, `/` and `:` can't be used). Case doesn't matter. Text typed
+  in the field but not added yet is added when you save. If it isn't valid, nothing is saved,
+  and the field says why.
 - **Sites** are domain names: `example.com` matches that name only, and `*.example.com` matches
   every name below it (not `example.com` itself). To cover a site and its subdomains, list both,
   as the suggestions do for each bank (`klikbca.com` and `*.klikbca.com`); `*.go.id` alone
   covers the government sites below `go.id`. At most 256 apps and 256 sites. Text typed in the
-  field but not added yet is added when you save.
+  field but not added yet is added when you save. If it isn't valid, nothing is saved, and the
+  field says why.
 - Some sites block the addresses of cloud servers. SteamDB, for example, says "your network has
   been flagged". With *All except listed*, add such a site to Sites, both `steamdb.info` and
   `*.steamdb.info`: it then goes direct.

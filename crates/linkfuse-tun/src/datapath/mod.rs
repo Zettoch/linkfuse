@@ -18,8 +18,9 @@
 //!   tunnel's state ([`StateWatch`]).
 //!
 //! All of them reach the tunnel client through the [`TunnelSlot`], which can be empty (tunnel
-//! mode Off) and gets a new client when the server or key change ([`follow_slot`]: the old
-//! client's flows end at once then).
+//! mode Off) and gets a new client when the server or key change. When a client stops, the
+//! splitter forgets its flows at once, and the direct TCP connections too
+//! ([`Splitter::forget_flows_of_stopped_client`], called by [`follow_slot`]).
 
 mod dnsfront;
 mod lookup;
@@ -497,12 +498,13 @@ impl StateWatch {
 
 /// Ties the splitter to the tunnel slot. A client that stops (the mode set to Off, a new server
 /// or key) ends its flows at once, as there is no tunnel to wait for: a UDP flow's next packet
-/// is decided again, a TCP connection's next packet gets a reset. A new client's server goes
-/// direct from then on (a new server, or the mode was Off).
+/// is decided again, a tunnel TCP connection's next packet gets a reset. Direct TCP
+/// connections are forgotten too, and stored again by their next packet. A new client's server
+/// goes direct from then on (a new server, or the mode was Off).
 pub(crate) fn follow_slot(slot: &TunnelSlot, splitter: &Arc<Mutex<Splitter>>) {
     let on_stop = Arc::clone(splitter);
     slot.set_on_stop(Box::new(move || {
-        let forgotten = lock(&on_stop).forget_tunnel_flows(Instant::now());
+        let forgotten = lock(&on_stop).forget_flows_of_stopped_client(Instant::now());
         tracing::debug!(forgotten, "tunnel client stopped: its flows end");
     }));
     let on_start = Arc::clone(splitter);

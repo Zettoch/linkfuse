@@ -218,6 +218,11 @@ async fn next_pass<I>(
     ups: &mut Vec<Vec<u8>>,
     wake: Instant,
 ) -> Pass<I> {
+    // `try_recv` doesn't count against tokio's task budget, so a pass that only uses it never
+    // gives way. Without this, while something always waits, the task would keep its thread,
+    // and a reader woken on that thread (its queue had room again) would never run: the
+    // download and the server's keep-alive answers would stop.
+    tokio::task::coop::consume_budget().await;
     ups.clear();
     while ups.len() < RECV_BATCH {
         match up.try_recv() {
@@ -987,5 +992,28 @@ mod tests {
         assert_eq!(next_pass(&mut idle_in, &mut gone_rx, &mut ups, wake).await, Pass::Work(None));
         assert_eq!(firsts(&ups), [1, 2]);
         assert_eq!(next_pass(&mut idle_in, &mut gone_rx, &mut ups, wake).await, Pass::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_tasks_run_while_uploads_and_a_download_never_stop() {
+        // `try_recv` never makes a task give way. A loop that only used it would keep its
+        // thread while something waits, and a reader woken on that thread would wait for good.
+        let (in_tx, mut in_rx) = mpsc::channel(8);
+        let (up_tx, mut up_rx) = mpsc::channel(64);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = Arc::clone(&ran);
+        tokio::spawn(async move { other.store(true, std::sync::atomic::Ordering::SeqCst) });
+        let wake = Instant::now() + Duration::from_secs(1);
+        let mut ups = Vec::new();
+        for pass in 0..10_000u32 {
+            // Something waits on both sides at every pass.
+            while up_tx.try_send(vec![0]).is_ok() {}
+            let _ = in_tx.try_send(pass);
+            assert!(matches!(next_pass(&mut in_rx, &mut up_rx, &mut ups, wake).await, Pass::Work(Some(_))));
+            if ran.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+        }
+        panic!("the other task never ran in 10,000 passes");
     }
 }

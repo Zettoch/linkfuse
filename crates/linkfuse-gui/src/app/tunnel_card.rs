@@ -730,6 +730,7 @@ impl LinkFuseApp {
                     form.tunnel.pc_key = PcKey::look(None, false);
                     return;
                 };
+                // In the rare "access denied" case this can block the window for up to 3 s.
                 match tunnel_key::replace_key(&path) {
                     Ok(pair) => {
                         tracing::info!("made a new tunnel key for this PC");

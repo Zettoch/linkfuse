@@ -73,17 +73,37 @@ fn replace_key_with(path: &Path, seal: impl FnOnce() -> io::Result<(StaticKeypai
     // The new key first: if it can't be made, the old file stays where it is.
     let (pair, file) = seal()?;
     if std::fs::symlink_metadata(path).is_ok() {
-        // Renaming a fixed name is safe once the folder is known not to be a link.
-        if let Some(dir) = path.parent() {
-            safe_write::check_folder(dir)?;
-        }
         let old = old_path(path);
         // A folder with the name `.old` is not going to go away: fail at once.
         let tries = if old.is_dir() { 1 } else { RENAME_TRIES };
-        retry_denied(tries, RENAME_PAUSE, || std::fs::rename(path, &old))?;
+        rename_to_old(path, &old, tries, RENAME_PAUSE, |from, to| std::fs::rename(from, to))?;
     }
     safe_write::write_atomic(path, &file)?;
     Ok(pair)
+}
+
+/// Renames the key file `path` to `old`, trying again after "access denied" (see
+/// [`retry_denied`]). Renaming a fixed name is safe only while the folder is not a link and the
+/// key file is a plain file, so both are checked again before every try: a program that holds
+/// `.old` open to cause retries can't swap the folder in that time. `rename` is the last step
+/// (given for the tests).
+fn rename_to_old(
+    path: &Path,
+    old: &Path,
+    tries: u32,
+    pause: std::time::Duration,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    retry_denied(tries, pause, || {
+        if let Some(dir) = path.parent() {
+            safe_write::check_folder(dir)?;
+        }
+        let plain = !safe_write::is_link(path) && std::fs::symlink_metadata(path)?.is_file();
+        if !plain {
+            return Err(io::Error::other(format!("{} is not a plain file", path.display())));
+        }
+        rename(path, old)
+    })
 }
 
 /// Tries of the rename to `.old`, and the pause between them (3 s in all). In a test run on a
@@ -91,19 +111,27 @@ fn replace_key_with(path: &Path, seal: impl FnOnce() -> io::Result<(StaticKeypai
 const RENAME_TRIES: u32 = 30;
 const RENAME_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Runs `op`, and again after `pause` if Windows says "access denied", up to `tries` times in
-/// all. A virus scanner or the search indexer can hold a file that was just written or read for a
-/// moment (seen: up to about a second), and Windows then refuses to replace it with "access
-/// denied". Other errors are returned at once.
+/// Runs `op`, and again after `pause` if Windows says "access denied" or "sharing violation", up
+/// to `tries` times in all. A virus scanner or the search indexer can hold a file that was just
+/// written or read for a moment (seen: up to about a second), and Windows then refuses to
+/// replace or move it. Other errors are returned at once.
 fn retry_denied(tries: u32, pause: std::time::Duration, mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let mut left = tries.max(1);
     loop {
         left -= 1;
         match op() {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && left > 0 => std::thread::sleep(pause),
+            Err(e) if is_busy(&e) && left > 0 => std::thread::sleep(pause),
             other => return other,
         }
     }
+}
+
+/// ERROR_SHARING_VIOLATION: another program has the file open without sharing it.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether `e` can be a file held by another program for a moment.
+fn is_busy(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 /// A new key pair and the key file's bytes for it.
@@ -506,6 +534,49 @@ mod extra_tests {
         });
         assert_eq!(err.expect_err("fails").kind(), io::ErrorKind::NotFound);
         assert_eq!(calls, 1, "no retry for other errors");
+    }
+
+    #[test]
+    fn a_sharing_violation_is_tried_again_too() {
+        let mut calls = 0;
+        let ok = retry_denied(5, std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls < 2 { Err(io::Error::from_raw_os_error(32)) } else { Ok(()) }
+        });
+        assert!(ok.is_ok() && calls == 2, "calls: {calls}");
+    }
+
+    #[test]
+    fn the_folder_and_the_key_file_are_checked_again_before_every_try() {
+        let dir = tmp_dir("recheck");
+        let path = dir.join("tunnel-key.bin");
+        let old = old_path(&path);
+        std::fs::write(&path, b"key").expect("write");
+
+        // The first try is denied; before the second the key file becomes a folder: no more tries.
+        let mut renames = 0;
+        let err = rename_to_old(&path, &old, 5, std::time::Duration::ZERO, |_, _| {
+            renames += 1;
+            std::fs::remove_file(&path).expect("remove");
+            std::fs::create_dir(&path).expect("folder in its place");
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .expect_err("stopped");
+        assert_eq!(renames, 1, "the swapped name was not renamed: {err}");
+        assert!(path.is_dir() && !old.exists());
+
+        // A plain file is renamed, once.
+        std::fs::remove_dir(&path).expect("rmdir");
+        std::fs::write(&path, b"key").expect("write");
+        let mut renames = 0;
+        rename_to_old(&path, &old, 5, std::time::Duration::ZERO, |from, to| {
+            renames += 1;
+            std::fs::rename(from, to)
+        })
+        .expect("renamed");
+        assert_eq!(renames, 1);
+        assert!(old.is_file() && !path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

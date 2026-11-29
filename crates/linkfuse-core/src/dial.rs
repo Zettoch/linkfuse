@@ -516,7 +516,7 @@ mod tests {
         let target = Target::Addr(listener.local_addr().expect("addr"));
         let (t, _home, phone) = home_and_phone("when_full");
         let ready = Arc::new(std::sync::Mutex::new(Some(connected_to(&listener).await)));
-        // Home answers after 2.5 s (it would win if nothing raced); the phone answers at once.
+        // Home fails after 2.5 s; without the race the phone would be tried only then. The phone answers at once.
         let connector = move |local: IpAddr, _remote: SocketAddr, _timeout: Duration| {
             let ready = Arc::clone(&ready);
             async move {

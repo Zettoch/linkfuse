@@ -885,6 +885,79 @@ fn header_ad_known_answer() {
     assert_eq!(got, payload);
 }
 
+/// RFC 8439 section 2.8.2: the AEAD test vector, as fixed bytes. The other tests compare the
+/// AEAD with itself; this one checks it against known bytes, on every build. On arm64 the
+/// server is built with ChaCha20's NEON code (`.cargo/config.toml`), so that code is checked
+/// too when the tests run there.
+#[test]
+fn aead_matches_the_rfc_8439_test_vector() {
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    let key: Vec<u8> = (0x80..=0x9fu8).collect();
+    let key: [u8; 32] = key.try_into().expect("32 bytes");
+    let nonce = [0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
+    let aad = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7];
+    let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip \
+        for the future, sunscreen would be it.";
+    assert_eq!(plaintext.len(), 114);
+    let aead = chacha20poly1305::ChaCha20Poly1305::new((&key).into());
+    let mut buf = plaintext.to_vec();
+    let tag = aead
+        .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
+        .expect("encrypt");
+    assert_eq!(
+        hex(&buf),
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+         3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
+         92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+         3ff4def08e4b7a9de576d26586cec64b6116"
+    );
+    assert_eq!(hex(&tag), "1ae10b594f09e26a7e902ecbd0600691");
+    aead.decrypt_in_place_detached((&nonce).into(), &aad, &mut buf, &tag)
+        .expect("decrypt");
+    assert_eq!(&buf[..], &plaintext[..]);
+}
+
+/// A known answer for a longer message, computed once outside Rust: 300 bytes, so ChaCha20
+/// runs its 4-block code (the NEON code does 4 blocks at a time) and a short last block. It
+/// goes through `AeadKey`, so Noise's nonce layout is checked against known bytes too.
+///
+/// Computed with OpenSSL 3.5 (its own ChaCha20 and Poly1305 code, not RustCrypto), as RFC 8439
+/// section 2.8 builds the AEAD from them. The same steps give the RFC's vector above:
+///
+/// ```text
+/// key   = 00 01 .. 1f; nonce = 00000000 || counter 0x0102030405060708 as LE u64
+/// aad   = a0 a1 .. af; plaintext = 300 bytes, byte i = i % 251
+/// poly  = first 32 bytes of: openssl enc -chacha20 -K key -iv 00000000||nonce (64 zero bytes)
+/// ct    = openssl enc -chacha20 -K key -iv 01000000||nonce -in plaintext
+/// tag   = openssl mac -macopt hexkey:poly -in (aad, pad16, ct, pad16, LE u64 lengths) POLY1305
+/// ```
+#[test]
+fn aead_key_matches_a_known_answer_from_openssl() {
+    let key: Vec<u8> = (0..32u8).collect();
+    let key = AeadKey::new(&key.try_into().expect("32 bytes"));
+    let aad: Vec<u8> = (0xa0..=0xafu8).collect();
+    let plaintext: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+    let counter = 0x0102_0304_0506_0708;
+    let mut buf = plaintext.clone();
+    let tag = key.seal_in_place(counter, &aad, &mut buf);
+    assert_eq!(
+        hex(&buf),
+        "f048afe7af3cec1f6ca220c77f756fb7f017e0d79c5153894f2cbd46f51fb9c2\
+         795d229ef6172fde381d4cdbee4dce49cc8ec4bb1ba9ba2bbadeb792d548ebe1\
+         6d7c230a42e2a4e2ab2acbe02916248902900a12873b45e67e4805fd9add7a98\
+         03240ed77f337b2c6055c8ea7dfaeef2486136cfbbd5b0152062411b348a6dd7\
+         b3313724e6709d7c01c6cc2e633cc5b215064d67c6c0e7bcbd16dcb8aa6b5683\
+         d1fae64a624b61477a0516de5b9f3adc0483f3781fac9742c8e61022914a2dd6\
+         0ac3b4735ed334317db7ca60a32052b98a752b270f80e942e6ba3a21e168413b\
+         fd928dc3f47b97a8891a411a0120c163c46f4cd5b756b9e544aa022388a74c25\
+         da0673f0c51bcd38e4730ad513e47c27c91ac4a7eb63b726cd90a03c1f7f1051\
+         dc71a9f8af95a63888260dff"
+    );
+    assert_eq!(hex(&tag), "515b332a97e8e2e7a9926a2d46aff442");
+    assert!(key.open_in_place(counter, &aad, &mut buf, &tag));
+    assert_eq!(buf, plaintext);
+}
+
 /// The sealed bytes for fixed keys, as the code made them before the send half became shared
 /// (captured from commit e1d4c97). The wire format must not change.
 #[test]
@@ -1091,6 +1164,35 @@ fn rotating_sealer_is_the_previous_until_confirmed() {
     assert_eq!(ids(&mut server), (new_id, new_id));
     assert!(Arc::ptr_eq(&server.sealer(), &server.current().sealer()));
     assert!(!Arc::ptr_eq(&server.sealer(), &previous));
+}
+
+/// `sending` is the session whose send half `sealer` gives, and `has_sealer` tells the same
+/// send half from an equal one, without a new `Arc`.
+#[test]
+fn rotating_sending_and_has_sealer_agree_with_sealer() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let mut server = Rotating::new(p.server);
+    assert_eq!(server.sending().id(), server.current().id());
+    assert!(server.sending().has_sealer(&server.sealer()));
+
+    let later = now + Duration::from_secs(120);
+    let (_init, msg) = Initiator::new(&p.client_key, &p.server_key.public, later).expect("init");
+    let (s2, _resp) = Responder::new()
+        .respond(&p.server_key, &p.client_key.public, &msg, later)
+        .expect("respond");
+    server.rotate(s2);
+    // Not confirmed: the previous session seals.
+    let previous = server.previous().expect("previous");
+    assert!(std::ptr::eq(server.sending(), previous));
+    assert!(server.sending().has_sealer(&server.sealer()));
+    assert!(!server.current().has_sealer(&server.sealer()));
+
+    // Same keys and id, but another send half.
+    let a = Session::from_keys(5, &[1; 32], &[2; 32], false, now);
+    let b = Session::from_keys(5, &[1; 32], &[2; 32], false, now);
+    assert!(a.has_sealer(&a.sealer()));
+    assert!(!a.has_sealer(&b.sealer()));
 }
 
 #[test]

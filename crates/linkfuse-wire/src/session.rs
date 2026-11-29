@@ -818,6 +818,13 @@ impl Session {
         Arc::clone(&self.sealer)
     }
 
+    /// True when `sealer` is this session's send half: the same one, not just an equal one.
+    /// Unlike `sealer`, this makes no new `Arc`. Taking one writes to the memory next to the
+    /// send counter, which another thread that seals with it writes all the time.
+    pub fn has_sealer(&self, sealer: &Sealer) -> bool {
+        std::ptr::eq(&*self.sealer, sealer)
+    }
+
     /// Seals `payload` into one datagram, written to `out` (cleared first).
     pub fn seal(
         &mut self,
@@ -962,8 +969,8 @@ impl Rotating {
         Arc::clone(&self.sending().sealer)
     }
 
-    /// The session that seals now.
-    fn sending(&self) -> &Session {
+    /// The session that seals now: the one whose send half `sealer` gives.
+    pub fn sending(&self) -> &Session {
         match self.previous.as_ref() {
             Some(previous) if !self.confirmed => previous,
             _ => &self.current,

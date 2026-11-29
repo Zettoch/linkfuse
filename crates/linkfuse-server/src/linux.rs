@@ -236,7 +236,8 @@ fn serve(
         stopped(io::Error::new(
             e.kind(),
             format!(
-                "could not open the TUN device {} ({e}). systemd makes it before the server starts: start the server with systemctl",
+                "could not open the TUN device {} ({e}). systemd makes it before the server \
+                 starts: start the server with systemctl",
                 cfg.tun_name
             ),
         ))
@@ -473,7 +474,8 @@ fn split_offload_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     bufs: &mut [B],
     lens: &mut [usize],
 ) -> Result<usize, Dropped> {
-    let bad = |what: &str| Dropped::Bad(io::Error::new(io::ErrorKind::InvalidData, what.to_string()));
+    let bad =
+        |what: &str| Dropped::Bad(io::Error::new(io::ErrorKind::InvalidData, what.to_string()));
     if read.len() <= VIRTIO_NET_HDR_LEN {
         return Err(bad("shorter than its header"));
     }
@@ -518,7 +520,9 @@ fn split_offload_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     };
     hdr.hdr_len = u16::try_from(csum_start + transport).map_err(|_| bad("a header too long"))?;
     // A run longer than the buffers is told apart from a malformed one: the service's
-    // `gso_max_segs` setting prevents it, so the reader warns about it.
+    // `gso_max_segs` setting prevents it, so the reader warns about it. This count trusts the
+    // kernel's `gso_size`: the kernel writes the header, not the peer. A wrong value only gives
+    // a wrong count here (and a drop or a warning); `gso_split` checks the sizes itself.
     let gso_size = usize::from(hdr.gso_size);
     if gso_size > 0 {
         let segments = packet
@@ -784,11 +788,19 @@ mod tests {
         let cases: Vec<(VirtioNetHdr, Vec<u8>)> = vec![
             // Checksum fields beyond the packet.
             (
-                VirtioNetHdr { gso_type: VIRTIO_NET_HDR_GSO_NONE, csum_start: 5000, ..good },
+                VirtioNetHdr {
+                    gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                    csum_start: 5000,
+                    ..good
+                },
                 run.clone(),
             ),
             (
-                VirtioNetHdr { gso_type: VIRTIO_NET_HDR_GSO_NONE, csum_offset: u16::MAX, ..good },
+                VirtioNetHdr {
+                    gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                    csum_offset: u16::MAX,
+                    ..good
+                },
                 run.clone(),
             ),
             // A run without a segment size, of an unknown kind, or with a bad TCP offset.

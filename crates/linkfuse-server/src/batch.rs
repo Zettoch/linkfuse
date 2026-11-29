@@ -101,7 +101,26 @@ pub(crate) struct BatchSocket<I> {
     queued: Vec<Queued>,
     /// False once the system refused GSO for good.
     gso: bool,
+    /// The last GSO send refused as too big for its path (see `TooBig`).
+    too_big: Option<TooBig>,
 }
+
+/// A GSO send that Linux refused with EINVAL: its segments do not fit the path MTU to that
+/// address (a path with a smaller MTU, such as some mobile networks). Then each flush would try
+/// GSO, fail and send one by one. So runs to that address with segments of this size or more go
+/// one by one at once; smaller ones still use GSO. After `GSO_RETRY_AFTER` datagrams sent one
+/// by one like that, GSO is tried again, as the path may have changed.
+#[derive(Debug, Clone, Copy)]
+struct TooBig {
+    to: SocketAddr,
+    segment: usize,
+    /// Datagrams sent one by one since.
+    skipped: u32,
+}
+
+/// How many datagrams go one by one after a `TooBig` refusal before GSO is tried again. A new
+/// try costs one failed system call, so this is about one in 4,096 sends at most.
+const GSO_RETRY_AFTER: u32 = 4096;
 
 impl<I: DatagramIo> BatchSocket<I> {
     pub(crate) fn new(io: I) -> BatchSocket<I> {
@@ -115,6 +134,7 @@ impl<I: DatagramIo> BatchSocket<I> {
             send_buf: Vec::new(),
             queued: Vec::with_capacity(BATCH),
             gso: true,
+            too_big: None,
         }
     }
 
@@ -131,6 +151,7 @@ impl<I: DatagramIo> BatchSocket<I> {
             send_buf: Vec::new(),
             queued: Vec::with_capacity(BATCH),
             gso: true,
+            too_big: None,
         }
     }
 
@@ -207,6 +228,12 @@ impl<I: DatagramIo> BatchSocket<I> {
         self.send_buf.extend_from_slice(datagram);
     }
 
+    /// Drops everything queued, unsent.
+    pub(crate) fn discard_queued(&mut self) {
+        self.queued.clear();
+        self.send_buf.clear();
+    }
+
     /// Sends everything queued: each run of the same address and size in one GSO call, the
     /// rest one by one. Waits while the socket is full. A datagram whose send fails is logged
     /// at debug level and dropped; the others still go, each once. When a GSO send fails, its
@@ -222,9 +249,12 @@ impl<I: DatagramIo> BatchSocket<I> {
                 // `run_end` only makes runs of datagrams that fit a u16.
                 let segment = u16::try_from(first.len).ok();
                 if let Err(e) = self.send(first.to, bytes, segment).await {
-                    debug!(error = %e, datagrams = end - i, "a GSO send failed; sending one by one");
+                    let datagrams = end - i;
+                    debug!(error = %e, datagrams, "a GSO send failed; sending one by one");
                     if refuses_gso(&e) {
                         self.gso = false;
+                    } else if is_too_big(&e) {
+                        self.remember_too_big(first.to, first.len);
                     }
                     for k in i..end {
                         self.send_one(k).await;
@@ -239,11 +269,42 @@ impl<I: DatagramIo> BatchSocket<I> {
         self.send_buf.clear();
     }
 
+    /// Remembers that a GSO send of `segment`-byte datagrams to `to` was too big for its path.
+    /// A smaller size refused for the same address lowers the size.
+    fn remember_too_big(&mut self, to: SocketAddr, segment: usize) {
+        let segment = match self.too_big {
+            Some(old) if old.to == to => old.segment.min(segment),
+            _ => segment,
+        };
+        self.too_big = Some(TooBig {
+            to,
+            segment,
+            skipped: 0,
+        });
+    }
+
+    /// True when the datagram goes alone because GSO was refused as too big for its address
+    /// and size. Counts it, and forgets the refusal after `GSO_RETRY_AFTER` of them.
+    fn held_back_by_too_big(&mut self, q: Queued) -> bool {
+        let Some(too_big) = self.too_big.as_mut() else {
+            return false;
+        };
+        if too_big.to != q.to || q.len < too_big.segment {
+            return false;
+        }
+        too_big.skipped += 1;
+        if too_big.skipped > GSO_RETRY_AFTER {
+            self.too_big = None;
+            return false;
+        }
+        true
+    }
+
     /// The end of the run of datagrams that starts at `i` and can go in one GSO send: the same
     /// address, the size of the first (the last may be shorter), within the GSO limits.
-    fn run_end(&self, i: usize) -> usize {
+    fn run_end(&mut self, i: usize) -> usize {
         let first = self.queued[i];
-        let max = if self.gso {
+        let max = if self.gso && !self.held_back_by_too_big(first) {
             self.io.max_segments().min(GSO_MAX_SEGMENTS)
         } else {
             1
@@ -296,8 +357,15 @@ impl<I: DatagramIo> BatchSocket<I> {
     }
 }
 
+/// True for the error Linux gives when a GSO send's segments do not fit the path MTU (EINVAL,
+/// which Rust reports as `InvalidInput`; the tests' fake socket uses the kind alone).
+fn is_too_big(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidInput
+}
+
 /// True for the error Linux gives when the network device can't do GSO at all (EIO). Then
-/// GSO stays off. Other GSO errors (such as a smaller path MTU) only split that send.
+/// GSO stays off. Other GSO errors (such as a smaller path MTU, `is_too_big`) only split that
+/// send, and runs like it.
 fn refuses_gso(e: &io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -423,6 +491,9 @@ pub(crate) fn try_send_gso(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::GRO_RUNS;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{self, IoSliceMut};
@@ -437,6 +508,12 @@ mod linux {
     use tracing::debug;
 
     use super::{BATCH, GSO_MAX_SEGMENTS, Received, SLOT};
+
+    /// How many receives so far gave a GRO run of more than one datagram, in all sockets. Tests
+    /// read it to see that the kernel really joined datagrams.
+    #[cfg(test)]
+    pub(crate) static GRO_RUNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     /// Turns on GRO and returns the most datagrams per GSO send (1 without GSO).
     pub(super) fn setup(socket: &UdpSocket) -> usize {
@@ -490,6 +567,10 @@ mod linux {
                 // A GRO run longer than the slot: keep its whole datagrams only.
                 debug!("a GRO run was longer than the receive slot; its tail is dropped");
                 len -= len % stride;
+            }
+            #[cfg(test)]
+            if stride > 0 && len > stride {
+                GRO_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             // A UDP receive always has an address. Without one, the datagram comes from the
             // unspecified address and the header check drops it.
@@ -637,7 +718,11 @@ pub(crate) mod fake {
         }
 
         /// Waits until at least `n` datagrams were sent, at most `wait`. Returns them all.
-        pub(crate) async fn wait_sent(&self, n: usize, wait: Duration) -> Vec<(SocketAddr, Vec<u8>)> {
+        pub(crate) async fn wait_sent(
+            &self,
+            n: usize,
+            wait: Duration,
+        ) -> Vec<(SocketAddr, Vec<u8>)> {
             let deadline = tokio::time::Instant::now() + wait;
             loop {
                 let sent = self.sent();
@@ -859,9 +944,13 @@ mod tests {
         assert_eq!(
             net.sends(),
             vec![
-                FakeSend { to: addr(1), len: 560, segment: Some(100) },
-                FakeSend { to: addr(2), len: 200, segment: Some(100) },
-                FakeSend { to: addr(3), len: 100, segment: None },
+                gso_send(addr(1), 560, 100),
+                gso_send(addr(2), 200, 100),
+                FakeSend {
+                    to: addr(3),
+                    len: 100,
+                    segment: None,
+                },
             ]
         );
         let sent: Vec<(SocketAddr, Vec<u8>)> = net.sent();
@@ -882,10 +971,14 @@ mod tests {
         assert_eq!(
             net.sends(),
             vec![
-                FakeSend { to: addr(1), len: 200, segment: Some(100) },
+                gso_send(addr(1), 200, 100),
                 // The shorter one ends the run of 200.
-                FakeSend { to: addr(1), len: 250, segment: Some(200) },
-                FakeSend { to: addr(1), len: 50, segment: None },
+                gso_send(addr(1), 250, 200),
+                FakeSend {
+                    to: addr(1),
+                    len: 50,
+                    segment: None,
+                },
             ]
         );
         let lens: Vec<usize> = net.sent().iter().map(|(_, d)| d.len()).collect();
@@ -928,8 +1021,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_gso_send_goes_out_one_by_one() {
         let (mut s, net) = socket(64);
-        // The GSO send fails (as with a smaller path MTU); then the three go alone.
-        net.script([Some(io::Error::from(io::ErrorKind::InvalidInput))]);
+        // The GSO send fails for a reason other than the path MTU; then the three go alone.
+        net.script([Some(io::Error::other("refused once"))]);
         for tag in 0..3 {
             s.queue(addr(1), &datagram(tag, 100));
         }
@@ -942,6 +1035,86 @@ mod tests {
         }
         s.flush().await;
         assert_eq!(net.sends().last().map(|c| c.segment), Some(Some(100)));
+    }
+
+    /// Queues `count` datagrams of `len` bytes to `to`, flushes, and returns the sends made.
+    async fn flush_run(
+        s: &mut BatchSocket<FakeIo>,
+        net: &FakeNet,
+        to: SocketAddr,
+        count: u8,
+        len: usize,
+    ) -> Vec<FakeSend> {
+        let before = net.sends().len();
+        for tag in 0..count {
+            s.queue(to, &datagram(tag, len));
+        }
+        s.flush().await;
+        net.sends()[before..].to_vec()
+    }
+
+    fn one_by_one(sends: &[FakeSend], count: usize) -> bool {
+        sends.len() == count && sends.iter().all(|c| c.segment.is_none())
+    }
+
+    /// One GSO send of `len` bytes in `segment`-byte datagrams.
+    fn gso_send(to: SocketAddr, len: usize, segment: u16) -> FakeSend {
+        FakeSend {
+            to,
+            len,
+            segment: Some(segment),
+        }
+    }
+
+    /// A GSO send refused as too big for the path MTU (EINVAL) is not tried again for every
+    /// flush: runs to that address with that size or more go one by one at once. Smaller ones,
+    /// and other addresses, still use GSO.
+    #[tokio::test]
+    async fn gso_too_big_for_the_path_is_not_tried_on_every_flush() {
+        let (mut s, net) = socket(64);
+        net.script([Some(io::Error::from(io::ErrorKind::InvalidInput))]);
+        let sends = flush_run(&mut s, &net, addr(1), 3, 100).await;
+        assert!(one_by_one(&sends, 3), "{sends:?}");
+
+        // The same size, or a bigger one: one by one, with no failed GSO call first.
+        for len in [100, 120] {
+            let sends = flush_run(&mut s, &net, addr(1), 3, len).await;
+            assert!(one_by_one(&sends, 3), "{len} bytes: {sends:?}");
+        }
+        // A smaller size to the same address, and the same size to another address: GSO.
+        let sends = flush_run(&mut s, &net, addr(1), 3, 99).await;
+        assert_eq!(sends, vec![gso_send(addr(1), 297, 99)]);
+        let sends = flush_run(&mut s, &net, addr(2), 3, 100).await;
+        assert_eq!(sends, vec![gso_send(addr(2), 300, 100)]);
+        assert_eq!(net.sent().len(), 15);
+
+        // A smaller size refused too lowers the size held back.
+        net.script([Some(io::Error::from(io::ErrorKind::InvalidInput))]);
+        let sends = flush_run(&mut s, &net, addr(1), 3, 80).await;
+        assert!(one_by_one(&sends, 3), "{sends:?}");
+        let sends = flush_run(&mut s, &net, addr(1), 3, 90).await;
+        assert!(one_by_one(&sends, 3), "{sends:?}");
+    }
+
+    /// After `GSO_RETRY_AFTER` datagrams one by one, GSO is tried again: the path may have
+    /// changed.
+    #[tokio::test]
+    async fn gso_is_tried_again_after_a_while() {
+        let (mut s, net) = socket(64);
+        net.script([Some(io::Error::from(io::ErrorKind::InvalidInput))]);
+        let sends = flush_run(&mut s, &net, addr(1), 2, 100).await;
+        assert!(one_by_one(&sends, 2), "{sends:?}");
+
+        let mut held = 0;
+        while held < GSO_RETRY_AFTER {
+            let sends = flush_run(&mut s, &net, addr(1), 64, 100).await;
+            assert!(sends.iter().all(|c| c.segment.is_none()), "after {held}");
+            held += u32::try_from(sends.len()).expect("count");
+        }
+        // Exactly `GSO_RETRY_AFTER` went one by one: the next run tries GSO again.
+        assert_eq!(held, GSO_RETRY_AFTER);
+        let sends = flush_run(&mut s, &net, addr(1), 3, 100).await;
+        assert_eq!(sends, vec![gso_send(addr(1), 300, 100)]);
     }
 
     #[cfg(target_os = "linux")]

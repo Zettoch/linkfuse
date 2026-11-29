@@ -24,7 +24,8 @@
 //!   uses what the upload loop publishes (`SendSide`): the send half of the session that seals
 //!   now, and the path and address to send to. The upload loop publishes it whenever it changes
 //!   (a new session, a confirmed rotation, an expired session, a roam), before the replies and
-//!   device writes of that batch go out. The download loop reads it once per batch, and also
+//!   device writes of that batch go out. The download loop reads it once per batch (and again
+//!   before the batch goes out: a batch sealed with an old send half is sealed again), and also
 //!   while no packets come, so it never keeps a send key the upload loop has dropped. It refuses
 //!   a send half whose session has expired on its own, without waiting for the upload loop.
 //!
@@ -49,7 +50,7 @@ use linkfuse_wire::NEVER_TUNNELLED;
 use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::{
-    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating, Sealer,
+    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating, Sealer, Session,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -213,7 +214,17 @@ pub fn run_threads<D: PacketDevice + 'static>(
     dev: Arc<D>,
     download: tokio::runtime::Runtime,
 ) -> io::Result<()> {
-    let clock: Clock = Arc::new(Instant::now);
+    run_threads_with_clock(cfg, socket, dev, download, Arc::new(Instant::now))
+}
+
+/// `run_threads` with a clock of the caller's.
+pub(crate) fn run_threads_with_clock<D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    socket: std::net::UdpSocket,
+    dev: Arc<D>,
+    download: tokio::runtime::Runtime,
+    clock: Clock,
+) -> io::Result<()> {
     socket.set_nonblocking(true)?;
     let upload = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -337,6 +348,7 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     // The device is written in a task of its own, so the loop below only waits on cancel-safe
     // futures (socket receive, timer, the download loop's end).
     let mut writer = DeviceWriter::spawn(dev);
+    let mut catch_up = CatchUp::default();
     let mut server = Server::new(cfg, clock);
     let mut datagrams = Vec::with_capacity(BATCH);
     let mut tick = tokio::time::interval(TICK);
@@ -385,7 +397,7 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
         // `BATCH` or more packets queued. It shares this thread, and a busy socket would
         // otherwise keep it waiting: packets for the device would be dropped.
         if full || writer.queued() >= BATCH {
-            writer_catch_up(&writer).await;
+            catch_up.run(&writer).await;
         }
     }
 }
@@ -394,6 +406,13 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
 /// published state is read once, then each packet is checked and sealed on its own, in order,
 /// and the batch goes out in one flush. Returns `Ok` when the upload loop has stopped, and an
 /// error when the device or its reader fails.
+///
+/// Right before the flush the published state is read again. When the upload loop has changed
+/// the send half or the return path in the meantime, the batch is sealed again with the new
+/// one (its packets are still in the reader's buffers). Otherwise packets sealed under the old
+/// session could reach the client after a reply under the new one, and the client, which drops
+/// the old session then, would lose them. A change after that check can still overtake a
+/// batch, but only during the flush itself.
 async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
     mut socket: BatchSocket<I>,
     dev: Arc<D>,
@@ -419,20 +438,26 @@ async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
                     Ok(false) => {}
                     Err(_) => return Ok(()),
                 }
+                down.seal_batch(&packets, &mut socket);
+                match published.has_changed() {
+                    Ok(true) => {
+                        let side = published.borrow_and_update().clone();
+                        let again = down.side.seals_differently(&side);
+                        down.side = side;
+                        if again {
+                            debug!("the send side changed during a batch; sealing it again");
+                            socket.discard_queued();
+                            down.seal_batch(&packets, &mut socket);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => return Ok(()),
+                }
                 let mut failed = None;
                 for packet in packets.drain(..) {
                     match packet {
-                        Ok(packet) => {
-                            if let Some(to) = down.seal(packet.bytes()) {
-                                socket.queue(to, &down.out);
-                            }
-                            reader.give_back(packet.buf);
-                        }
-                        // The reader sends nothing after an error.
-                        Err(e) => {
-                            failed = Some(e);
-                            break;
-                        }
+                        Ok(packet) => reader.give_back(packet.buf),
+                        Err(e) => failed = Some(e),
                     }
                 }
                 socket.flush().await;
@@ -465,17 +490,41 @@ const _: () = assert!(WRITE_BUFFERS >= 3 * BATCH);
 /// a writer that did not run during two yields is waiting for the device. Then the loop goes
 /// on, and a packet is dropped only when every buffer is in use: a slow device never holds
 /// up the socket.
-async fn writer_catch_up(writer: &DeviceWriter) {
+///
+/// Returns the writer's run count when it stopped because the writer waits for the device,
+/// and `None` when the queue is short again.
+async fn writer_catch_up(writer: &DeviceWriter) -> Option<u64> {
     loop {
         let runs = writer.runs();
         tokio::task::yield_now().await;
         if writer.queued() < BATCH {
-            return;
+            return None;
         }
         tokio::task::yield_now().await;
-        if writer.queued() < BATCH || writer.runs() == runs {
+        if writer.queued() < BATCH {
+            return None;
+        }
+        if writer.runs() == runs {
+            return Some(runs);
+        }
+    }
+}
+
+/// `writer_catch_up`, but not again while the writer is still stuck: once it waited for the
+/// device, the loop only yields for it again after it has run (its run count moved). A device
+/// that is stuck for long would otherwise cost two yields per batch, for nothing.
+#[derive(Debug, Default)]
+struct CatchUp {
+    /// The writer's run count when it was last found waiting for the device.
+    stuck_at: Option<u64>,
+}
+
+impl CatchUp {
+    async fn run(&mut self, writer: &DeviceWriter) {
+        if self.stuck_at.is_some_and(|runs| runs == writer.runs()) {
             return;
         }
+        self.stuck_at = writer_catch_up(writer).await;
     }
 }
 
@@ -1014,16 +1063,38 @@ impl Server {
         }
     }
 
-    /// Publishes `send_side` for the download loop when it has changed.
+    /// Publishes `send_side` for the download loop when it has changed. This runs for every
+    /// batch, so the check makes no new `Arc` of a send half (see `is_published`).
     fn publish(&self, to: &watch::Sender<SendSide>) {
-        let side = self.send_side();
-        to.send_if_modified(|published| {
-            if *published == side {
-                return false;
+        // The read lock ends with this statement, before `send_replace` takes the write lock.
+        let unchanged = self.is_published(&to.borrow());
+        if !unchanged {
+            to.send_replace(self.send_side());
+        }
+    }
+
+    /// True when `side` equals `send_side()`: the same send halves (by pointer) and the same
+    /// return path. It compares without taking an `Arc` of a send half: that would write to
+    /// the memory next to the send counter, which the download thread writes for every packet.
+    fn is_published(&self, side: &SendSide) -> bool {
+        let holds = |held: &Option<Arc<Sealer>>, session: &Session| {
+            held.as_deref().is_some_and(|s| session.has_sealer(s))
+        };
+        let sealers = match self.sessions.as_ref() {
+            None => side.current.is_none() && side.previous.is_none(),
+            Some(sessions) => {
+                let current = sessions.current();
+                let sending = sessions.sending();
+                // As in `send_side`: a previous send half only while it is the one that seals.
+                let previous = if std::ptr::eq(sending, current) {
+                    side.previous.is_none()
+                } else {
+                    holds(&side.previous, sending)
+                };
+                holds(&side.current, current) && previous
             }
-            *published = side;
-            true
-        });
+        };
+        sealers && side.to == self.return_path()
     }
 }
 
@@ -1076,6 +1147,17 @@ impl SendSide {
     fn sealer(&self) -> Option<&Sealer> {
         self.previous.as_deref().or(self.current.as_deref())
     }
+
+    /// True when a packet sealed with `self` would come out differently with `other`: another
+    /// send half seals (by pointer), or the return path is another.
+    fn seals_differently(&self, other: &SendSide) -> bool {
+        let same_sealer = match (self.sealer(), other.sealer()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            _ => false,
+        };
+        !same_sealer || self.to != other.to
+    }
 }
 
 /// The download loop's state: the published `SendSide` and the datagram to send.
@@ -1112,6 +1194,23 @@ impl Download {
             return None;
         }
         Some(to)
+    }
+
+    /// Seals the packets of one batch, in order, and queues them on `socket`. Stops at a read
+    /// error: the reader sends nothing after one.
+    fn seal_batch<I: DatagramIo>(
+        &mut self,
+        packets: &[io::Result<DevicePacket>],
+        socket: &mut BatchSocket<I>,
+    ) {
+        for packet in packets {
+            let Ok(packet) = packet else {
+                break;
+            };
+            if let Some(to) = self.seal(packet.bytes()) {
+                socket.queue(to, &self.out);
+            }
+        }
     }
 }
 

@@ -216,6 +216,15 @@ fn session_of(datagram: &[u8]) -> u32 {
     Header::parse(datagram).expect("header").0.session
 }
 
+/// Waits until `done` is true, at most `ARRIVE`.
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + ARRIVE;
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 #[tokio::test]
 async fn authorised_client_gets_traffic_both_ways() {
     let mut h = Harness::start().await;
@@ -1613,7 +1622,8 @@ async fn old_init_from_the_paired_pc_is_warned_once_a_minute() {
 
     // Old inits from the paired key. Each is new bytes, so the copy check does not drop it.
     let old = |secs: u64| {
-        Initiator::with_timestamp(&h.client, &h.server, h.now(), tai64n(now - Duration::from_secs(secs)))
+        let at = tai64n(now - Duration::from_secs(secs));
+        Initiator::with_timestamp(&h.client, &h.server, h.now(), at)
             .expect("init")
             .1
     };
@@ -1907,15 +1917,6 @@ mod batches {
         );
     }
 
-    /// Waits until `done` is true, at most `ARRIVE`.
-    async fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = tokio::time::Instant::now() + ARRIVE;
-        while !done() {
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    }
-
     #[tokio::test]
     async fn device_packets_of_one_wake_go_in_one_gso_send() {
         let h = FakeHarness::start(64, false);
@@ -2006,7 +2007,8 @@ mod batches {
             client_inner: DEFAULT_CLIENT_INNER,
         };
         let (socket, sender) = fake_sockets(&net);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), Arc::new(Instant::now)));
+        let clock: Clock = Arc::new(Instant::now);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
 
         let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
         net.push_one(A, &init_msg);
@@ -2066,7 +2068,8 @@ mod batches {
             client_inner: DEFAULT_CLIENT_INNER,
         };
         let (socket, sender) = fake_sockets(&net);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), Arc::new(Instant::now)));
+        let clock: Clock = Arc::new(Instant::now);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
         let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
         net.push_one(A, &init_msg);
         let sent = net.wait_sent(1, ARRIVE).await;
@@ -2136,7 +2139,8 @@ mod batches {
             client_inner: DEFAULT_CLIENT_INNER,
         };
         let (socket, sender) = fake_sockets(&net);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), Arc::new(Instant::now)));
+        let clock: Clock = Arc::new(Instant::now);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
         let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
         net.push_one(A, &init_msg);
         let sent = net.wait_sent(1, ARRIVE).await;
@@ -2209,7 +2213,8 @@ mod batches {
             client_inner: DEFAULT_CLIENT_INNER,
         };
         let (socket, sender) = fake_sockets(&net);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), Arc::new(Instant::now)));
+        let clock: Clock = Arc::new(Instant::now);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
         let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
         net.push_one(A, &init_msg);
         let sent = net.wait_sent(1, ARRIVE).await;
@@ -2255,8 +2260,15 @@ mod batches {
             8
         }
 
-        async fn recv_batch(&self, bufs: &mut [Vec<u8>], lens: &mut [usize]) -> io::Result<usize> {
-            if bufs.len() != 8 || lens.len() != 8 || bufs.iter().any(|b| b.len() != MAX_DATAGRAM) {
+        async fn recv_batch(
+            &self,
+            bufs: &mut [Vec<u8>],
+            lens: &mut [usize],
+        ) -> io::Result<usize> {
+            let odd = bufs.len() != 8
+                || lens.len() != 8
+                || bufs.iter().any(|b| b.len() != MAX_DATAGRAM);
+            if odd {
                 self.odd_reads.fetch_add(1, Ordering::SeqCst);
             }
             let Some(run) = self.runs.lock().await.recv().await else {
@@ -2293,7 +2305,8 @@ mod batches {
             client_inner: DEFAULT_CLIENT_INNER,
         };
         let (socket, sender) = fake_sockets(&net);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), Arc::new(Instant::now)));
+        let clock: Clock = Arc::new(Instant::now);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
         let (init, init_msg) = Initiator::new(&client, &server, Instant::now()).expect("init");
         net.push_one(A, &init_msg);
         let sent = net.wait_sent(1, ARRIVE).await;
@@ -2409,11 +2422,15 @@ async fn device_reader_reuses_its_buffers() {
     feeder.await.expect("the feeder");
 }
 
-/// The client sends three datagrams in one GSO call. The kernel may hand them to the server's
-/// socket as one GRO run; the server must split it and write each packet once, in order.
+/// The client sends three datagrams in one GSO call. On loopback the kernel hands them to the
+/// server's socket as one GRO run (the socket has UDP GRO on); the server must split it and
+/// write each packet once, in order.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_gso_burst_from_the_client_is_split_into_its_datagrams() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Only this test sends a GSO run to a socket with GRO on, so the count moves by this one.
+    let runs_before = crate::batch::GRO_RUNS.load(SeqCst);
     let mut h = Harness::start().await;
     let sock = h.socket().await;
     let mut s = h.handshake(&sock).await;
@@ -2432,6 +2449,8 @@ async fn a_gso_burst_from_the_client_is_split_into_its_datagrams() {
         assert_eq!(h.dev.next_written(ARRIVE).await.as_ref(), Some(p));
     }
     assert_eq!(h.dev.next_written(SILENCE).await, None);
+    // The three came as one run: the split above really was a GRO split.
+    assert!(crate::batch::GRO_RUNS.load(SeqCst) > runs_before, "no GRO run came");
 }
 
 /// Many device packets at once reach the client in order, each once (on Linux with GSO).
@@ -2731,4 +2750,336 @@ fn an_upload_during_a_flooding_download_is_not_starved() {
     device.stop.store(true, Ordering::SeqCst);
     let result = server.join().expect("the server thread");
     assert!(result.is_err(), "the server stops with the device");
+}
+
+// ---- The download side's state (0.7.1) ----
+
+mod download_side {
+    use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::task::Poll;
+
+    use super::*;
+    use crate::batch::fake::{FakeIo, FakeNet};
+
+    /// The PC's address, and another one after a roam. Test addresses: nothing is sent.
+    const A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 4000);
+    const B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)), 4001);
+
+    /// A clock that moves only when the test says, from a fixed start.
+    struct TestClock {
+        start: Instant,
+        offset: Arc<AtomicU64>,
+    }
+
+    impl TestClock {
+        fn new() -> TestClock {
+            TestClock {
+                start: Instant::now(),
+                offset: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn clock(&self) -> Clock {
+            let (start, off) = (self.start, self.offset.clone());
+            Arc::new(move || start + Duration::from_millis(off.load(Ordering::SeqCst)))
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(self.offset.load(Ordering::SeqCst))
+        }
+
+        fn advance(&self, secs: u64) {
+            self.offset.fetch_add(secs * 1000, Ordering::SeqCst);
+        }
+    }
+
+    /// The client sends a keepalive from `from` under `s`: it authenticates (and confirms `s`).
+    fn keepalive(server: &mut Server, s: &mut Session, from: SocketAddr) {
+        let mut out = Vec::new();
+        s.seal(Kind::Keepalive, 0, b"k", &mut out).expect("seal");
+        assert_eq!(server.on_datagram(&out, from), Action::Send(from));
+    }
+
+    /// A device that gives the runs the test sends it, each in one read.
+    struct RunsDevice {
+        runs: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<Vec<u8>>>>,
+    }
+
+    impl PacketDevice for RunsDevice {
+        async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("the reader uses recv_batch"))
+        }
+
+        async fn send(&self, _packet: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn batch_size(&self) -> usize {
+            8
+        }
+
+        async fn recv_batch(
+            &self,
+            bufs: &mut [Vec<u8>],
+            lens: &mut [usize],
+        ) -> io::Result<usize> {
+            let Some(run) = self.runs.lock().await.recv().await else {
+                return std::future::pending().await;
+            };
+            for ((buf, len), p) in bufs.iter_mut().zip(lens.iter_mut()).zip(&run) {
+                buf[..p.len()].copy_from_slice(p);
+                *len = p.len();
+            }
+            Ok(run.len().min(bufs.len()))
+        }
+    }
+
+    fn runs_device() -> (mpsc::UnboundedSender<Vec<Vec<u8>>>, Arc<RunsDevice>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let device = RunsDevice {
+            runs: tokio::sync::Mutex::new(rx),
+        };
+        (tx, Arc::new(device))
+    }
+
+    /// A send side to publish at the `n`th next reading of the clock (see `publish_on_seal`).
+    type Armed = Arc<Mutex<Option<(usize, SendSide)>>>;
+
+    /// The download loop's clock, read once for each packet it seals. When armed, the upload
+    /// side publishes a new send side at the `n`th packet: in the middle of a batch.
+    fn publish_on_seal(tx: Arc<watch::Sender<SendSide>>, now: Instant) -> (Clock, Armed) {
+        let armed: Armed = Arc::new(Mutex::new(None));
+        let arm = armed.clone();
+        let clock: Clock = Arc::new(move || {
+            let mut slot = arm.lock().expect("lock");
+            if let Some((n, _)) = slot.as_mut() {
+                *n -= 1;
+                if *n == 0
+                    && let Some((_, side)) = slot.take()
+                {
+                    tx.send_replace(side);
+                }
+            }
+            now
+        });
+        (clock, armed)
+    }
+
+    /// The upload side changes the send half while the download side seals a batch. Nothing of
+    /// that batch goes out under the old send half: it is sealed again under the new one, and
+    /// when there is no send half any more, nothing of it goes out.
+    #[tokio::test]
+    async fn a_batch_is_sealed_again_when_the_send_half_changes_during_it() {
+        let now = Instant::now();
+        let (mut server, client, server_key) = bare_server(Arc::new(move || now));
+        let mut c1 = bare_handshake(&mut server, &client, &server_key, A, now);
+        keepalive(&mut server, &mut c1, A);
+        let old = server.send_side();
+        // A rekey that the client confirms at once: from then on only the new session seals.
+        let mut c2 = bare_handshake(&mut server, &client, &server_key, A, now);
+        keepalive(&mut server, &mut c2, A);
+        let new = server.send_side();
+        assert!(new.previous.is_none() && !same_sealer(&new.current, &old.current));
+
+        let (tx, rx) = watch::channel(SendSide::default());
+        tx.send_replace(old);
+        let tx = Arc::new(tx);
+        let (clock, armed) = publish_on_seal(tx.clone(), now);
+        let net = FakeNet::new(64);
+        let (runs, device) = runs_device();
+        let socket = BatchSocket::send_only(FakeIo(net.clone()));
+        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, clock, rx)));
+
+        // The rekey is published while the second of three packets is sealed.
+        *armed.lock().expect("lock") = Some((2, new.clone()));
+        runs.send(vec![to_client(1), to_client(2), to_client(3)]).expect("run");
+        let sent = net.wait_sent(3, ARRIVE).await;
+        assert_eq!(sent.len(), 3);
+        for ((to, datagram), tag) in sent.iter().zip(1u8..) {
+            assert_eq!(*to, A);
+            assert_eq!(session_of(datagram), c2.id(), "packet {tag}");
+            let mut plain = Vec::new();
+            assert_eq!(c2.open(datagram, &mut plain), Ok((Kind::Data, 0)));
+            assert_eq!(plain, to_client(tag));
+        }
+
+        // The session goes while the second packet of the next batch is sealed: none of the
+        // batch goes out. The next packet after the session is back does.
+        *armed.lock().expect("lock") = Some((2, SendSide::default()));
+        runs.send(vec![to_client(4), to_client(5), to_client(6)]).expect("run");
+        wait_until("the batch was sealed", || armed.lock().expect("lock").is_none()).await;
+        tx.send_replace(new);
+        runs.send(vec![to_client(7)]).expect("run");
+        let sent = net.wait_sent(4, ARRIVE).await;
+        assert_eq!(sent.len(), 4, "only packet 7 came after the first batch");
+        let mut plain = Vec::new();
+        assert_eq!(c2.open(&sent[3].1, &mut plain), Ok((Kind::Data, 0)));
+        assert_eq!(plain, to_client(7));
+    }
+
+    /// `publish` finds out without a new `Arc` whether the send side changed. In every state,
+    /// `is_published` says the same as comparing with `send_side()`, for every side published
+    /// before. And `publish` sends exactly when there is a change.
+    #[test]
+    fn publish_sees_every_change_without_cloning() {
+        let t = TestClock::new();
+        let (mut server, client, server_key) = bare_server(t.clock());
+        let (tx, mut rx) = watch::channel(SendSide::default());
+        let mut seen: Vec<SendSide> = vec![SendSide::default()];
+        let mut step = |server: &Server, what: &str, changed: bool| {
+            let side = server.send_side();
+            for (i, old) in seen.iter().enumerate() {
+                assert_eq!(server.is_published(old), *old == side, "{what}: side {i}");
+            }
+            assert!(server.is_published(&side), "{what}");
+            server.publish(&tx);
+            assert_eq!(rx.has_changed().ok(), Some(changed), "{what}");
+            assert!(*rx.borrow_and_update() == side, "{what}");
+            server.publish(&tx);
+            assert_eq!(rx.has_changed().ok(), Some(false), "{what}: published twice");
+            seen.push(side);
+        };
+        step(&server, "no session", false);
+        let mut c1 = bare_handshake(&mut server, &client, &server_key, A, t.now());
+        step(&server, "a session, no path yet", true);
+        keepalive(&mut server, &mut c1, A);
+        step(&server, "a path", true);
+        keepalive(&mut server, &mut c1, A);
+        step(&server, "the same again", false);
+        keepalive(&mut server, &mut c1, B);
+        step(&server, "a roam", true);
+        t.advance(120);
+        let mut c2 = bare_handshake(&mut server, &client, &server_key, B, t.now());
+        step(&server, "a rekey: the previous session seals", true);
+        keepalive(&mut server, &mut c2, B);
+        step(&server, "the rekey confirmed", true);
+        t.advance(180);
+        server.drop_expired(t.now());
+        step(&server, "expired", true);
+    }
+
+    /// The device has nothing for the client. The upload side replaces the send half (a rekey
+    /// the client confirmed) and later drops it (expiry): each time the download side lets go
+    /// of the old one at once, without waiting for a packet. Then the send key is gone.
+    #[tokio::test]
+    async fn an_idle_download_side_lets_go_of_a_replaced_send_half() {
+        let t = TestClock::new();
+        let (mut server, client, server_key) = bare_server(t.clock());
+        let mut c1 = bare_handshake(&mut server, &client, &server_key, A, t.now());
+        keepalive(&mut server, &mut c1, A);
+        let (tx, rx) = watch::channel(SendSide::default());
+        server.publish(&tx);
+        let key1 = Arc::downgrade(server.send_side().current.as_ref().expect("a session"));
+        let net = FakeNet::new(64);
+        // A device that never has a packet.
+        let (_runs, device) = runs_device();
+        let socket = BatchSocket::send_only(FakeIo(net.clone()));
+        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, t.clock(), rx)));
+        // Held by the session, the published state and the download side.
+        wait_until("the download side took it", || key1.strong_count() == 3).await;
+
+        let mut c2 = bare_handshake(&mut server, &client, &server_key, A, t.now());
+        keepalive(&mut server, &mut c2, A);
+        server.publish(&tx);
+        wait_until("the old send half is gone", || key1.upgrade().is_none()).await;
+
+        let key2 = Arc::downgrade(server.send_side().current.as_ref().expect("a session"));
+        wait_until("the download side took the new one", || key2.strong_count() == 3).await;
+        t.advance(180);
+        server.drop_expired(t.now());
+        server.publish(&tx);
+        wait_until("the expired send half is gone", || key2.upgrade().is_none()).await;
+        assert!(net.sent().is_empty());
+    }
+
+    /// A device whose writes wait until the test lets one through.
+    struct GateDevice {
+        open: tokio::sync::Semaphore,
+    }
+
+    impl PacketDevice for GateDevice {
+        async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, _packet: &[u8]) -> io::Result<()> {
+            self.open.acquire().await.map_err(io::Error::other)?.forget();
+            Ok(())
+        }
+    }
+
+    /// Runs `f` to its end. True when it ended at its first poll, without waiting.
+    async fn ends_at_once(f: impl Future<Output = ()>) -> bool {
+        let mut f = std::pin::pin!(f);
+        let at_once = std::future::poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_ready())).await;
+        if !at_once {
+            f.await;
+        }
+        at_once
+    }
+
+    /// While the device is stuck, the catch-up does not yield again and again: only after the
+    /// writer has run once more.
+    #[tokio::test]
+    async fn the_catch_up_waits_for_a_stuck_writer_to_run_again() {
+        let gate = Arc::new(GateDevice {
+            open: tokio::sync::Semaphore::new(0),
+        });
+        let mut writer = DeviceWriter::spawn(gate.clone());
+        // The writer takes one batch and waits for the device; more than a batch stays queued.
+        for tag in 0..2 * BATCH + 5 {
+            let mut packet = ipv4(u8::try_from(tag % 256).expect("tag"));
+            writer.push(&mut packet).expect("push");
+        }
+        let mut catch_up = CatchUp::default();
+        assert!(!ends_at_once(catch_up.run(&writer)).await, "the first catch-up yields");
+        assert!(writer.queued() >= BATCH);
+        assert_eq!(catch_up.stuck_at, Some(writer.runs()));
+        for _ in 0..3 {
+            assert!(ends_at_once(catch_up.run(&writer)).await, "skipped while stuck");
+        }
+
+        // One write ends: the writer runs, and the next catch-up yields for it again.
+        let runs = writer.runs();
+        gate.open.add_permits(1);
+        wait_until("the writer ran", || writer.runs() != runs).await;
+        assert!(!ends_at_once(catch_up.run(&writer)).await, "yields after the writer ran");
+        gate.open.add_permits(4 * BATCH);
+    }
+}
+
+/// A panic in the download loop stops the server: `run_threads` returns an error.
+#[tokio::test]
+async fn a_panic_in_the_download_loop_makes_run_threads_fail() {
+    test_log();
+    let keypair = StaticKeypair::generate();
+    let client = StaticKeypair::generate();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let cfg = ServerConfig {
+        listen: socket.local_addr().expect("local addr"),
+        keypair,
+        client: client.public,
+        client_inner: DEFAULT_CLIENT_INNER,
+    };
+    // The download loop reads the clock for each device packet; on its thread, it panics.
+    let clock: Clock = Arc::new(|| {
+        let download = std::thread::current().name() == Some("download");
+        assert!(!download, "a panic in the download loop (this test wants it)");
+        Instant::now()
+    });
+    let (device, dev) = fake_device();
+    let download = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let server =
+        std::thread::spawn(move || run_threads_with_clock(cfg, socket, device, download, clock));
+    dev.inject(&to_client(1)).await.expect("inject");
+    let joined = tokio::time::timeout(ARRIVE, tokio::task::spawn_blocking(move || server.join()))
+        .await
+        .expect("the server stopped")
+        .expect("the join task");
+    let result = joined.expect("run_threads itself did not panic");
+    assert!(result.is_err(), "run_threads returns an error");
 }

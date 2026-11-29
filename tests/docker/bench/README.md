@@ -24,7 +24,14 @@ later runs take about 40 seconds (three runs of 10 seconds each, plus a short bu
 - `--fresh` deletes the cache volumes first (`linkfuse-bench-cargo`, `linkfuse-bench-target`).
 
 The exit code is 0 when all three runs worked, 1 when one failed, and 2 when the benchmark
-could not run (no Docker, or it did not build).
+could not run (no Docker, Docker itself failed, it did not build, or it refused its options).
+
+The benchmark has a few tests of its own (its options, the handshake). A plain `cargo test`
+does not run the tests of examples; run them with:
+
+```bash
+cargo test -p linkfuse-server --examples
+```
 
 ## What you see
 

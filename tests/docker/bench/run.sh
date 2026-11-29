@@ -9,7 +9,8 @@
 # --seconds  how long each run measures (1 to 600).
 # --fresh    deletes the cache volumes first (the crates and the build).
 #
-# Exit code: 0 when all three runs worked, 1 when one failed, 2 when the benchmark could not run.
+# Exit code: 0 when all three runs worked, 1 when one failed, 2 when the benchmark could not run
+# (no Docker, Docker failed, it did not build, or it refused its options).
 
 set -euo pipefail
 
@@ -75,14 +76,21 @@ docker run --rm \
         status=0
         for direction in down up both; do
             echo "--- direction ${direction}"
-            "${bench}" --seconds "$1" --direction "${direction}" || status=1
+            rc=0
+            "${bench}" --seconds "$1" --direction "${direction}" || rc=$?
+            # 2: the bench refused its command line; the other runs would too.
+            if [ "${rc}" = 2 ]; then exit 4; fi
+            if [ "${rc}" != 0 ]; then status=1; fi
         done
         exit "${status}"' bench "${SECONDS_PER_RUN}" || code=$?
 
-if [ "${code}" = 3 ]; then
-    die "the benchmark did not build."
-elif [ "${code}" != 0 ]; then
-    log "A run failed (exit ${code})."
-    exit 1
-fi
+# 125, 126 and 127 come from Docker itself: the container did not start, or its command could
+# not run.
+case "${code}" in
+    0) ;;
+    3) die "the benchmark did not build." ;;
+    4) die "the benchmark refused its options." ;;
+    125 | 126 | 127) die "Docker could not run the benchmark (exit ${code})." ;;
+    *) log "A run failed (exit ${code})."; exit 1 ;;
+esac
 log "Done."

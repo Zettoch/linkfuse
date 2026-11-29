@@ -100,7 +100,9 @@ impl Options {
                         "down" => Direction::Down,
                         "up" => Direction::Up,
                         "both" => Direction::Both,
-                        other => return Err(format!("--direction: {other} is not down, up or both")),
+                        other => {
+                            return Err(format!("--direction: {other} is not down, up or both"));
+                        }
                     };
                 }
                 other => return Err(format!("unknown option {other}")),
@@ -208,7 +210,13 @@ fn run(opts: &Options) -> io::Result<bool> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     sock.connect(server_addr)?;
     sock.set_read_timeout(Some(READ_WAIT))?;
-    let session = Arc::new(Mutex::new(handshake(&sock, &client_pair, &server_public)?));
+    let stopped = || server.is_finished();
+    let session = match handshake(&sock, &client_pair, &server_public, &stopped) {
+        Ok(session) => Arc::new(Mutex::new(session)),
+        // A server that could not start says why; that is more use than "no response".
+        Err(_) if server.is_finished() => return Err(server_stopped(server)),
+        Err(e) => return Err(e),
+    };
     keepalive(&sock, &session)?;
     eprintln!(
         "bench: connected to {server_addr}; {} s, {INNER_LEN}-byte packets, direction {}",
@@ -262,11 +270,7 @@ fn run(opts: &Options) -> io::Result<bool> {
         }
     }
     if server.is_finished() {
-        match server.join() {
-            Ok(Ok(())) => eprintln!("bench: the server stopped"),
-            Ok(Err(e)) => eprintln!("bench: the server stopped: {e}"),
-            Err(_) => eprintln!("bench: the server thread panicked"),
-        }
+        eprintln!("bench: {}", server_stopped(server));
         return Ok(false);
     }
     let bad = counters.bad.load(Ordering::Relaxed);
@@ -322,8 +326,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Why the server thread ended. Only for a thread that has ended, so `join` does not wait.
+fn server_stopped(server: thread::JoinHandle<io::Result<()>>) -> io::Error {
+    match server.join() {
+        Ok(Ok(())) => io::Error::other("the server stopped"),
+        Ok(Err(e)) => io::Error::new(e.kind(), format!("the server stopped: {e}")),
+        Err(_) => io::Error::other("the server thread panicked"),
+    }
+}
+
 /// Does the handshake on `sock` (connected to the server). Up to three tries, two seconds each.
-fn handshake(sock: &UdpSocket, client: &StaticKeypair, server: &PublicKey) -> io::Result<Session> {
+/// Gives up at once when `stopped` says the server has stopped.
+fn handshake(
+    sock: &UdpSocket,
+    client: &StaticKeypair,
+    server: &PublicKey,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Session> {
     let mut buf = [0u8; 2048];
     for _ in 0..3 {
         let (mut init, msg) =
@@ -331,6 +350,9 @@ fn handshake(sock: &UdpSocket, client: &StaticKeypair, server: &PublicKey) -> io
         sock.send(&msg)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
+            if stopped() {
+                return Err(io::Error::other("the server stopped"));
+            }
             let Some(n) = recv_some(sock, &mut buf)? else {
                 continue;
             };
@@ -345,19 +367,27 @@ fn handshake(sock: &UdpSocket, client: &StaticKeypair, server: &PublicKey) -> io
 }
 
 /// One receive with the socket's short timeout. `None` when nothing came.
+///
+/// "Refused" and "reset" come at once, without the timeout: an earlier datagram found no one
+/// listening. Then this waits `READ_WAIT` itself, so a caller that tries again does not spin.
 fn recv_some(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<Option<usize>> {
     match sock.recv(buf) {
         Ok(n) => Ok(Some(n)),
         Err(e)
             if matches!(
                 e.kind(),
-                io::ErrorKind::WouldBlock
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::Interrupted
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
             ) =>
         {
+            Ok(None)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            thread::sleep(READ_WAIT);
             Ok(None)
         }
         Err(e) => Err(e),
@@ -518,5 +548,35 @@ mod tests {
         assert!(Options::parse(&args(&["--seconds", "0"])).is_err());
         assert!(Options::parse(&args(&["--direction", "sideways"])).is_err());
         assert!(Options::parse(&args(&["--seconds"])).is_err());
+    }
+
+    /// When the server thread has ended, the handshake does not wait for a response.
+    #[test]
+    fn the_handshake_gives_up_when_the_server_stopped() {
+        // A port with no one on it: bound, then let go.
+        let gone = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let addr = gone.local_addr().expect("addr");
+        drop(gone);
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        sock.connect(addr).expect("connect");
+        sock.set_read_timeout(Some(READ_WAIT)).expect("timeout");
+        let client = StaticKeypair::generate();
+        let server = StaticKeypair::generate();
+        let err = handshake(&sock, &client, &server.public, &|| true).expect_err("no server");
+        assert_eq!(err.to_string(), "the server stopped");
+    }
+
+    /// The server thread's error is what the bench reports.
+    #[test]
+    fn the_servers_own_error_is_reported() {
+        let server = thread::spawn(|| -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::AddrInUse, "could not bind"))
+        });
+        while !server.is_finished() {
+            thread::yield_now();
+        }
+        let err = server_stopped(server);
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(err.to_string(), "the server stopped: could not bind");
     }
 }

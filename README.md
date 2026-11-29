@@ -290,7 +290,8 @@ What happens:
   scheduler, automatic weights, destination rules and stats as proxy mode.
 - A new TCP connection is answered only once LinkFuse has connected to the destination. So a
   port check (for example `Test-NetConnection 1.1.1.1 -Port 81`) shows the real result: open,
-  refused, or a timeout. Before 0.7 every port looked open. Windows' repeated connection
+  refused, or a timeout. Before 0.7 every port looked open. Some home networks answer every
+  port themselves; then a port check on the direct path still says open. Windows' repeated connection
   attempts while LinkFuse connects don't start another connection. A connection that is still
   being made counts against `max_connections`; at that limit, new ones are reset, so a port
   check shows "refused" then.
@@ -492,11 +493,12 @@ To set up the server, see [docs/server.md](docs/server.md). The tunnel carries I
 proxy mode never uses it.
 
 **Speed.** The tunnel can be slower than a fast home line. In tests of 0.7, a server on a free
-Oracle Cloud A1 VM with 2 OCPUs carried about 290 Mbit/s of downloads (0.6 gave about 200) and
-about 95 Mbit/s of uploads, while that day's home line alone gave about 320 down. What limits
-it is the VM: its CPU is shared, and the server's busiest thread is full. 0.7 sends and reads
-packets in batches, and its server uses two threads, one for each direction. A big download
-no longer makes pings slower, and an upload during one gets about half of its normal speed.
+Oracle Cloud A1 VM with 2 OCPUs carried about 290 to 300 Mbit/s of downloads (0.6 gave about
+200) and about 100 Mbit/s of uploads, while that day's home line alone gave about 318 down and
+100 up. What limits it is the VM: its CPU is shared, and the server's busiest thread is full.
+0.7 sends and reads packets in batches, and its server uses two threads, one for each
+direction. A big download makes pings much less slower than in 0.6, but a full speed test
+still adds about 17 ms, and an upload during a big download gets a third to most of its speed.
 The numbers are in [docs/roadmap.md](docs/roadmap.md). With *All except
 listed*, list the apps or sites of large downloads (a game store, for example): they go
 direct, at full speed.

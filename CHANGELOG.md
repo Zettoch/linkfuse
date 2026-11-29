@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.7.0 (not released yet)
+## 0.7.0 (2026-11-29)
 
-A faster tunnel, and a pairing that a program running as you can't change. Speed tests so far
-(an Oracle Cloud A1 VM with 2 OCPUs; the results are in `docs/roadmap.md`): downloads through
-the tunnel about 290 Mbit/s (0.6: about 200), uploads about 95. Final live test: to be filled
-in.
+A faster tunnel, and a pairing that a program running as you can't change. On an Oracle Cloud
+A1 VM with 2 OCPUs (the results are in `docs/roadmap.md`): downloads through the tunnel about
+290 to 300 Mbit/s (0.6: about 200), 94 % of the home line that day; uploads about 100, the same
+as direct. Under a full speedtest the ping through the tunnel still rises by about 17 ms.
 
 The tunnel's protocol is unchanged: a 0.6 PC works with a 0.7 server. After updating from 0.6,
 the tunnel stays off until you confirm the pairing (see *Security*).

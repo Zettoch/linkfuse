@@ -201,7 +201,7 @@ Small things found in reviews and in the live tests, left as they are for 0.6:
   name doesn't match the final ς. Saving a changed Apps or Sites list rewrites the whole list
   in `linkfuse.toml`, so comments inside the list are lost (comments around it are kept).
 
-## 0.7: a faster tunnel and a safer pairing (not released yet)
+## 0.7: a faster tunnel and a safer pairing (released 2026-11-29)
 
 Goal: downloads through the tunnel at 300 Mbit/s or more on a 2-OCPU server (0.6: about 200), a
 big download that doesn't make pings slower, and an upload that keeps at least half of its
@@ -260,13 +260,47 @@ during a download and 26 during an upload.
 - **speedtest.net through the tunnel** (one thread, before the second one): 243 down, 100 up,
   ping 20 idle, 55 during a download, 42 during an upload.
 - **A 0.6 PC with the 0.7 server** connected and said "the tunnel is up".
-- **A 0.7 PC with a 0.6 server**: to be filled in.
-- Final live test: to be filled in.
+- **A 0.7 PC with a 0.6 server**: not tested live. The packet format is unchanged (a test pins
+  the sealed bytes).
+
+Final live test, 2026-11-29, with the installed 0.7.0 (the install script, then the real
+profile). That day the home line gave 318 Mbit/s down and 100 up by speedtest.net (Jakarta),
+ping 6 ms idle, 4 during a download and 9 during an upload.
+
+- **Install**: the build check passed, the install set the registry permissions (owner
+  Administrators, protected, only administrators can write) and asked to confirm the 0.6
+  pairing. A program without administrator rights could not open the record for writing.
+- **Speed**: downloads (4 parallel) 295, 278 and 293 Mbit/s; uploads 97 and 96.
+  speedtest.net through the tunnel (Singapore server): 300 down (94 % of the direct line),
+  101 up, ping 18 ms idle, 35 during a download, 42 during an upload. With 4 parallel
+  downloads a TCP connect stayed at 19 ms (19 idle). An upload during a full download: 34, 90
+  and 34 Mbit/s in three runs.
+- **Port check**: through the tunnel an open port showed open and a closed one closed. On the
+  direct path the home network itself answered every port (also a documentation address), and
+  LinkFuse's own dial connected there too: the program now sees what the network says.
+- **Server restart** during a download: the download went on; about a second on the phone.
+- **Server stopped**: new connections went direct within 5 s, with a notification; started
+  again: the tunnel was back in about 4 s.
+- **Home line unplugged** during a download: the tunnel moved to the phone in the same
+  millisecond and the download never broke; plugged back: home again 0.9 s after the link came
+  up.
+- **Sleep and wake**: the right notifications (the home line down while going to sleep, back
+  after the wake), no wrong "unavailable" one; the tunnel was back about 2 s after the wake.
+- **Another settings file**: a copy of the settings folder pointed at another server.
+  `linkfuse server confirm` refused it; the window showed the warning with both paths, no
+  *Confirm*, and *Pair again…* started with the confirmed server.
 
 ### Known limits
 
 - Speed is limited by the VM: its busiest server thread is full, and about 45 % of that
-  thread's time is taken by other VMs (about 288 Mbit/s by curl, against about 319 direct).
+  thread's time is taken by other VMs (about 290 Mbit/s by curl and 300 by speedtest.net,
+  against about 318 direct). The 300 Mbit/s goal was met only just; 1.0 aims higher.
+- Under a full load from speedtest.net, the ping through the tunnel rises by about 17 ms during
+  a download (direct: no rise). With 4 parallel downloads it doesn't rise.
+- An upload during a full download through the tunnel varies a lot: 34 to 90 Mbit/s of about
+  96 alone.
+- Some home networks answer a connection to any address and port themselves. Then a port check
+  on the direct path still says "open".
 - At a rekey (every 2 minutes), a batch sealed under the old key can reach the socket after a
   reply under the new key, and the PC drops it. The window is a few microseconds long.
 - A download alone is about 12 % slower in the loopback benchmark with two threads than with
@@ -284,12 +318,13 @@ during a download and 26 during an upload.
   app if possible; never uses up a phone's cap by accident; customizable.
 - **Game routes through the server.** Kept, with a note: Counter-Strike 2 already uses Valve's
   relays, so the gain there is small.
-- **Traffic priority** (small packets first) only if a need shows. The ping under a full
-  download passed in 0.7.
+- **Traffic priority** (small packets first) on the server, for the ping under a full load and
+  the upload during a download (see 0.7's known limits).
 - **A small item**: curl and other apps that try IPv6 first wait about 200 ms to connect to
   sites with an AAAA record in whole-system mode, because the IPv6 attempts aren't refused fast
   enough. It is older than 0.7.
-- **1.0**: feature freeze, a full security review, documentation, release.
+- **1.0**: feature freeze, a full security review, documentation, release. Before it, find out
+  why the tunnel stops at about 300 Mbit/s and make it faster where it can be, and polish.
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).
 - Security, from audit 2:
   - A pairing record that only an administrator can change: done in 0.7.

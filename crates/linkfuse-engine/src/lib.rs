@@ -817,9 +817,13 @@ mod tests {
 
     #[test]
     fn waiting_ends_when_done_or_at_the_limit() {
-        let start = Instant::now();
-        assert!(wait_until(Duration::from_secs(5), || true));
-        assert!(start.elapsed() < Duration::from_millis(40), "done at once: no waiting");
+        // Done at once: checked one time, and no sleep. (Counted, not timed: a slow PC can't fail it.)
+        let mut checks = 0;
+        assert!(wait_until(Duration::from_secs(5), || {
+            checks += 1;
+            true
+        }));
+        assert_eq!(checks, 1, "done at once: no waiting");
         let mut checks = 0;
         assert!(wait_until(Duration::from_secs(5), || {
             checks += 1;
@@ -828,8 +832,7 @@ mod tests {
         assert_eq!(checks, 3);
         let start = Instant::now();
         assert!(!wait_until(Duration::from_millis(120), || false));
-        let took = start.elapsed();
-        assert!(took >= Duration::from_millis(120) && took < Duration::from_secs(2), "{took:?}");
+        assert!(start.elapsed() >= Duration::from_millis(120), "waits until the limit");
     }
 
     #[test]

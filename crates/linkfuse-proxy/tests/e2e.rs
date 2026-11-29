@@ -41,7 +41,9 @@ fn setup_with(cfg: Config, policy: DestPolicy) -> (Arc<LinkTable>, Arc<ProxyCtx>
 }
 
 
-/// A fake origin server: records everything it receives in the first 300 ms, then answers.
+/// A fake origin server for the forwarding test: waits until the request body ("body") has
+/// arrived, records what comes in the next 300 ms (the time a leaked request would need), then
+/// answers.
 async fn capture_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = l.local_addr().expect("addr");
@@ -50,6 +52,15 @@ async fn capture_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<Vec<u8>
         let Ok((mut s, _)) = l.accept().await else { return };
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
+        // The request can take long to arrive on a busy PC, so waiting for it is not part of the
+        // 300 ms below.
+        let arrival = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !got.ends_with(b"body") {
+            match tokio::time::timeout_at(arrival, s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
         while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
             if n == 0 {
@@ -114,7 +125,11 @@ async fn socks5_end_to_end() {
     assert_eq!(snap.bytes_down, 14);
 
     drop(s);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The proxy sees the close a moment later: wait for it, but not for a fixed pause.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while table.snapshot()[0].active != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(table.snapshot()[0].active, 0, "connection released after close");
 }
 

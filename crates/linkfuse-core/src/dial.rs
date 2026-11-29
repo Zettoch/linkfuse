@@ -344,6 +344,15 @@ mod tests {
 
     const DEAD_SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
+    /// A stream that is already connected to `listener`. A connector that returns it needs no
+    /// network wait, so a test with a paused clock sees only the timers it means to test (while
+    /// it waits for the network, the paused clock would jump ahead).
+    async fn connected_to(listener: &tokio::net::TcpListener) -> TcpStream {
+        let std_stream = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        std_stream.set_nonblocking(true).expect("nonblocking");
+        TcpStream::from_std(std_stream).expect("tokio stream")
+    }
+
     #[test]
     fn address_gone_errors() {
         assert!(is_address_gone(&io::Error::from(io::ErrorKind::AddrNotAvailable)));
@@ -354,21 +363,26 @@ mod tests {
         assert!(!is_link_error(&io::Error::from(io::ErrorKind::ConnectionRefused)));
     }
 
-    #[tokio::test]
+    // The clock is paused, so the time is exact: it moves only when every task is waiting.
+    #[tokio::test(start_paused = true)]
     async fn a_silently_dead_link_is_raced_after_the_delay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let target = Target::Addr(listener.local_addr().expect("addr"));
         let (t, slow, fast) = race_table();
-        // "slow" never answers (a dead link); "fast" connects for real.
-        let connector = |local: IpAddr, remote: SocketAddr, _timeout: Duration| async move {
-            if local == DEAD_SOURCE {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                Err(io::Error::new(io::ErrorKind::TimedOut, "never answers"))
-            } else {
-                TcpStream::connect(remote).await
+        let ready = Arc::new(std::sync::Mutex::new(Some(connected_to(&listener).await)));
+        // "slow" never answers (a dead link); "fast" connects at once.
+        let connector = move |local: IpAddr, _remote: SocketAddr, _timeout: Duration| {
+            let ready = Arc::clone(&ready);
+            async move {
+                if local == DEAD_SOURCE {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "never answers"))
+                } else {
+                    Ok(ready.lock().expect("lock").take().expect("one connect"))
+                }
             }
         };
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
         let took = start.elapsed();
         assert_eq!(d.link.id, fast.id, "the second link won");
@@ -378,23 +392,27 @@ mod tests {
         assert_eq!(slow.active(), 0, "the cancelled attempt released its count");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failing_link_moves_on_at_once_and_is_reported() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let target = Target::Addr(listener.local_addr().expect("addr"));
         let (t, slow, fast) = race_table();
+        let ready = Arc::new(std::sync::Mutex::new(Some(connected_to(&listener).await)));
         // "slow" fails immediately, the way a socket on a vanished adapter address does.
-        let connector = |local: IpAddr, remote: SocketAddr, _timeout: Duration| async move {
-            if local == DEAD_SOURCE {
-                Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
-            } else {
-                TcpStream::connect(remote).await
+        let connector = move |local: IpAddr, _remote: SocketAddr, _timeout: Duration| {
+            let ready = Arc::clone(&ready);
+            async move {
+                if local == DEAD_SOURCE {
+                    Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
+                } else {
+                    Ok(ready.lock().expect("lock").take().expect("one connect"))
+                }
             }
         };
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
         assert_eq!(d.link.id, fast.id);
-        assert!(start.elapsed() < Duration::from_millis(500), "no waiting for the race delay");
+        assert_eq!(start.elapsed(), Duration::ZERO, "no waiting for the race delay");
         assert!(slow.take_suspect(), "the broken link was reported");
         assert!(t.take_refresh_wanted(), "and an adapter rescan requested");
     }
@@ -492,15 +510,28 @@ mod tests {
         assert_eq!(d.link.id, phone.id);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn when_full_still_races_after_the_delay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let target = Target::Addr(listener.local_addr().expect("addr"));
         let (t, _home, phone) = home_and_phone("when_full");
-        let start = std::time::Instant::now();
-        let d = t.dial_with(&target, Duration::from_secs(10), slow_home(Duration::from_millis(2500), None)).await.expect("dial");
+        let ready = Arc::new(std::sync::Mutex::new(Some(connected_to(&listener).await)));
+        // Home answers after 2.5 s (it would win if nothing raced); the phone answers at once.
+        let connector = move |local: IpAddr, _remote: SocketAddr, _timeout: Duration| {
+            let ready = Arc::clone(&ready);
+            async move {
+                if local == DEAD_SOURCE {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                } else {
+                    Ok(ready.lock().expect("lock").take().expect("one connect"))
+                }
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
         assert_eq!(d.link.id, phone.id);
-        assert!(start.elapsed() < Duration::from_millis(2400));
+        assert_eq!(start.elapsed(), RACE_DELAY, "raced when the delay passed, not when home answered");
     }
 
     #[tokio::test]

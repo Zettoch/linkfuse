@@ -77,10 +77,33 @@ fn replace_key_with(path: &Path, seal: impl FnOnce() -> io::Result<(StaticKeypai
         if let Some(dir) = path.parent() {
             safe_write::check_folder(dir)?;
         }
-        std::fs::rename(path, old_path(path))?;
+        let old = old_path(path);
+        // A folder with the name `.old` is not going to go away: fail at once.
+        let tries = if old.is_dir() { 1 } else { RENAME_TRIES };
+        retry_denied(tries, RENAME_PAUSE, || std::fs::rename(path, &old))?;
     }
     safe_write::write_atomic(path, &file)?;
     Ok(pair)
+}
+
+/// Tries of the rename to `.old`, and the pause between them (3 s in all). In a test run on a
+/// busy PC the file stayed blocked for up to about 1.2 s.
+const RENAME_TRIES: u32 = 30;
+const RENAME_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `op`, and again after `pause` if Windows says "access denied", up to `tries` times in
+/// all. A virus scanner or the search indexer can hold a file that was just written or read for a
+/// moment (seen: up to about a second), and Windows then refuses to replace it with "access
+/// denied". Other errors are returned at once.
+fn retry_denied(tries: u32, pause: std::time::Duration, mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut left = tries.max(1);
+    loop {
+        left -= 1;
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && left > 0 => std::thread::sleep(pause),
+            other => return other,
+        }
+    }
 }
 
 /// A new key pair and the key file's bytes for it.
@@ -455,6 +478,34 @@ mod extra_tests {
         let all: Vec<_> = std::fs::read_dir(&dir).expect("dir").map(|e| e.expect("e").file_name()).collect();
         assert_eq!(all.len(), 2, "{all:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_denied_rename_is_tried_again_a_few_times_and_other_errors_are_not() {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let pause = std::time::Duration::ZERO;
+        let mut calls = 0;
+        let ok = retry_denied(5, pause, || {
+            calls += 1;
+            if calls < 3 { Err(denied()) } else { Ok(()) }
+        });
+        assert!(ok.is_ok() && calls == 3, "calls: {calls}");
+
+        let mut calls = 0;
+        let err = retry_denied(5, pause, || {
+            calls += 1;
+            Err(denied())
+        });
+        assert_eq!(err.expect_err("gives up").kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 5, "the last error comes back after the last try");
+
+        let mut calls = 0;
+        let err = retry_denied(5, pause, || {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(err.expect_err("fails").kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "no retry for other errors");
     }
 
     #[test]

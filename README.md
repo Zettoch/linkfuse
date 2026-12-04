@@ -56,12 +56,15 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
 
 - checks that `wintun.dll` is the WireGuard-signed 0.14.1 build;
 - when the programs come from `target\release`, checks that they are not a stale build. Their
-  version must be the one in `Cargo.toml`, and no source file may be newer than them
-  (`Cargo.toml`, `Cargo.lock`, the `.rs` and `Cargo.toml` files under `crates`, and
-  `assets\icons`). If not, it shows what is off and asks "Install anyway? (y/N)"; the default
-  is no. This check reads file times only and runs no other program. It always prints the version and
+  version must be the one in `Cargo.toml`. No file a program was built from may be newer than
+  the program. Cargo lists those files in `target\release\linkfuse-gui.d` and `linkfuse.d`. So
+  an edit to a test, the server or icongen doesn't count, and a rebuild clears the warning. If
+  a list can't be used, it checks every source file instead: `Cargo.toml`, `Cargo.lock`, the
+  `.rs` and `Cargo.toml` files under `crates`, and `assets\icons`. It says which check ran. If
+  something is off, it shows what and asks "Install anyway? (y/N)". The default is no. The
+  check reads file times only and runs no other program. It always prints the version and
   build time of what it installs. Programs next to the script (a release folder) are not
-  checked;
+  checked. If one program is next to the script and the other in `target\release`, it says so;
 - copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
@@ -115,9 +118,9 @@ dark look (the colours of its icon), with short animations.
   without a record (as after an update from 0.6) shows the server and its key's fingerprint
   with *Confirm*; one that differs from its record offers *Pair again…*. Then the mode
   (*Off / All / Only listed / All except listed*) and the lists of apps (by file name, like
-  `discord.exe`) and sites (`example.com`, `*.example.com`) can be changed; they are saved with *Save* and apply to new connections
-  without a restart. If this PC's key file can't be used, the card says so and offers *Make a
-  new key*.
+  `discord.exe`) and sites (`example.com`, `*.example.com`) can be changed; they are saved
+  with *Save* and apply to new connections without a restart. If this PC's key file can't be
+  used, the card says so and offers *Make a new key*.
 - **Log**: the latest log lines in your local time, coloured by level, with a *Copy* button
   (full log: `%LOCALAPPDATA%\LinkFuse\linkfuse-gui.log`, new at each start and kept under
   5 MiB; the previous run's log is kept as `linkfuse-gui.prev.log`).
@@ -209,6 +212,10 @@ click Yes. It removes the *Start when I log in* task, the shortcuts,
 and asks before deleting your settings, data use, tunnel key, logs
 and crash record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification
 registration). To remove the tunnel server too, see [docs/server.md](docs/server.md#uninstall).
+
+The pairing records go for every Windows user on this PC. If you install again, the install
+asks you to confirm your own pairing. Other Windows users who use the tunnel confirm theirs
+again in the window: *Settings → Tunnel*, *Confirm*.
 
 LinkFuse removes its routes and virtual adapter whenever it stops. Windows keeps the Wintun
 driver it used, which other VPN apps (such as WireGuard) use too. If none of them needs it: in

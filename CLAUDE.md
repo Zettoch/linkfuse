@@ -47,9 +47,11 @@ The `server-linux` job runs as a normal user, so its tests must pass without roo
 pinned to commit SHAs and the jobs have read-only permissions. The repo is private, so Actions
 minutes are limited (budgets are $0, so going over stops CI instead of costing money): keep the
 triggers narrow. Install with `scripts\install.cmd` (self-elevates, checks the wintun.dll
-SHA-256, checks a `target\release` build against the source file times (no git;
-`install.ps1 -CheckOnly` tries the check without installing; edits to test code, the server or
-icongen also flag it, and a rebuild can't clear that), copies to `C:\Program Files\LinkFuse`,
+SHA-256, checks a `target\release` build against the times of the files cargo's dep-info
+`target\release\<exe>.d` lists (parsed strictly: one line, bounded, paths under the source
+folder, no links; else the old scan of every source file, capped at 20,000 entries; it says
+which ran; no git; `install.ps1 -CheckOnly` tries the check without installing; with the
+dep-info, test, server and icongen edits don't flag it), copies to `C:\Program Files\LinkFuse`,
 makes run-as-admin shortcuts, sets a protected DACL on `HKLM\SOFTWARE\LinkFuse` on every install:
 `O:BAD:P(A;CI;KR;;;OW)(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)`; only the install sets it, so a build
 run from `target\` keeps the inherited ACL); remove with `scripts\uninstall.cmd`.

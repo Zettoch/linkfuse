@@ -92,7 +92,8 @@ try {
     }
     # The pairing records (HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse), in the 64-bit registry view
     # LinkFuse uses, also when this runs in a 32-bit PowerShell. Only administrators can
-    # change that key. A new install confirms an existing pairing again.
+    # change that key. They go for every Windows user. A new install asks the one who installs
+    # to confirm their pairing again; other users confirm theirs in the window.
     $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
     try {
         $record = $hklm.OpenSubKey('SOFTWARE\LinkFuse')
@@ -100,6 +101,7 @@ try {
             $record.Close()
             $hklm.DeleteSubKeyTree('SOFTWARE\LinkFuse')
             Write-Host '  removed the pairing records (HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse)'
+            Write-Host '  (after a new install, each Windows user confirms their pairing again: Settings > Tunnel)'
         }
     } finally {
         $hklm.Close()

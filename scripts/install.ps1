@@ -11,9 +11,12 @@
     settings stay where they are.
 
     When the programs come from target\release, it first compares their version with the one in
-    Cargo.toml. It also checks that no source file is newer than the programs: Cargo.toml,
-    Cargo.lock, the .rs and Cargo.toml files under crates, and assets\icons. If something is off,
-    it shows what and asks before it installs. The answer is no by default.
+    Cargo.toml. It also checks that no file a program was built from is newer than the program.
+    Cargo lists those files in target\release\<program>.d; a test, the server or icongen are not
+    in that list. If that list can't be used, it checks every source file instead: Cargo.toml,
+    Cargo.lock, the .rs and Cargo.toml files under crates, and assets\icons. It says which check
+    ran. If something is off, it shows what and asks before it installs. The answer is no by
+    default.
 
     After copying, it gives HKLM\SOFTWARE\LinkFuse, where the pairing records are, its own
     permissions: SYSTEM and Administrators can change it, Users can only read it, and the owner
@@ -69,72 +72,262 @@ function Get-WorkspaceVersion([string] $CargoToml) {
     $null
 }
 
-# The newest build input under the source folder: Cargo.toml, Cargo.lock, every .rs and
-# Cargo.toml under crates (build.rs too) and the files in assets\icons. Returns the file, or
-# $null if there is none. Links and junctions are not followed, and target is skipped.
-# This reads file times only. It runs no other program: this runs as administrator.
-function Get-NewestInput([string] $SrcRoot) {
-    $best = $null
-    $budget = 20000
-    $stack = New-Object System.Collections.Generic.Stack[object]
-    foreach ($name in @('Cargo.toml', 'Cargo.lock')) {
-        $p = Join-Path $SrcRoot $name
-        if (Test-Path -LiteralPath $p -PathType Leaf) {
-            $f = Get-Item -LiteralPath $p
-            if (-not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                if ($null -eq $best -or $f.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $f }
-            }
-        }
-    }
-    # Each entry: the folder and what counts in it.
-    $icons = Join-Path $SrcRoot 'assets\icons'
-    if (Test-Path -LiteralPath $icons -PathType Container) { $stack.Push(@($icons, 'all')) }
-    $crates = Join-Path $SrcRoot 'crates'
-    if (Test-Path -LiteralPath $crates -PathType Container) { $stack.Push(@($crates, 'rust')) }
-    while ($stack.Count -gt 0 -and $budget -gt 0) {
-        $dir, $kind = $stack.Pop()
-        foreach ($e in (Get-ChildItem -LiteralPath $dir -Force -Attributes '!ReparsePoint')) {
-            if (--$budget -le 0) { break }
-            if ($e.PSIsContainer) {
-                if ($kind -eq 'rust' -and $e.Name -ine 'target') { $stack.Push(@($e.FullName, 'rust')) }
-            } elseif ($kind -eq 'all' -or $e.Extension -ieq '.rs' -or $e.Name -ieq 'Cargo.toml') {
-                if ($null -eq $best -or $e.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $e }
-            }
-        }
-    }
-    $best
+# Limits for reading cargo's list of a program's files (target\release\<program>.d): its size,
+# and how many files it may list. Today it is about 5 KB with about 90 files.
+$DepInfoMaxBytes = 256KB
+$DepInfoMaxFiles = 5000
+# How many entries the scan of every source file looks at, at most.
+$ScanLimit = 20000
+
+# An error's own message, without PowerShell's "Exception calling ..." around it.
+function Get-ErrorText($Record) {
+    $e = $Record.Exception
+    if ($e -is [Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+    $e.Message
 }
+
+# Whether this file or folder is itself a link (a junction, symbolic link or other reparse point).
+function Test-IsLink([string] $Path) {
+    [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+# Whether $Path, or a folder on the way to it from the source folder, is a link. $Prefix is the
+# source folder with a backslash at the end, and $Path must be below it. Returns $true or
+# $false, or $null when one of them is not there. Looks from the top down, so nothing below a
+# link is looked at. $Seen keeps the answers for folders already looked at.
+function Test-LinkBelow([string] $Prefix, [string] $Path, [hashtable] $Seen) {
+    $chain = New-Object System.Collections.Generic.List[string]
+    $p = $Path
+    while ($p -and $p.Length -gt $Prefix.Length -and $p.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $chain.Add($p)
+        $p = [IO.Path]::GetDirectoryName($p)
+    }
+    for ($i = $chain.Count - 1; $i -ge 0; $i--) {
+        $c = $chain[$i]
+        if (-not $Seen.ContainsKey($c)) {
+            if (-not ([IO.File]::Exists($c) -or [IO.Directory]::Exists($c))) {
+                $Seen[$c] = 'gone'
+            } elseif ([IO.File]::GetAttributes($c) -band [IO.FileAttributes]::ReparsePoint) {
+                $Seen[$c] = 'link'
+            } else {
+                $Seen[$c] = 'ok'
+            }
+        }
+        if ($Seen[$c] -eq 'gone') { return $null }
+        if ($Seen[$c] -eq 'link') { return $true }
+    }
+    $false
+}
+
+# The files cargo built a program from, from its dep-info file $DepFile. That file is one line:
+# "<program>: <file> <file> ...", with a space in a path written as "\ ". It is read strictly:
+# at most $DepInfoMaxBytes, one line, about $Program, every file a full path below the source
+# folder, and no file or folder on the way to it a link. Returns @{ Why; Count; Newest; Gone }.
+# Why says why the list can't be used ($null when it can). Count is how many files it lists,
+# Newest the newest of them, and Gone the first one that is not there any more.
+# This reads file times only.
+function Read-DepInfo([string] $DepFile, [string] $Program, [string] $SrcRoot) {
+    $out = @{ Why = $null; Count = 0; Newest = $null; Gone = $null }
+    $name = [IO.Path]::GetFileName($DepFile)
+    try {
+        $prefix = [IO.Path]::GetFullPath($SrcRoot).TrimEnd('\') + '\'
+        $seen = @{}
+        $link = Test-LinkBelow $prefix ([IO.Path]::GetFullPath($DepFile)) $seen
+        if ($null -eq $link) { $out.Why = "$name is missing"; return $out }
+        if ($link) { $out.Why = "$name, or a folder it is in, is a link"; return $out }
+        if ((New-Object IO.FileInfo $DepFile).Length -gt $DepInfoMaxBytes) {
+            $out.Why = "$name is too big"
+            return $out
+        }
+        # Read at most one byte more than the limit, also if the file grew since.
+        $buf = New-Object byte[] ($DepInfoMaxBytes + 1)
+        $n = 0
+        $stream = [IO.File]::Open($DepFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            while ($n -lt $buf.Length) {
+                $got = $stream.Read($buf, $n, $buf.Length - $n)
+                if ($got -le 0) { break }
+                $n += $got
+            }
+        } finally {
+            $stream.Dispose()
+        }
+        if ($n -gt $DepInfoMaxBytes) { $out.Why = "$name is too big"; return $out }
+        # Text that is not valid UTF-8 stops the reading.
+        $utf8 = New-Object Text.UTF8Encoding -ArgumentList $false, $true
+        $text = $utf8.GetString($buf, 0, $n)
+        if ($text.EndsWith("`r`n")) { $text = $text.Substring(0, $text.Length - 2) }
+        elseif ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
+        if ($text.IndexOfAny([char[]] @("`r", "`n")) -ge 0) { $out.Why = "$name has more than one line"; return $out }
+        $head = $Program.Replace(' ', '\ ') + ':'
+        if (-not $text.StartsWith($head, [StringComparison]::OrdinalIgnoreCase)) {
+            $out.Why = "$name is not about $([IO.Path]::GetFileName($Program))"
+            return $out
+        }
+        $rest = $text.Substring($head.Length)
+        # "|" can't be in a Windows path, so it stands for an escaped space while splitting.
+        if ($rest.Contains('|') -or -not $rest.StartsWith(' ')) {
+            $out.Why = "$name has an unexpected form"
+            return $out
+        }
+        $entries = $rest.Substring(1).Replace('\ ', '|').Split(' ')
+        if ($entries.Count -gt $DepInfoMaxFiles) { $out.Why = "$name lists too many files"; return $out }
+        foreach ($entry in $entries) {
+            $p = $entry.Replace('|', ' ')
+            # A full path on a drive: no relative path, \\server or \\?\ path, or stream name.
+            if ($p -notmatch '^[A-Za-z]:\\[^:*?"<>|\x00-\x1f]+$') {
+                $out.Why = "$name lists a file that is not a full path"
+                return $out
+            }
+            $full = [IO.Path]::GetFullPath($p)
+            if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $out.Why = "$name lists a file outside the source folder"
+                return $out
+            }
+            $link = Test-LinkBelow $prefix $full $seen
+            if ($link) { $out.Why = "$name lists a file that is a link, or is in a linked folder"; return $out }
+            $f = New-Object IO.FileInfo $full
+            if ($null -eq $link -or -not $f.Exists) {
+                if ($null -eq $out.Gone) { $out.Gone = $full }
+                continue
+            }
+            if ($null -eq $out.Newest -or $f.LastWriteTimeUtc -gt $out.Newest.LastWriteTimeUtc) { $out.Newest = $f }
+        }
+        $out.Count = $entries.Count
+    } catch {
+        $out.Why = "$name could not be read ($(Get-ErrorText $_))"
+    }
+    $out
+}
+
+# The newest build input under the source folder: Cargo.toml, Cargo.lock, every .rs and
+# Cargo.toml under crates (build.rs too) and the files in assets\icons. The fallback when
+# cargo's list can't be used. Returns @{ Newest; Notes; Why }: Newest is the file ($null if
+# there is none), Notes are things to say, and Why says why nothing could be checked ($null
+# if it could). Links and junctions are not followed, also not as crates or assets\icons, and
+# target is skipped. This reads file times only. It runs no other program: this runs as
+# administrator.
+function Get-NewestInput([string] $SrcRoot) {
+    $out = @{ Newest = $null; Notes = @(); Why = $null }
+    $best = $null
+    $budget = $ScanLimit
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    try {
+        foreach ($name in @('Cargo.toml', 'Cargo.lock')) {
+            $p = Join-Path $SrcRoot $name
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                $f = Get-Item -LiteralPath $p -Force
+                if (-not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    if ($null -eq $best -or $f.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $f }
+                }
+            }
+        }
+        # Each entry: the folder and what counts in it.
+        $icons = Join-Path $SrcRoot 'assets\icons'
+        if (Test-Path -LiteralPath $icons -PathType Container) {
+            if ((Test-IsLink (Join-Path $SrcRoot 'assets')) -or (Test-IsLink $icons)) {
+                $out.Notes += 'assets\icons is a link to another folder: its files are not checked'
+            } else {
+                $stack.Push(@($icons, 'all'))
+            }
+        }
+        $crates = Join-Path $SrcRoot 'crates'
+        if (Test-Path -LiteralPath $crates -PathType Container) {
+            if (Test-IsLink $crates) {
+                $out.Notes += 'crates is a link to another folder: its files are not checked'
+            } else {
+                $stack.Push(@($crates, 'rust'))
+            }
+        }
+        while ($stack.Count -gt 0 -and $budget -gt 0) {
+            $dir, $kind = $stack.Pop()
+            foreach ($e in (Get-ChildItem -LiteralPath $dir -Force -Attributes '!ReparsePoint' -ErrorAction Stop)) {
+                if (--$budget -le 0) { break }
+                if ($e.PSIsContainer) {
+                    if ($kind -eq 'rust' -and $e.Name -ine 'target') { $stack.Push(@($e.FullName, 'rust')) }
+                } elseif ($kind -eq 'all' -or $e.Extension -ieq '.rs' -or $e.Name -ieq 'Cargo.toml') {
+                    if ($null -eq $best -or $e.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $e }
+                }
+            }
+        }
+    } catch {
+        $out.Why = "a source folder could not be read ($(Get-ErrorText $_))"
+        return $out
+    }
+    if ($budget -le 0) { $out.Notes += "the scan stopped after $ScanLimit entries: later files are not checked" }
+    $out.Newest = $best
+    $out
+}
+
+# A file's path below the source folder (its full path if it is not below it).
+function Get-RelPath([string] $SrcRoot, [string] $Path) {
+    $prefix = $SrcRoot.TrimEnd('\') + '\'
+    if ($Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $Path.Substring($prefix.Length) }
+    $Path
+}
+
+# A time as local time, the way this script prints it.
+function Format-Time([datetime] $Utc) { $Utc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') }
 
 # Prints what is about to be installed (version and build time of each program). With
 # $Compare, also compares them with the source folder: the version must be the one in
-# Cargo.toml, and no build input may be newer than the program. If something looks wrong,
-# prints it and asks; the default answer is no. Returns $true to go on.
-function Confirm-Build([string[]] $Exes, [bool] $Compare, [string] $SrcRoot) {
+# Cargo.toml, and no file the program was built from may be newer than it. Those files come
+# from cargo's list in $ReleaseDir (<program>.d); if it can't be used, every source file is
+# checked instead. It says which check ran. If something looks wrong, prints it and asks; the
+# default answer is no. Returns $true to go on.
+function Confirm-Build([string[]] $Exes, [bool] $Compare, [string] $SrcRoot, [string] $ReleaseDir) {
     $wantVersion = $null
-    $newest = $null
     if ($Compare) {
         $wantVersion = Get-WorkspaceVersion (Join-Path $SrcRoot 'Cargo.toml')
-        $newest = Get-NewestInput $SrcRoot
         if (-not $wantVersion) { Write-Host '  (the version in Cargo.toml was not found: version not checked)' }
-        if (-not $newest) { Write-Host '  (no source files were found: build time not checked)' }
     }
+    $scan = $null
     $problems = @()
-    $rel = ''
-    if ($newest) { $rel = $newest.FullName.Substring($SrcRoot.TrimEnd('\').Length + 1) }
     foreach ($exe in $Exes) {
         $item = Get-Item -LiteralPath $exe
         $name = $item.Name
         $version = [string] $item.VersionInfo.ProductVersion
         $built = $item.LastWriteTimeUtc
-        Write-Host ("  {0}: version {1}, built {2}" -f $name, $(if ($version) { $version } else { '(none)' }), $built.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))
+        $shown = $(if ($version) { $version } else { '(none)' })
+        Write-Host ("  {0}: version {1}, built {2}" -f $name, $shown, (Format-Time $built))
         if ($wantVersion -and $version -ne $wantVersion) {
             $problems += "$name is version $version, but the source is version $wantVersion."
         }
-        if ($newest -and $built -lt $newest.LastWriteTimeUtc) {
-            $problems += "$name is older than the source: it was built $($built.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')), but $rel changed $($newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')). Run cargo build --release."
+        if (-not $Compare) { continue }
+        $depFile = Join-Path $ReleaseDir ($item.BaseName + '.d')
+        $deps = Read-DepInfo $depFile (Join-Path $ReleaseDir $name) $SrcRoot
+        $newest = $null
+        if ($null -eq $deps.Why) {
+            Write-Host "    checked against the $($deps.Count) files cargo built it from ($($item.BaseName).d)"
+            if ($deps.Gone) {
+                $problems += "$name was built from $(Get-RelPath $SrcRoot $deps.Gone), which is not there any more." +
+                    ' Run cargo build --release.'
+            }
+            $newest = $deps.Newest
+            $what = 'newest of them'
+        } else {
+            Write-Host "    $($deps.Why): checked against every source file instead"
+            if ($null -eq $scan) {
+                $scan = Get-NewestInput $SrcRoot
+                foreach ($note in $scan.Notes) { Write-Host "    ($note)" }
+            }
+            if ($scan.Why) {
+                Write-Host "    $($scan.Why): build time not checked"
+            } elseif (-not $scan.Newest) {
+                Write-Host '    (no source files were found: build time not checked)'
+            }
+            $newest = $scan.Newest
+            $what = 'newest source file'
+        }
+        if ($newest) {
+            $rel = Get-RelPath $SrcRoot $newest.FullName
+            Write-Host ("    {0}: {1}, changed {2}" -f $what, $rel, (Format-Time $newest.LastWriteTimeUtc))
+            if ($built -lt $newest.LastWriteTimeUtc) {
+                $problems += "$name is older than the source: it was built $(Format-Time $built)," +
+                    " but $rel changed $(Format-Time $newest.LastWriteTimeUtc). Run cargo build --release."
+            }
         }
     }
-    if ($newest) { Write-Host ("  newest source file: {0}, changed {1}" -f $rel, $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) }
     if ($wantVersion) { Write-Host "  source version: $wantVersion" }
     if ($problems.Count -eq 0) { return $true }
     Write-Host ''
@@ -172,11 +365,19 @@ try {
 
     # Say what is installed. A build taken from target\release is checked against the source;
     # a release folder (programs next to this script) is not.
-    $srcRoot = Split-Path -Parent $PSScriptRoot
+    $srcRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     $releaseDir = [IO.Path]::GetFullPath((Join-Path $srcRoot 'target\release'))
     $exes = @($files['linkfuse-gui.exe'], $files['linkfuse.exe'])
-    $fromRelease = ((Split-Path -Parent $exes[0]) -ieq $releaseDir) -or ((Split-Path -Parent $exes[1]) -ieq $releaseDir)
-    $go = Confirm-Build $exes $fromRelease $srcRoot
+    $guiDir = Split-Path -Parent $exes[0]
+    $cliDir = Split-Path -Parent $exes[1]
+    $fromRelease = ($guiDir -ieq $releaseDir) -or ($cliDir -ieq $releaseDir)
+    if ($guiDir -ine $cliDir) {
+        # One program next to this script and one from target\release: likely not one build.
+        $note = "  Note: linkfuse-gui.exe is taken from $guiDir, but linkfuse.exe from $cliDir."
+        Write-Host $note -ForegroundColor Yellow
+        Write-Host '  They may not be from the same build. Both are checked against the source.' -ForegroundColor Yellow
+    }
+    $go = Confirm-Build $exes $fromRelease $srcRoot $releaseDir
     if ($CheckOnly) {
         Write-Host ''
         Write-Host $(if ($go) { 'Check only: it would install.' } else { 'Check only: it would stop.' })

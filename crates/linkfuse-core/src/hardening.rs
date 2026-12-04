@@ -110,9 +110,13 @@ fn whoami(args: &[&str]) -> Option<Vec<u8>> {
         || started.elapsed() >= WHOAMI_TIMEOUT,
         || std::thread::sleep(WHOAMI_CHECK_EVERY),
     );
-    // `whoami` has ended (or was stopped), so its output is closed and the reader done.
-    let text = reader.join().ok()?.ok()?;
-    well.then_some(text)
+    if !well {
+        // Not waited for: if `whoami` couldn't be stopped, its output stays open, and the
+        // reader ends on its own when it does.
+        return None;
+    }
+    // `whoami` has ended, so its output is closed and the reader done.
+    reader.join().ok()?.ok()
 }
 
 /// A program that was started, as [`ended_well`] waits for it.
@@ -129,8 +133,11 @@ impl Running for std::process::Child {
         Ok(self.try_wait()?.map(|status| status.success()))
     }
     fn stop(&mut self) {
-        let _ = self.kill();
-        let _ = self.wait();
+        // Wait only for a program that was stopped: after a failed kill, waiting could take as
+        // long as the program runs, and the 5 s limit would mean nothing.
+        if self.kill().is_ok() {
+            let _ = self.wait();
+        }
     }
 }
 

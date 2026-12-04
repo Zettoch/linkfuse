@@ -166,8 +166,11 @@ fn same_user(a: &str, b: &str) -> bool {
 /// files can share a name, or one file can have two. A short 8.3 name, a `\\?\` path or an
 /// administrative share also spell the same file in other ways. The worst this does: a record
 /// looks missing ([`PairingCheck::Missing`] or [`PairingCheck::OtherFile`], so the tunnel stays
-/// off), or a shared name confirms the very server and key the user confirmed. It never
-/// confirms another server: a record only confirms the exact server and key it holds.
+/// off), or, for two files that share a name, one file's pairing looks "changed outside
+/// LinkFuse" ([`PairingCheck::Changed`], tunnel off) or is confirmed by the very server and key
+/// the user confirmed for the other. Pairing or confirming one of them then replaces the other's
+/// record. It never confirms another server: a record only confirms the exact server and key it
+/// holds.
 pub fn record_name(config: &Path) -> String {
     use blake2::Digest;
     use blake2::digest::consts::U16;

@@ -218,7 +218,10 @@ fn pairing_changed(
                 }
                 RecordState::Confirmed if live => "the tunnel now uses it",
                 RecordState::Confirmed => "LinkFuse keeps it",
-                // The registry (or the Windows user) couldn't be read: LinkFuse can't tell.
+                // LinkFuse can't tell: Windows didn't say who the user is, or the registry can't be read.
+                RecordState::Failed(why) if linkfuse_engine::pairing_record::unknown_user_advice(why).is_some() => {
+                    "LinkFuse couldn't find your Windows user, so the tunnel stays off"
+                }
                 RecordState::Failed(_) => "the pairing record can't be read, so the tunnel stays off",
                 _ => "it isn't confirmed, so the tunnel stays off",
             };
@@ -609,10 +612,13 @@ impl LinkFuseApp {
     /// The answer about the Windows user has come: the Tunnel card takes it, and looks at the
     /// pairing record again (it may have said the user is unknown until now).
     fn poll_windows_user(&mut self) {
-        if !self.user.poll() {
+        let answered = self.user.poll();
+        let Some(form) = &mut self.form else { return };
+        // Also when the job ended without an answer: the card stops saying it is checking.
+        form.tunnel.checking_user = self.user.asking();
+        if !answered {
             return;
         }
-        let Some(form) = &mut self.form else { return };
         form.tunnel.elevated = self.user.elevated();
         let path = paths::config_path();
         let tunnel = tunnel_card::tunnel_config(&form.saved);
@@ -621,10 +627,11 @@ impl LinkFuseApp {
 
     fn load_form(&mut self, ctx: &egui::Context) {
         self.autostart_message = None;
-        // Still unknown (`whoami` failed, or hasn't answered yet): ask again. Until it answers,
-        // the card counts the window as not administrator and the user as unknown.
+        // Still unknown (`whoami` failed, or hasn't answered yet), or not known to run as
+        // administrator: ask again. Until the first answer the card says it is checking; after
+        // one, it counts the window as not administrator and the user as unknown until told.
         self.ask_windows_user(ctx);
-        let elevated = self.user.elevated();
+        let (elevated, checking) = (self.user.elevated(), self.user.asking());
         match load_config(None) {
             Ok((cfg, source, _)) => {
                 let s = Settings::from_config(&cfg);
@@ -642,6 +649,7 @@ impl LinkFuseApp {
                 tunnel.record =
                     tunnel_card::RecordState::look(self.pairing.as_deref(), source.path.as_deref(), &cfg.tunnel);
                 tunnel.elevated = elevated;
+                tunnel.checking_user = checking;
                 self.form = Some(SettingsForm {
                     edit: s.clone(),
                     saved: s,
@@ -1832,6 +1840,23 @@ mod tests {
         let text = f.message.clone().expect("message").1;
         assert!(text.ends_with("the pairing record can't be read, so the tunnel stays off."), "{text}");
         assert!(!text.contains("isn't confirmed") && !text.contains("New connections follow"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_says_when_the_windows_user_couldnt_be_found() {
+        // `whoami` failed: the record of a file paired elsewhere can't be checked.
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let (dir, path, mut f) = saved_form("tunnel-user-unknown", paired_settings(TunnelMode::All));
+        settings::save_pairing(&path, b, OTHER_KEY).expect("paired elsewhere");
+        f.edit.tunnel_apps = vec!["discord.exe".into()];
+        let store = linkfuse_engine::pairing_record::MemoryStore::unknown_user();
+        let record = |t: &TunnelConfig| tunnel_card::RecordState::look(Some(&store), Some(&path), t);
+        let _ = save_form_checked(&mut f, Some(&path), false, Phase::Running, true, &record);
+        let text = f.message.clone().expect("message").1;
+        let tail = "; LinkFuse couldn't find your Windows user, so the tunnel stays off.";
+        assert!(text.ends_with(tail), "{text}");
+        assert!(!text.contains("can't be read") && !text.contains("New connections follow"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

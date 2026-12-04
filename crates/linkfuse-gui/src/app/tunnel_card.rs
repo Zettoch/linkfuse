@@ -233,7 +233,7 @@ pub(super) const ADMIN_TEXT: &str = "Run LinkFuse as administrator to pair: open
 /// administrator, and the user's SID (which pairing records count as this user's). Asked on a
 /// thread of its own, never on the window's: `whoami` takes a moment (and is stopped after 5 s,
 /// see `linkfuse_core::hardening`). The window asks when it opens, and again when Settings
-/// opens while the user is still unknown.
+/// opens while the user is still unknown or the window not known to run as administrator.
 #[derive(Debug, Default)]
 pub(super) struct WindowsUser {
     /// Whether the window runs as administrator; `None` until the first answer.
@@ -252,14 +252,16 @@ impl WindowsUser {
         move || sid.get().cloned()
     }
 
-    /// Ask on a thread of its own with `ask`, unless a question is under way or the user is
-    /// known already. `done` runs on that thread after the answer is sent (to wake the window).
+    /// Ask on a thread of its own with `ask`, unless a question is under way, or the user is
+    /// known and the window runs as administrator (nothing more to learn). A window that isn't
+    /// known to run as administrator asks again: until an answer says it does, it counts as not.
+    /// `done` runs on that thread after the answer is sent (to wake the window).
     pub(super) fn ask(
         &mut self,
         ask: impl FnOnce() -> (bool, Option<String>) + Send + 'static,
         done: impl FnOnce() + Send + 'static,
     ) {
-        if self.job.is_some() || self.known() {
+        if self.job.is_some() || (self.known() && self.elevated()) {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -291,6 +293,12 @@ impl WindowsUser {
             let _ = self.sid.set(sid);
         }
         true
+    }
+
+    /// Whether the first question is still under way: no answer has come yet. The card then
+    /// says it is checking, instead of "not administrator" or "user unknown".
+    pub(super) fn asking(&self) -> bool {
+        self.job.is_some() && self.elevated.is_none()
     }
 
     /// Whether the window runs as administrator: `false` until known (Pair and Confirm wait).
@@ -372,6 +380,23 @@ pub(super) struct ServerRow {
     pub(super) buttons: Vec<RowButton>,
     /// Why a button can't be used.
     pub(super) note: Option<&'static str>,
+    /// A neutral line, shown while the window still asks Windows who the user is.
+    pub(super) status: Option<&'static str>,
+}
+
+/// What the Server row says while the window still asks Windows who the user is.
+pub(super) const CHECKING_USER_TEXT: &str = "Checking your Windows user…";
+
+/// The Server row the card shows: [`server_row`], or, while the window still asks Windows who
+/// the user is ([`WindowsUser::asking`]), the server with a neutral line and no buttons. The
+/// answer decides what can be done; until then nothing claims the user is unknown or not an
+/// administrator.
+pub(super) fn card_row(saved: &Settings, t: &TunnelForm) -> ServerRow {
+    if t.checking_user {
+        let server = saved.tunnel_server.filter(|_| is_paired(saved)).map(|a| a.to_string());
+        return ServerRow { server, banner: None, buttons: Vec::new(), note: None, status: Some(CHECKING_USER_TEXT) };
+    }
+    server_row(saved, &t.record, t.elevated)
 }
 
 /// The Server row for the saved settings, their pairing record, and whether the window runs as
@@ -380,7 +405,8 @@ pub(super) struct ServerRow {
 pub(super) fn server_row(saved: &Settings, record: &RecordState, elevated: bool) -> ServerRow {
     let open = |label| RowButton { label, action: TunnelAction::OpenPairing, enabled: true };
     let Some(addr) = saved.tunnel_server.filter(|_| is_paired(saved)) else {
-        return ServerRow { server: None, banner: None, buttons: vec![open("Pair with a server…")], note: None };
+        let buttons = vec![open("Pair with a server…")];
+        return ServerRow { server: None, banner: None, buttons, note: None, status: None };
     };
     let key = |k: Option<&str>| k.and_then(|k| PublicKey::from_base64(k).ok()).map_or_else(|| "not valid".into(), |k| fingerprint(&k));
     let fp = key(saved.tunnel_server_key.as_deref());
@@ -416,7 +442,7 @@ pub(super) fn server_row(saved: &Settings, record: &RecordState, elevated: bool)
             ),
         },
     };
-    ServerRow { server: Some(addr.to_string()), banner, buttons, note }
+    ServerRow { server: Some(addr.to_string()), banner, buttons, note, status: None }
 }
 
 /// The warning about another settings file: `addr` and `fp` are the server and key fingerprint
@@ -443,6 +469,10 @@ pub(super) fn pairing_banner(saved: &Settings, record: &RecordState) -> Option<S
 
 /// Whether the pairing fields' Pair button can be used, and why not.
 pub(super) fn pair_button(t: &TunnelForm) -> (bool, Option<&'static str>) {
+    // Not known yet whether the window runs as administrator: wait, without saying it doesn't.
+    if t.checking_user {
+        return (false, Some(CHECKING_USER_TEXT));
+    }
     if !t.elevated {
         return (false, Some(ADMIN_TEXT));
     }
@@ -476,6 +506,8 @@ pub(super) struct TunnelForm {
     pub(super) record: RecordState,
     /// The window runs as administrator (needed to pair or confirm).
     pub(super) elevated: bool,
+    /// The window still asks Windows who the user is (see [`WindowsUser::asking`]).
+    pub(super) checking_user: bool,
     /// The pairing fields are open.
     pub(super) pairing: bool,
     pub(super) address: String,
@@ -892,7 +924,7 @@ fn server_rows(ui: &mut Ui, form: &mut SettingsForm) -> Option<TunnelAction> {
     let t = &mut form.tunnel;
     ui.label(RichText::new("Server").color(TEXT));
     if !t.pairing {
-        let row = server_row(&form.saved, &t.record, t.elevated);
+        let row = card_row(&form.saved, t);
         ui.horizontal(|ui| {
             let text = match &row.server {
                 Some(addr) => RichText::new(addr).font(mono(13.0)).color(TEXT),
@@ -915,6 +947,9 @@ fn server_rows(ui: &mut Ui, form: &mut SettingsForm) -> Option<TunnelAction> {
         }
         if let Some(note) = row.note {
             ui.label(RichText::new(note).small().color(AMBER));
+        }
+        if let Some(status) = row.status {
+            ui.label(RichText::new(status).small().color(TEXT_DIM));
         }
         if !paired {
             ui.label(
@@ -2103,6 +2138,94 @@ mod tests {
             assert!(!user.poll());
         }
         assert!(!user.elevated() && !user.known());
+    }
+
+    #[test]
+    fn while_the_first_question_runs_the_row_says_it_is_checking_and_offers_nothing() {
+        let (dir, path, mut form) = paired_file("checking-user");
+        let mut user = WindowsUser::default();
+        assert!(!user.asking(), "no job yet");
+        // A job that waits until the test lets it answer.
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        user.ask(
+            move || {
+                let _ = go_rx.recv();
+                (true, Some(ME.into()))
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+        assert!(user.asking());
+        assert!(!user.poll(), "no answer yet");
+        assert!(user.asking());
+
+        // The card as the window sets it then: the user's record can't be looked at yet.
+        let store = MemoryStore::unknown_user();
+        form.tunnel.record = RecordState::look(Some(&store), Some(&path), &tunnel_config(&form.saved));
+        form.tunnel.elevated = user.elevated();
+        form.tunnel.checking_user = user.asking();
+        let row = card_row(&form.saved, &form.tunnel);
+        assert_eq!(row.server.as_deref(), Some("203.0.113.9:443"));
+        assert_eq!(row.status, Some(CHECKING_USER_TEXT));
+        assert_eq!((row.banner, row.note, row.buttons), (None, None, Vec::new()), "no advice, no ADMIN_TEXT");
+        form.tunnel.pc_key = PcKey::Ready(key(3));
+        assert_eq!(pair_button(&form.tunnel), (false, Some(CHECKING_USER_TEXT)), "not ADMIN_TEXT");
+        // Unpaired: no Pair with a server… either.
+        let mut blank = blank_form(unpaired());
+        blank.tunnel.checking_user = true;
+        let row = card_row(&blank.saved, &blank.tunnel);
+        assert_eq!((row.server, row.buttons, row.status), (None, Vec::new(), Some(CHECKING_USER_TEXT)));
+        assert_eq!(draw(&mut form, true, None), None);
+
+        // The answer comes: no longer checking, and the usual row.
+        go_tx.send(()).expect("go");
+        done_rx.recv().expect("done");
+        assert!(user.poll());
+        assert!(!user.asking());
+        form.tunnel.checking_user = user.asking();
+        form.tunnel.record = RecordState::Missing { config: Some(path.clone()) };
+        form.tunnel.elevated = user.elevated();
+        let row = card_row(&form.saved, &form.tunnel);
+        assert_eq!(row, server_row(&form.saved, &form.tunnel.record, true));
+        assert_eq!(row.status, None);
+        assert_eq!(row.buttons[0].label, "Confirm");
+
+        // A later question (the answer said "not administrator") is not "checking": the card
+        // keeps what the last answer said.
+        let mut user = WindowsUser::default();
+        ask_and_wait(&mut user, (false, Some(ME.into())));
+        assert!(user.poll());
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        user.ask(
+            move || {
+                let _ = go_rx.recv();
+                (false, Some(ME.into()))
+            },
+            || {},
+        );
+        assert!(user.job.is_some() && !user.asking());
+        drop(go_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_not_known_to_run_as_administrator_asks_again_even_with_the_user_known() {
+        let mut user = WindowsUser::default();
+        let lookup = user.lookup();
+        // `whoami /groups` failed or took too long; `/user` answered.
+        ask_and_wait(&mut user, (false, Some(ME.into())));
+        assert!(user.poll());
+        assert!(user.known() && !user.elevated(), "fails closed");
+        // The next ask (Settings opened again) asks again; an answer that says so counts.
+        ask_and_wait(&mut user, (true, Some(ME.into())));
+        assert!(user.poll());
+        assert!(user.elevated());
+        assert_eq!(lookup().as_deref(), Some(ME));
+        // Known and administrator: nothing more to ask.
+        user.ask(|| panic!("asked again"), || {});
+        assert!(user.job.is_none());
     }
 
     #[test]

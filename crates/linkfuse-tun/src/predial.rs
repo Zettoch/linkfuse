@@ -48,9 +48,9 @@ pub(crate) const TIMED_OUT_HOLD: Duration = Duration::from_secs(30);
 /// has its SYN dropped (the program sends it again).
 pub(crate) const MAX_WAITING: usize = 1024;
 /// The longest a SYN is held for its dial; then the dial counts as timed out. Windows gives up
-/// on a connection after about 21 s with its usual settings, and would only reset a later
+/// on a connection after some 20-30 s with its usual settings, and would only reset a later
 /// answer. With the default connect timeout (10 s, and `LinkTable::dial` takes at most twice
-/// that) this is never reached; a longer `connect_timeout_secs` is cut to it.
+/// that) the default dial ends by then; a longer `connect_timeout_secs` is cut to it.
 pub(crate) const MAX_HOLD: Duration = Duration::from_secs(20);
 
 /// How a dial ended.
@@ -70,11 +70,11 @@ type DialFn<S> = Box<dyn Fn(SocketAddr) -> DialFuture<S> + Send + Sync>;
 /// The outcome of a real dial (`LinkTable::dial`) for `dst`. `ran_out`: the dial took at least
 /// one whole connect timeout.
 ///
-/// A time-out is `TimedOut`. So is any other error after `ran_out`, but a refusal: the dial
-/// gives the last attempt's error, and an attempt over another link may have failed in another
-/// way after one timed out (to a destination, an attempt is one address over one link, and only
-/// a time-out takes the whole connect timeout). A refusal comes from the destination itself,
-/// so it is always `Refused`.
+/// A time-out is `TimedOut`. After `ran_out`, any other error is `TimedOut` too, except a
+/// refusal. The dial gives the last attempt's error, and an attempt over another link may have
+/// failed in another way after one timed out (to a destination, an attempt is one address over
+/// one link, and only a time-out takes the whole connect timeout). A refusal comes from the
+/// destination itself, so it is always `Refused`.
 pub(crate) fn outcome(dst: SocketAddr, dialed: io::Result<Dialed>, ran_out: bool) -> DialOutcome {
     match dialed {
         Ok(d) => DialOutcome::Connected(d),
@@ -294,9 +294,6 @@ impl<S: Send + 'static> PreDial<S> {
             // Taken or timed out: it holds no connection.
             w.entries.remove(&key);
         }
-        if w.entries.len() >= MAX_WAITING && !w.make_room(now) {
-            return SynStep::Drop;
-        }
         let Ok(permit) = Arc::clone(&self.limits).try_acquire_owned() else {
             drop(w);
             match lock(&self.refusals).note(now) {
@@ -308,6 +305,12 @@ impl<S: Send + 'static> PreDial<S> {
             self.send_reset(&syn);
             return SynStep::Refuse;
         };
+        // Only with a slot: a SYN refused anyway takes no held connection's place.
+        if w.entries.len() >= MAX_WAITING && !w.make_room(now) {
+            drop(w);
+            drop(permit);
+            return SynStep::Drop;
+        }
         let id = w.next_id;
         w.next_id += 1;
         w.entries.insert(key, Entry { id, isn, started: now, state: State::Dialing });
@@ -1002,8 +1005,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_syn_refused_for_want_of_a_slot_makes_no_room_in_a_full_table() {
+        let mut rig = Rig::new(Plan::TimeOut, secs(1));
+        let (base, start) = (Instant::now(), tokio::time::Instant::now());
+        for p in 10_000..10_000 + MAX_WAITING as u16 {
+            assert_eq!(rig.syn(p, site(81), ISN, base), SynStep::Hold);
+        }
+        // All of them timed out and are in their hold; then every slot is taken.
+        tokio::time::sleep_until(start + secs(2)).await;
+        let free = rig.limits.available_permits();
+        let _all = Arc::clone(&rig.limits).try_acquire_many_owned(u32::try_from(free).expect("count")).expect("slots");
+        // Refused (a reset): no held connection lost its place for it.
+        assert_eq!(rig.syn(60_000, site(81), ISN, base + secs(2)), SynStep::Refuse);
+        assert_eq!(known(&rig), MAX_WAITING);
+        assert_eq!(rig.replies_got().len(), 1);
+        assert_eq!(rig.dials(), MAX_WAITING);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_held_syn_waits_at_most_20_s_for_its_dial() {
-        // Windows gives up on a connection after about 21 s: a dial that ends later is no use.
+        // Windows gives up on a connection after some 20-30 s: a dial that ends later is no use.
         const HOLD: Duration = secs(20);
         let mut rig = Rig::with_slots(Plan::Connect, secs(25), 1);
         let (base, start) = (Instant::now(), tokio::time::Instant::now());

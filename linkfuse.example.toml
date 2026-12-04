@@ -16,6 +16,7 @@ max_connections = 1024
 # rebinding). Typing a private IP directly (e.g. 192.168.1.1) always works.
 # Loopback (127.x), link-local (169.254.x) and multicast are always blocked.
 allow_private_dns_targets = false
+# In whole-system mode a direct connection waits at most 20 s for its connect.
 connect_timeout_secs = 10
 handshake_timeout_secs = 10
 idle_timeout_secs = 300

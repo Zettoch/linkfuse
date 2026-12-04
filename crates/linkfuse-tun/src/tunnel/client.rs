@@ -28,7 +28,8 @@ use super::{
 /// 1,536 datagrams of at most `MAX_DATAGRAM` bytes (2.3 MB). A longer queue holds a longer
 /// burst while the client task is busy, but costs memory and makes a packet wait longer behind
 /// the queue. 1,536 datagrams are about 60 ms of a 300 Mbit/s download. When the queue is full,
-/// the readers wait and new datagrams wait in the socket's own buffer.
+/// the readers wait. No receive buffer size is set, so Windows' small default applies: then the
+/// socket's small buffer fills and more are dropped; the inner connections send them again.
 const INBOUND_QUEUE: usize = 48;
 
 /// At most this many datagrams are read from a path socket in one go, and opened by the client

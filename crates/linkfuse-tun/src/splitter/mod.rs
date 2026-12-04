@@ -83,6 +83,10 @@ pub const TCP_CLOSED_IDLE: Duration = Duration::from_secs(10);
 /// A TCP flow that only the remote side reset (such a reset may be forged) is forgotten this
 /// long after its last packet.
 pub const TCP_RESET_IDLE: Duration = Duration::from_secs(120);
+/// A direct TCP flow that only ever saw the program's SYNs, and no answer (its dial timed out,
+/// or the program gave up), is forgotten this long after its last SYN. Windows' retries of a SYN
+/// come sooner than that.
+pub const TCP_UNANSWERED_IDLE: Duration = Duration::from_secs(30);
 /// A flow's place in the least-recently-seen order is refreshed at most this often.
 const RESEQUENCE_EVERY: Duration = Duration::from_secs(1);
 /// How often at most a full flow table looks at every flow for expired ones.
@@ -394,6 +398,8 @@ struct Flow {
     end: TcpEnd,
     /// A reply came back (something runs in the flow).
     replied: bool,
+    /// TCP: every packet from the program was a bare SYN.
+    syn_only: bool,
 }
 
 impl Flow {
@@ -401,6 +407,7 @@ impl Flow {
         match proto {
             TCP if self.end.closed() => TCP_CLOSED_IDLE,
             TCP if self.end.rst_in => TCP_RESET_IDLE,
+            TCP if self.route == Route::Direct && self.syn_only && !self.replied => TCP_UNANSWERED_IDLE,
             TCP => TCP_IDLE,
             _ => udp_idle,
         }
@@ -414,7 +421,8 @@ impl Flow {
 /// The route of each known flow. Bounded ([`FLOW_TABLE_MAX`]: the least recently seen flow
 /// makes room); idle flows expire: TCP [`TCP_IDLE`] after the last packet ([`TCP_CLOSED_IDLE`]
 /// once closed both ways or reset by the program, [`TCP_RESET_IDLE`] when only the remote side
-/// reset it), UDP after `udp_idle`.
+/// reset it, [`TCP_UNANSWERED_IDLE`] for a direct one that only saw SYNs and no answer), UDP
+/// after `udp_idle`.
 ///
 /// A flow's place in the least-recently-seen order is refreshed at most once a second, so a
 /// busy flow costs one map update per second, not one per packet. Eviction may therefore be off
@@ -514,6 +522,7 @@ impl FlowTable {
         if key.proto == TCP {
             flow.end.fin_out |= flags.fin;
             flow.end.rst_out |= flags.rst;
+            flow.syn_only &= flags.opens();
         }
         let route = flow.route;
         seen(&mut self.lru, &mut self.next, key, flow, now);
@@ -538,7 +547,8 @@ impl FlowTable {
         let seq = self.next;
         self.next += 1;
         let end = TcpEnd { fin_out: flags.fin, rst_out: flags.rst, ..TcpEnd::default() };
-        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end, replied: false });
+        let syn_only = key.proto == TCP && flags.opens();
+        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end, replied: false, syn_only });
         self.lru.insert(seq, key);
     }
 

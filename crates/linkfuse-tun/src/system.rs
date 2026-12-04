@@ -335,24 +335,31 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     // Each new direct TCP connection is dialed before the stack answers its SYN, so a program
     // sees the real result (open, refused, or a timeout).
     let own_net = (sys.address, sys.prefix_len);
-    // One cap for both: a dial takes a slot before it starts, and the flow keeps it.
+    // One cap for both: a dial takes a slot before it starts, and the flow keeps it. So a slot
+    // is held while a connection is dialed, and while a dialed one waits for its flow.
     let limits = Arc::new(Semaphore::new(cfg.proxy.max_connections));
     let timeout = cfg.proxy.connect_timeout();
-    let predial = PreDial::for_table(Arc::clone(&table), timeout, own_net, Arc::clone(&limits), in_tx.clone(), out_tx.clone());
+    let (stack_tx, reset_tx) = (in_tx.clone(), out_tx.clone());
+    let predial = PreDial::for_table(Arc::clone(&table), timeout, own_net, Arc::clone(&limits), stack_tx, reset_tx);
     let predial = Arc::new(predial);
     let tunnel_predial = Some(Arc::clone(&predial));
 
     let mut tunnel_refused = plan.warning;
-    let path = match plan.tunnel {
-        Some(setup) => match start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, tunnel_predial, &mut tasks, LookupQueue::start).await {
-            Ok(path) => Some(path),
-            Err(why) => {
-                // The adapter keeps MTU 1420: harmless without the tunnel.
-                tracing::warn!("{why}");
-                tunnel_refused = Some(why);
-                None
-            }
-        },
+    let started = match plan.tunnel {
+        Some(setup) => {
+            let lookups = LookupQueue::start;
+            Some(start_tunnel(setup, &table, sys, mtu, &in_tx, &out_tx, tunnel_predial, &mut tasks, lookups).await)
+        }
+        None => None,
+    };
+    let path = match started {
+        Some(Ok(path)) => Some(path),
+        Some(Err(why)) => {
+            // The adapter keeps MTU 1420: harmless without the tunnel.
+            tracing::warn!("{why}");
+            tunnel_refused = Some(why);
+            None
+        }
         None => None,
     };
 
@@ -368,7 +375,8 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
             match reader.recv(&mut buf).await {
                 Ok(0) => continue,
                 Ok(n) => {
-                    if !captured(&buf[..n], v6_mode, &reader_table, dispatch.as_deref(), Some(&reader_predial), &in_tx, &reply_tx).await {
+                    let (dispatch, predial) = (dispatch.as_deref(), Some(&*reader_predial));
+                    if !captured(&buf[..n], v6_mode, &reader_table, dispatch, predial, &in_tx, &reply_tx).await {
                         return;
                     }
                 }
@@ -938,5 +946,108 @@ mod tests {
         path.slot.set(Some(params("[2001:db8::1]:443"))).await;
         assert_eq!(server(), None);
         path.slot.clear();
+    }
+
+    /// Waits (in real time: the stack has its own timers) until `done`, at most 5 s.
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{what}: not after 5 s");
+    }
+
+    // ipstack's TCP stream needs the multi-threaded runtime when it is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_hands_a_dialed_connection_to_its_flow_and_drops_one_without_a_slot() {
+        use tracing::instrument::WithSubscriber;
+        let log = crate::testlog::record();
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let mut ip_cfg = IpStackConfig::default();
+        ip_cfg.mtu(1500).expect("mtu");
+        let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx));
+        // The "destination": a local listener. Each dial connects to it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let remote = listener.local_addr().expect("addr");
+        let table = Arc::new(LinkTable::new(linkfuse_core::Config::default()));
+        let link = table.add_static("home", linkfuse_core::LinkKind::Ethernet, Default::default(), 10);
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&dials);
+        // One slot in all.
+        let limits = Arc::new(Semaphore::new(1));
+        let predial = PreDial::new(
+            move |_| -> crate::predial::DialFuture {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let link = Arc::clone(&link);
+                Box::pin(async move {
+                    let stream = tokio::net::TcpStream::connect(remote).await.expect("connect");
+                    let guard = link.begin();
+                    crate::predial::DialOutcome::Connected(linkfuse_core::Dialed { stream, link, guard })
+                })
+            },
+            (Ipv4Addr::new(198, 18, 0, 0), 30),
+            Arc::clone(&limits),
+            in_tx.clone(),
+            mpsc::channel(16).0,
+        );
+        let predial = Arc::new(predial);
+        let ctx = Arc::new(FlowCtx {
+            table,
+            limits: Arc::clone(&limits),
+            connect_timeout: std::time::Duration::from_secs(1),
+            idle: std::time::Duration::from_secs(60),
+            udp_idle: std::time::Duration::from_secs(60),
+            own_net: (Ipv4Addr::new(198, 18, 0, 0), 30),
+            move_back_hold: crate::flows::MOVE_BACK_HOLD,
+            predial: Some(Arc::clone(&predial)),
+        });
+        let serving = tokio::spawn(serve(stack, ctx, None).with_subscriber(log.dispatch()));
+        // A packet of the program, from port `port` to the site's port 443.
+        let tcp = |port: u16, seq: u32| {
+            PacketBuilder::ipv4([198, 18, 0, 1], [93, 184, 216, 34], 64).tcp(port, 443, seq, 64_240)
+        };
+        let mut a = Vec::new();
+        tcp(50_000, 1_000).syn().write(&mut a, &[]).expect("build");
+        let mut b = Vec::new();
+        tcp(50_001, 1_000).syn().write(&mut b, &[]).expect("build");
+        let limit_line = "connection limit reached; dropping a TCP connection";
+        let refused = || log.matching(tracing::Level::WARN, limit_line).len();
+        let five_s = std::time::Duration::from_secs(5);
+
+        // Connection A is dialed first (it takes the one slot), then its SYN reaches the stack.
+        let (src, dst) = (SocketAddr::from(([198, 18, 0, 1], 50_000)), SocketAddr::from(([93, 184, 216, 34], 443)));
+        assert_eq!(predial.on_syn(src, dst, 1_000, a, Instant::now()), crate::predial::SynStep::Hold);
+        let (mut remote_a, _) = tokio::time::timeout(five_s, listener.accept()).await.expect("dialed").expect("accept");
+        // The stack answers; the program finishes the handshake and sends data. It comes out of
+        // the dialed connection: A's flow took it, with its slot.
+        let syn_ack = tokio::time::timeout(five_s, out_rx.recv()).await.expect("an answer").expect("open");
+        let sliced = etherparse::SlicedPacket::from_ip(&syn_ack).expect("a packet");
+        let Some(etherparse::TransportSlice::Tcp(answer)) = sliced.transport else { panic!("not TCP") };
+        assert!(answer.syn() && answer.ack());
+        let their = answer.sequence_number().wrapping_add(1);
+        let mut ack = Vec::new();
+        tcp(50_000, 1_001).ack(their).write(&mut ack, &[]).expect("build");
+        let mut data = Vec::new();
+        tcp(50_000, 1_001).ack(their).psh().write(&mut data, b"hello").expect("build");
+        in_tx.send(ack).await.expect("to the stack");
+        in_tx.send(data).await.expect("to the stack");
+        let mut got = [0u8; 5];
+        tokio::time::timeout(five_s, tokio::io::AsyncReadExt::read_exact(&mut remote_a, &mut got))
+            .await
+            .expect("relayed")
+            .expect("read");
+        assert_eq!(&got, b"hello");
+        assert_eq!(limits.available_permits(), 0, "A's flow keeps the slot");
+        assert_eq!(refused(), 0);
+
+        // Connection B reaches the stack without a dial, and no slot is free: no flow, no dial.
+        in_tx.send(b).await.expect("to the stack");
+        wait_for("the warning", || refused() == 1).await;
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1, "only A was dialed");
+        assert_eq!(limits.available_permits(), 0);
+        serving.abort();
     }
 }

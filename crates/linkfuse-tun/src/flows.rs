@@ -26,28 +26,29 @@ use tokio::time::Instant;
 /// Largest UDP payload we relay (IPv4 maximum).
 const MAX_DATAGRAM: usize = 65_507;
 
+/// What the stack's flows share.
 #[derive(Debug)]
-pub struct FlowCtx {
-    pub table: Arc<LinkTable>,
-    pub limits: Arc<Semaphore>,
-    pub connect_timeout: Duration,
-    pub idle: Duration,
-    pub udp_idle: Duration,
+pub(crate) struct FlowCtx {
+    pub(crate) table: Arc<LinkTable>,
+    pub(crate) limits: Arc<Semaphore>,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) idle: Duration,
+    pub(crate) udp_idle: Duration,
     /// The virtual adapter's own subnet; never dialed out.
-    pub own_net: (Ipv4Addr, u8),
+    pub(crate) own_net: (Ipv4Addr, u8),
     /// "backup" mode: after a UDP flow moved back to a link without a cap, how long before it may
     /// move back again. [`MOVE_BACK_HOLD`] outside tests.
-    pub move_back_hold: Duration,
+    pub(crate) move_back_hold: Duration,
     /// Where TCP flows find the connection dialed before their SYN was answered. `None`: each
     /// flow dials itself.
     pub(crate) predial: Option<Arc<PreDial>>,
 }
 
 /// See [`FlowCtx::move_back_hold`].
-pub const MOVE_BACK_HOLD: Duration = Duration::from_secs(30);
+pub(crate) const MOVE_BACK_HOLD: Duration = Duration::from_secs(30);
 
 impl FlowCtx {
-    pub fn is_own(&self, ip: IpAddr) -> bool {
+    pub(crate) fn is_own(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => in_net(v4, self.own_net.0, self.own_net.1),
             IpAddr::V6(_) => false,
@@ -65,7 +66,11 @@ pub fn in_net(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
 /// connection from the program's `src` to `dst`, and the connection dialed before its SYN was
 /// answered, if there is one ([`PreDial::take`]). That one brings the slot its dial took, so a
 /// flow never holds two. Without one, a free slot is taken. `None`: no slot is free.
-pub(crate) fn claim_tcp(ctx: &FlowCtx, src: SocketAddr, dst: SocketAddr) -> Option<(OwnedSemaphorePermit, Option<Dialed>)> {
+pub(crate) fn claim_tcp(
+    ctx: &FlowCtx,
+    src: SocketAddr,
+    dst: SocketAddr,
+) -> Option<(OwnedSemaphorePermit, Option<Dialed>)> {
     if let Some(claimed) = ctx.predial.as_ref().and_then(|p| p.take(src, dst)) {
         return Some((claimed.permit, Some(claimed.stream)));
     }
@@ -75,7 +80,12 @@ pub(crate) fn claim_tcp(ctx: &FlowCtx, src: SocketAddr, dst: SocketAddr) -> Opti
 
 /// Relay one captured TCP connection to `dst`, over `dialed` (dialed before its SYN was
 /// answered, see [`claim_tcp`]). Without one, it dials itself first.
-pub async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(app: S, dst: SocketAddr, dialed: Option<Dialed>, ctx: &FlowCtx) {
+pub(crate) async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(
+    app: S,
+    dst: SocketAddr,
+    dialed: Option<Dialed>,
+    ctx: &FlowCtx,
+) {
     let dialed = match dialed {
         Some(dialed) => dialed,
         None => match ctx.table.dial(&Target::Addr(dst), ctx.connect_timeout).await {
@@ -91,7 +101,7 @@ const UDP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Choose a link for a UDP flow: game (latency-sensitive) flows get the lowest, most stable
 /// latency link; others are spread like TCP, but balanced by UDP flow count.
-pub fn pick_for_udp(ctx: &FlowCtx, dst: SocketAddr, exclude: &[usize]) -> Option<Arc<Link>> {
+pub(crate) fn pick_for_udp(ctx: &FlowCtx, dst: SocketAddr, exclude: &[usize]) -> Option<Arc<Link>> {
     let game = ctx.table.config().game.is_latency_sensitive_udp(dst.port());
     if game {
         ctx.table.pick_low_latency(dst.is_ipv4(), dst.is_ipv6(), exclude)
@@ -150,7 +160,11 @@ fn wants_back_home(ctx: &FlowCtx, link: &Link, dst: SocketAddr, since_back: Opti
 /// socket breaks: then it moves to the next-best link at once, because a dead link would end
 /// the session anyway. In "backup" mode a flow on a link with a cap also moves back once a
 /// link without one is healthy again; after moving back, not again for `move_back_hold`.
-pub async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(mut app: S, dst: SocketAddr, ctx: &FlowCtx) -> io::Result<()> {
+pub(crate) async fn udp_flow<S: AsyncRead + AsyncWrite + Unpin>(
+    mut app: S,
+    dst: SocketAddr,
+    ctx: &FlowCtx,
+) -> io::Result<()> {
     if ctx.table.dest_policy().check(dst.ip(), false).is_err() {
         tracing::debug!(%dst, "system-mode UDP destination blocked by policy");
         return Ok(());

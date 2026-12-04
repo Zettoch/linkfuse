@@ -27,6 +27,8 @@ pub mod tunnel;
 pub mod v6block;
 #[cfg(windows)]
 mod system;
+#[cfg(test)]
+mod testlog;
 
 pub use datapath::{TUNNEL_MTU, TunnelSetup};
 #[cfg(windows)]

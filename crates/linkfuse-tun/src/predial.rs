@@ -7,20 +7,24 @@
 //! - connected: the held SYN goes to the stack, which answers it like a fresh one. The flow
 //!   then takes the dialed connection ([`PreDial::take`]) instead of dialing again.
 //! - refused (or another error that is not a time-out): the program gets a reset.
-//! - timed out: nothing is sent, so the program sees a timeout, as without LinkFuse.
+//! - timed out: nothing is sent, so the program sees a timeout, as without LinkFuse. A dial
+//!   that failed only after a whole connect timeout counts as timed out too (see [`outcome`]).
 //!
-//! Windows sends the SYN again while it waits (after about 1 s, then 2 s more). Those retries
-//! are dropped, so each connection is dialed once. After a time-out, the connection's SYNs are
-//! dropped for [`TIMED_OUT_HOLD`]. IPv4 and IPv6 are handled alike.
+//! Windows sends the SYN again while it waits (after 1 s, then after longer and longer waits).
+//! Those retries are dropped, so each connection is dialed once. After a time-out, the
+//! connection's SYNs are dropped for [`TIMED_OUT_HOLD`]. A SYN is held for at most
+//! [`MAX_HOLD`]: Windows gives up on a connection soon after. IPv4 and IPv6 are handled alike.
 //!
 //! `max_connections` still caps outbound connections: a dial takes a connection slot before it
 //! starts, the flow then keeps that same slot ([`Claimed`]), and a refused, timed-out or
-//! unclaimed dial gives it back. With no slot free, nothing is dialed and the program gets a
-//! reset.
+//! unclaimed dial gives it back. So a slot is held while a connection is dialed, and while a
+//! dialed one waits for the stack to hand it to a flow (at most [`UNCLAIMED_CLOSE`]). With no
+//! slot free, nothing is dialed and the program gets a reset.
 //!
 //! SYNs to LinkFuse's own addresses (its subnet, and the DNS server 198.18.0.2) go to the stack
 //! as before. Tunnel flows never reach the stack, so they never come here.
 
+use crate::datapath::DropLog;
 use crate::dns::ADAPTER_DNS;
 use crate::flows::in_net;
 use crate::splitter::TCP;
@@ -43,12 +47,17 @@ pub(crate) const TIMED_OUT_HOLD: Duration = Duration::from_secs(30);
 /// Most connections known here at once (dialing, dialed, or timed out). A new one beyond this
 /// has its SYN dropped (the program sends it again).
 pub(crate) const MAX_WAITING: usize = 1024;
+/// The longest a SYN is held for its dial; then the dial counts as timed out. Windows gives up
+/// on a connection after about 21 s with its usual settings, and would only reset a later
+/// answer. With the default connect timeout (10 s, and `LinkTable::dial` takes at most twice
+/// that) this is never reached; a longer `connect_timeout_secs` is cut to it.
+pub(crate) const MAX_HOLD: Duration = Duration::from_secs(20);
 
 /// How a dial ended.
 pub(crate) enum DialOutcome<S = Dialed> {
     Connected(S),
-    /// The destination refused, or another error that is not a time-out: the program gets a
-    /// reset.
+    /// The destination refused, or another error that is not a time-out (see [`outcome`]): the
+    /// program gets a reset.
     Refused,
     /// Nothing is sent: the program times out.
     TimedOut,
@@ -58,13 +67,22 @@ pub(crate) enum DialOutcome<S = Dialed> {
 pub(crate) type DialFuture<S = Dialed> = Pin<Box<dyn Future<Output = DialOutcome<S>> + Send>>;
 type DialFn<S> = Box<dyn Fn(SocketAddr) -> DialFuture<S> + Send + Sync>;
 
-/// The outcome of a real dial (`LinkTable::dial`) for `dst`.
-pub(crate) fn outcome(dst: SocketAddr, dialed: io::Result<Dialed>) -> DialOutcome {
+/// The outcome of a real dial (`LinkTable::dial`) for `dst`. `ran_out`: the dial took at least
+/// one whole connect timeout.
+///
+/// A time-out is `TimedOut`. So is any other error after `ran_out`, but a refusal: the dial
+/// gives the last attempt's error, and an attempt over another link may have failed in another
+/// way after one timed out (to a destination, an attempt is one address over one link, and only
+/// a time-out takes the whole connect timeout). A refusal comes from the destination itself,
+/// so it is always `Refused`.
+pub(crate) fn outcome(dst: SocketAddr, dialed: io::Result<Dialed>, ran_out: bool) -> DialOutcome {
     match dialed {
         Ok(d) => DialOutcome::Connected(d),
         Err(e) => {
             tracing::debug!(%dst, error = %e, "system-mode TCP connect failed");
-            if e.kind() == io::ErrorKind::TimedOut { DialOutcome::TimedOut } else { DialOutcome::Refused }
+            let timed_out = e.kind() == io::ErrorKind::TimedOut
+                || (ran_out && e.kind() != io::ErrorKind::ConnectionRefused);
+            if timed_out { DialOutcome::TimedOut } else { DialOutcome::Refused }
         }
     }
 }
@@ -82,7 +100,11 @@ impl PreDial {
     ) -> PreDial {
         let dial = move |dst: SocketAddr| -> DialFuture {
             let table = Arc::clone(&table);
-            Box::pin(async move { outcome(dst, table.dial(&Target::Addr(dst), timeout).await) })
+            Box::pin(async move {
+                let begun = tokio::time::Instant::now();
+                let dialed = table.dial(&Target::Addr(dst), timeout).await;
+                outcome(dst, dialed, begun.elapsed() >= timeout)
+            })
         };
         PreDial::new(dial, own_net, limits, stack, replies)
     }
@@ -136,6 +158,26 @@ struct Waiting<S> {
 }
 
 impl<S> Waiting<S> {
+    /// Makes room for one more (see [`PreDial::on_syn`]). `false`: every one is still dialing or
+    /// waits for its flow.
+    fn make_room(&mut self, now: Instant) -> bool {
+        self.entries.retain(|_, e| match e.state {
+            State::Taken => false,
+            State::TimedOut(until) => now < until,
+            State::Dialing | State::Ready(_) => true,
+        });
+        if self.entries.len() < MAX_WAITING {
+            return true;
+        }
+        let held = self.entries.iter().filter_map(|(k, e)| match e.state {
+            State::TimedOut(until) => Some((until, *k)),
+            _ => None,
+        });
+        let Some((_, first)) = held.min() else { return false };
+        self.entries.remove(&first);
+        true
+    }
+
     /// Removes `key`'s entry if it is still connection `id`, and returns it (the caller drops it
     /// after the lock).
     fn remove(&mut self, key: Key, id: u64) -> Option<Entry<S>> {
@@ -165,6 +207,8 @@ pub(crate) struct PreDial<S = Dialed> {
     /// To the adapter writer (resets).
     replies: mpsc::Sender<Vec<u8>>,
     waiting: Arc<Mutex<Waiting<S>>>,
+    /// SYNs refused for want of a slot, for a rate-limited warning.
+    refusals: Mutex<DropLog>,
     /// One task per dial. They hold no reference to this, so dropping it aborts them.
     tasks: Mutex<JoinSet<()>>,
 }
@@ -194,19 +238,21 @@ impl<S: Send + 'static> PreDial<S> {
             stack,
             replies,
             waiting: Arc::new(Mutex::new(Waiting { entries: HashMap::new(), next_id: 0 })),
+            refusals: Mutex::new(DropLog::default()),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
 
     /// Whether `pkt`, on its way to the stack, is the bare SYN of a direct connection. Then
-    /// this keeps it ([`PreDial::on_syn`]: held or dropped) and the caller sends nothing.
-    /// `false` for everything else, and for SYNs to LinkFuse's own addresses: send it on.
+    /// this keeps it ([`PreDial::on_syn`]: held, dropped, or refused with a reset) and the caller
+    /// sends nothing. `false` for everything else, and for SYNs to LinkFuse's own addresses:
+    /// send it on.
     pub(crate) fn takes_syn(&self, pkt: &[u8], now: Instant) -> bool {
-        let Some((src, dst, _)) = bare_syn(pkt) else { return false };
+        let Some((src, dst, isn)) = bare_syn(pkt) else { return false };
         if self.is_own(dst.ip()) {
             return false;
         }
-        self.on_syn(src, dst, pkt.to_vec(), now);
+        self.on_syn(src, dst, isn, pkt.to_vec(), now);
         true
     }
 
@@ -217,18 +263,24 @@ impl<S: Send + 'static> PreDial<S> {
         }
     }
 
-    /// A SYN from `src` to `dst`. The first one starts the dial and is held. Retries while it
-    /// runs, or until the flow took it, are dropped, and so are SYNs for [`TIMED_OUT_HOLD`]
-    /// after the dial timed out. A SYN with another first sequence number after the flow took
-    /// its connection is a new connection on the same ports.
+    /// The SYN `syn` from `src` to `dst`, with the first sequence number `isn`. The first one
+    /// starts the dial and is held. Retries while it runs, or until the flow took it, are
+    /// dropped, and so are SYNs for [`TIMED_OUT_HOLD`] after the dial timed out. A SYN with
+    /// another first sequence number after the flow took its connection is a new connection on
+    /// the same ports.
     ///
     /// A dial takes a connection slot first. With none free (`max_connections` reached), nothing
     /// is dialed and the program gets a reset at once: it fails fast, as in 0.6, where the stack
     /// answered and then dropped the connection, instead of waiting for retries that may never
-    /// find a free slot.
-    pub(crate) fn on_syn(&self, src: SocketAddr, dst: SocketAddr, syn: Vec<u8>, now: Instant) -> SynStep {
+    /// find a free slot. The warning about it comes at most every 10 s, with the count since the
+    /// last one; the others are at debug level.
+    ///
+    /// With [`MAX_WAITING`] connections known, room is made first from those that hold nothing:
+    /// taken by their flow, or past their hold after a time-out. Then from the one whose hold
+    /// ends first (a retry of it is dialed again, which beats refusing new connections for up
+    /// to 30 s). With every one still dialing, the SYN is dropped.
+    pub(crate) fn on_syn(&self, src: SocketAddr, dst: SocketAddr, isn: u32, syn: Vec<u8>, now: Instant) -> SynStep {
         let key = (src, dst);
-        let isn = bare_syn(&syn).map_or(0, |(_, _, isn)| isn);
         let mut w = lock(&self.waiting);
         if let Some(e) = w.entries.get(&key) {
             let retry = match e.state {
@@ -242,16 +294,17 @@ impl<S: Send + 'static> PreDial<S> {
             // Taken or timed out: it holds no connection.
             w.entries.remove(&key);
         }
-        if w.entries.len() >= MAX_WAITING {
-            // Those only save a second dial: make room for one that waits.
-            w.entries.retain(|_, e| !matches!(e.state, State::Taken | State::TimedOut(_)));
-            if w.entries.len() >= MAX_WAITING {
-                return SynStep::Drop;
-            }
+        if w.entries.len() >= MAX_WAITING && !w.make_room(now) {
+            return SynStep::Drop;
         }
         let Ok(permit) = Arc::clone(&self.limits).try_acquire_owned() else {
             drop(w);
-            tracing::warn!("system mode connection limit reached; refusing a new TCP connection");
+            match lock(&self.refusals).note(now) {
+                Some(refused) => {
+                    tracing::warn!(refused, "system mode connection limit reached; refusing a new TCP connection");
+                }
+                None => tracing::debug!("system mode connection limit reached; refusing a new TCP connection"),
+            }
             self.send_reset(&syn);
             return SynStep::Refuse;
         };
@@ -299,7 +352,11 @@ impl<S: Send + 'static> PreDial<S> {
 /// Answers a SYN with a reset (to the adapter writer; dropped if it is full: the program's next
 /// SYN gets one). The builders the adapter reader uses for its own refusals.
 fn send_reset(replies: &mpsc::Sender<Vec<u8>>, syn: &[u8]) {
-    let reset = if crate::v6block::is_ipv6(syn) { crate::v6block::reject(syn) } else { crate::v6block::reject_v4_tcp(syn) };
+    let reset = if crate::v6block::is_ipv6(syn) {
+        crate::v6block::reject(syn)
+    } else {
+        crate::v6block::reject_v4_tcp(syn)
+    };
     if let Some(reset) = reset {
         let _ = replies.try_send(reset);
     }
@@ -320,7 +377,8 @@ struct Job<S> {
 impl<S: Send + 'static> Job<S> {
     async fn run(self, dial: DialFuture<S>) {
         let begun = tokio::time::Instant::now();
-        match dial.await {
+        // Dropping the dial stops it.
+        match tokio::time::timeout(MAX_HOLD, dial).await.unwrap_or(DialOutcome::TimedOut) {
             DialOutcome::Connected(stream) => {
                 let claimed = Claimed { stream, permit: self.permit };
                 let unused = {
@@ -362,6 +420,10 @@ impl<S: Send + 'static> Job<S> {
     }
 }
 
+/// The IPv6 next-header values of extension headers that a TCP header may follow: hop-by-hop
+/// options, routing, fragment, destination options, authentication, mobility, HIP and shim6.
+const V6_EXTENSIONS: [u8; 8] = [0, 43, 44, 60, 51, 135, 139, 140];
+
 /// The SYN, RST and ACK flags in a TCP header's 14th byte.
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
@@ -375,7 +437,7 @@ fn bare_syn(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, u32)> {
         4 if *pkt.get(9)? == TCP => Some(usize::from(pkt[0] & 0x0f) * 4 + 13),
         6 if *pkt.get(6)? == TCP => Some(40 + 13),
         // IPv6 with extension headers: the full read below decides.
-        6 => None,
+        6 if V6_EXTENSIONS.contains(pkt.get(6)?) => None,
         _ => return None,
     };
     if flags_at.and_then(|at| pkt.get(at)).is_some_and(|f| f & (SYN | ACK | RST) != SYN) {
@@ -439,6 +501,14 @@ mod tests {
         SocketAddr::from((APP, sport))
     }
 
+    /// The program's address for a connection to `dst` (IPv4 or IPv6, like `syn_to`).
+    fn src_of(sport: u16, dst: SocketAddr) -> SocketAddr {
+        match dst {
+            SocketAddr::V4(_) => src(sport),
+            SocketAddr::V6(_) => SocketAddr::from((V6_APP, sport)),
+        }
+    }
+
     fn site(port: u16) -> SocketAddr {
         SocketAddr::from((SITE, port))
     }
@@ -459,6 +529,8 @@ mod tests {
         Connect,
         Refuse,
         TimeOut,
+        /// Connect to port 443, time out on other ports.
+        ConnectTo443,
     }
 
     /// A pre-dialer with a fake dialer, and the ends it sends to.
@@ -493,8 +565,9 @@ mod tests {
                         tokio::time::sleep(after).await;
                         match plan {
                             Plan::Connect => DialOutcome::Connected(Stream(c)),
+                            Plan::ConnectTo443 if dst.port() == 443 => DialOutcome::Connected(Stream(c)),
                             Plan::Refuse => DialOutcome::Refused,
-                            Plan::TimeOut => DialOutcome::TimedOut,
+                            Plan::TimeOut | Plan::ConnectTo443 => DialOutcome::TimedOut,
                         }
                     })
                 },
@@ -504,6 +577,11 @@ mod tests {
                 replies_tx,
             );
             Rig { predial, dials, closed, limits, stack, replies }
+        }
+
+        /// The program's SYN from port `sport` to `dst`, with the first sequence number `isn`.
+        fn syn(&self, sport: u16, dst: SocketAddr, isn: u32, now: Instant) -> SynStep {
+            self.predial.on_syn(src_of(sport, dst), dst, isn, syn_to(sport, dst, isn), now)
         }
 
         fn dials(&self) -> usize {
@@ -533,7 +611,7 @@ mod tests {
         let mut rig = Rig::new(Plan::Connect, secs(2));
         let base = Instant::now();
         let syn = syn_to(50_000, site(443), ISN);
-        assert_eq!(rig.predial.on_syn(src(50_000), site(443), syn.clone(), base), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(src(50_000), site(443), ISN, syn.clone(), base), SynStep::Hold);
         assert_eq!(rig.dials(), 1);
         wait(Duration::from_millis(1_900)).await;
         assert!(rig.stack_got().is_empty(), "no answer while the dial runs");
@@ -560,7 +638,7 @@ mod tests {
         let mut rig = Rig::new(Plan::Refuse, Duration::from_millis(50));
         let base = Instant::now();
         let syn = syn_to(50_000, site(81), ISN);
-        assert_eq!(rig.predial.on_syn(src(50_000), site(81), syn, base), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(src(50_000), site(81), ISN, syn, base), SynStep::Hold);
         wait(Duration::from_millis(100)).await;
         let replies = rig.replies_got();
         assert_eq!(replies.len(), 1, "one reset");
@@ -574,7 +652,7 @@ mod tests {
         // Windows sends the SYN again after a reset: each try is dialed, as each would reach
         // the server without LinkFuse.
         let again = syn_to(50_000, site(81), ISN);
-        assert_eq!(rig.predial.on_syn(src(50_000), site(81), again, base + secs(1)), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(src(50_000), site(81), ISN, again, base + secs(1)), SynStep::Hold);
         wait(Duration::from_millis(100)).await;
         assert_eq!((rig.dials(), rig.replies_got().len()), (2, 1));
 
@@ -599,12 +677,12 @@ mod tests {
         let (base, start) = (Instant::now(), tokio::time::Instant::now());
         let (from, to) = (src(50_000), site(81));
         let syn = || syn_to(50_000, site(81), ISN);
-        assert_eq!(rig.predial.on_syn(from, to, syn(), base), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn(), base), SynStep::Hold);
         // Windows' retries while the dial runs (at 1 s and 3 s), then after it timed out (at
         // 10 s), within 30 s of the time-out: all dropped.
         for at in [1, 3, 11, 13, 39] {
             tokio::time::sleep_until(start + secs(at)).await;
-            assert_eq!(rig.predial.on_syn(from, to, syn(), base + secs(at)), SynStep::Drop, "at {at} s");
+            assert_eq!(rig.predial.on_syn(from, to, ISN, syn(), base + secs(at)), SynStep::Drop, "at {at} s");
         }
         assert_eq!(rig.dials(), 1, "one dial in total");
         assert!(rig.stack_got().is_empty(), "no answer");
@@ -612,7 +690,7 @@ mod tests {
         assert!(rig.predial.take(from, to).is_none());
         // 30 s after the time-out, a SYN is a new try.
         tokio::time::sleep_until(start + secs(41)).await;
-        assert_eq!(rig.predial.on_syn(from, to, syn(), base + secs(41)), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn(), base + secs(41)), SynStep::Hold);
         assert_eq!(rig.dials(), 2);
     }
 
@@ -622,28 +700,28 @@ mod tests {
         let base = Instant::now();
         let (from, to) = (src(50_000), site(443));
         let syn = syn_to(50_000, site(443), ISN);
-        assert_eq!(rig.predial.on_syn(from, to, syn.clone(), base), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn.clone(), base), SynStep::Hold);
         wait(Duration::from_millis(500)).await;
-        assert_eq!(rig.predial.on_syn(from, to, syn.clone(), base + Duration::from_millis(500)), SynStep::Drop);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn.clone(), base + Duration::from_millis(500)), SynStep::Drop);
         wait(Duration::from_millis(500)).await;
-        assert_eq!(rig.predial.on_syn(from, to, syn.clone(), base + secs(1)), SynStep::Drop);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn.clone(), base + secs(1)), SynStep::Drop);
         assert_eq!(rig.dials(), 1);
         wait(secs(1)).await;
         assert_eq!(rig.stack_got(), vec![syn.clone()], "one SYN reaches the stack");
         // Connected, not yet taken: a late retry is dropped too.
-        assert_eq!(rig.predial.on_syn(from, to, syn.clone(), base + secs(2)), SynStep::Drop);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn.clone(), base + secs(2)), SynStep::Drop);
         let stream = rig.predial.take(from, to).expect("dialed").stream;
         // Taken: a retry of the same SYN that crossed the stack's answer is still dropped...
-        assert_eq!(rig.predial.on_syn(from, to, syn, base + secs(3)), SynStep::Drop);
+        assert_eq!(rig.predial.on_syn(from, to, ISN, syn, base + secs(3)), SynStep::Drop);
         assert_eq!(rig.dials(), 1);
         assert!(rig.stack_got().is_empty());
         // ...but a new connection on the same ports (another first sequence number) is dialed.
         let new = syn_to(50_000, site(443), ISN + 99_999);
-        assert_eq!(rig.predial.on_syn(from, to, new, base + secs(4)), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(from, to, ISN + 99_999, new, base + secs(4)), SynStep::Hold);
         assert_eq!(rig.dials(), 2);
         // Other connections are their own.
         let other = syn_to(50_001, site(443), ISN);
-        assert_eq!(rig.predial.on_syn(src(50_001), to, other, base + secs(4)), SynStep::Hold);
+        assert_eq!(rig.predial.on_syn(src(50_001), to, ISN, other, base + secs(4)), SynStep::Hold);
         assert_eq!(rig.dials(), 3);
         drop(stream);
     }
@@ -653,7 +731,7 @@ mod tests {
         let mut rig = Rig::new(Plan::Connect, Duration::ZERO);
         let base = Instant::now();
         let (from, to) = (src(50_000), site(443));
-        assert_eq!(rig.predial.on_syn(from, to, syn_to(50_000, site(443), ISN), base), SynStep::Hold);
+        assert_eq!(rig.syn(50_000, site(443), ISN, base), SynStep::Hold);
         wait(Duration::from_millis(10)).await;
         assert_eq!(rig.stack_got().len(), 1);
         wait(Duration::from_millis(9_900)).await;
@@ -664,7 +742,7 @@ mod tests {
 
         // A taken stream is the flow's: the timer leaves it alone.
         let (from, to) = (src(50_001), site(443));
-        assert_eq!(rig.predial.on_syn(from, to, syn_to(50_001, site(443), ISN), base + secs(11)), SynStep::Hold);
+        assert_eq!(rig.syn(50_001, site(443), ISN, base + secs(11)), SynStep::Hold);
         wait(Duration::from_millis(10)).await;
         let stream = rig.predial.take(from, to).expect("dialed").stream;
         wait(secs(20)).await;
@@ -676,7 +754,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn dropping_the_predial_stops_its_dials() {
         let rig = Rig::new(Plan::Connect, secs(5));
-        assert_eq!(rig.predial.on_syn(src(50_000), site(443), syn_to(50_000, site(443), ISN), Instant::now()), SynStep::Hold);
+        assert_eq!(rig.syn(50_000, site(443), ISN, Instant::now()), SynStep::Hold);
         let Rig { predial, closed, limits, mut stack, .. } = rig;
         let free = limits.available_permits();
         drop(predial);
@@ -764,14 +842,15 @@ mod tests {
             assert!(!predial.takes_syn(&syn_to(50_000, dst, ISN), now), "{dst}");
         }
         // Not a new connection: an ACK, a SYN-ACK, a reset, UDP.
+        let tcp = || PacketBuilder::ipv4(APP.octets(), SITE.octets(), 64).tcp(50_000, 443, ISN, 64_240);
         let mut v = Vec::new();
-        PacketBuilder::ipv4(APP.octets(), SITE.octets(), 64).tcp(50_000, 443, ISN, 64_240).ack(5).write(&mut v, &[1]).expect("build");
+        tcp().ack(5).write(&mut v, &[1]).expect("build");
         assert!(!predial.takes_syn(&v, now), "ACK");
         let mut v = Vec::new();
-        PacketBuilder::ipv4(APP.octets(), SITE.octets(), 64).tcp(50_000, 443, ISN, 64_240).syn().ack(5).write(&mut v, &[]).expect("build");
+        tcp().syn().ack(5).write(&mut v, &[]).expect("build");
         assert!(!predial.takes_syn(&v, now), "SYN-ACK");
         let mut v = Vec::new();
-        PacketBuilder::ipv4(APP.octets(), SITE.octets(), 64).tcp(50_000, 443, ISN, 64_240).syn().rst().write(&mut v, &[]).expect("build");
+        tcp().syn().rst().write(&mut v, &[]).expect("build");
         assert!(!predial.takes_syn(&v, now), "SYN with RST");
         let mut v = Vec::new();
         PacketBuilder::ipv4(APP.octets(), SITE.octets(), 64).udp(50_000, 443).write(&mut v, &[1]).expect("build");
@@ -808,10 +887,10 @@ mod tests {
     async fn at_the_connection_limit_no_dial_starts_and_the_program_gets_a_reset() {
         let mut rig = Rig::with_slots(Plan::Refuse, secs(1), 1);
         let base = Instant::now();
-        assert_eq!(rig.predial.on_syn(src(50_000), site(443), syn_to(50_000, site(443), ISN), base), SynStep::Hold);
+        assert_eq!(rig.syn(50_000, site(443), ISN, base), SynStep::Hold);
         assert_eq!(rig.limits.available_permits(), 0, "the dial holds the only slot");
         // No slot: not dialed, a reset at once.
-        assert_eq!(rig.predial.on_syn(src(50_001), site(443), syn_to(50_001, site(443), ISN), base), SynStep::Refuse);
+        assert_eq!(rig.syn(50_001, site(443), ISN, base), SynStep::Refuse);
         assert_eq!(rig.dials(), 1);
         let replies = rig.replies_got();
         assert_eq!(replies.len(), 1);
@@ -821,7 +900,7 @@ mod tests {
         wait(Duration::from_millis(1_100)).await;
         assert_eq!(rig.replies_got().len(), 1, "the first dial's refusal");
         assert_eq!(rig.limits.available_permits(), 1);
-        assert_eq!(rig.predial.on_syn(src(50_001), site(443), syn_to(50_001, site(443), ISN), base + secs(2)), SynStep::Hold);
+        assert_eq!(rig.syn(50_001, site(443), ISN, base + secs(2)), SynStep::Hold);
         assert_eq!(rig.dials(), 2);
         assert!(rig.stack_got().is_empty());
     }
@@ -831,7 +910,7 @@ mod tests {
         let base = Instant::now();
         for plan in [Plan::Refuse, Plan::TimeOut] {
             let rig = Rig::with_slots(plan, secs(1), 1);
-            assert_eq!(rig.predial.on_syn(src(50_000), site(81), syn_to(50_000, site(81), ISN), base), SynStep::Hold);
+            assert_eq!(rig.syn(50_000, site(81), ISN, base), SynStep::Hold);
             assert_eq!(rig.limits.available_permits(), 0, "{plan:?}: held while dialing");
             wait(Duration::from_millis(1_100)).await;
             assert_eq!(rig.limits.available_permits(), 1, "{plan:?}: free after the dial");
@@ -839,13 +918,13 @@ mod tests {
         // Dialed but never claimed: held until it closes at 10 s.
         let rig = Rig::with_slots(Plan::Connect, Duration::ZERO, 1);
         let start = tokio::time::Instant::now();
-        assert_eq!(rig.predial.on_syn(src(50_000), site(443), syn_to(50_000, site(443), ISN), base), SynStep::Hold);
+        assert_eq!(rig.syn(50_000, site(443), ISN, base), SynStep::Hold);
         tokio::time::sleep_until(start + Duration::from_millis(9_900)).await;
         assert_eq!(rig.limits.available_permits(), 0, "the dialed connection holds it");
         tokio::time::sleep_until(start + Duration::from_millis(10_100)).await;
         assert_eq!(rig.limits.available_permits(), 1, "closed unclaimed: free");
         // Claimed: the slot goes with the connection, and is free when the flow drops it.
-        assert_eq!(rig.predial.on_syn(src(50_001), site(443), syn_to(50_001, site(443), ISN), base + secs(11)), SynStep::Hold);
+        assert_eq!(rig.syn(50_001, site(443), ISN, base + secs(11)), SynStep::Hold);
         wait(Duration::from_millis(10)).await;
         let claimed = rig.predial.take(src(50_001), site(443)).expect("dialed");
         wait(secs(20)).await;
@@ -857,35 +936,169 @@ mod tests {
     #[test]
     fn only_a_timed_out_dial_leaves_the_program_without_an_answer() {
         let to = site(81);
-        let timed_out = |kind: io::ErrorKind| matches!(outcome(to, Err(kind.into())), DialOutcome::TimedOut);
-        assert!(timed_out(io::ErrorKind::TimedOut));
+        let timed_out = |kind: io::ErrorKind, ran_out: bool| {
+            matches!(outcome(to, Err(kind.into()), ran_out), DialOutcome::TimedOut)
+        };
+        assert!(timed_out(io::ErrorKind::TimedOut, false));
+        assert!(timed_out(io::ErrorKind::TimedOut, true));
         // Refused, blocked by the destination policy, no link up, unreachable: a reset.
-        for kind in [
-            io::ErrorKind::ConnectionRefused,
+        let others = [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::NotConnected,
             io::ErrorKind::NetworkUnreachable,
             io::ErrorKind::HostUnreachable,
-        ] {
-            assert!(matches!(outcome(to, Err(kind.into())), DialOutcome::Refused), "{kind:?}");
+            io::ErrorKind::AddrNotAvailable,
+        ];
+        for kind in others.into_iter().chain([io::ErrorKind::ConnectionRefused]) {
+            assert!(!timed_out(kind, false), "{kind:?}");
+        }
+        // After a whole connect timeout, an attempt timed out, and another link's attempt then
+        // failed in another way: the honest answer is a timeout. A refusal is still a reset.
+        for kind in others {
+            assert!(timed_out(kind, true), "{kind:?} after a time-out");
+        }
+        assert!(!timed_out(io::ErrorKind::ConnectionRefused, true));
+    }
+
+    /// How many connections the pre-dialer knows now.
+    fn known(rig: &Rig) -> usize {
+        lock(&rig.predial.waiting).entries.len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_table_makes_room_from_taken_and_expired_connections_first() {
+        // Port 443 connects after 1 s, port 81 times out after 1 s.
+        let mut rig = Rig::new(Plan::ConnectTo443, secs(1));
+        let (base, start) = (Instant::now(), tokio::time::Instant::now());
+        // One connection a flow takes, and the rest that time out.
+        assert_eq!(rig.syn(10_000, site(443), ISN, base), SynStep::Hold);
+        for p in 10_001..10_000 + MAX_WAITING as u16 {
+            assert_eq!(rig.syn(p, site(81), ISN, base), SynStep::Hold);
+        }
+        // Every one is still dialing: no room.
+        assert_eq!(rig.syn(60_000, site(81), ISN, base), SynStep::Drop);
+        assert_eq!(rig.dials(), MAX_WAITING);
+        tokio::time::sleep_until(start + secs(2)).await;
+        let _flow = rig.predial.take(src(10_000), site(443)).expect("dialed");
+        // Room from the taken one. The timed-out ones stay: their retries are still dropped.
+        assert_eq!(rig.syn(60_000, site(81), ISN, base + secs(2)), SynStep::Hold);
+        assert_eq!(rig.syn(10_001, site(81), ISN, base + secs(2)), SynStep::Drop, "still in its hold");
+        assert_eq!(rig.dials(), MAX_WAITING + 1);
+
+        // Full of time-outs in their hold: a new connection still gets room, from the one whose
+        // hold ends first. Better one retry dialed again than no new connections for 30 s.
+        tokio::time::sleep_until(start + secs(4)).await;
+        assert_eq!(rig.syn(60_001, site(81), ISN, base + secs(4)), SynStep::Hold);
+        assert_eq!(rig.dials(), MAX_WAITING + 2);
+        assert_eq!(known(&rig), MAX_WAITING, "only one made room");
+        assert_eq!(rig.syn(60_000, site(81), ISN, base + secs(4)), SynStep::Drop, "a later hold stays");
+
+        // Once their hold is over (31 s), all of those make room at once.
+        tokio::time::sleep_until(start + secs(32)).await;
+        assert_eq!(rig.syn(60_002, site(81), ISN, base + secs(32)), SynStep::Hold);
+        assert_eq!(known(&rig), 3, "60_000 and 60_001 (still held) and 60_002");
+        assert_eq!(rig.stack_got().len(), 1, "only the connection to port 443");
+        assert!(rig.replies_got().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_syn_waits_at_most_20_s_for_its_dial() {
+        // Windows gives up on a connection after about 21 s: a dial that ends later is no use.
+        const HOLD: Duration = secs(20);
+        let mut rig = Rig::with_slots(Plan::Connect, secs(25), 1);
+        let (base, start) = (Instant::now(), tokio::time::Instant::now());
+        assert_eq!(rig.syn(50_000, site(443), ISN, base), SynStep::Hold);
+        tokio::time::sleep_until(start + HOLD - Duration::from_millis(100)).await;
+        assert_eq!(rig.limits.available_permits(), 0, "still dialing");
+        tokio::time::sleep_until(start + HOLD + Duration::from_millis(100)).await;
+        assert_eq!(rig.limits.available_permits(), 1, "given up: the slot is free");
+        tokio::time::sleep_until(start + secs(30)).await;
+        assert!(rig.stack_got().is_empty(), "never answered");
+        assert!(rig.replies_got().is_empty(), "no reset: the program sees a timeout");
+        assert_eq!(rig.closed.load(Ordering::SeqCst), 0, "the dial stopped before it connected");
+        // As after any time-out, Windows' retries are dropped for 30 s.
+        assert_eq!(rig.syn(50_000, site(443), ISN, base + secs(30)), SynStep::Drop);
+        assert_eq!(rig.dials(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_limit_warning_comes_once_per_10_s_with_a_count() {
+        let log = crate::testlog::record();
+        let rig = Rig::with_slots(Plan::Connect, secs(1), 0);
+        let base = Instant::now();
+        // The first refusal warns at once; the next ones within 10 s only at debug level.
+        for (port, at) in [(50_000, 0), (50_000, 1), (50_000, 3), (50_001, 9), (50_002, 10), (50_003, 11)] {
+            assert_eq!(rig.syn(port, site(443), ISN, base + secs(at)), SynStep::Refuse, "at {at} s");
+        }
+        let warned = log.matching(tracing::Level::WARN, "connection limit reached");
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(warned[0].ends_with("refused=1"), "{warned:?}");
+        assert!(warned[1].ends_with("refused=4"), "the three in between are counted: {warned:?}");
+        assert_eq!(log.matching(tracing::Level::DEBUG, "connection limit reached").len(), 4);
+        assert_eq!(rig.dials(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_replaced_before_its_dial_ends_closes_the_dialed_one() {
+        // Nothing replaces a connection that is dialing today; this guards the path that closes
+        // a dial nobody waits for any more.
+        let mut rig = Rig::with_slots(Plan::Connect, secs(1), 1);
+        let base = Instant::now();
+        let (from, to) = (src(50_000), site(443));
+        assert_eq!(rig.syn(50_000, site(443), ISN, base), SynStep::Hold);
+        lock(&rig.predial.waiting).entries.get_mut(&(from, to)).expect("known").id = u64::MAX;
+        wait(Duration::from_millis(1_100)).await;
+        assert_eq!(rig.closed.load(Ordering::SeqCst), 1, "closed at once");
+        assert_eq!(rig.limits.available_permits(), 1, "its slot is free");
+        assert!(rig.stack_got().is_empty(), "its SYN never goes to the stack");
+        assert!(rig.predial.take(from, to).is_none(), "the other connection has nothing to take");
+    }
+
+    /// `pkt` (IPv6) with a hop-by-hop options header and a destination options header (8 bytes
+    /// each) in front of its payload.
+    fn behind_v6_extensions(pkt: &[u8]) -> Vec<u8> {
+        let mut p = pkt[..40].to_vec();
+        p.extend_from_slice(&[60, 0, 1, 4, 0, 0, 0, 0]); // hop-by-hop, then destination options
+        p.extend_from_slice(&[pkt[6], 0, 1, 4, 0, 0, 0, 0]); // destination options, then TCP
+        p.extend_from_slice(&pkt[40..]);
+        p[6] = 0;
+        let len = u16::from_be_bytes([p[4], p[5]]) + 16;
+        p[4..6].copy_from_slice(&len.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn an_ipv6_syn_behind_extension_headers_is_found_and_other_ipv6_is_not() {
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().expect("addr");
+        let syn = behind_v6_extensions(&syn_to(50_000, v6, ISN));
+        assert_eq!(bare_syn(&syn), Some((src_of(50_000, v6), v6, ISN)));
+        assert_eq!(bare_syn(&syn_to(50_000, v6, ISN)), Some((src_of(50_000, v6), v6, ISN)));
+        // UDP, ICMPv6, "no next header": no SYN, with or without extension headers in front.
+        let mut udp = Vec::new();
+        PacketBuilder::ipv6(V6_APP.octets(), [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 64)
+            .udp(50_000, 443)
+            .write(&mut udp, &[1])
+            .expect("build");
+        assert_eq!(bare_syn(&udp), None);
+        assert_eq!(bare_syn(&behind_v6_extensions(&udp)), None);
+        for next in [58, 59, 50] {
+            let mut other = syn_to(50_000, v6, ISN);
+            other[6] = next;
+            assert_eq!(bare_syn(&other), None, "next header {next}");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_table_drops_new_syns_but_makes_room_from_timed_out_ones() {
-        let mut rig = Rig::new(Plan::TimeOut, secs(1));
-        let base = Instant::now();
-        for port in 0..MAX_WAITING as u16 {
-            let p = 10_000 + port;
-            assert_eq!(rig.predial.on_syn(src(p), site(81), syn_to(p, site(81), ISN), base), SynStep::Hold);
-        }
-        // Every one is still dialing: no room.
-        assert_eq!(rig.predial.on_syn(src(60_000), site(81), syn_to(60_000, site(81), ISN), base), SynStep::Drop);
-        assert_eq!(rig.dials(), MAX_WAITING);
-        // They timed out: those make room.
-        wait(secs(2)).await;
-        assert_eq!(rig.predial.on_syn(src(60_000), site(81), syn_to(60_000, site(81), ISN), base + secs(2)), SynStep::Hold);
-        assert_eq!(rig.dials(), MAX_WAITING + 1);
-        assert!(rig.stack_got().is_empty() && rig.replies_got().is_empty());
+    async fn an_ipv6_syn_behind_extension_headers_waits_for_its_dial() {
+        let mut rig = Rig::new(Plan::Connect, secs(1));
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().expect("addr");
+        let syn = behind_v6_extensions(&syn_to(50_000, v6, ISN));
+        assert!(rig.predial.takes_syn(&syn, Instant::now()));
+        assert_eq!(rig.dials(), 1);
+        assert!(rig.stack_got().is_empty(), "held");
+        wait(Duration::from_millis(1_100)).await;
+        assert_eq!(rig.stack_got(), vec![syn], "then to the stack, as it came");
+        assert!(rig.predial.take(src_of(50_000, v6), v6).is_some());
     }
+
 }

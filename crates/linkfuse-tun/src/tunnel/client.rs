@@ -25,8 +25,11 @@ use super::{
 };
 
 /// Batches from the reader tasks that wait for the client task. With `RECV_BATCH`, at most
-/// 4,096 datagrams of at most `MAX_DATAGRAM` bytes (6 MB).
-const INBOUND_QUEUE: usize = 128;
+/// 1,536 datagrams of at most `MAX_DATAGRAM` bytes (2.3 MB). A longer queue holds a longer
+/// burst while the client task is busy, but costs memory and makes a packet wait longer behind
+/// the queue. 1,536 datagrams are about 60 ms of a 300 Mbit/s download. When the queue is full,
+/// the readers wait and new datagrams wait in the socket's own buffer.
+const INBOUND_QUEUE: usize = 48;
 
 /// At most this many datagrams are read from a path socket in one go, and opened by the client
 /// in one pass. It is also the most packets for the tunnel sealed in one pass.
@@ -265,7 +268,7 @@ async fn read_path<S: PathSocket>(
 ) {
     let mut buf = vec![0u8; RECV_BUF];
     loop {
-        let mut datagrams = Vec::new();
+        let mut datagrams = Vec::with_capacity(RECV_BATCH);
         let mut got = sock.recv(&mut buf).await;
         let mut reads = 1;
         loop {
@@ -793,14 +796,24 @@ impl<N: Net> Client<N> {
                 let Some(i) = self.path_index(link).filter(|&i| self.paths[i].serial == serial) else {
                     return;
                 };
+                // Once the session is gone (it expired in this batch, or there is none), the
+                // rest of the batch is not opened. A handshake answer in it still counts.
+                let mut no_session = 0usize;
                 for data in &datagrams {
-                    self.on_datagram(i, data, now);
+                    if !self.on_datagram(i, data, now) {
+                        no_session += 1;
+                    }
+                }
+                if no_session > 0 {
+                    debug!(count = no_session, "dropped tunnel datagrams: no session");
                 }
             }
         }
     }
 
-    fn on_datagram(&mut self, i: usize, data: &[u8], now: Instant) {
+    /// Handles one datagram. `false`: it was dropped because there is no session (the caller
+    /// logs those once per batch).
+    fn on_datagram(&mut self, i: usize, data: &[u8], now: Instant) -> bool {
         self.paths[i].link.add_down(data.len() as u64);
         match Header::parse(data) {
             Ok((h, _)) if h.kind == Kind::HandshakeResp => {
@@ -809,27 +822,28 @@ impl<N: Net> Client<N> {
             Ok((h, _)) if h.kind == Kind::HandshakeInit => {
                 debug!("dropped a handshake init: the client never answers one");
             }
-            Ok(_) => self.on_transport(i, data, now),
+            Ok(_) => return self.on_transport(i, data, now),
             Err(e) => debug!(error = %e, "dropped a tunnel datagram"),
         }
+        true
     }
 
-    fn on_transport(&mut self, i: usize, datagram: &[u8], now: Instant) {
+    /// Opens a datagram of the session and acts on it. `false`: dropped, there is no session.
+    fn on_transport(&mut self, i: usize, datagram: &[u8], now: Instant) -> bool {
         let Some(sessions) = self.sessions.as_mut() else {
-            debug!("dropped a tunnel datagram: no session");
-            return;
+            return false;
         };
         if sessions.drop_expired(now.into_std()) {
             info!("the tunnel session expired");
             self.sessions = None;
             self.set_unavailable(now);
-            return;
+            return true;
         }
         let kind = match sessions.open(datagram, &mut self.plain) {
             Ok((kind, _)) => kind,
             Err(e) => {
                 debug!(error = %e, "dropped a tunnel datagram");
-                return;
+                return true;
             }
         };
         self.paths[i].health.on_valid();
@@ -865,6 +879,7 @@ impl<N: Net> Client<N> {
         if !up || (kind == Kind::Keepalive && Some(self.paths[i].link.id) == self.active) {
             self.set_up();
         }
+        true
     }
 
     fn on_up(&mut self, packet: &[u8]) {

@@ -370,6 +370,38 @@ fn closed_tcp_flows_expire_after_10_seconds() {
 }
 
 #[test]
+fn a_direct_tcp_flow_that_only_saw_syns_is_forgotten_30_s_after_the_last() {
+    let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
+    let t0 = Instant::now();
+    let after = |d: Duration| t0 + Duration::from_secs(3) + d;
+    let hour = Duration::from_secs(3600);
+    // Direct (the tunnel is down), never answered (its dial timed out): SYNs only.
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(57_000, SITE, 443), t0), Verdict::Stack);
+    // Windows' retry keeps it.
+    assert_eq!(rig.route(&syn(57_000, SITE, 443), after(Duration::ZERO)), Verdict::Stack);
+    // Answered by the stack: an open connection, kept like any other.
+    let answered = syn(57_001, SITE, 443);
+    assert_eq!(rig.route(&answered, t0), Verdict::Stack);
+    rig.splitter.note_reply(&reply_to(&answered, |b| b.syn().ack(1)), t0);
+    // More than a SYN from the program (a connection from before mode Off ended): kept too.
+    assert_eq!(rig.route(&ack(57_002, SITE, 443), t0), Verdict::Stack);
+    // A tunnel flow without an answer yet: kept (the tunnel's answer may come late).
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&syn(57_003, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.splitter.flows().len(), 4);
+
+    rig.splitter.sweep(after(TCP_UNANSWERED_IDLE - Duration::from_millis(1)));
+    assert_eq!(rig.splitter.flows().len(), 4);
+    rig.splitter.sweep(after(TCP_UNANSWERED_IDLE));
+    assert_eq!(rig.splitter.flows().len(), 3, "the unanswered direct flow is gone");
+    rig.splitter.sweep(t0 + hour);
+    assert_eq!(rig.splitter.flows().len(), 3);
+    assert_eq!(rig.route(&ack(57_001, SITE, 443), t0 + hour), Verdict::Stack);
+    assert_eq!(rig.route(&ack(57_003, SITE, 443), t0 + hour), Verdict::Tunnel);
+}
+
+#[test]
 fn a_new_syn_on_a_closed_flows_ports_is_decided_again() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let t0 = Instant::now();
@@ -386,7 +418,7 @@ fn a_new_syn_on_a_closed_flows_ports_is_decided_again() {
 }
 
 #[test]
-fn forget_tunnel_flows_resets_their_connections_and_decides_udp_again() {
+fn forgetting_a_stopped_clients_flows_resets_their_connections_and_decides_udp_again() {
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
     let now = Instant::now();
     rig.name(BANK, &["www.klikbca.com"]);
@@ -597,7 +629,7 @@ fn flows_without_an_answer_are_decided_without_the_app_after_the_wait() {
 }
 
 #[test]
-fn forget_tunnel_flows_leaves_pending_flows_alone() {
+fn forgetting_a_stopped_clients_flows_leaves_pending_flows_alone() {
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["discord.exe"], &[]));
     let now = Instant::now();
     let pkt = syn(52_000, SITE, 443);
@@ -990,7 +1022,7 @@ fn the_first_packet_decision_is_sticky_through_udp_and_tcp() {
 }
 
 #[test]
-fn forget_tunnel_flows_decides_udp_again_and_keeps_direct_flows() {
+fn forgetting_a_stopped_clients_flows_decides_udp_again_and_keeps_direct_udp_flows() {
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let tun = udp(48_000, SITE, 443);

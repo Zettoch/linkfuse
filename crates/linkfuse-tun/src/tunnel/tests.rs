@@ -1503,6 +1503,8 @@ struct FloodState {
     burst: Mutex<Option<Burst>>,
     /// The datagrams the client had opened when the burst was queued.
     burst_opened: AtomicU64,
+    /// When each handshake init arrived.
+    inits: Mutex<Vec<Instant>>,
 }
 
 /// When (the read number), into which queue, and what.
@@ -1531,7 +1533,19 @@ impl FloodNet {
             reads: AtomicU64::new(0),
             burst: Mutex::new(None),
             burst_opened: AtomicU64::new(0),
+            inits: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// When each handshake init arrived.
+    fn inits(&self) -> Vec<Instant> {
+        self.0.inits.lock().expect("lock").clone()
+    }
+
+    /// Makes `datagrams` ready for the client as they are.
+    fn push_raw(&self, datagrams: Vec<Vec<u8>>) {
+        self.0.queue.lock().expect("lock").extend(datagrams);
+        self.0.ready.notify_one();
     }
 
     /// Queues `packets` into `up` (the client's queue) once `after` more datagrams were read.
@@ -1612,6 +1626,7 @@ impl PathSocket for FloodSocket {
         };
         match header.kind {
             Kind::HandshakeInit => {
+                s.inits.lock().expect("lock").push(Instant::now());
                 let mut responder = s.responder.lock().expect("lock");
                 let now = std::time::Instant::now();
                 if let Ok((session, resp)) = responder.respond(&s.server_key, &s.client_key, datagram, now) {
@@ -1758,7 +1773,7 @@ async fn received_datagrams_are_drained_in_batches() {
 
     // 32 datagrams wait on the socket: the client takes them in one pass.
     r.net.push_data(client::RECV_BATCH);
-    r.yield_until(|r| r.net.opened() == client::RECV_BATCH as u64).await;
+    assert!(r.yield_until(|r| r.net.opened() == client::RECV_BATCH as u64).await, "not all opened");
     r.yield_until(|_| false).await;
     assert_eq!(r.client.wakes() - wakes, 1, "one wake for the whole batch");
     let mut got = Vec::new();
@@ -1778,4 +1793,140 @@ async fn received_datagrams_are_drained_in_batches() {
     }
     let first = client::RECV_BATCH as u32;
     assert_eq!(got, (first..2 * first + 1).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------------------------------------
+// 0.7.1.
+// ---------------------------------------------------------------------------------------------
+
+/// The params of a client with a new key, for a server with `server_key`.
+fn params_for(server_key: &StaticKeypair) -> TunnelParams {
+    TunnelParams {
+        server: "127.0.0.1:9".parse().expect("addr"),
+        server_key: server_key.public,
+        keypair: StaticKeypair::generate(),
+    }
+}
+
+/// Lets the tasks run (the clock does not move) until `done`, at most 10,000 turns.
+async fn turns_until(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..10_000 {
+        if done() {
+            return true;
+        }
+        tokio::task::yield_now().await;
+    }
+    done()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_without_a_session_is_dropped_with_one_log_line() {
+    let log = crate::testlog::record();
+    let _frozen = freeze();
+    let server_key = StaticKeypair::generate();
+    let table = Arc::new(LinkTable::new(Config::default()));
+    table.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(HOME), v6: None }, 10);
+    let counters = Arc::new(TunnelCounters::default());
+    // The server knows another client: it never answers, so the client has no session.
+    let net = FloodNet::new(&server_key, &StaticKeypair::generate(), counters.clone());
+    let (to_adapter, _adapter) = mpsc::channel(16);
+    let client = TunnelClient::start_with(net.clone(), params_for(&server_key), table, to_adapter, counters);
+    assert!(turns_until(|| net.inits().len() == 1).await, "the handshake init went out");
+
+    // A whole batch of data datagrams arrives (sent under an old session, or forged).
+    let batch = client::RECV_BATCH;
+    net.push_raw((0..batch as u64).map(|n| forged(Kind::Data, 7, n, 24 + 16)).collect());
+    let no_session = || log.matching(tracing::Level::DEBUG, "no session");
+    assert!(turns_until(|| !no_session().is_empty()).await, "the batch was not handled");
+    turns_until(|| false).await;
+    let lines = no_session();
+    assert_eq!(lines.len(), 1, "one line for the batch: {lines:?}");
+    assert!(lines[0].contains(&format!("count={batch}")), "{lines:?}");
+    assert_eq!(client.state(), TunnelState::Connecting);
+}
+
+/// The adapter of a link "home" on 192.0.2.2, for `LinkTable::apply`: such a link can go away
+/// and come back. (The tests' loopback links can't: Windows' adapter list never has them.)
+fn home_adapter() -> linkfuse_core::Interface {
+    linkfuse_core::Interface {
+        name: "home".into(),
+        description: String::new(),
+        kind: LinkKind::Ethernet,
+        up: true,
+        addrs: vec![Ipv4Addr::new(192, 0, 2, 2).into()],
+        gateways: vec![Ipv4Addr::new(192, 0, 2, 1).into()],
+        adapter_id: None,
+        dns: Vec::new(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_that_comes_back_waits_1_s_again() {
+    let log = crate::testlog::record();
+    let server_key = StaticKeypair::generate();
+    let table = Arc::new(LinkTable::new(Config::default()));
+    table.apply(vec![home_adapter()]);
+    let counters = Arc::new(TunnelCounters::default());
+    // The server never answers (it knows another client). No real socket: the clock runs on
+    // by itself whenever every task waits.
+    let net = FloodNet::new(&server_key, &StaticKeypair::generate(), counters.clone());
+    let (to_adapter, _adapter) = mpsc::channel(16);
+    let t0 = Instant::now();
+    let _client = TunnelClient::start_with(net.clone(), params_for(&server_key), table.clone(), to_adapter, counters);
+    // One path, so each round is one try: at 0, 2 and 6 s, waiting 1, 2 and 3 s. The next
+    // round starts at 13 s.
+    tokio::time::sleep_until(t0 + Duration::from_millis(10_500)).await;
+    // The link goes away; the client drops its path at its next look (each second)...
+    table.apply(Vec::new());
+    tokio::time::sleep_until(t0 + Duration::from_millis(11_500)).await;
+    assert_eq!(log.matching(tracing::Level::INFO, "the tunnel path is gone").len(), 1);
+    // ...and comes back: a new path, whose first try waits 1 s.
+    table.apply(vec![home_adapter()]);
+    tokio::time::sleep_until(t0 + 25 * SEC).await;
+    let at: Vec<Duration> = net.inits().iter().map(|t| *t - t0).collect();
+    // The try at 13 s fails at 14 s, and the next round is 8 s later: 22 s. With the old
+    // path's 3 s wait, it would be 24 s.
+    let want = [0, 2, 6, 13, 22];
+    assert_eq!(at.len(), want.len(), "{at:?}");
+    for (got, want) in at.iter().zip(want) {
+        assert!(near(*got, Duration::from_secs(want), Duration::from_millis(20)), "{at:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rekey_that_succeeds_resets_the_wait() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    let log = r.net.log();
+    let created = log.iter().find(|s| s.kind == Kind::HandshakeInit as u8).map(|s| s.at).expect("an init");
+    // Both links stop answering just before the rekey is due (120 s after the session began).
+    // Its rounds at 120 s (1 s per path) and 123 s (2 s per path) fail. Home is back before
+    // the third round (129 s), and answers its try (which would wait 3 s) at once.
+    while Instant::now() < created + Duration::from_millis(119_500) {
+        r.step(Duration::from_millis(50)).await;
+    }
+    let old = r.net.last_transport_session().expect("a session");
+    r.net.drop_link(HOME, true);
+    r.net.drop_link(PHONE, true);
+    while Instant::now() < created + Duration::from_millis(127_500) {
+        r.step(Duration::from_millis(50)).await;
+    }
+    assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 1 + 2, "two failed tries on home");
+    r.net.drop_link(HOME, false);
+    r.wait_until(5 * SEC, |r| r.net.last_transport_session().is_some_and(|s| s != old))
+        .await
+        .expect("rekeyed");
+    assert_eq!(r.net.sent(HOME, Kind::HandshakeInit), 1 + 3, "the rekey took home's third try");
+
+    // Home stops answering again: a new round. Home's try waits 1 s again (the rekey's answer
+    // reset it), so the phone's try comes 1 s after it, not 3 s.
+    let from = Instant::now();
+    r.net.drop_link(HOME, true);
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    let first = |ip: Ipv4Addr| {
+        let log = r.net.log();
+        log.iter().find(|s| s.ip == ip && s.kind == Kind::HandshakeInit as u8 && s.at > from).map(|s| s.at)
+    };
+    let (home, phone) = (first(HOME).expect("a try on home"), first(PHONE).expect("a try on the phone"));
+    assert!(near(phone - home, SEC, Duration::from_millis(60)), "{:?}", phone - home);
 }

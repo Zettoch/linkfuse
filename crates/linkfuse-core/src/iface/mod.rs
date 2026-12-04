@@ -79,6 +79,13 @@ impl Interface {
         })
     }
 
+    /// Whether the adapter has a global IPv6 address (not loopback, link-local or unique-local),
+    /// with or without an IPv6 gateway. A VPN such as WireGuard routes `::/0` on its tunnel
+    /// without a next hop, so it has no gateway. (`usable_v6` is for links: they need one.)
+    pub fn has_global_v6(&self) -> bool {
+        self.addrs.iter().any(|a| matches!(a, IpAddr::V6(v) if is_global_v6(v)))
+    }
+
     /// Whether this is a phone's USB tethering (Android's RNDIS, or an iPhone). Windows may give a
     /// phone a new adapter, with a new name, when it's plugged into another USB port.
     pub fn is_phone_tethering(&self) -> bool {
@@ -364,6 +371,15 @@ mod tests {
         let i = iface(&["fe80::1", "fd00::5", "2001:db8::7"], &["fe80::1"]);
         assert_eq!(i.usable_v6(), Some("2001:db8::7".parse().expect("ip")));
         assert!(iface(&["fe80::1"], &["fe80::1"]).usable_v6().is_none());
+    }
+
+    #[test]
+    fn global_v6_needs_no_gateway_but_a_global_address() {
+        assert!(iface(&["10.0.0.2", "2001:db8::7"], &[]).has_global_v6());
+        assert!(iface(&["2001:db8::7"], &["fe80::1"]).has_global_v6());
+        for local in [&["fe80::1"][..], &["fd4c:696e:6b46::1"], &["::1"], &["10.0.0.2"], &[]] {
+            assert!(!iface(local, &["fe80::1"]).has_global_v6(), "{local:?}");
+        }
     }
 
     #[test]

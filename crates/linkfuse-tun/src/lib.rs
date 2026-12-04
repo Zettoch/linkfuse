@@ -11,8 +11,8 @@
 //! IPv6: by default (`[system] ipv6 = "block"`) IPv6 internet traffic is also routed here and
 //! refused at once (see `v6block`), so apps use IPv4 and nothing bypasses LinkFuse. With
 //! `ipv6 = "route"` it is carried over the links that have IPv6; with `ipv6 = "pass"` it keeps
-//! its normal route. Block and route capture IPv6 only while some connection has it (see
-//! `v6capture`). ICMP (ping/tracert) is not forwarded.
+//! its normal route. Block and route capture IPv6 only while some connection has internet
+//! IPv6 (see `v6capture`). ICMP (ping/tracert) is not forwarded.
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +26,8 @@ pub mod routes;
 pub mod splitter;
 pub mod tunnel;
 pub mod v6block;
+// Used only by whole-system mode (`system`, Windows); its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod v6capture;
 #[cfg(windows)]
 mod system;
@@ -51,6 +53,8 @@ pub enum SystemError {
     Adapter(std::io::Error),
     #[error("cannot add routes: {0}")]
     Routes(std::io::Error),
+    #[error("cannot set up IPv6 on the LinkFuse adapter: {0}")]
+    Ipv6(std::io::Error),
     #[error("cannot start the TCP/IP stack: {0}")]
     Stack(String),
     #[error(

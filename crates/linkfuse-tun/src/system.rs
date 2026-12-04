@@ -10,12 +10,12 @@ use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
 use crate::splitter::{FlowKey, Splitter, SplitterConfig};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
-use crate::v6capture::{AddressFn, Switched, V6Capture};
+use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
 use linkfuse_core::config::{Ipv6Mode, SystemConfig};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
@@ -24,10 +24,6 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Packets buffered between the adapter and the stack, per direction.
 const PIPE_DEPTH: usize = 1024;
-/// The adapter's IPv6 address in block and route modes, while some connection has IPv6: a fixed
-/// unique-local (ULA, fc00::/7) address, never routed on the internet.
-const ADAPTER_V6: Ipv6Addr = Ipv6Addr::new(0xfd4c, 0x696e, 0x6b46, 0, 0, 0, 0, 1);
-
 /// What the adapter reader does with one captured packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inbound {
@@ -314,7 +310,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 
     let v6_mode = sys.ipv6;
     // The adapter's IPv6 address comes later, with its routes, and only while some connection
-    // has IPv6 (`V6Capture`).
+    // has internet IPv6 (`V6Capture`).
     let builder = DeviceBuilder::new()
         .name(ADAPTER_NAME)
         .description(ADAPTER_DESCRIPTION)
@@ -439,12 +435,15 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 
     // Routes last, once everything above is ready to carry traffic.
     let routes = RouteGuard::add_split_default_v4(if_index).map_err(SystemError::Routes)?;
-    // IPv6 too, if a connection has it now. A failure here stops the start, as before; later
-    // switches are tried again each second.
+    // IPv6 too, if a connection has internet IPv6 now. A failure here stops the start, as
+    // before; later switches are tried again at the next check.
     let mut v6 = V6Capture::new(if_index, adapter_v6(&device), routes::run_netsh);
     let capturing = wants_v6(v6_mode, &table);
     if capturing {
-        v6.switch(true).map_err(SystemError::Routes)?;
+        v6.switch(true).map_err(|e| match e {
+            V6Error::Address(e) => SystemError::Ipv6(e),
+            V6Error::Routes(e) => SystemError::Routes(e),
+        })?;
     }
     match (v6_mode, capturing) {
         (Ipv6Mode::Block, true) => tracing::info!(
@@ -454,7 +453,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
             "system routes added: IPv4 and IPv6 internet traffic go through LinkFuse; IPv6 uses the links that have it"
         ),
         (Ipv6Mode::Block | Ipv6Mode::Route, false) => tracing::info!(
-            "system routes added: IPv4 internet traffic goes through LinkFuse; no connection has IPv6, so Windows has none and apps use IPv4"
+            "system routes added: IPv4 internet traffic goes through LinkFuse; no connection has internet IPv6, so Windows has none and apps use IPv4"
         ),
         (Ipv6Mode::Pass, _) => tracing::info!(
             "system routes added: IPv4 internet traffic goes through LinkFuse; IPv6 uses its normal route"
@@ -462,7 +461,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     }
     let v6 = Arc::new(Mutex::new(v6));
     if v6_mode.captures() {
-        tasks.spawn("watching for IPv6", watch_v6(Arc::clone(&table), v6_mode, Arc::clone(&v6), V6_CHECK_EVERY));
+        tasks.spawn("watching for IPv6", watch_v6(Arc::clone(&table), v6_mode, Arc::clone(&v6), V6_CHECK_EVERY, OFF_AFTER));
     }
 
     if path.is_some() {
@@ -480,9 +479,10 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     })
 }
 
-/// How often whole-system mode checks whether to capture IPv6. The health loop rescans the
-/// adapters about this often (`links.refresh_secs`, 1 s by default).
-const V6_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// How often whole-system mode checks whether to capture IPv6: a few times per adapter scan
+/// (the health loop rescans every `links.refresh_secs`, 1 s by default), so a change found by
+/// a scan is acted on soon after.
+const V6_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// Whether the adapter should capture IPv6 now: in block and route modes, while some
 /// connection has internet IPv6 (see `v6capture`). Never in pass mode.
@@ -497,22 +497,35 @@ fn v6_switch_message(mode: Ipv6Mode, switched: Switched) -> Option<&'static str>
             Some("IPv6 found on a connection: LinkFuse now carries IPv6 over the links that have it")
         }
         (Switched::On, _) => Some("IPv6 found on a connection: LinkFuse now refuses IPv6, so apps use IPv4"),
-        (Switched::Off, _) => Some("no connection has IPv6 now: Windows has none, programs use IPv4"),
+        (Switched::Off, _) => Some("no connection has internet IPv6 now: Windows has none, programs use IPv4"),
         (Switched::Unchanged | Switched::Failed, _) => None,
     }
 }
 
-/// Every `every`, brings the adapter's IPv6 capture in line with the table: on while some
-/// connection has internet IPv6, off otherwise. A step that failed is tried again next time.
-async fn watch_v6(table: Arc<LinkTable>, mode: Ipv6Mode, capture: Arc<Mutex<V6Capture>>, every: Duration) {
+/// Every `every`, brings the adapter's IPv6 capture in line with the table: on as soon as
+/// some connection has internet IPv6, off once none has had it for `off_after`. A step that
+/// failed is tried again next time.
+async fn watch_v6(
+    table: Arc<LinkTable>,
+    mode: Ipv6Mode,
+    capture: Arc<Mutex<V6Capture>>,
+    every: Duration,
+    off_after: Duration,
+) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut delay = OffDelay::new(off_after);
     loop {
         tick.tick().await;
-        let want = wants_v6(mode, &table);
-        if lock_v6(&capture).settled(want) {
-            continue;
-        }
+        let elsewhere = wants_v6(mode, &table);
+        let want = {
+            let c = lock_v6(&capture);
+            let want = delay.want(elsewhere, !c.is_off(), Instant::now());
+            if c.settled(want) {
+                continue;
+            }
+            want
+        };
         // Each netsh run takes about a tenth of a second: off the runtime's threads.
         let c = Arc::clone(&capture);
         let Ok(switched) = tokio::task::spawn_blocking(move || lock_v6(&c).follow(want, Instant::now())).await else {
@@ -618,7 +631,7 @@ mod tests {
     use etherparse::{PacketBuilder, PacketBuilderStep, TcpHeader};
     use linkfuse_core::config::{TunnelConfig, TunnelMode};
     use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     const APP: [u8; 16] = [0xfd, 0x4c, 0x69, 0x6e, 0x6b, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const SITE: [u8; 16] = [0x20, 0x01, 0x48, 0x60, 0x48, 0x2b, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e];
@@ -842,7 +855,7 @@ mod tests {
         assert!(on(Ipv6Mode::Block).contains("refuses IPv6"));
         assert!(on(Ipv6Mode::Route).contains("carries IPv6"));
         for m in [Ipv6Mode::Block, Ipv6Mode::Route] {
-            assert!(v6_switch_message(m, Switched::Off).expect("a message").starts_with("no connection has IPv6 now"));
+            assert!(v6_switch_message(m, Switched::Off).expect("a message").starts_with("no connection has internet IPv6 now"));
             assert_eq!(v6_switch_message(m, Switched::Unchanged), None);
             assert_eq!(v6_switch_message(m, Switched::Failed), None, "warned by the switch itself");
         }
@@ -868,18 +881,25 @@ mod tests {
         let capture = Arc::new(Mutex::new(capture));
         let watch = Arc::clone(&capture);
         let every = Duration::from_millis(5);
-        let task = tokio::spawn(watch_v6(Arc::clone(&table), Ipv6Mode::Block, watch, every));
+        const OFF: Duration = Duration::from_millis(500);
+        let task = tokio::spawn(watch_v6(Arc::clone(&table), Ipv6Mode::Block, watch, every, OFF));
         let calls = || WATCH.lock().expect("lock").len();
         tokio::time::sleep(every * 4).await;
         assert_eq!(calls(), 3, "already on: nothing done");
 
-        // The phone loses its IPv6: off.
+        // The phone loses its IPv6: off, but only after a while without it.
         table.apply(vec![adapter("Wi-Fi", false)]);
+        let lost = Instant::now();
+        tokio::time::sleep(every * 10).await;
+        assert!(lock_v6(&capture).is_on(), "still on for a moment");
         wait_for("off", || lock_v6(&capture).is_off()).await;
-        wait_for("the off line", || !log.matching(tracing::Level::INFO, "no connection has IPv6 now").is_empty()).await;
+        assert!(lost.elapsed() >= OFF, "not before {OFF:?}: {:?}", lost.elapsed());
+        wait_for("the off line", || !log.matching(tracing::Level::INFO, "no connection has internet IPv6 now").is_empty()).await;
         // And back.
         table.apply(vec![adapter("Wi-Fi", false), adapter("Phone", true)]);
+        let found = Instant::now();
         wait_for("on", || lock_v6(&capture).is_on()).await;
+        assert!(found.elapsed() < OFF, "on at once: {:?}", found.elapsed());
         wait_for("the on line", || !log.matching(tracing::Level::INFO, "LinkFuse now refuses IPv6").is_empty()).await;
         task.abort();
         let _ = task.await;

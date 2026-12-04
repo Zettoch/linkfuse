@@ -795,12 +795,12 @@ impl LinkTable {
             .any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped() && !(saver && l.data_cap().is_some()))
     }
 
-    /// Whether some adapter on this PC has internet IPv6 (up, a global IPv6 address and an IPv6
-    /// gateway), from the last adapter scan. Every adapter counts, also ones that are not links
-    /// (excluded or virtual ones, such as a VPN): whole-system mode's IPv6 routes would capture
-    /// their IPv6 too. LinkFuse's own adapter never counts: it has a unique-local address and
-    /// no gateway. Whole-system mode captures IPv6 only while this is true. Before the first
-    /// scan it is true.
+    /// Whether some adapter on this PC has internet IPv6 (up, with a global IPv6 address; an
+    /// IPv6 gateway is not needed: a VPN such as WireGuard has none), from the last adapter
+    /// scan. Every adapter counts, also ones that are not links (excluded or virtual ones):
+    /// whole-system mode's IPv6 routes would capture their IPv6 too. LinkFuse's own adapter
+    /// never counts: its only IPv6 address is unique-local. Whole-system mode captures IPv6
+    /// only while this is true. Before the first scan it is true.
     pub fn ipv6_elsewhere(&self) -> bool {
         self.ipv6_elsewhere.load(Relaxed)
     }
@@ -908,7 +908,7 @@ impl LinkTable {
     pub fn apply(&self, found: Vec<Interface>) {
         let seen: Vec<String> = found.iter().map(|i| i.name.clone()).collect();
         // All adapters, before the filter below (see `ipv6_elsewhere`).
-        let v6 = found.iter().any(|i| i.up && i.usable_v6().is_some());
+        let v6 = found.iter().any(|i| i.up && i.has_global_v6());
         self.ipv6_elsewhere.store(v6, Relaxed);
         let usable: Vec<Interface> = found
             .into_iter()
@@ -1318,7 +1318,8 @@ mod tests {
         assert!(!t.ipv6_elsewhere(), "link-local only");
 
         t.apply(vec![v6_adapter("Wi-Fi", "2001:db8::5", false)]);
-        assert!(!t.ipv6_elsewhere(), "a global address but no IPv6 gateway");
+        assert!(t.ipv6_elsewhere(), "a global address counts, gateway or not");
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2")]);
 
         t.apply(vec![v6_adapter("Wi-Fi", "fd00::5", true)]);
         assert!(!t.ipv6_elsewhere(), "ULA only");
@@ -1344,6 +1345,15 @@ mod tests {
         vpn.kind = LinkKind::Virtual;
         t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), vpn]);
         assert!(t.ipv6_elsewhere(), "a virtual adapter's IPv6 counts");
+
+        // Like WireGuard: a global address and ::/0 on the tunnel, but no IPv6 gateway (no next
+        // hop), and no IPv4 either.
+        let mut wireguard = v6_adapter("WireGuard", "2001:db8::77", false);
+        wireguard.kind = LinkKind::Virtual;
+        wireguard.addrs.retain(|a| a.is_ipv6());
+        wireguard.gateways.clear();
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), wireguard]);
+        assert!(t.ipv6_elsewhere(), "a VPN without an IPv6 gateway counts");
 
         // LinkFuse's own adapter: its ULA, no gateway, on-link routes only.
         let mut own = adapter("LinkFuse", "198.18.0.1");

@@ -75,8 +75,8 @@ udp_idle_timeout_secs = 60
 #             caps); while none is up and under its cap, new IPv6 connections are refused so
 #             apps use IPv4, and open ones are left alone;
 #   "pass"  = leave it alone (it bypasses LinkFuse).
-# "block" and "route" take IPv6 only while one of your connections has it. Otherwise Windows
-# has no IPv6, and apps use IPv4 at once.
+# "block" and "route" take IPv6 only while one of your connections has internet IPv6. Otherwise
+# Windows has no internet IPv6, and apps use IPv4 at once.
 ipv6 = "block"
 
 [game]

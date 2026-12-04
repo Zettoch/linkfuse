@@ -22,8 +22,8 @@ makes pairing safer.
 > In whole-system mode, IPv6 is refused by default so apps use IPv4 (`[system] ipv6 = "pass"`
 > lets it bypass LinkFuse instead, and `ipv6 = "route"` carries it through LinkFuse over the
 > links that have IPv6), and `ping`/`tracert` don't go through it. LinkFuse takes IPv6 only
-> while one of your connections has it: without IPv6 anywhere, Windows has none, and apps use
-> IPv4 at once. On a PC that does have IPv6, apps that try IPv6 first (curl, for example) take
+> while one of your connections has internet IPv6: without it anywhere, Windows has no
+> internet IPv6, and apps use IPv4 at once. On a PC that does have IPv6, apps that try IPv6 first (curl, for example) take
 > about 200 ms longer to connect to dual-stack sites, because Windows reports a refused IPv6
 > attempt only after about 2 seconds, so they wait their own timer before they use IPv4.
 >
@@ -685,15 +685,19 @@ way. Its config file has its own pairing record.
     destination rules for it).
 
   `"block"` and `"route"` take IPv6 only while some connection has internet IPv6 (an IPv6
-  address that is not local, and an IPv6 gateway). Every adapter counts, also ones LinkFuse
-  doesn't use, such as a VPN. Only then does LinkFuse's adapter get its IPv6 address
+  address that is not local; a gateway is not needed). Every adapter counts, also ones
+  LinkFuse doesn't use, such as a VPN. Only then does LinkFuse's adapter get its IPv6 address
   (`fd4c:696e:6b46::1`, a private one) and the routes `::/1` and `8000::/1`. Without them
-  Windows has no IPv6, so apps use IPv4 at once, and no IPv6 can bypass LinkFuse. Why: Windows
-  reports a refused connection only after about 2 seconds (it tries again after the reset), so
-  with the address and routes always there, apps that try IPv6 first waited about 200 ms on
-  each new connection. LinkFuse checks about once a second, with each adapter scan. When a
-  connection gets IPv6 while LinkFuse runs, that IPv6 may go direct for up to a second before
-  LinkFuse refuses or carries it. On a PC that has IPv6, apps that try IPv6 first still wait
+  Windows has no internet IPv6, so apps use IPv4 at once, and no IPv6 can bypass LinkFuse.
+  Why: Windows reports a refused connection only after about 2 seconds (it tries again after
+  the reset), so with the address and routes always there, apps that try IPv6 first waited
+  about 200 ms on each new connection. LinkFuse sees a change at its next adapter scan
+  (`links.refresh_secs`), so when a connection gets IPv6 while LinkFuse runs, LinkFuse refuses
+  or carries it within a second or two. IPv6 connections opened in that moment go direct and
+  stay direct until they close. IPv6 also goes direct while LinkFuse can't add its address or
+  routes; it says so in a warning and keeps trying. When IPv6 goes away, LinkFuse waits about
+  10 seconds before it removes them, so a connection that drops IPv6 for a moment doesn't
+  make it switch back and forth. On a PC that has IPv6, apps that try IPv6 first still wait
   their ~200 ms in block mode.
 - **DNS while the tunnel is set up** (whole-system mode): LinkFuse makes 198.18.0.2 the DNS
   server of its own adapter and answers DNS itself, so the tunnel's domain rules can see which

@@ -1,29 +1,42 @@
-//! Capturing IPv6 on the LinkFuse adapter, only while some connection has IPv6.
+//! Capturing IPv6 on the LinkFuse adapter, only while some connection has internet IPv6.
 //!
 //! In `block` and `route` modes the adapter gets a unique-local address and the two IPv6
 //! half-default routes (`::/1`, `8000::/1`), so Windows sends IPv6 internet traffic to LinkFuse.
 //! But with that address and those routes, Windows also hands out IPv6 addresses for names on a
-//! PC where no connection has IPv6, and programs try them first. Windows reports a refused
-//! connection only after about 2 seconds (it sends the SYN again after a reset), so a program
-//! waits its own fallback timer (about 200 ms) before it uses IPv4.
+//! PC where no connection has internet IPv6, and programs try them first. Windows reports a
+//! refused connection only after about 2 seconds (it sends the SYN again after a reset), so a
+//! program waits its own fallback timer (about 200 ms) before it uses IPv4.
 //!
 //! So LinkFuse captures IPv6 only while some other adapter has internet IPv6
-//! (`LinkTable::ipv6_elsewhere`). Otherwise Windows has no IPv6, and programs use IPv4 at once.
-//! Nothing can leak then, and nothing could be routed.
+//! (`LinkTable::ipv6_elsewhere`). Otherwise Windows has no internet IPv6, and programs use IPv4
+//! at once. Nothing can leak then, and nothing could be routed.
 //!
 //! [`V6Capture`] adds and removes the address and the routes. On: the address, then the
 //! routes. Off: the routes, then the address, so there are never routes without the address.
-//! A step that fails is tried again at the next check.
+//! A step that fails is tried again at the next check. [`OffDelay`] switches on at once, but
+//! off only after a while without internet IPv6, so a connection that drops IPv6 for a moment
+//! doesn't make it go back and forth.
 
 use crate::routes::{Runner, RouteGuard, SPLIT_DEFAULT_V6_ROUTES};
 use std::io;
+use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
+
+/// The adapter's IPv6 address while it captures IPv6: a fixed unique-local (ULA, fc00::/7)
+/// address, never routed on the internet.
+pub(crate) const ADAPTER_V6: Ipv6Addr = Ipv6Addr::new(0xfd4c, 0x696e, 0x6b46, 0, 0, 0, 0, 1);
+
+/// Windows' ERROR_NOT_FOUND: removing an address that isn't there.
+const ERROR_NOT_FOUND: i32 = 1168;
 
 /// Adds (`true`) or removes (`false`) the adapter's IPv6 address (tests use a fake).
 pub(crate) type AddressFn = Box<dyn FnMut(bool) -> io::Result<()> + Send>;
 
 /// A step that keeps failing is logged as a warning at most this often (at debug otherwise).
 pub(crate) const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// How long no connection must have internet IPv6 before the capture goes off.
+pub(crate) const OFF_AFTER: Duration = Duration::from_secs(10);
 
 /// What [`V6Capture::follow`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +49,56 @@ pub(crate) enum Switched {
     Off,
     /// A step failed; the next call tries again.
     Failed,
+}
+
+/// A step of [`V6Capture::switch`] that failed. The error's text says which.
+#[derive(Debug)]
+pub(crate) enum V6Error {
+    /// Adding or removing the adapter's IPv6 address.
+    Address(io::Error),
+    /// Adding or removing an IPv6 route (netsh).
+    Routes(io::Error),
+}
+
+impl V6Error {
+    fn address(adding: bool, e: io::Error) -> Self {
+        let verb = if adding { "adding" } else { "removing" };
+        V6Error::Address(io::Error::new(e.kind(), format!("{verb} the adapter's IPv6 address {ADAPTER_V6}: {e}")))
+    }
+}
+
+impl std::fmt::Display for V6Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            V6Error::Address(e) | V6Error::Routes(e) => e.fmt(f),
+        }
+    }
+}
+
+/// When to capture, from what the adapter scan says each check: on at once, off only after
+/// [`OFF_AFTER`] (in whole-system mode) without internet IPv6 anywhere.
+#[derive(Debug)]
+pub(crate) struct OffDelay {
+    off_after: Duration,
+    /// Since when the scan says "no" while something is still captured.
+    no_since: Option<Instant>,
+}
+
+impl OffDelay {
+    pub(crate) fn new(off_after: Duration) -> Self {
+        OffDelay { off_after, no_since: None }
+    }
+
+    /// Whether to capture now. `elsewhere`: some connection has internet IPv6 now.
+    /// `captured`: some of the capture is there (not [`V6Capture::is_off`]).
+    pub(crate) fn want(&mut self, elsewhere: bool, captured: bool, now: Instant) -> bool {
+        if elsewhere || !captured {
+            self.no_since = None;
+            return elsewhere;
+        }
+        let since = *self.no_since.get_or_insert(now);
+        now.saturating_duration_since(since) < self.off_after
+    }
 }
 
 /// The adapter's IPv6 address and IPv6 routes. Dropping it removes the routes; the address goes
@@ -98,25 +161,31 @@ impl V6Capture {
 
     /// Bring the adapter to `on`, skipping steps already done. `Err`: the first step that
     /// failed; the steps after it were not tried.
-    pub(crate) fn switch(&mut self, on: bool) -> io::Result<()> {
+    pub(crate) fn switch(&mut self, on: bool) -> Result<(), V6Error> {
         if on {
-            if !self.has_address {
-                (self.address)(true)?;
-                self.has_address = true;
-            }
-            self.routes.add_missing(&SPLIT_DEFAULT_V6_ROUTES)
+            // Always the address first, also when it should be there already (someone may have
+            // removed it): adding one that is there is no error (tun-rs 2.8.18's `add_address`
+            // ignores ERROR_OBJECT_ALREADY_EXISTS), and the routes never go on without it.
+            (self.address)(true).map_err(|e| V6Error::address(true, e))?;
+            self.has_address = true;
+            self.routes.add_missing(&SPLIT_DEFAULT_V6_ROUTES).map_err(V6Error::Routes)
         } else {
             // Routes first: while one is left, the address stays.
-            self.routes.remove_all()?;
+            self.routes.remove_all().map_err(V6Error::Routes)?;
             if self.has_address {
-                (self.address)(false)?;
+                match (self.address)(false) {
+                    Ok(()) => {}
+                    // Already gone (someone removed it): done, not a failure to try again.
+                    Err(e) if e.raw_os_error() == Some(ERROR_NOT_FOUND) => {}
+                    Err(e) => return Err(V6Error::address(false, e)),
+                }
                 self.has_address = false;
             }
             Ok(())
         }
     }
 
-    /// [`V6Capture::switch`] for the check that runs each second: does nothing when it is
+    /// [`V6Capture::switch`] for the check that runs a few times a second: does nothing when it is
     /// [`settled`](V6Capture::settled), and logs a failure (as a warning at most every
     /// [`WARN_EVERY`]).
     pub(crate) fn follow(&mut self, on: bool, now: Instant) -> Switched {
@@ -132,7 +201,7 @@ impl V6Capture {
                 let what = if on { "cannot capture IPv6 on the LinkFuse adapter" } else { "cannot stop capturing IPv6 on the LinkFuse adapter" };
                 if self.last_warn.is_none_or(|t| now.saturating_duration_since(t) >= WARN_EVERY) {
                     self.last_warn = Some(now);
-                    tracing::warn!(error = %e, "{what}; trying again each second");
+                    tracing::warn!(error = %e, "{what}; trying again");
                 } else {
                     tracing::debug!(error = %e, "{what}");
                 }
@@ -255,19 +324,84 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_route_is_tried_again_alone() {
+    fn a_failed_route_is_tried_again_alone_after_the_address() {
         let now = Instant::now();
         ROUTE_FAILS.store(2, Ordering::SeqCst);
         let mut c = V6Capture::new(7, address(&ROUTE_FAIL, &ROUTE_FAIL_ADDR), route_fail_run);
         assert_eq!(c.follow(true, now), Switched::Failed);
         assert_eq!(take(&ROUTE_FAIL), [ADD_V6, ADD_1, ADD_2]);
         assert!(!c.is_on() && !c.is_off());
-        // Only the missing route: the address and the other route are not added twice.
+        // The address step again (it may have gone; adding one that is there is no error),
+        // then only the missing route: the other route is not added twice.
         assert_eq!(c.follow(true, now), Switched::Failed);
-        assert_eq!(take(&ROUTE_FAIL), [ADD_2]);
+        assert_eq!(take(&ROUTE_FAIL), [ADD_V6, ADD_2]);
         assert_eq!(c.follow(true, now), Switched::On);
-        assert_eq!(take(&ROUTE_FAIL), [ADD_2]);
+        assert_eq!(take(&ROUTE_FAIL), [ADD_V6, ADD_2]);
         assert!(c.is_on());
+    }
+
+    static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn gone_run(args: &[String]) -> io::Result<()> {
+        GONE.lock().expect("lock").push(args.join(" "));
+        Ok(())
+    }
+
+    #[test]
+    fn an_address_already_gone_counts_as_removed() {
+        let now = Instant::now();
+        let removals = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&removals);
+        let address: AddressFn = Box::new(move |add| {
+            GONE.lock().expect("lock").push(if add { ADD_V6 } else { REMOVE_V6 }.to_string());
+            if add {
+                return Ok(());
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::from_raw_os_error(1168)) // ERROR_NOT_FOUND
+        });
+        let mut c = V6Capture::new(7, address, gone_run);
+        assert_eq!(c.follow(true, now), Switched::On);
+        take(&GONE);
+        assert_eq!(c.follow(false, now), Switched::Off, "not a failure to retry forever");
+        assert_eq!(take(&GONE), [DEL_1, DEL_2, REMOVE_V6]);
+        assert!(c.is_off());
+        assert_eq!(c.follow(false, now), Switched::Unchanged);
+        assert_eq!(removals.load(Ordering::SeqCst), 1);
+        // Back on: the address first, as always.
+        assert_eq!(c.follow(true, now), Switched::On);
+        assert_eq!(take(&GONE), [ADD_V6, ADD_1, ADD_2]);
+    }
+
+    #[test]
+    fn address_errors_say_which_address_and_route_errors_are_netshs() {
+        let addr = V6Error::address(true, io::Error::other("Access is denied."));
+        assert_eq!(addr.to_string(), "adding the adapter's IPv6 address fd4c:696e:6b46::1: Access is denied.");
+        assert!(matches!(addr, V6Error::Address(_)));
+        let gone = V6Error::address(false, io::Error::other("x"));
+        assert!(gone.to_string().starts_with("removing the adapter's IPv6 address fd4c:696e:6b46::1"));
+        assert_eq!(V6Error::Routes(io::Error::other("netsh failed")).to_string(), "netsh failed");
+    }
+
+    #[test]
+    fn capture_goes_on_at_once_and_off_only_after_a_while_without_ipv6() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut d = OffDelay::new(OFF_AFTER);
+        assert!(!d.want(false, false, t0), "nothing captured, no IPv6: stays off");
+        assert!(d.want(true, false, t0), "IPv6 found: on at once");
+        // IPv6 gone while captured: stays on for OFF_AFTER.
+        assert!(d.want(false, true, t0 + s(1)));
+        assert!(d.want(false, true, t0 + s(10)));
+        assert!(!d.want(false, true, t0 + s(11)), "ten seconds without IPv6: off");
+        // Off failed (still partly captured): still off, tried again.
+        assert!(!d.want(false, true, t0 + s(12)));
+        // Back for a moment: the wait starts over.
+        assert!(d.want(true, true, t0 + s(13)));
+        assert!(d.want(false, true, t0 + s(14)));
+        assert!(d.want(false, true, t0 + s(23)));
+        assert!(!d.want(false, true, t0 + s(24)));
+        // Once off: no IPv6 stays off, without waiting.
+        assert!(!d.want(false, false, t0 + s(25)));
     }
 
     #[test]

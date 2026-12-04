@@ -83,10 +83,10 @@ fn replace_key_with(path: &Path, seal: impl FnOnce() -> io::Result<(StaticKeypai
 }
 
 /// Renames the key file `path` to `old`, trying again after "access denied" (see
-/// [`retry_denied`]). Renaming a fixed name is safe only while the folder is not a link and the
-/// key file is a plain file, so both are checked again before every try: a program that holds
-/// `.old` open to cause retries can't swap the folder in that time. `rename` is the last step
-/// (given for the tests).
+/// [`retry_denied`]). Renaming a fixed name is safe only while the folder is not a link, so that
+/// is checked again before every try: a program that holds `.old` open to cause retries can't
+/// swap the folder in that time. A link at the key's name is renamed itself, as `--new-key`
+/// always did; a folder there stops the retries. `rename` is the last step (given for the tests).
 fn rename_to_old(
     path: &Path,
     old: &Path,
@@ -98,9 +98,10 @@ fn rename_to_old(
         if let Some(dir) = path.parent() {
             safe_write::check_folder(dir)?;
         }
-        let plain = !safe_write::is_link(path) && std::fs::symlink_metadata(path)?.is_file();
-        if !plain {
-            return Err(io::Error::other(format!("{} is not a plain file", path.display())));
+        // A file or a link is renamed itself (a link's target is not touched). A folder in its
+        // place won't go away: stop.
+        if std::fs::symlink_metadata(path)?.is_dir() {
+            return Err(io::Error::other(format!("{} is a folder, not a key file", path.display())));
         }
         rename(path, old)
     })

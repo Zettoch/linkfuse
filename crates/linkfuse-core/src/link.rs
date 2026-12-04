@@ -520,6 +520,8 @@ pub struct LinkTable {
     backup: RwLock<BackupTracker>,
     /// Backup episodes started or ended, not yet taken by `take_backup_events`.
     backup_events: RwLock<Vec<BackupEvent>>,
+    /// Whether some adapter has internet IPv6, from the last scan (see `ipv6_elsewhere`).
+    ipv6_elsewhere: AtomicBool,
 }
 
 /// Most backup events kept for `take_backup_events` (nobody may be taking them, e.g. the
@@ -562,6 +564,9 @@ impl LinkTable {
             cap_unclear: RwLock::new(None),
             backup: RwLock::new(BackupTracker::default()),
             backup_events: RwLock::new(Vec::new()),
+            // "Yes" until the first scan says otherwise: whole-system mode then captures IPv6,
+            // as it always did, rather than let it go direct by mistake.
+            ipv6_elsewhere: AtomicBool::new(true),
         }
     }
 
@@ -790,6 +795,16 @@ impl LinkTable {
             .any(|l| l.is_up() && l.addrs().v6.is_some() && !l.is_capped() && !(saver && l.data_cap().is_some()))
     }
 
+    /// Whether some adapter on this PC has internet IPv6 (up, a global IPv6 address and an IPv6
+    /// gateway), from the last adapter scan. Every adapter counts, also ones that are not links
+    /// (excluded or virtual ones, such as a VPN): whole-system mode's IPv6 routes would capture
+    /// their IPv6 too. LinkFuse's own adapter never counts: it has a unique-local address and
+    /// no gateway. Whole-system mode captures IPv6 only while this is true. Before the first
+    /// scan it is true.
+    pub fn ipv6_elsewhere(&self) -> bool {
+        self.ipv6_elsewhere.load(Relaxed)
+    }
+
     /// Whether data saver has something to save: it is on, and a working link has a daily cap
     /// that isn't used up. (Without such a link, links are chosen exactly as without data saver.)
     fn saving_data(&self, links: &[Arc<Link>]) -> bool {
@@ -892,6 +907,9 @@ impl LinkTable {
     /// Update the table from a list of adapters (separate from `refresh` for testing).
     pub fn apply(&self, found: Vec<Interface>) {
         let seen: Vec<String> = found.iter().map(|i| i.name.clone()).collect();
+        // All adapters, before the filter below (see `ipv6_elsewhere`).
+        let v6 = found.iter().any(|i| i.up && i.usable_v6().is_some());
+        self.ipv6_elsewhere.store(v6, Relaxed);
         let usable: Vec<Interface> = found
             .into_iter()
             .filter(|i| i.is_usable() && self.config.links.allows(&i.name))
@@ -1275,6 +1293,65 @@ mod tests {
         t.request_refresh();
         assert!(t.take_refresh_wanted());
         assert!(!t.take_refresh_wanted());
+    }
+
+    /// An adapter with a global IPv6 address (and IPv4), with an IPv6 gateway if `gateway`.
+    fn v6_adapter(name: &str, v6: &str, gateway: bool) -> Interface {
+        let mut i = adapter(name, "10.0.0.2");
+        i.addrs.push(v6.parse().expect("ip"));
+        if gateway {
+            i.gateways.push("fe80::1".parse().expect("ip"));
+        }
+        i
+    }
+
+    #[test]
+    fn ipv6_elsewhere_needs_an_up_adapter_with_internet_ipv6() {
+        let t = LinkTable::new(Config::default());
+        assert!(t.ipv6_elsewhere(), "before the first scan: not \"no\" by accident");
+
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2")]);
+        assert!(!t.ipv6_elsewhere(), "no adapter has IPv6");
+
+        let link_local = v6_adapter("Wi-Fi", "fe80::5", true);
+        t.apply(vec![link_local]);
+        assert!(!t.ipv6_elsewhere(), "link-local only");
+
+        t.apply(vec![v6_adapter("Wi-Fi", "2001:db8::5", false)]);
+        assert!(!t.ipv6_elsewhere(), "a global address but no IPv6 gateway");
+
+        t.apply(vec![v6_adapter("Wi-Fi", "fd00::5", true)]);
+        assert!(!t.ipv6_elsewhere(), "ULA only");
+
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), v6_adapter("Phone", "2001:db8::5", true)]);
+        assert!(t.ipv6_elsewhere(), "one adapter has internet IPv6");
+
+        let mut down = v6_adapter("Phone", "2001:db8::5", true);
+        down.up = false;
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), down]);
+        assert!(!t.ipv6_elsewhere(), "a down adapter doesn't count");
+    }
+
+    #[test]
+    fn ipv6_elsewhere_counts_excluded_and_virtual_adapters_but_never_linkfuses_own() {
+        let cfg = Config::from_toml("[links]\nexclude = [\"Ethernet\"]").expect("valid");
+        let t = LinkTable::new(cfg);
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), v6_adapter("Ethernet", "2001:db8::5", true)]);
+        assert_eq!(t.links().len(), 1, "excluded: not a link");
+        assert!(t.ipv6_elsewhere(), "but its IPv6 counts");
+
+        let mut vpn = v6_adapter("VPN", "2001:db8::9", true);
+        vpn.kind = LinkKind::Virtual;
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), vpn]);
+        assert!(t.ipv6_elsewhere(), "a virtual adapter's IPv6 counts");
+
+        // LinkFuse's own adapter: its ULA, no gateway, on-link routes only.
+        let mut own = adapter("LinkFuse", "198.18.0.1");
+        own.kind = LinkKind::Virtual;
+        own.gateways.clear();
+        own.addrs.push("fd4c:696e:6b46::1".parse().expect("ip"));
+        t.apply(vec![adapter("Wi-Fi", "10.0.0.2"), own]);
+        assert!(!t.ipv6_elsewhere(), "LinkFuse's own adapter never counts");
     }
 
     #[test]

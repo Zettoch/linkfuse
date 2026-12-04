@@ -4,7 +4,9 @@
 //! `::/1` + `8000::/1`) beat the normal default route (longer prefix) without touching it, and
 //! leave LAN, link-local and multicast routes (longer still) alone. They are added with
 //! `store=active`, so they never survive a reboot, and they belong to the LinkFuse adapter, so
-//! Windows removes them when the adapter goes away (including on crash).
+//! Windows removes them when the adapter goes away (including on crash). The IPv4 pair is there
+//! for as long as whole-system mode runs; the IPv6 pair only while LinkFuse captures IPv6 (see
+//! `v6capture`).
 //!
 //! `netsh.exe` is run by absolute path from the system folder Windows itself reports (not the
 //! `SystemRoot` environment variable), without a shell, with fixed arguments, and without a
@@ -23,6 +25,9 @@ use std::process::{Command, Stdio};
 
 pub const SPLIT_DEFAULT_V4: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 pub const SPLIT_DEFAULT_V6: [&str; 2] = ["::/1", "8000::/1"];
+/// The IPv6 pair as routes for a [`RouteGuard`].
+pub(crate) const SPLIT_DEFAULT_V6_ROUTES: [(Family, &str); 2] =
+    [(Family::V6, SPLIT_DEFAULT_V6[0]), (Family::V6, SPLIT_DEFAULT_V6[1])];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -54,7 +59,7 @@ pub fn route_args(add: bool, family: Family, prefix: &str, if_index: u32) -> Vec
     v
 }
 
-fn run_netsh(args: &[String]) -> io::Result<()> {
+pub(crate) fn run_netsh(args: &[String]) -> io::Result<()> {
     let mut cmd = Command::new(netsh_path());
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -88,7 +93,7 @@ fn all_at_once<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> V
 }
 
 /// Runs one netsh command (tests use a fake).
-type Runner = fn(&[String]) -> io::Result<()>;
+pub(crate) type Runner = fn(&[String]) -> io::Result<()>;
 
 /// Routes added by LinkFuse; removed again when dropped.
 #[derive(Debug)]
@@ -99,43 +104,76 @@ pub struct RouteGuard {
 }
 
 impl RouteGuard {
-    /// Add the half-default routes for IPv4 and, if `ipv6`, IPv6 — all or none: if any fails,
-    /// the ones that were added are removed again.
-    pub fn add_split_default(if_index: u32, ipv6: bool) -> io::Result<Self> {
-        let v6: &[&'static str] = if ipv6 { &SPLIT_DEFAULT_V6 } else { &[] };
-        let wanted: Vec<(Family, &'static str)> =
-            SPLIT_DEFAULT_V4.iter().map(|p| (Family::V4, *p)).chain(v6.iter().map(|p| (Family::V6, *p))).collect();
+    /// Add the half-default routes for IPv4, both or neither: if one fails, the other is removed
+    /// again. (The IPv6 pair comes and goes with `V6Capture`.)
+    pub fn add_split_default_v4(if_index: u32) -> io::Result<Self> {
+        let wanted = SPLIT_DEFAULT_V4.map(|p| (Family::V4, p));
         Self::add(if_index, &wanted, run_netsh)
     }
 
     fn add(if_index: u32, wanted: &[(Family, &'static str)], run: Runner) -> io::Result<Self> {
-        let results = all_at_once(wanted, |(family, prefix)| run(&route_args(true, *family, prefix, if_index)));
-        let mut guard = RouteGuard { if_index, added: Vec::new(), run };
+        let mut guard = Self::empty(if_index, run);
+        match guard.add_missing(wanted) {
+            Err(e) => Err(e), // `guard` drops here and removes what was added
+            Ok(()) => Ok(guard),
+        }
+    }
+
+    /// A guard that holds no routes yet, for interface `if_index` (see [`RouteGuard::add_missing`]).
+    pub(crate) fn empty(if_index: u32, run: Runner) -> Self {
+        RouteGuard { if_index, added: Vec::new(), run }
+    }
+
+    /// Whether the guard holds every route in `wanted`.
+    pub(crate) fn holds(&self, wanted: &[(Family, &'static str)]) -> bool {
+        wanted.iter().all(|r| self.added.contains(r))
+    }
+
+    /// Whether the guard holds no route.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty()
+    }
+
+    /// Add the routes in `wanted` that the guard doesn't hold yet, all at once. The ones that
+    /// work are held (and removed on drop) even if another fails. `Err`: the first failure.
+    pub(crate) fn add_missing(&mut self, wanted: &[(Family, &'static str)]) -> io::Result<()> {
+        let missing: Vec<(Family, &'static str)> = wanted.iter().filter(|r| !self.added.contains(r)).copied().collect();
+        let (if_index, run) = (self.if_index, self.run);
+        let results = all_at_once(&missing, |(family, prefix)| run(&route_args(true, *family, prefix, if_index)));
         let mut first_error = None;
-        for (route, result) in wanted.iter().zip(results) {
+        for (route, result) in missing.into_iter().zip(results) {
             match result {
-                Ok(()) => guard.added.push(*route),
+                Ok(()) => self.added.push(route),
                 Err(e) => {
                     first_error.get_or_insert(e);
                 }
             }
         }
-        match first_error {
-            Some(e) => Err(e), // `guard` drops here and removes what was added
-            None => Ok(guard),
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Remove every route the guard holds, all at once. The ones that fail stay held, so a
+    /// later call (or the drop) tries them again. `Err`: the first failure.
+    pub(crate) fn remove_all(&mut self) -> io::Result<()> {
+        let held = std::mem::take(&mut self.added);
+        let (if_index, run) = (self.if_index, self.run);
+        let results = all_at_once(&held, |(family, prefix)| run(&route_args(false, *family, prefix, if_index)));
+        let mut first_error = None;
+        for (route, result) in held.into_iter().zip(results) {
+            if let Err(e) = result {
+                self.added.push(route);
+                first_error.get_or_insert(e);
+            }
         }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
-        let added = std::mem::take(&mut self.added);
-        let (if_index, run) = (self.if_index, self.run);
-        for result in all_at_once(&added, |(family, prefix)| run(&route_args(false, *family, prefix, if_index))) {
-            if let Err(e) = result {
-                // Not fatal: the routes go away with the adapter anyway.
-                tracing::debug!(error = %e, "route removal failed");
-            }
+        if let Err(e) = self.remove_all() {
+            // Not fatal: the routes go away with the adapter anyway.
+            tracing::debug!(error = %e, "route removal failed");
         }
     }
 }

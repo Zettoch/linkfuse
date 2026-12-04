@@ -11,7 +11,8 @@
 //! IPv6: by default (`[system] ipv6 = "block"`) IPv6 internet traffic is also routed here and
 //! refused at once (see `v6block`), so apps use IPv4 and nothing bypasses LinkFuse. With
 //! `ipv6 = "route"` it is carried over the links that have IPv6; with `ipv6 = "pass"` it keeps
-//! its normal route. ICMP (ping/tracert) is not forwarded.
+//! its normal route. Block and route capture IPv6 only while some connection has it (see
+//! `v6capture`). ICMP (ping/tracert) is not forwarded.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +26,7 @@ pub mod routes;
 pub mod splitter;
 pub mod tunnel;
 pub mod v6block;
+mod v6capture;
 #[cfg(windows)]
 mod system;
 #[cfg(test)]

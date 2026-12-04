@@ -21,11 +21,11 @@ makes pairing safer.
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
 > In whole-system mode, IPv6 is refused by default so apps use IPv4 (`[system] ipv6 = "pass"`
 > lets it bypass LinkFuse instead, and `ipv6 = "route"` carries it through LinkFuse over the
-> links that have IPv6), and `ping`/`tracert` don't go through it. Apps that insist
-> on trying IPv6 first (curl, for example) take about 200 ms longer to connect to dual-stack
-> sites, because Windows retries a refused IPv6 attempt before they give up on it. Apps using
-> Windows' normal resolver weren't offered IPv6 for these sites in testing, so they connect as
-> fast as without LinkFuse.
+> links that have IPv6), and `ping`/`tracert` don't go through it. LinkFuse takes IPv6 only
+> while one of your connections has it: without IPv6 anywhere, Windows has none, and apps use
+> IPv4 at once. On a PC that does have IPv6, apps that try IPv6 first (curl, for example) take
+> about 200 ms longer to connect to dual-stack sites, because Windows reports a refused IPv6
+> attempt only after about 2 seconds, so they wait their own timer before they use IPv4.
 >
 > A *single* connection (one plain download, one video stream, a speed test that
 > uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
@@ -683,6 +683,18 @@ way. Its config file has its own pairing record.
     Unless *Mobile data* is *Always*, links that have a cap don't count as such a link.
   - `"pass"`: IPv6 keeps Windows' normal route and bypasses LinkFuse (no balancing, caps or
     destination rules for it).
+
+  `"block"` and `"route"` take IPv6 only while some connection has internet IPv6 (an IPv6
+  address that is not local, and an IPv6 gateway). Every adapter counts, also ones LinkFuse
+  doesn't use, such as a VPN. Only then does LinkFuse's adapter get its IPv6 address
+  (`fd4c:696e:6b46::1`, a private one) and the routes `::/1` and `8000::/1`. Without them
+  Windows has no IPv6, so apps use IPv4 at once, and no IPv6 can bypass LinkFuse. Why: Windows
+  reports a refused connection only after about 2 seconds (it tries again after the reset), so
+  with the address and routes always there, apps that try IPv6 first waited about 200 ms on
+  each new connection. LinkFuse checks about once a second, with each adapter scan. When a
+  connection gets IPv6 while LinkFuse runs, that IPv6 may go direct for up to a second before
+  LinkFuse refuses or carries it. On a PC that has IPv6, apps that try IPv6 first still wait
+  their ~200 ms in block mode.
 - **DNS while the tunnel is set up** (whole-system mode): LinkFuse makes 198.18.0.2 the DNS
   server of its own adapter and answers DNS itself, so the tunnel's domain rules can see which
   name a program looked up. It also gives its adapter the lowest interface metric, so Windows

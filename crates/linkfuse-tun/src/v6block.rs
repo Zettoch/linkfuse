@@ -1,9 +1,12 @@
 //! Refusing IPv6 in system mode (`[system] ipv6 = "block"`).
 //!
-//! IPv6 internet traffic is routed into the LinkFuse adapter and answered at once with a
-//! refusal, so apps fall back to IPv4 instead of waiting for a long timeout:
-//! - TCP connection attempt (SYN) -> TCP reset (the app sees "connection refused"; apps that
-//!   try IPv6 first then use IPv4, typically ~200 ms later via Happy Eyeballs).
+//! While some connection has IPv6 (see `v6capture`), IPv6 internet traffic is routed into the
+//! LinkFuse adapter and answered at once with a refusal, so apps fall back to IPv4 instead of
+//! waiting for a long timeout:
+//! - TCP connection attempt (SYN) -> TCP reset. Windows tells the app only after about 2 s (it
+//!   sends the SYN again after a reset), so an app that tries IPv6 first uses IPv4 when its own
+//!   Happy Eyeballs timer runs out, typically ~200 ms later. That is why LinkFuse captures IPv6
+//!   only while a connection has it: otherwise Windows has no IPv6 and apps use IPv4 at once.
 //! - UDP -> ICMPv6 "destination unreachable: administratively prohibited".
 //! - ICMPv6 echo (ping) -> the same ICMPv6 error.
 //!

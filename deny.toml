@@ -11,6 +11,15 @@ targets = ["x86_64-pc-windows-msvc"]
 version = 2
 # Fail on any RustSec advisory (vulnerable, unmaintained, unsound) and on yanked crates.
 yanked = "deny"
+# Keep in sync with .cargo/audit.toml.
+ignore = [
+    # Added 2026-12-04. curve25519-dalek 4.1.3 (AVX-512 backend bug) is only in the tree through
+    # clatter 2.3.0, a dev-dependency of linkfuse-wire for the interop test; it is never built
+    # into LinkFuse (which uses x25519-dalek 3 on curve25519-dalek 5.1, the fixed version). The
+    # bug also needs nightly Rust and a --cfg we never set, and X25519 is not affected. clatter
+    # 2.3.0 is its latest release. Drop this when clatter moves to x25519-dalek 3.
+    { id = "RUSTSEC-2026-0620", reason = "dev-only (clatter, interop test); shipped code uses curve25519-dalek 5.1" },
+]
 
 [licenses]
 version = 2
@@ -36,16 +45,24 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Older RustCrypto versions that snow 0.10 (and the blake2 0.10 we share with it) need, next to
-# the newer ones used elsewhere. They go away when snow moves to the new RustCrypto releases.
+# Older RustCrypto versions we keep on purpose, next to the newer ones snow 0.10.3 (and others)
+# use. Our transport AEAD stays on chacha20poly1305 0.10 (ChaCha20 0.9, the server's hot path,
+# with its arm64 NEON code turned on in .cargo/config.toml); our BLAKE2s stays on blake2 0.10.
+# They go away when we move those two crates to the new releases.
 skip = [
-    { crate = "block-buffer@0.10.4", reason = "snow 0.10 and blake2 0.10 use the older RustCrypto digest stack" },
-    { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 (snow's AEAD, also ours) uses the older chacha20" },
-    { crate = "cpufeatures@0.2.17", reason = "the older RustCrypto crates that snow 0.10 needs use cpufeatures 0.2" },
-    { crate = "crypto-common@0.1.7", reason = "snow 0.10 and blake2 0.10 use the older RustCrypto digest stack" },
-    { crate = "digest@0.10.7", reason = "snow 0.10 and blake2 0.10 use digest 0.10" },
-    { crate = "getrandom@0.3.4", reason = "snow 0.10's random source uses getrandom 0.3" },
-    { crate = "rand_core@0.6.4", reason = "snow 0.10 and x25519-dalek 2 use rand_core 0.6" },
+    { crate = "aead@0.5.2", reason = "our transport AEAD, chacha20poly1305 0.10, uses aead 0.5" },
+    { crate = "blake2@0.10.6", reason = "our BLAKE2s (mac1, pairing record names, the server's init hashes); snow 0.10.3 uses 0.11" },
+    { crate = "block-buffer@0.10.4", reason = "our blake2 0.10 uses the older RustCrypto digest stack" },
+    { crate = "chacha20@0.9.1", reason = "our transport AEAD, chacha20poly1305 0.10, uses the older chacha20" },
+    { crate = "chacha20poly1305@0.10.1", reason = "our transport AEAD; snow 0.10.3 builds 0.11 for a cipher we never use" },
+    { crate = "cipher@0.4.4", reason = "our transport AEAD, chacha20poly1305 0.10, uses cipher 0.4" },
+    { crate = "cpufeatures@0.2.17", reason = "chacha20 0.9 and poly1305 0.8 (our transport AEAD) use cpufeatures 0.2" },
+    { crate = "crypto-common@0.1.7", reason = "our chacha20poly1305 0.10 and blake2 0.10 use the older RustCrypto stack" },
+    { crate = "digest@0.10.7", reason = "our blake2 0.10 uses digest 0.10" },
+    { crate = "inout@0.1.4", reason = "our transport AEAD, chacha20poly1305 0.10, uses the older RustCrypto stack" },
+    { crate = "poly1305@0.8.0", reason = "our transport AEAD, chacha20poly1305 0.10, uses poly1305 0.8" },
+    { crate = "rand_core@0.6.4", reason = "crypto-common 0.1 (our chacha20poly1305 0.10 and blake2 0.10) uses rand_core 0.6" },
+    { crate = "universal-hash@0.5.1", reason = "our transport AEAD, chacha20poly1305 0.10, uses the older RustCrypto stack" },
 ]
 allow-wildcard-paths = true
 

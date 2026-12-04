@@ -11,17 +11,23 @@ workspace = true
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-# No "std" feature: in snow 0.10 it also builds ring and sha2, which we do not use.
+# No "std" feature: we do not need it (in snow 0.10.0 it also built ring and sha2).
 # "risky-raw-split": we take the two transport keys after the handshake and run the transport
 # AEAD ourselves, because snow's transport has no associated data and never wipes its keys.
-snow = { version = "0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "risky-raw-split"] }
-# The transport AEAD. The same crate and version snow uses; it wipes its key on drop.
+# snow needs one DH, one cipher and one hash feature of its own, though our resolver gives it
+# our X25519 and ChaCha20-Poly1305 (session.rs); we use only its BLAKE2s and random source.
+snow = { version = "0.10.3", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "risky-raw-split"] }
+# The AEAD for the handshake (through our resolver) and the transport. It wipes its key on drop.
+# Kept at 0.10 (ChaCha20 0.9), not the 0.11 that snow 0.10.3 builds for its unused cipher: it is
+# the server's hot path, and on arm64 its fast NEON code is turned on by `.cargo/config.toml`.
 chacha20poly1305 = { version = "0.10.1", default-features = false }
 # X25519 for the handshake (through our snow resolver): wipes private keys on drop and reports
-# low-order (all-zero) shared secrets.
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
-# mac1 on the handshake init (keyed BLAKE2s, as in WireGuard). The same crate and version snow
-# uses for its BLAKE2s.
+# low-order (all-zero) shared secrets. Version 3 is on curve25519-dalek 5.1, the version with the
+# fix for RUSTSEC-2026-0620, which snow 0.10.3 also uses.
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+# mac1 on the handshake init (keyed BLAKE2s, as in WireGuard). snow 0.10.3 uses blake2 0.11 for
+# its own hash; we stay on 0.10 (no advisory), as do linkfuse-engine and linkfuse-server, which
+# hash with it too. BLAKE2s gives the same bytes in both versions.
 blake2 = { version = "0.10.6", default-features = false }
 thiserror = "2.0.21"
 zeroize = "1.9.1"

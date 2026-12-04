@@ -1,0 +1,9 @@
+# cargo audit settings. Keep the ignore list in sync with deny.toml's [advisories] ignore.
+
+[advisories]
+# RUSTSEC-2026-0620, added 2026-12-04: curve25519-dalek 4.1.3 (AVX-512 backend bug) is only in
+# Cargo.lock through clatter 2.3.0, a dev-dependency of linkfuse-wire for the interop test. It is
+# never built into LinkFuse, which uses x25519-dalek 3 on curve25519-dalek 5.1 (the fixed
+# version). The bug also needs nightly Rust and a --cfg we never set, and X25519 is not affected.
+# clatter 2.3.0 is its latest release. Drop this when clatter moves to x25519-dalek 3.
+ignore = ["RUSTSEC-2026-0620"]

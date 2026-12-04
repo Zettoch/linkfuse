@@ -39,6 +39,10 @@ protocol is unchanged: a 0.7.1 PC works with a 0.7.0 server, and the other way r
 - `install.ps1` checks a build against the files cargo built it from (the lists in
   `target\release`), not every source file. So an edit to a test, the server or icongen no
   longer flags a build, and a rebuild always clears the warning.
+- Updated crates for security advisories: `snow` 0.10.3 (RUSTSEC-2026-0626), `x25519-dalek`
+  3, on `curve25519-dalek` 5.1 (RUSTSEC-2026-0620; LinkFuse never built the affected AVX-512
+  code), and `pin-project-lite` 0.2.19 (0.2.17 was yanked). The tunnel's keys and encryption
+  are unchanged.
 
 ### Known limits
 

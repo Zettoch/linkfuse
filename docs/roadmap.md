@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 0.7
 
-0.3.0 to 0.7.0 are released; 0.7.1 waits for its final live test. Developing and testing needs
+0.3.0 to 0.7.1 are released. Developing and testing needs
 Smart App Control off: with it on, newly built programs (and often the compiler's own helpers)
 are blocked until Microsoft clears them.
 
@@ -312,7 +312,7 @@ ping 6 ms idle, 4 during a download and 9 during an upload.
 - `install.ps1` flags a build when only test code, the server or icongen changed, and a
   rebuild can't clear that. Answer yes to install anyway. Fixed in 0.7.1.
 
-## 0.7.1: clean-up (not released yet)
+## 0.7.1: clean-up (released 2026-12-04)
 
 Goal: finish the small items that the 0.7 reviews left for later, and find the test that
 failed once. Plan: `docs/superpowers/plans/2026-11-29-v0.7.1.md`. The tunnel's protocol is
@@ -337,6 +337,14 @@ unchanged.
   user…"); clearer *Save* texts.
 - **Install check**: `install.ps1` compares each program with the files cargo lists in
   `target\release\<program>.d`, so a rebuild always clears its warning.
+
+### Live test (2026-12-04)
+
+- **IPv6**: *Block*, on this PC without internet IPv6. With 0.7.0, `curl https://www.google.com`
+  tried IPv6 first and connected in 224 to 234 ms (`-4`: 23 to 29 ms). With 0.7.1 the adapter
+  has no IPv6 address or route, curl says `IPv6: (none)`, and it connects in 38 to 67 ms with
+  the tunnel on. The log says no connection has internet IPv6. Teredo is off.
+- **Install**: 0.7.1 installed over 0.7.0, and the tunnel came up as before.
 
 ### Known limits
 

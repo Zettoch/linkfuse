@@ -133,6 +133,7 @@ function Read-DepInfo([string] $DepFile, [string] $Program, [string] $SrcRoot) {
     try {
         $prefix = [IO.Path]::GetFullPath($SrcRoot).TrimEnd('\') + '\'
         $seen = @{}
+        # This link check is not a security boundary: the source folder must be trusted anyway.
         $link = Test-LinkBelow $prefix ([IO.Path]::GetFullPath($DepFile)) $seen
         if ($null -eq $link) { $out.Why = "$name is missing"; return $out }
         if ($link) { $out.Why = "$name, or a folder it is in, is a link"; return $out }

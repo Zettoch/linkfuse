@@ -23,10 +23,11 @@ makes pairing safer.
 > lets it bypass LinkFuse instead, and `ipv6 = "route"` carries it through LinkFuse over the
 > links that have IPv6), and `ping`/`tracert` don't go through it. LinkFuse takes IPv6 only
 > while one of your connections has internet IPv6: without it anywhere, Windows has no
-> internet IPv6, and apps use IPv4 at once. On a PC that does have IPv6, apps that try IPv6
-> first (curl, for example) take about 200 ms longer to connect to dual-stack sites, because
-> Windows reports a refused IPv6 attempt only after about 2 seconds, so they wait their own
-> timer before they use IPv4.
+> internet IPv6, and apps use IPv4 at once. On a PC that does have IPv6, with the default
+> *Block*, apps that try IPv6 first (curl, for example) take about 200 ms longer to connect to
+> dual-stack sites, because Windows reports a refused IPv6 attempt only after about 2 seconds,
+> so they wait their own timer before they use IPv4. (With `ipv6 = "route"`, a link that has
+> IPv6 carries it instead.)
 >
 > A *single* connection (one plain download, one video stream, a speed test that
 > uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
@@ -300,9 +301,11 @@ What happens:
   scheduler, automatic weights, destination rules and stats as proxy mode.
 - A new TCP connection is answered only once LinkFuse has connected to the destination. So a
   port check (for example `Test-NetConnection 1.1.1.1 -Port 81`) shows the real result: open,
-  refused, or a timeout. Before 0.7 every port looked open. Some home networks answer every
-  port themselves; then a port check on the direct path still says open. Windows' repeated connection
-  attempts while LinkFuse connects don't start another connection. A connection that is still
+  refused, or a timeout. LinkFuse waits at most 20 s for its own connect, and a connect that
+  times out stays a time-out for the program (it is not reset). Before 0.7 every port looked
+  open. Some home networks answer every port themselves; then a port check on the direct path
+  still says open. Windows' repeated connection attempts while LinkFuse connects don't start
+  another connection. A connection that is still
   being made counts against `max_connections`; at that limit, new ones are reset, so a port
   check shows "refused" then.
 - **Game mode** (on by default): game UDP traffic goes to the link with the lowest and most

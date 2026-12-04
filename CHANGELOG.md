@@ -7,7 +7,7 @@ protocol is unchanged: a 0.7.1 PC works with a 0.7.0 server, and the other way r
 
 ### Fixed
 
-- **IPv6 sites connect at once again** (whole-system mode): on a PC without internet IPv6,
+- **IPv6 sites now connect at once** (whole-system mode): on a PC without internet IPv6,
   apps that try IPv6 first (curl, for example) waited about 200 ms on every new connection to
   a site with an IPv6 address. Windows reports a refused connection only after about 2 s, so
   they waited for their own timer. Now *Block* and *Route* give LinkFuse's adapter its IPv6

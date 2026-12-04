@@ -13,9 +13,10 @@
 //!
 //! [`V6Capture`] adds and removes the address and the routes. On: the address, then the
 //! routes. Off: the routes, then the address, so there are never routes without the address.
-//! A step that fails is tried again at the next check. [`OffDelay`] switches on at once, but
-//! off only after a while without internet IPv6, so a connection that drops IPv6 for a moment
-//! doesn't make it go back and forth.
+//! A step that fails is tried again after a wait ([`RETRY_FIRST`], doubling up to
+//! [`RETRY_MAX`]). [`OffDelay`] switches on at once, but off only after a while without
+//! internet IPv6, so a connection that drops IPv6 for a moment doesn't make it go back and
+//! forth.
 
 use crate::routes::{Runner, RouteGuard, SPLIT_DEFAULT_V6_ROUTES};
 use std::io;
@@ -38,6 +39,13 @@ pub(crate) const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How long no connection must have internet IPv6 before the capture goes off.
 pub(crate) const OFF_AFTER: Duration = Duration::from_secs(10);
 
+/// After a failed switch, the wait before the next try. Each failure in a row doubles it, up
+/// to [`RETRY_MAX`].
+pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// The longest wait between two tries of a switch that keeps failing.
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(60);
+
 /// What [`V6Capture::follow`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Switched {
@@ -47,8 +55,21 @@ pub(crate) enum Switched {
     On,
     /// IPv6 is not captured now.
     Off,
-    /// A step failed; the next call tries again.
+    /// A step failed; a call after the wait tries again.
     Failed,
+    /// The last try failed and its wait isn't over: nothing was tried.
+    Waiting,
+}
+
+/// The next try of a switch that failed.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    /// The state that failed.
+    on: bool,
+    /// Not before this.
+    at: Instant,
+    /// The wait that led to `at`.
+    wait: Duration,
 }
 
 /// A step of [`V6Capture::switch`] that failed. The error's text says which.
@@ -108,6 +129,8 @@ pub(crate) struct V6Capture {
     has_address: bool,
     routes: RouteGuard,
     last_warn: Option<Instant>,
+    /// After a failed switch: when to try it again.
+    retry: Option<Retry>,
     /// Set by [`V6Capture::close`]: nothing is switched any more.
     closed: bool,
 }
@@ -117,6 +140,7 @@ impl std::fmt::Debug for V6Capture {
         f.debug_struct("V6Capture")
             .field("has_address", &self.has_address)
             .field("routes", &self.routes)
+            .field("retry", &self.retry)
             .field("closed", &self.closed)
             .finish()
     }
@@ -126,7 +150,7 @@ impl V6Capture {
     /// Nothing captured yet, on interface `if_index`. `run` runs netsh for the routes.
     pub(crate) fn new(if_index: u32, address: AddressFn, run: Runner) -> Self {
         let routes = RouteGuard::empty(if_index, run);
-        V6Capture { address, has_address: false, routes, last_warn: None, closed: false }
+        V6Capture { address, has_address: false, routes, last_warn: None, retry: None, closed: false }
     }
 
     /// For when whole-system mode stops: removes the routes, and from then on nothing is
@@ -142,6 +166,23 @@ impl V6Capture {
     /// Whether there is nothing to do for `on`: it is already so, or the capture is closed.
     pub(crate) fn settled(&self, on: bool) -> bool {
         self.closed || self.is(on)
+    }
+
+    /// Whether [`V6Capture::follow`] has something to do for `on` at `now`: it isn't
+    /// [`settled`](V6Capture::settled), and no wait after a failed try for `on` is running.
+    /// Settled forgets the wait, so the other state and then `on` again is tried at once.
+    pub(crate) fn due(&mut self, on: bool, now: Instant) -> bool {
+        if self.settled(on) {
+            self.retry = None;
+            return false;
+        }
+        !self.waiting(on, now)
+    }
+
+    /// Whether switching to `on` failed last time and its wait isn't over at `now`. A wait for
+    /// the other state doesn't count: a change of mind is tried at once.
+    fn waiting(&self, on: bool, now: Instant) -> bool {
+        self.retry.is_some_and(|r| r.on == on && now < r.at)
     }
 
     /// Whether the address and both routes are there.
@@ -186,24 +227,41 @@ impl V6Capture {
     }
 
     /// [`V6Capture::switch`] for the check that runs a few times a second: does nothing when it is
-    /// [`settled`](V6Capture::settled), and logs a failure (as a warning at most every
-    /// [`WARN_EVERY`]).
+    /// [`settled`](V6Capture::settled) or while the wait after a failed try for `on` runs. A
+    /// failure starts a wait of [`RETRY_FIRST`], doubled by each failure in a row up to
+    /// [`RETRY_MAX`]; a success or a change to the other state ends it. A failure is logged (as a
+    /// warning at most every [`WARN_EVERY`]).
     pub(crate) fn follow(&mut self, on: bool, now: Instant) -> Switched {
         if self.settled(on) {
+            self.retry = None;
             return Switched::Unchanged;
+        }
+        if self.waiting(on, now) {
+            return Switched::Waiting;
         }
         match self.switch(on) {
             Ok(()) => {
                 self.last_warn = None;
+                self.retry = None;
                 if on { Switched::On } else { Switched::Off }
             }
             Err(e) => {
-                let what = if on { "cannot capture IPv6 on the LinkFuse adapter" } else { "cannot stop capturing IPv6 on the LinkFuse adapter" };
+                let wait = match self.retry {
+                    Some(r) if r.on == on => (r.wait * 2).min(RETRY_MAX),
+                    _ => RETRY_FIRST,
+                };
+                self.retry = Some(Retry { on, at: now + wait, wait });
+                let what = if on {
+                    "cannot capture IPv6 on the LinkFuse adapter"
+                } else {
+                    "cannot stop capturing IPv6 on the LinkFuse adapter"
+                };
+                let secs = wait.as_secs();
                 if self.last_warn.is_none_or(|t| now.saturating_duration_since(t) >= WARN_EVERY) {
                     self.last_warn = Some(now);
-                    tracing::warn!(error = %e, "{what}; trying again");
+                    tracing::warn!(error = %e, "{what}; trying again in {secs} s");
                 } else {
-                    tracing::debug!(error = %e, "{what}");
+                    tracing::debug!(error = %e, "{what}; trying again in {secs} s");
                 }
                 Switched::Failed
             }
@@ -304,7 +362,9 @@ mod tests {
         assert_eq!(c.follow(true, now), Switched::Failed);
         assert_eq!(take(&ADDR_FAIL), [ADD_V6], "no routes without the address");
         assert!(c.is_off());
-        assert_eq!(c.follow(true, now), Switched::On);
+        assert_eq!(c.follow(true, now), Switched::Waiting, "not before its wait is over");
+        assert!(take(&ADDR_FAIL).is_empty());
+        assert_eq!(c.follow(true, now + RETRY_FIRST), Switched::On);
         assert_eq!(take(&ADDR_FAIL), [ADD_V6, ADD_1, ADD_2]);
         assert!(c.is_on());
     }
@@ -333,9 +393,10 @@ mod tests {
         assert!(!c.is_on() && !c.is_off());
         // The address step again (it may have gone; adding one that is there is no error),
         // then only the missing route: the other route is not added twice.
-        assert_eq!(c.follow(true, now), Switched::Failed);
+        let next = now + RETRY_FIRST;
+        assert_eq!(c.follow(true, next), Switched::Failed);
         assert_eq!(take(&ROUTE_FAIL), [ADD_V6, ADD_2]);
-        assert_eq!(c.follow(true, now), Switched::On);
+        assert_eq!(c.follow(true, next + RETRY_FIRST * 2), Switched::On);
         assert_eq!(take(&ROUTE_FAIL), [ADD_V6, ADD_2]);
         assert!(c.is_on());
     }
@@ -452,7 +513,7 @@ mod tests {
         assert_eq!(c.follow(false, now), Switched::Failed);
         assert_eq!(take(&DEL_FAIL), [DEL_1, DEL_2], "the address stays: never routes without it");
         assert!(!c.is_off());
-        assert_eq!(c.follow(false, now), Switched::Off);
+        assert_eq!(c.follow(false, now + RETRY_FIRST), Switched::Off);
         assert_eq!(take(&DEL_FAIL), [DEL_1, REMOVE_V6], "only the route that is left, then the address");
         assert!(c.is_off());
     }
@@ -473,10 +534,11 @@ mod tests {
         ADDR_DEL_FAILS.store(1, Ordering::SeqCst);
         assert_eq!(c.follow(false, now), Switched::Failed);
         assert_eq!(take(&ADDR_DEL), [DEL_1, DEL_2, REMOVE_V6]);
-        assert_eq!(c.follow(false, now), Switched::Off);
+        let later = now + RETRY_FIRST;
+        assert_eq!(c.follow(false, later), Switched::Off);
         assert_eq!(take(&ADDR_DEL), [REMOVE_V6]);
         // Back on: the address, then the routes.
-        assert_eq!(c.follow(true, now), Switched::On);
+        assert_eq!(c.follow(true, later), Switched::On);
         assert_eq!(take(&ADDR_DEL), [ADD_V6, ADD_1, ADD_2]);
     }
 
@@ -510,26 +572,64 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_keeps_failing_warns_once_a_minute() {
+    fn a_step_that_keeps_failing_waits_longer_each_time_and_warns_once_a_minute() {
         let log = crate::testlog::record();
         let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
         let mut c = V6Capture::new(7, address(&WARN, &WARN_FAILS), warn_run);
         let warnings = || log.matching(tracing::Level::WARN, "IPv6").len();
-        for s in 0..60 {
-            assert_eq!(c.follow(true, t0 + Duration::from_secs(s)), Switched::Failed);
+        // Checked every second for 200 s: tried only when the wait is over.
+        let mut tries = Vec::new();
+        for s in 0..=200 {
+            match c.follow(true, at(s)) {
+                Switched::Failed => tries.push(s),
+                Switched::Waiting => assert!(!c.due(true, at(s)), "the watch skips it too"),
+                other => panic!("{other:?} at {s} s"),
+            }
         }
-        assert_eq!(warnings(), 1, "once, then quiet");
-        assert_eq!(log.matching(tracing::Level::DEBUG, "IPv6").len(), 59);
-        assert_eq!(c.follow(true, t0 + WARN_EVERY), Switched::Failed);
-        assert_eq!(warnings(), 2, "again after a minute");
-        // A success, then a new failure: warned at once.
+        assert_eq!(tries, [0, 5, 15, 35, 75, 135, 195], "5 s, then twice as long each time, at most 60 s");
+        assert_eq!(take(&WARN), [ADD_V6; 7], "once per try, and no routes without the address");
+        assert_eq!(warnings(), 4, "the first, then at most once a minute: at 0, 75, 135 and 195 s");
+        assert_eq!(log.matching(tracing::Level::DEBUG, "IPv6").len(), 3);
+        assert_eq!(log.matching(tracing::Level::WARN, "trying again in 60 s").len(), 3);
+
+        // A success ends the wait; the next failure waits 5 s again and is warned at once.
         WARN_FAILS.store(0, Ordering::SeqCst);
-        assert_eq!(c.follow(true, t0 + WARN_EVERY), Switched::On);
+        assert!(!c.due(true, at(254)) && c.due(true, at(255)));
+        assert_eq!(c.follow(true, at(255)), Switched::On);
         WARN_FAILS.store(1, Ordering::SeqCst);
-        let later = t0 + WARN_EVERY + Duration::from_secs(1);
-        assert_eq!(c.follow(false, later), Switched::Failed, "the routes go; the address removal fails");
-        assert_eq!(warnings(), 3, "a new failure after a success: warned at once");
-        assert_eq!(c.follow(false, later), Switched::Off);
-        assert_eq!(warnings(), 3);
+        assert_eq!(c.follow(false, at(256)), Switched::Failed, "the routes go; the address removal fails");
+        assert_eq!(warnings(), 5, "a new failure after a success: warned at once");
+        assert_eq!(c.follow(false, at(260)), Switched::Waiting);
+        assert_eq!(c.follow(false, at(261)), Switched::Off);
+        assert_eq!(warnings(), 5);
+    }
+
+    static CHANGE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static CHANGE_FAILS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    fn change_run(args: &[String]) -> io::Result<()> {
+        CHANGE.lock().expect("lock").push(args.join(" "));
+        Ok(())
+    }
+
+    #[test]
+    fn asking_for_the_other_state_ends_the_wait() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = V6Capture::new(7, address(&CHANGE, &CHANGE_FAILS), change_run);
+        // On fails twice: the wait is 10 s now.
+        assert_eq!(c.follow(true, at(0)), Switched::Failed);
+        assert_eq!(c.follow(true, at(5)), Switched::Failed);
+        assert!(!c.due(true, at(14)));
+        // No IPv6 any more: off is already so (the address never went on), and the wait goes.
+        assert!(!c.due(false, at(6)), "nothing to do for off");
+        assert_eq!(c.follow(false, at(6)), Switched::Unchanged);
+        // IPv6 back a moment later: tried at once, and a failure waits 5 s again.
+        assert!(c.due(true, at(7)));
+        assert_eq!(c.follow(true, at(7)), Switched::Failed);
+        assert_eq!(c.follow(true, at(11)), Switched::Waiting);
+        CHANGE_FAILS.store(0, Ordering::SeqCst);
+        assert_eq!(c.follow(true, at(12)), Switched::On);
+        assert!(!c.due(true, at(12)), "on: nothing to do");
     }
 }

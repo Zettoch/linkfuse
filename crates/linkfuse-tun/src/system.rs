@@ -461,7 +461,8 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
     }
     let v6 = Arc::new(Mutex::new(v6));
     if v6_mode.captures() {
-        tasks.spawn("watching for IPv6", watch_v6(Arc::clone(&table), v6_mode, Arc::clone(&v6), V6_CHECK_EVERY, OFF_AFTER));
+        let watch = watch_v6(Arc::clone(&table), v6_mode, Arc::clone(&v6), V6_CHECK_EVERY, OFF_AFTER);
+        tasks.spawn("watching for IPv6", watch);
     }
 
     if path.is_some() {
@@ -498,13 +499,13 @@ fn v6_switch_message(mode: Ipv6Mode, switched: Switched) -> Option<&'static str>
         }
         (Switched::On, _) => Some("IPv6 found on a connection: LinkFuse now refuses IPv6, so apps use IPv4"),
         (Switched::Off, _) => Some("no connection has internet IPv6 now: Windows has none, programs use IPv4"),
-        (Switched::Unchanged | Switched::Failed, _) => None,
+        (Switched::Unchanged | Switched::Failed | Switched::Waiting, _) => None,
     }
 }
 
 /// Every `every`, brings the adapter's IPv6 capture in line with the table: on as soon as
 /// some connection has internet IPv6, off once none has had it for `off_after`. A step that
-/// failed is tried again next time.
+/// failed is tried again after a wait that grows (see [`V6Capture::follow`]).
 async fn watch_v6(
     table: Arc<LinkTable>,
     mode: Ipv6Mode,
@@ -519,9 +520,10 @@ async fn watch_v6(
         tick.tick().await;
         let elsewhere = wants_v6(mode, &table);
         let want = {
-            let c = lock_v6(&capture);
-            let want = delay.want(elsewhere, !c.is_off(), Instant::now());
-            if c.settled(want) {
+            let mut c = lock_v6(&capture);
+            let now = Instant::now();
+            let want = delay.want(elsewhere, !c.is_off(), now);
+            if !c.due(want, now) {
                 continue;
             }
             want
@@ -855,9 +857,11 @@ mod tests {
         assert!(on(Ipv6Mode::Block).contains("refuses IPv6"));
         assert!(on(Ipv6Mode::Route).contains("carries IPv6"));
         for m in [Ipv6Mode::Block, Ipv6Mode::Route] {
-            assert!(v6_switch_message(m, Switched::Off).expect("a message").starts_with("no connection has internet IPv6 now"));
+            let off = v6_switch_message(m, Switched::Off).expect("a message");
+            assert!(off.starts_with("no connection has internet IPv6 now"));
             assert_eq!(v6_switch_message(m, Switched::Unchanged), None);
             assert_eq!(v6_switch_message(m, Switched::Failed), None, "warned by the switch itself");
+            assert_eq!(v6_switch_message(m, Switched::Waiting), None);
         }
     }
 
@@ -887,19 +891,17 @@ mod tests {
         tokio::time::sleep(every * 4).await;
         assert_eq!(calls(), 3, "already on: nothing done");
 
-        // The phone loses its IPv6: off, but only after a while without it.
+        // The phone loses its IPv6: off, but only after a while without it (the exact timing is
+        // `OffDelay`'s test in v6capture.rs).
         table.apply(vec![adapter("Wi-Fi", false)]);
         let lost = Instant::now();
-        tokio::time::sleep(every * 10).await;
-        assert!(lock_v6(&capture).is_on(), "still on for a moment");
         wait_for("off", || lock_v6(&capture).is_off()).await;
         assert!(lost.elapsed() >= OFF, "not before {OFF:?}: {:?}", lost.elapsed());
-        wait_for("the off line", || !log.matching(tracing::Level::INFO, "no connection has internet IPv6 now").is_empty()).await;
+        let off_line = || !log.matching(tracing::Level::INFO, "no connection has internet IPv6 now").is_empty();
+        wait_for("the off line", off_line).await;
         // And back.
         table.apply(vec![adapter("Wi-Fi", false), adapter("Phone", true)]);
-        let found = Instant::now();
         wait_for("on", || lock_v6(&capture).is_on()).await;
-        assert!(found.elapsed() < OFF, "on at once: {:?}", found.elapsed());
         wait_for("the on line", || !log.matching(tracing::Level::INFO, "LinkFuse now refuses IPv6").is_empty()).await;
         task.abort();
         let _ = task.await;

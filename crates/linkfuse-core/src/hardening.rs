@@ -1,6 +1,7 @@
 //! Protections for a program that runs as administrator.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Turn on Windows' Redirection Guard for this process, so it doesn't follow filesystem
 /// junctions that a non-administrator created. LinkFuse runs as administrator and writes in
@@ -23,25 +24,19 @@ pub fn system_dir() -> PathBuf {
 }
 
 /// Whether this process runs as administrator (a high or system integrity level). Asks
-/// Windows' own `whoami.exe`, by full path from [`system_dir`], without a console window.
-/// `false` when it can't tell, and on other systems.
+/// Windows' own `whoami.exe`, by full path from [`system_dir`], without a console window, and
+/// waits for it at most [`WHOAMI_TIMEOUT`]. `false` when it can't tell (also after the
+/// timeout), and on other systems. Blocks while `whoami` runs: call it off a window's thread
+/// and off an async runtime's threads.
 pub fn is_elevated() -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        /// No console window flashes up for the call.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const HIGH: &str = "S-1-16-12288";
         const SYSTEM: &str = "S-1-16-16384";
-        std::process::Command::new(system_dir().join("whoami.exe"))
-            .arg("/groups")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| {
-                let text = String::from_utf8_lossy(&o.stdout);
-                o.status.success() && (text.contains(HIGH) || text.contains(SYSTEM))
-            })
-            .unwrap_or(false)
+        whoami(&["/groups"]).is_some_and(|out| {
+            let text = String::from_utf8_lossy(&out);
+            text.contains(HIGH) || text.contains(SYSTEM)
+        })
     }
     #[cfg(not(windows))]
     false
@@ -49,25 +44,109 @@ pub fn is_elevated() -> bool {
 
 /// This process's Windows user as a SID, like `S-1-5-21-…-1001`. An administrator console of
 /// the same user has the same SID. Asks Windows' own `whoami.exe /user`, by full path from
-/// [`system_dir`], without a console window. `None` when it can't tell, and on other systems.
+/// [`system_dir`], without a console window, and waits for it at most [`WHOAMI_TIMEOUT`].
+/// `None` when it can't tell (also after the timeout), and on other systems. Blocks like
+/// [`is_elevated`].
 pub fn current_user_sid() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        /// No console window flashes up for the call.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new(system_dir().join("whoami.exe"))
-            .args(["/user", "/fo", "csv", "/nh"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        parse_user_sid(&out.stdout)
+        parse_user_sid(&whoami(&["/user", "/fo", "csv", "/nh"])?)
     }
     #[cfg(not(windows))]
     None
+}
+
+/// How long LinkFuse waits for `whoami.exe`. It normally answers well within a second. One that
+/// takes longer is stopped, and its answer counts as unknown: not administrator, no user
+/// (which keeps the tunnel off when the pairing record needs the user: fail closed).
+pub const WHOAMI_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a running `whoami.exe` is checked for having ended.
+#[cfg(windows)]
+const WHOAMI_CHECK_EVERY: Duration = Duration::from_millis(10);
+
+/// The most output of `whoami.exe` that is read. `/groups` lists every group of the user, a
+/// few kilobytes; a `whoami` that writes more never ends in time and counts as failed.
+#[cfg(windows)]
+const MAX_WHOAMI_READ: u64 = 256 * 1024;
+
+/// Runs Windows' own `whoami.exe` with the fixed `args`: by full path from [`system_dir`] (never
+/// from an environment variable), without a console window, input and error output closed.
+/// Its output when it ends well within [`WHOAMI_TIMEOUT`]; else `None`, and one still running
+/// is stopped.
+#[cfg(windows)]
+fn whoami(args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    /// No console window flashes up for the call.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = Command::new(system_dir().join("whoami.exe"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    // Read on another thread while this one waits: a full pipe would hold `whoami` up.
+    let reader = child.stdout.take().and_then(|out| {
+        std::thread::Builder::new()
+            .name("whoami-output".into())
+            .spawn(move || {
+                let mut text = Vec::new();
+                out.take(MAX_WHOAMI_READ).read_to_end(&mut text).map(|_| text)
+            })
+            .ok()
+    });
+    let Some(reader) = reader else {
+        child.stop();
+        return None;
+    };
+    let started = std::time::Instant::now();
+    let well = ended_well(
+        &mut child,
+        || started.elapsed() >= WHOAMI_TIMEOUT,
+        || std::thread::sleep(WHOAMI_CHECK_EVERY),
+    );
+    // `whoami` has ended (or was stopped), so its output is closed and the reader done.
+    let text = reader.join().ok()?.ok()?;
+    well.then_some(text)
+}
+
+/// A program that was started, as [`ended_well`] waits for it.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait Running {
+    /// `Some(true)` once it ended well, `Some(false)` once it failed, `None` while it runs.
+    fn ended(&mut self) -> std::io::Result<Option<bool>>;
+    /// Stops it, and waits until it has gone.
+    fn stop(&mut self);
+}
+
+impl Running for std::process::Child {
+    fn ended(&mut self) -> std::io::Result<Option<bool>> {
+        Ok(self.try_wait()?.map(|status| status.success()))
+    }
+    fn stop(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+/// Waits for `child` to end: `pause` between checks, until `too_long` says so. Whether it ended
+/// well. One still running then, or that can't be checked, is stopped and counts as failed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ended_well(child: &mut impl Running, mut too_long: impl FnMut() -> bool, mut pause: impl FnMut()) -> bool {
+    loop {
+        match child.ended() {
+            Ok(Some(well)) => return well,
+            Ok(None) if !too_long() => pause(),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    child.stop();
+    false
 }
 
 /// The longest output of `whoami /user /fo csv /nh` that is read: a name of up to a few hundred
@@ -218,6 +297,75 @@ mod sid_tests {
         // Too much output is not read.
         let long = format!("\"{}\",\"{SID}\"", "a".repeat(2000));
         assert_eq!(parse_user_sid(long.as_bytes()), None);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{Running, ended_well};
+    use std::cell::Cell;
+    use std::io;
+
+    /// A made-up program: ends (well or not) at the given check, or never.
+    struct Fake {
+        ends_at: Option<(u32, bool)>,
+        checks: u32,
+        broken: bool,
+        stopped: u32,
+    }
+
+    fn fake(ends_at: Option<(u32, bool)>) -> Fake {
+        Fake { ends_at, checks: 0, broken: false, stopped: 0 }
+    }
+
+    impl Running for Fake {
+        fn ended(&mut self) -> io::Result<Option<bool>> {
+            self.checks += 1;
+            if self.broken {
+                return Err(io::Error::other("can't tell"));
+            }
+            Ok(self.ends_at.filter(|(at, _)| self.checks >= *at).map(|(_, well)| well))
+        }
+        fn stop(&mut self) {
+            self.stopped += 1;
+        }
+    }
+
+    #[test]
+    fn a_program_that_ends_in_time_gives_its_result() {
+        // Counted, not timed: "too long" is the fifth pause here.
+        for well in [true, false] {
+            let mut child = fake(Some((3, well)));
+            let pauses = Cell::new(0);
+            assert_eq!(ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)), well);
+            assert_eq!((child.checks, pauses.get(), child.stopped), (3, 2, 0), "never stopped");
+        }
+        // Done at the first check: no pause at all.
+        let mut child = fake(Some((1, true)));
+        let pauses = Cell::new(0);
+        assert!(ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        assert_eq!((child.checks, pauses.get()), (1, 0));
+    }
+
+    #[test]
+    fn a_program_that_takes_too_long_is_stopped_and_counts_as_failed() {
+        let mut child = fake(None);
+        let pauses = Cell::new(0);
+        assert!(!ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        assert_eq!(child.stopped, 1, "stopped once");
+        assert_eq!(pauses.get(), 5);
+        // Ending only after the limit is too late too.
+        let mut child = fake(Some((50, true)));
+        let pauses = Cell::new(0);
+        assert!(!ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        assert_eq!(child.stopped, 1);
+    }
+
+    #[test]
+    fn a_program_that_cant_be_checked_is_stopped_and_counts_as_failed() {
+        let mut child = Fake { broken: true, ..fake(Some((1, true))) };
+        assert!(!ended_well(&mut child, || false, || {}));
+        assert_eq!((child.checks, child.stopped), (1, 1));
     }
 }
 

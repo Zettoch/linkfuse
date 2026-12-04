@@ -186,6 +186,32 @@ fn load_params(cfg: &TunnelConfig, record: &RecordSource, key_path: Option<&Path
     }
 }
 
+/// Runs `work` on tokio's threads for blocking work, never on the runtime's own threads. The
+/// pairing check reads the registry and, the first time, runs `whoami` (up to 5 s; see
+/// `linkfuse_core::hardening`), and this PC's key is decrypted: none of that may hold up the
+/// engine's runtime (audit 4, I4). A panic in `work` goes on as before. `cancelled`: the answer
+/// when `work` never ran (only while the runtime shuts down).
+async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, cancelled: T) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => cancelled,
+    }
+}
+
+/// Why the tunnel stays off when its check never ran (see [`off_runtime`]).
+const CHECK_CANCELLED: &str = "LinkFuse is stopping";
+
+/// [`load_params`] off the runtime's threads (see [`off_runtime`]).
+async fn load_params_off_runtime(
+    cfg: &TunnelConfig,
+    record: &RecordSource,
+    key_path: Option<&Path>,
+) -> Result<TunnelParams, String> {
+    let (cfg, record, key_path) = (cfg.clone(), record.clone(), key_path.map(Path::to_path_buf));
+    off_runtime(move || load_params(&cfg, &record, key_path.as_deref()), Err(CHECK_CANCELLED.into())).await
+}
+
 /// The tunnel for a start: `Some` in whole-system mode when paired, the pairing record holds
 /// the same pairing, and this PC's key can be loaded (with no client while the mode is Off).
 /// The second value is why the tunnel was asked for but can't be used, with what to do (as in
@@ -215,6 +241,19 @@ pub(crate) fn prepare(
     }
 }
 
+/// [`prepare`] off the runtime's threads (see [`off_runtime`]), for `Engine::start`.
+pub(crate) async fn prepare_off_runtime(
+    cfg: &TunnelConfig,
+    system: bool,
+    record: &RecordSource,
+    key_path: Option<&Path>,
+    day_bytes: Arc<AtomicU64>,
+) -> (Option<TunnelSetup>, Option<String>) {
+    let (cfg, record, key_path) = (cfg.clone(), record.clone(), key_path.map(Path::to_path_buf));
+    let work = move || prepare(&cfg, system, &record, key_path.as_deref(), day_bytes);
+    off_runtime(work, (None, Some(CHECK_CANCELLED.into()))).await
+}
+
 impl Engine {
     /// Why this whole-system run doesn't use the tunnel it was asked for (the PC is paired; also
     /// with the mode Off), as found at start, with what to do. Console wording, as logged; the
@@ -223,12 +262,19 @@ impl Engine {
         self.tunnel.warning.as_deref()
     }
 
+    /// Whether whole-system mode refused the tunnel at start (see `SystemMode::tunnel_refused`).
+    /// Then no live change asks for a restart: a restart would refuse it again (the `[system]`
+    /// settings change only with one).
+    pub fn tunnel_refused(&self) -> bool {
+        self.tunnel.refused.is_some()
+    }
+
     /// Tunnel mode or list edits, applied to new connections at once (see the module notes).
     /// Also keeps `cfg` as the engine's tunnel config.
     pub async fn set_tunnel_rules(&mut self, cfg: &TunnelConfig) -> TunnelChange {
         self.config.tunnel = cfg.clone();
         let Some(slot) = self.live_slot(cfg) else {
-            return self.without_slot(cfg);
+            return self.without_slot(cfg).await;
         };
         let want = cfg.effective_mode() != TunnelMode::Off;
         if want && !slot.has_client() {
@@ -247,7 +293,7 @@ impl Engine {
     pub async fn restart_tunnel(&mut self, cfg: &TunnelConfig) -> TunnelChange {
         self.config.tunnel = cfg.clone();
         let Some(slot) = self.live_slot(cfg) else {
-            return self.without_slot(cfg);
+            return self.without_slot(cfg).await;
         };
         if cfg.effective_mode() == TunnelMode::Off {
             slot.set(None).await;
@@ -269,7 +315,7 @@ impl Engine {
     /// Whole-system mode runs without the tunnel, or proxy mode runs. A restart only when it
     /// would start the tunnel: paired, mode not Off, not refused by whole-system mode at start,
     /// the record holds the pairing, and the key loads now.
-    fn without_slot(&self, cfg: &TunnelConfig) -> TunnelChange {
+    async fn without_slot(&self, cfg: &TunnelConfig) -> TunnelChange {
         if !self.system || cfg.effective_mode() == TunnelMode::Off {
             return TunnelChange::Applied;
         }
@@ -277,7 +323,7 @@ impl Engine {
             tracing::warn!("{why}");
             return TunnelChange::Unavailable(why.clone());
         }
-        match load_params(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()) {
+        match load_params_off_runtime(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()).await {
             Ok(_) => {
                 tracing::info!("the tunnel needs whole-system mode to start again");
                 TunnelChange::RestartNeeded
@@ -299,7 +345,7 @@ impl Engine {
     /// were only waiting for the server.
     async fn start_client(&self, slot: &TunnelSlot, cfg: &TunnelConfig) -> TunnelChange {
         let unavailable = matches!(slot.state(), Some(TunnelState::Unavailable { .. }));
-        match load_params(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()) {
+        match load_params_off_runtime(cfg, &self.tunnel.record, self.tunnel.key_path.as_deref()).await {
             Ok(params) if !unavailable && slot.runs_with(&params) => {
                 tracing::debug!("the tunnel client already uses this server and key: it keeps running");
                 TunnelChange::Applied
@@ -675,7 +721,10 @@ mod tests {
         let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
         e.system = true;
         e.tunnel.key_path = Some(key_in(&dir));
+        assert!(!e.tunnel_refused());
         e.tunnel.refused = Some("the tunnel needs [system] address = \"198.18.0.1\" ... (inside 198.18.0.0/30)".into());
+        // The window reads this, so Confirm doesn't promise a restart.
+        assert!(e.tunnel_refused());
         let cfg = paired(TunnelMode::AllExcept, &[]);
         for change in [e.restart_tunnel(&cfg).await, e.set_tunnel_rules(&cfg).await] {
             let TunnelChange::Unavailable(why) = change else { panic!("no restart: {change:?}") };
@@ -1094,6 +1143,78 @@ mod tests {
         // A stop forgets it (the next start finds its own).
         e.stop_inner(false);
         assert_eq!(e.tunnel_warning(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store whose `read` waits until `open` is set, by a task on the test's own runtime. That
+    /// task only runs while the runtime's one thread is free: a read on that thread waits in vain
+    /// (up to 10 s, then fails).
+    struct Gated {
+        inner: MemoryStore,
+        open: Arc<AtomicBool>,
+    }
+
+    impl PairingStore for Gated {
+        fn read(&self, config: &Path) -> std::io::Result<Option<PairingRecord>> {
+            for _ in 0..1000 {
+                if self.open.load(Ordering::SeqCst) {
+                    return self.inner.read(config);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::io::Error::other("read on the runtime's own thread"))
+        }
+        fn write(&self, config: &Path, record: &PairingRecord) -> std::io::Result<()> {
+            self.inner.write(config, record)
+        }
+        fn other_file(&self, config: &Path) -> std::io::Result<Option<PathBuf>> {
+            self.inner.other_file(config)
+        }
+    }
+
+    /// A task on the current runtime that opens `gate` as soon as the runtime's thread is free.
+    fn open_later(gate: &Arc<AtomicBool>) {
+        gate.store(false, Ordering::SeqCst);
+        let gate = Arc::clone(gate);
+        tokio::spawn(async move { gate.store(true, Ordering::SeqCst) });
+    }
+
+    #[tokio::test]
+    async fn the_pairing_check_never_blocks_the_runtime() {
+        // The record is read from the registry, and the first check runs `whoami`: blocking work
+        // that must not hold up the engine's runtime (audit 4, I4). This runtime has one thread.
+        let dir = tmp_dir("off-runtime");
+        let key = key_in(&dir);
+        let cfg = paired(TunnelMode::All, &[]);
+        let gate = Arc::new(AtomicBool::new(false));
+        let store = Gated { inner: MemoryStore::new(), open: Arc::clone(&gate) };
+        let record = RecordSource { store: Some(Arc::new(store)), ..no_record() };
+        confirm(&record, &cfg);
+
+        // At start.
+        open_later(&gate);
+        let (setup, why) = prepare_off_runtime(&cfg, true, &record, Some(&key), Arc::default()).await;
+        assert!(why.is_none(), "{why:?}");
+        assert!(setup.expect("a tunnel").params.is_some());
+
+        // A live pairing change: the client is replaced.
+        let (mut e, fakes) = engine(&cfg, Some(key.clone()), tracker()).await;
+        e.tunnel.record = record.clone();
+        let mut moved = cfg.clone();
+        moved.server = Some("203.0.113.10:8443".parse().expect("addr"));
+        confirm(&record, &moved);
+        open_later(&gate);
+        assert_eq!(e.restart_tunnel(&moved).await, TunnelChange::Applied);
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 2);
+        drop(e);
+
+        // Paired while running without the tunnel: the check that asks for a restart.
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.system = true;
+        e.tunnel.key_path = Some(key.clone());
+        e.tunnel.record = record.clone();
+        open_later(&gate);
+        assert_eq!(e.set_tunnel_rules(&moved).await, TunnelChange::RestartNeeded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -444,12 +444,17 @@ fn merge_changes(file: &Settings, loaded: &Settings, s: &Settings) -> Settings {
 /// before another program changed the file (`linkfuse server pair`, a mode set by hand) can't undo
 /// that. The tunnel's server and key always stay as the file has them. With no file, all of `s`
 /// is written. Returns the new config.
+///
+/// The daily caps (`links.data_caps`), the connections not to use (`links.exclude`) and the
+/// tunnel's apps and sites each count as one setting: when the user changed one cap (or one
+/// entry), the whole table (or list) is written as the form has it, and a change made to
+/// another cap (or entry) outside the window meanwhile is lost.
 pub fn save_changes(path: &Path, loaded: &Settings, s: &Settings) -> Result<Config> {
     let existing = read(path)?;
     let merged = match &existing {
         Some(text) => {
-            let file = Settings::from_config(&Config::from_toml(text).with_context(|| format!("reading {}", path.display()))?);
-            merge_changes(&file, loaded, s)
+            let cfg = Config::from_toml(text).with_context(|| format!("reading {}", path.display()))?;
+            merge_changes(&Settings::from_config(&cfg), loaded, s)
         }
         None => Settings { tunnel_server: None, tunnel_server_key: None, ..s.clone() },
     };

@@ -23,6 +23,7 @@ use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{paths, tunnel_key};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
 /// The longest text the address, key and list fields take (longer is never valid).
@@ -228,6 +229,81 @@ impl PcKey {
 /// Why Pair and Confirm can't be used: the window doesn't run as administrator.
 pub(super) const ADMIN_TEXT: &str = "Run LinkFuse as administrator to pair: open it from its desktop shortcut.";
 
+/// What `whoami` says about the window's Windows user: whether the window runs as
+/// administrator, and the user's SID (which pairing records count as this user's). Asked on a
+/// thread of its own, never on the window's: `whoami` takes a moment (and is stopped after 5 s,
+/// see `linkfuse_core::hardening`). The window asks when it opens, and again when Settings
+/// opens while the user is still unknown.
+#[derive(Debug, Default)]
+pub(super) struct WindowsUser {
+    /// Whether the window runs as administrator; `None` until the first answer.
+    elevated: Option<bool>,
+    /// The user's SID once found. The window's pairing store reads it (see [`Self::lookup`]).
+    sid: Arc<OnceLock<String>>,
+    /// The question under way: (administrator, SID).
+    job: Option<mpsc::Receiver<(bool, Option<String>)>>,
+}
+
+impl WindowsUser {
+    /// The Windows user for the window's pairing store: the SID once found, else `None` (the
+    /// store then fails closed). Never runs `whoami`, so never waits.
+    pub(super) fn lookup(&self) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let sid = Arc::clone(&self.sid);
+        move || sid.get().cloned()
+    }
+
+    /// Ask on a thread of its own with `ask`, unless a question is under way or the user is
+    /// known already. `done` runs on that thread after the answer is sent (to wake the window).
+    pub(super) fn ask(
+        &mut self,
+        ask: impl FnOnce() -> (bool, Option<String>) + Send + 'static,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        if self.job.is_some() || self.known() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("whoami".into()).spawn(move || {
+            let _ = tx.send(ask());
+            done();
+        });
+        match spawned {
+            Ok(_) => self.job = Some(rx),
+            Err(e) => tracing::warn!("could not ask Windows who the user is: {e}"),
+        }
+    }
+
+    /// Takes the answer if it has come: true then (the card should look at the record again).
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(rx) = &self.job else { return false };
+        let (elevated, sid) = match rx.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            // The job ended without an answer: still unknown, asked again later.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                return false;
+            }
+        };
+        self.job = None;
+        self.elevated = Some(elevated);
+        if let Some(sid) = sid {
+            let _ = self.sid.set(sid);
+        }
+        true
+    }
+
+    /// Whether the window runs as administrator: `false` until known (Pair and Confirm wait).
+    pub(super) fn elevated(&self) -> bool {
+        self.elevated == Some(true)
+    }
+
+    /// Whether the user's SID is known.
+    pub(super) fn known(&self) -> bool {
+        self.sid.get().is_some()
+    }
+}
+
 /// The pairing record for the settings file, as the card knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum RecordState {
@@ -330,14 +406,15 @@ pub(super) fn server_row(saved: &Settings, record: &RecordState, elevated: bool)
             vec![open("Pair again…")],
             None,
         ),
-        RecordState::Failed(why) => (
-            Some(pairing_record::unknown_user_advice(why).map_or_else(
-                || format!("The pairing record can't be used ({why}), so the tunnel stays off. Pair again."),
-                str::to_string,
-            )),
-            vec![open("Pair again…")],
-            None,
-        ),
+        // Pairing again can't save a record until the Windows user is found: no button then.
+        RecordState::Failed(why) => match pairing_record::unknown_user_advice(why) {
+            Some(advice) => (Some(advice.to_string()), Vec::new(), None),
+            None => (
+                Some(format!("The pairing record can't be used ({why}), so the tunnel stays off. Pair again.")),
+                vec![open("Pair again…")],
+                None,
+            ),
+        },
     };
     ServerRow { server: Some(addr.to_string()), banner, buttons, note }
 }
@@ -640,11 +717,12 @@ impl SettingsForm {
 }
 
 /// Whether confirming `tunnel` makes a running LinkFuse restart (dropping every connection):
-/// whole-system mode runs without the tunnel set up (it wasn't confirmed at start) and the
-/// mode isn't Off. Then the engine asks for a restart ([`linkfuse_engine::TunnelChange::RestartNeeded`]).
+/// whole-system mode runs without the tunnel set up (it wasn't confirmed at start), it didn't
+/// refuse the tunnel at start, and the mode isn't Off. Then the engine asks for a restart
+/// ([`linkfuse_engine::TunnelChange::RestartNeeded`]).
 pub(super) fn confirm_restarts(s: &Shared, tunnel: &TunnelConfig) -> bool {
     s.phase == Phase::Running
-        && s.info.as_ref().is_some_and(|i| i.system)
+        && s.info.as_ref().is_some_and(|i| i.system && !i.tunnel_refused)
         && s.status.as_ref().is_some_and(|st| st.tunnel.is_none())
         && tunnel.effective_mode() != TunnelMode::Off
 }
@@ -1811,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_windows_user_offers_only_pair_again_and_saves_no_record() {
+    fn an_unknown_windows_user_offers_no_pair_again_and_saves_no_record() {
         // `whoami` failed: LinkFuse can't tell whether the settings were copied (audit 4, L1).
         let (dir, path, mut form) = paired_file("unknown-user");
         let store = MemoryStore::unknown_user();
@@ -1821,8 +1899,17 @@ mod tests {
             "{:?}",
             form.tunnel.record
         );
+        // No button: pairing again can't save a record until the user is found.
+        for elevated in [true, false] {
+            let row = server_row(&form.saved, &form.tunnel.record, elevated);
+            assert_eq!(row.buttons, [], "elevated={elevated}");
+            assert_eq!(row.note, None);
+        }
         let row = server_row(&form.saved, &form.tunnel.record, true);
-        assert_eq!(row.buttons, [RowButton { label: "Pair again…", action: TunnelAction::OpenPairing, enabled: true }]);
+        // Another record that can't be used still offers Pair again.
+        let damaged = server_row(&form.saved, &RecordState::Failed("damaged".into()), true);
+        let pair_again = RowButton { label: "Pair again…", action: TunnelAction::OpenPairing, enabled: true };
+        assert_eq!(damaged.buttons, [pair_again]);
         // The text says what helps: pairing again can't save until the user is found.
         let banner = row.banner.expect("banner");
         assert_eq!(banner, pairing_record::UNKNOWN_USER_ADVICE);
@@ -1914,7 +2001,12 @@ mod tests {
         };
         let shared = |phase, system, with_tunnel: bool| Shared {
             phase,
-            info: Some(RunInfo { listening: Vec::new(), system, config: linkfuse_core::Config::default() }),
+            info: Some(RunInfo {
+                listening: Vec::new(),
+                system,
+                config: linkfuse_core::Config::default(),
+                tunnel_refused: false,
+            }),
             status: Some(status(with_tunnel.then(|| linkfuse_engine::TunnelStatus {
                 state: None,
                 server: "203.0.113.9:443".parse().expect("addr"),
@@ -1931,6 +2023,86 @@ mod tests {
         assert!(!confirm_restarts(&shared(Phase::Stopped, true, false), &tunnel));
         assert!(!confirm_restarts(&shared(Phase::Running, true, false), &tunnel_config(&paired(TunnelMode::Off))));
         assert!(!confirm_restarts(&Shared::default(), &tunnel));
+        // Whole-system mode refused the tunnel at start (its address, say): the engine asks for no
+        // restart, since one would refuse it again. So the note doesn't promise one.
+        let mut refused = shared(Phase::Running, true, false);
+        if let Some(info) = &mut refused.info {
+            info.tunnel_refused = true;
+        }
+        assert!(!confirm_restarts(&refused, &tunnel));
+    }
+
+    // ---- 0.7.1: whoami off the window's thread (audit 4, I4) ----
+
+    /// Asks with `answer` on the job's thread; returns once the answer was sent, and that thread.
+    fn ask_and_wait(user: &mut WindowsUser, answer: (bool, Option<String>)) -> std::thread::ThreadId {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        user.ask(
+            move || {
+                let _ = asked_tx.send(std::thread::current().id());
+                answer
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+        done_rx.recv().expect("the job ends");
+        asked_rx.recv().expect("asked")
+    }
+
+    #[test]
+    fn the_windows_user_is_asked_on_another_thread_once_found() {
+        let mut user = WindowsUser::default();
+        let lookup = user.lookup();
+        // Before the answer: not administrator, no user (both fail closed), and nothing waits.
+        assert!(!user.elevated() && !user.known());
+        assert_eq!(lookup(), None);
+        assert!(!user.poll(), "no job yet");
+
+        let thread = ask_and_wait(&mut user, (true, Some(ME.into())));
+        assert_ne!(thread, std::thread::current().id(), "never on the window's thread");
+        assert!(user.poll(), "the answer came");
+        assert!(user.elevated() && user.known());
+        assert_eq!(lookup().as_deref(), Some(ME), "the store's lookup sees it");
+        assert!(!user.poll(), "nothing more");
+
+        // Known: not asked again.
+        user.ask(|| panic!("asked again"), || {});
+        assert!(!user.poll());
+        assert_eq!(lookup().as_deref(), Some(ME));
+    }
+
+    #[test]
+    fn an_unknown_windows_user_is_asked_again_and_a_late_answer_counts() {
+        let mut user = WindowsUser::default();
+        let lookup = user.lookup();
+        // `whoami` failed or took too long: unknown (fails closed).
+        ask_and_wait(&mut user, (false, None));
+        assert!(user.poll());
+        assert!(!user.elevated() && !user.known());
+        assert_eq!(lookup(), None);
+        // The next ask (Settings opened again) runs a new job; its answer counts.
+        ask_and_wait(&mut user, (true, Some(ME.into())));
+        assert!(user.poll());
+        assert!(user.elevated());
+        assert_eq!(lookup().as_deref(), Some(ME));
+
+        // A job that panicked gives no answer: still unknown, and asked again later.
+        let mut user = WindowsUser::default();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        user.ask(
+            move || {
+                let _done = done_tx;
+                panic!("whoami job failed on purpose")
+            },
+            || {},
+        );
+        let _ = done_rx.recv(); // ends when the job's thread drops its sender
+        while user.job.is_some() {
+            assert!(!user.poll());
+        }
+        assert!(!user.elevated() && !user.known());
     }
 
     #[test]

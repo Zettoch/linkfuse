@@ -97,20 +97,23 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
 /// [`save_form_checked`] when every pairing has its record (for tests).
 #[cfg(test)]
 fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase: Phase, system: bool) -> Vec<Command> {
-    save_form_checked(form, path, restart, phase, system, &|_| true)
+    save_form_checked(form, path, restart, phase, system, &|_| tunnel_card::RecordState::Confirmed)
 }
+
+/// The Save message when a running whole-system LinkFuse takes a tunnel change with the mode Off.
+const TUNNEL_OFF_TEXT: &str = "Saved. The tunnel is off: new connections go direct.";
 
 /// Save the Settings screen's changes to `path` (`None`: there is no place for the file) and
 /// set the form's message. Returns the commands for the controller: notifications, then a
 /// restart (`restart` and running), or else the tunnel's changes (applied without a restart).
-/// `confirmed`: whether the pairing record holds a pairing (see `tunnel_card::RecordState`).
+/// `record`: the pairing record's state for a pairing (see `tunnel_card::RecordState::look`).
 fn save_form_checked(
     form: &mut SettingsForm,
     path: Option<&Path>,
     restart: bool,
     phase: Phase,
     system: bool,
-    confirmed: &dyn Fn(&TunnelConfig) -> bool,
+    record: &dyn Fn(&TunnelConfig) -> tunnel_card::RecordState,
 ) -> Vec<Command> {
     form.message_at = Instant::now();
     // Text typed in the Apps or Sites field but not added: add it now, or save nothing.
@@ -118,7 +121,6 @@ fn save_form_checked(
         form.message = Some((false, NOT_ADDED_TEXT.into()));
         return Vec::new();
     }
-    let restart_needed = needs_restart(&form.edit, &form.saved);
     let was_on = form.saved.notifications;
     let before = form.saved.clone();
     // Only what the user changed is written: the rest stays as the file has it now (a pairing or
@@ -132,14 +134,18 @@ fn save_form_checked(
         Ok(cfg) => {
             // A pairing made elsewhere since the form was read (`linkfuse server pair`, or
             // another program) is taken over; the tunnel then restarts with it below. Say so.
-            let in_record = confirmed(&cfg.tunnel);
-            let changed = pairing_changed(&before, &cfg.tunnel, phase == Phase::Running && system, in_record);
+            let record = record(&cfg.tunnel);
+            let in_record = record == tunnel_card::RecordState::Confirmed;
+            let changed = pairing_changed(&before, &cfg.tunnel, phase == Phase::Running && system, &record);
             if let Some(c) = &changed {
                 tracing::warn!("{}", c.log);
             }
             // The form now shows the file: what the user changed, and what others changed.
             form.edit = Settings::from_config(&cfg);
             form.saved = form.edit.clone();
+            // Against what the window read before: the user's changes and those made outside the
+            // window since. A running LinkFuse has neither until it starts again.
+            let restart_needed = needs_restart(&form.saved, &before);
             let on = form.saved.notifications;
             commands.push(Command::SetNotifications { on, announce: on && !was_on });
             let restarting = restart && phase == Phase::Running;
@@ -150,18 +156,18 @@ fn save_form_checked(
                 Some(tunnel_card::TunnelEdit::Server) => commands.push(Command::RestartTunnel(cfg.tunnel)),
                 None => {}
             }
+            // A running whole-system LinkFuse takes the tunnel change at once.
+            let live_tunnel =
+                phase == Phase::Running && system && tunnel.is_some() && tunnel_card::is_paired(&form.saved);
             let text = if restarting {
                 commands.push(Command::Restart { system });
                 "Saved. LinkFuse is restarting with the new settings."
             } else if phase == Phase::Running && restart_needed {
                 "Saved. The new settings apply the next time LinkFuse starts."
-            } else if phase == Phase::Running
-                && system
-                && tunnel.is_some()
-                && form.saved.tunnel_mode != TunnelMode::Off
-                && tunnel_card::is_paired(&form.saved)
-                && in_record
-            {
+            } else if live_tunnel && form.saved.tunnel_mode == TunnelMode::Off {
+                // Direct whether or not the pairing is confirmed.
+                TUNNEL_OFF_TEXT
+            } else if live_tunnel && in_record {
                 "Saved. New connections follow the new tunnel settings."
             } else {
                 "Saved."
@@ -190,8 +196,15 @@ struct PairingChange {
 /// Whether the file's `[tunnel]` (just saved) names another server or key than `loaded`, what
 /// the window read before. Another program (or `linkfuse server pair`) changed it in between.
 /// `live`: a running LinkFuse in whole-system mode takes the new pairing at once.
-/// `confirmed`: the pairing record holds the new pairing; without that the tunnel stays off.
-fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool, confirmed: bool) -> Option<PairingChange> {
+/// `record`: the pairing record's state for the new pairing; unless it is confirmed, the tunnel
+/// stays off.
+fn pairing_changed(
+    loaded: &Settings,
+    file: &TunnelConfig,
+    live: bool,
+    record: &tunnel_card::RecordState,
+) -> Option<PairingChange> {
+    use tunnel_card::RecordState;
     if loaded.tunnel_server == file.server && loaded.tunnel_server_key == file.server_key {
         return None;
     }
@@ -199,14 +212,15 @@ fn pairing_changed(loaded: &Settings, file: &TunnelConfig, live: bool, confirmed
     Some(match (file.server, key) {
         (Some(server), Some(key)) => {
             let fp = linkfuse_engine::pairing::fingerprint(&key);
-            let then = if !confirmed {
-                "it isn't confirmed, so the tunnel stays off"
-            } else if file.mode == TunnelMode::Off {
-                "LinkFuse keeps the pairing and the tunnel stays off"
-            } else if live {
-                "the tunnel now uses it"
-            } else {
-                "LinkFuse keeps it"
+            let then = match record {
+                RecordState::Confirmed if file.mode == TunnelMode::Off => {
+                    "LinkFuse keeps the pairing and the tunnel stays off"
+                }
+                RecordState::Confirmed if live => "the tunnel now uses it",
+                RecordState::Confirmed => "LinkFuse keeps it",
+                // The registry (or the Windows user) couldn't be read: LinkFuse can't tell.
+                RecordState::Failed(_) => "the pairing record can't be read, so the tunnel stays off",
+                _ => "it isn't confirmed, so the tunnel stays off",
             };
             PairingChange {
                 message: format!("The pairing in the settings file changed to {server} (key {fp}); {then}."),
@@ -356,10 +370,12 @@ pub struct LinkFuseApp {
     /// The first-run setup, while it is shown (there was no settings file). LinkFuse doesn't
     /// start until it is finished.
     setup: Option<Setup>,
-    /// Where the pairing records are kept (the registry), for the Tunnel card.
+    /// Where the pairing records are kept (the registry), for the Tunnel card. Its Windows user
+    /// comes from `user`.
     pairing: Option<std::sync::Arc<dyn PairingStore>>,
-    /// Whether the window runs as administrator; asked once, when Settings first opens.
-    elevated: Option<bool>,
+    /// Whether the window runs as administrator, and the Windows user: asked on a thread of its
+    /// own when the window opens.
+    user: tunnel_card::WindowsUser,
 }
 
 /// How the window was started.
@@ -413,6 +429,9 @@ impl LinkFuseApp {
             }
         };
         let now = Instant::now();
+        // The window's pairing store learns the Windows user from `user`, never from a `whoami`
+        // of its own on the window's thread.
+        let user = tunnel_card::WindowsUser::default();
         let mut app = Self {
             commands,
             shared,
@@ -448,9 +467,10 @@ impl LinkFuseApp {
             brand: texture(ctx, "linkfuse-icon", 64, &linkfuse_icon::app_rgba(64)),
             mark: texture(ctx, "linkfuse-mark", 128, &linkfuse_icon::mark_rgba(128, linkfuse_icon::Rgb(255, 255, 255))),
             setup,
-            pairing: linkfuse_engine::user_pairing_store(),
-            elevated: None,
+            pairing: linkfuse_engine::user_pairing_store_with(user.lookup()),
+            user,
         };
+        app.ask_windows_user(ctx);
         app.refresh_saved(true);
         app.start_autostart_job(ctx, None);
         if app.setup.is_some() {
@@ -576,14 +596,35 @@ impl LinkFuseApp {
         }
     }
 
-    /// Whether the window runs as administrator (asks Windows the first time).
-    fn elevated(&mut self) -> bool {
-        *self.elevated.get_or_insert_with(linkfuse_core::hardening::is_elevated)
+    /// Ask Windows (`whoami`) whether the window runs as administrator, and who the user is, on
+    /// a thread of its own; nothing when the user is known already or a question is under way.
+    fn ask_windows_user(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.user.ask(
+            || (linkfuse_core::hardening::is_elevated(), linkfuse_core::hardening::current_user_sid()),
+            move || ctx.request_repaint(),
+        );
+    }
+
+    /// The answer about the Windows user has come: the Tunnel card takes it, and looks at the
+    /// pairing record again (it may have said the user is unknown until now).
+    fn poll_windows_user(&mut self) {
+        if !self.user.poll() {
+            return;
+        }
+        let Some(form) = &mut self.form else { return };
+        form.tunnel.elevated = self.user.elevated();
+        let path = paths::config_path();
+        let tunnel = tunnel_card::tunnel_config(&form.saved);
+        form.tunnel.record = tunnel_card::RecordState::look(self.pairing.as_deref(), path.as_deref(), &tunnel);
     }
 
     fn load_form(&mut self, ctx: &egui::Context) {
         self.autostart_message = None;
-        let elevated = self.elevated();
+        // Still unknown (`whoami` failed, or hasn't answered yet): ask again. Until it answers,
+        // the card counts the window as not administrator and the user as unknown.
+        self.ask_windows_user(ctx);
+        let elevated = self.user.elevated();
         match load_config(None) {
             Ok((cfg, source, _)) => {
                 let s = Settings::from_config(&cfg);
@@ -635,10 +676,8 @@ impl LinkFuseApp {
         let Some(form) = &mut self.form else { return };
         let path = paths::config_path();
         let store = self.pairing.as_deref();
-        let confirmed = |t: &TunnelConfig| {
-            tunnel_card::RecordState::look(store, path.as_deref(), t) == tunnel_card::RecordState::Confirmed
-        };
-        for command in save_form_checked(form, path.as_deref(), restart, phase, self.system, &confirmed) {
+        let record = |t: &TunnelConfig| tunnel_card::RecordState::look(store, path.as_deref(), t);
+        for command in save_form_checked(form, path.as_deref(), restart, phase, self.system, &record) {
             let _ = self.commands.send(command);
         }
         // The file's pairing may have changed since the form was read: look at its record again.
@@ -1068,6 +1107,7 @@ impl eframe::App for LinkFuseApp {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
+        self.poll_windows_user();
         self.poll_autostart_job(ctx);
         self.poll_metered_job();
         self.poll_setup_job();
@@ -1620,10 +1660,8 @@ mod tests {
             settings::save_pairing(&path, b, OTHER_KEY).expect("paired elsewhere");
             f.edit.tunnel_apps = vec!["discord.exe".into()];
             let record = linkfuse_engine::pairing_record::MemoryStore::new();
-            let confirmed = |t: &TunnelConfig| {
-                tunnel_card::RecordState::look(Some(&record), Some(&path), t) == tunnel_card::RecordState::Confirmed
-            };
-            let _ = save_form_checked(&mut f, Some(&path), false, phase, system, &confirmed);
+            let look = |t: &TunnelConfig| tunnel_card::RecordState::look(Some(&record), Some(&path), t);
+            let _ = save_form_checked(&mut f, Some(&path), false, phase, system, &look);
             let (ok, text) = f.message.clone().expect("message");
             assert!(ok, "{text}");
             let tail = format!(
@@ -1646,10 +1684,8 @@ mod tests {
         )
         .expect("record");
         f.edit.tunnel_apps = vec!["discord.exe".into()];
-        let confirmed = |t: &TunnelConfig| {
-            tunnel_card::RecordState::look(Some(&record), Some(&path), t) == tunnel_card::RecordState::Confirmed
-        };
-        let _ = save_form_checked(&mut f, Some(&path), false, Phase::Running, true, &confirmed);
+        let look = |t: &TunnelConfig| tunnel_card::RecordState::look(Some(&record), Some(&path), t);
+        let _ = save_form_checked(&mut f, Some(&path), false, Phase::Running, true, &look);
         let text = f.message.clone().expect("message").1;
         assert!(text.ends_with("the tunnel now uses it."), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1699,6 +1735,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- 0.7.1: the Save message (Task 7 minors, 0.7) ----
+
+    #[test]
+    fn switching_the_tunnel_off_says_new_connections_go_direct() {
+        let (dir, path, mut f) = saved_form("tunnel-switch-off", paired_settings(TunnelMode::All));
+        f.edit.tunnel_mode = TunnelMode::Off;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(tunnel_commands(&cmds).iter().map(|c| c.0).collect::<Vec<_>>(), ["rules"], "{cmds:?}");
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(TUNNEL_OFF_TEXT));
+        // A list edit while Off: the same.
+        f.edit.tunnel_apps = vec!["discord.exe".into()];
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(TUNNEL_OFF_TEXT));
+        // Proxy mode, or stopped: just saved.
+        for (phase, system) in [(Phase::Running, false), (Phase::Stopped, true)] {
+            f.edit.tunnel_apps = vec![format!("app{}{}.exe", phase as u8, system as u8)];
+            let _ = save_form(&mut f, Some(&path), false, phase, system);
+            assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved."), "{phase:?} system={system}");
+        }
+        // On again: the usual text.
+        f.edit.tunnel_mode = TunnelMode::All;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let want = "Saved. New connections follow the new tunnel settings.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(want));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mode_changed_outside_the_window_goes_to_a_running_linkfuse_with_the_save() {
+        let (dir, path, mut f) = saved_form("tunnel-mode-outside-running", paired_settings(TunnelMode::OnlyListed));
+        // The tray of another window, the CLI or a text editor sets the mode to All.
+        settings::save(&path, &paired_settings(TunnelMode::All)).expect("written outside");
+        // The window saves only notifications.
+        f.edit.notifications = !f.edit.notifications;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let sent = tunnel_commands(&cmds);
+        assert_eq!(sent.iter().map(|c| c.0).collect::<Vec<_>>(), ["rules"], "{cmds:?}");
+        assert_eq!(sent[0].1.mode, TunnelMode::All, "the running LinkFuse gets the file's mode");
+        assert_eq!(sent[0].1, linkfuse_core::Config::load(&path).expect("saved").tunnel);
+        assert_eq!(restarts_of(&cmds), 0);
+        let want = "Saved. New connections follow the new tunnel settings.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(want));
+        assert_eq!(f.saved.tunnel_mode, TunnelMode::All);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_setting_changed_outside_that_needs_a_restart_says_it_applies_at_the_next_start() {
+        let (dir, path, mut f) = saved_form("restart-outside", paired_settings(TunnelMode::All));
+        // Another program switches game mode in the file while the window is open.
+        let mut outside = f.saved.clone();
+        outside.game_enabled = !outside.game_enabled;
+        settings::save(&path, &outside).expect("written outside");
+        // The window saves only notifications: no restart was asked for.
+        f.edit.notifications = !f.edit.notifications;
+        assert!(!needs_restart(&f.edit, &f.saved));
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(restarts_of(&cmds), 0, "{cmds:?}");
+        let want = "Saved. The new settings apply the next time LinkFuse starts.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(want));
+        assert_eq!(f.saved.game_enabled, outside.game_enabled, "the form shows the file");
+        // Stopped: nothing to restart, just saved.
+        let mut again = f.saved.clone();
+        again.game_enabled = !again.game_enabled;
+        settings::save(&path, &again).expect("written outside");
+        f.edit.notifications = !f.edit.notifications;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Stopped, true);
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some("Saved."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store whose `read` always fails, as when the registry can't be read.
+    struct Unreadable;
+
+    impl PairingStore for Unreadable {
+        fn read(&self, _: &Path) -> std::io::Result<Option<linkfuse_engine::pairing_record::PairingRecord>> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+        fn write(&self, _: &Path, _: &linkfuse_engine::pairing_record::PairingRecord) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+        fn other_file(&self, _: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_save_says_when_the_pairing_record_cant_be_read() {
+        let b: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        let (dir, path, mut f) = saved_form("tunnel-record-unreadable", paired_settings(TunnelMode::All));
+        settings::save_pairing(&path, b, OTHER_KEY).expect("paired elsewhere");
+        f.edit.tunnel_apps = vec!["discord.exe".into()];
+        let record = |t: &TunnelConfig| tunnel_card::RecordState::look(Some(&Unreadable), Some(&path), t);
+        let _ = save_form_checked(&mut f, Some(&path), false, Phase::Running, true, &record);
+        let text = f.message.clone().expect("message").1;
+        assert!(text.ends_with("the pairing record can't be read, so the tunnel stays off."), "{text}");
+        assert!(!text.contains("isn't confirmed") && !text.contains("New connections follow"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_pairing_change_log_line_has_the_fingerprint_and_no_address() {
         let loaded = paired_settings(TunnelMode::All);
@@ -1710,23 +1846,24 @@ mod tests {
             apps: Vec::new(),
             domains: Vec::new(),
         };
-        let c = pairing_changed(&loaded, &file, true, true).expect("changed");
+        let confirmed = tunnel_card::RecordState::Confirmed;
+        let c = pairing_changed(&loaded, &file, true, &confirmed).expect("changed");
         assert!(c.log.contains(&linkfuse_engine::pairing::fingerprint(&other)), "{}", c.log);
         for leak in ["198.51.100.5", "8443", OTHER_KEY] {
             assert!(!c.log.contains(leak), "{}", c.log);
         }
         // Only the key changed: still told.
         file.server = loaded.tunnel_server;
-        assert!(pairing_changed(&loaded, &file, true, true).is_some());
+        assert!(pairing_changed(&loaded, &file, true, &confirmed).is_some());
         // Removed.
         file.server = None;
         file.server_key = None;
-        let c = pairing_changed(&loaded, &file, true, true).expect("removed");
+        let c = pairing_changed(&loaded, &file, true, &confirmed).expect("removed");
         assert_eq!(c.message, "The pairing in the settings file was removed.");
         // The same pairing: nothing to tell.
         file.server = loaded.tunnel_server;
         file.server_key.clone_from(&loaded.tunnel_server_key);
-        assert!(pairing_changed(&loaded, &file, true, true).is_none());
+        assert!(pairing_changed(&loaded, &file, true, &confirmed).is_none());
     }
 
     #[test]

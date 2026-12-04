@@ -529,9 +529,11 @@ offers only *Pair again…*, no *Confirm*: don't pair the copy unless you moved 
 The warning stays while you pair. If the settings file was changed outside LinkFuse, or is
 another one than you confirmed, *Pair again…* starts with the pairing you confirmed (or empty,
 if that record can't be read or used), never with the one in the file. If Windows can't say
-which user you are, LinkFuse can't check this: the tunnel stays off, and pairing saves no
-record until it can. LinkFuse then says it couldn't find your Windows user: try again later
-or restart LinkFuse. Proxy mode doesn't use the tunnel, so it doesn't need the record.
+which user you are (`whoami` fails, or doesn't answer within 5 seconds), LinkFuse can't check
+this: the tunnel stays off, and pairing saves no record until it can. LinkFuse then says it
+couldn't find your Windows user, and offers no *Pair again…*: try again later (the window asks
+again when you open Settings) or restart LinkFuse. Proxy mode doesn't use the tunnel, so it
+doesn't need the record.
 
 ### Which connections use it
 
@@ -738,7 +740,9 @@ way. Its config file has its own pairing record.
   `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,
   schtasks, whoami, reg) are started by full path, with fixed arguments, from the system folder
   that Windows itself reports. The `SystemRoot` environment variable isn't trusted for that: a
-  program running as you can change it for programs you later start as administrator.
+  program running as you can change it for programs you later start as administrator. whoami
+  runs on a thread of its own, never the window's, and is stopped if it doesn't answer within
+  5 seconds; the answer then counts as unknown (not administrator, no user).
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each
   release, run:

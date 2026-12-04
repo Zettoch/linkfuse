@@ -86,12 +86,33 @@ impl EngineOptions {
     }
 }
 
-/// The pairing records the apps use: in the registry on Windows, none elsewhere.
+/// The pairing records the apps use: in the registry on Windows, none elsewhere. One store for
+/// the whole program, so its Windows user, once found, is asked for only once (each engine
+/// start used to ask again).
 pub fn user_pairing_store() -> Option<Arc<dyn pairing_record::PairingStore>> {
     #[cfg(windows)]
-    return Some(Arc::new(pairing_record::RegistryStore::default()));
+    {
+        static STORE: std::sync::OnceLock<Arc<pairing_record::RegistryStore>> = std::sync::OnceLock::new();
+        let store: Arc<dyn pairing_record::PairingStore> = STORE.get_or_init(Arc::default).clone();
+        Some(store)
+    }
     #[cfg(not(windows))]
     None
+}
+
+/// The pairing records as [`user_pairing_store`] has them, but the Windows user comes from
+/// `lookup` (`None`: not known, which fails closed). For the window: it asks `whoami` on a thread
+/// of its own, so the store never runs it on the window's thread.
+pub fn user_pairing_store_with(
+    lookup: impl Fn() -> Option<String> + Send + Sync + 'static,
+) -> Option<Arc<dyn pairing_record::PairingStore>> {
+    #[cfg(windows)]
+    return Some(Arc::new(pairing_record::RegistryStore::with_lookup(lookup)));
+    #[cfg(not(windows))]
+    {
+        drop(lookup);
+        None
+    }
 }
 
 /// Where the config came from: a file, or the built-in defaults. Shown as the path, or as
@@ -273,9 +294,11 @@ impl Engine {
         // rules come from `config`, the settings this start was given. The window reads the
         // file again for every start (its watchdog's too), so a restart there picks up a new
         // pairing. The CLI's watchdog restarts with the settings read at launch: there only a
-        // new key (or record) is picked up.
+        // new key (or record) is picked up. Off the runtime's threads: it reads the registry and
+        // may run `whoami`.
+        let day_bytes = engine.tracker.tunnel_counter();
         let (setup, why) =
-            tunnel::prepare(&config.tunnel, system, &record, tunnel_key_path.as_deref(), engine.tracker.tunnel_counter());
+            tunnel::prepare_off_runtime(&config.tunnel, system, &record, tunnel_key_path.as_deref(), day_bytes).await;
         if let Some(why) = &why {
             tracing::warn!("the tunnel can't start: {why}. Running without the tunnel");
         }

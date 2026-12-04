@@ -34,6 +34,9 @@ pub struct RunInfo {
     pub listening: Vec<String>,
     pub system: bool,
     pub config: Config,
+    /// Whole-system mode refused the tunnel at start ([`Engine::tunnel_refused`]): no tunnel
+    /// change asks for a restart while it runs.
+    pub tunnel_refused: bool,
 }
 
 #[derive(Debug)]
@@ -282,6 +285,7 @@ async fn start(system: bool, shared: &SharedState, repaint: &impl Fn()) -> Optio
                 listening: e.listening().to_vec(),
                 system: e.system(),
                 config: e.config().clone(),
+                tunnel_refused: e.tunnel_refused(),
             });
             s.history = History::default();
             if let Some(status) = status {
@@ -436,7 +440,7 @@ mod tests {
         let cfg = Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
         let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
         let shared: SharedState = Arc::default();
-        lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg });
+        lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg, tunnel_refused: false });
         let mut engine = Some(e);
         let new = tunnel_cfg(linkfuse_core::config::TunnelMode::AllExcept);
         for restart in [false, true] {
@@ -574,7 +578,7 @@ mod tests {
         let config = Config { tunnel: tunnel_cfg(mode), ..Config::default() };
         Shared {
             phase: Phase::Running,
-            info: Some(RunInfo { listening: Vec::new(), system, config }),
+            info: Some(RunInfo { listening: Vec::new(), system, config, tunnel_refused: false }),
             status: Some(engine_status(tunnel)),
             ..Shared::default()
         }
@@ -626,7 +630,7 @@ mod tests {
         let shared: SharedState = Arc::default();
         {
             let mut s = lock(&shared);
-            s.info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg });
+            s.info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg, tunnel_refused: false });
             s.phase = Phase::Running;
             s.tunnel_problem = Some("old problem".into());
             // A stale tunnel line: the engine (proxy mode) has none.

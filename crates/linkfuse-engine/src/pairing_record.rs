@@ -160,6 +160,14 @@ fn same_user(a: &str, b: &str) -> bool {
 /// of the file's full path in lower case. Windows paths ignore case, so `C:\Users\A` and
 /// `c:\users\a` get the same name. The path already differs per Windows user, so each user
 /// (and each test setup with temp folders) has its own record.
+///
+/// Only the text is compared, so names and files don't always match one to one (audit 4, I2).
+/// Rust's Unicode lower case is not quite NTFS's own case rules (a few letters differ), so two
+/// files can share a name, or one file can have two. A short 8.3 name, a `\\?\` path or an
+/// administrative share also spell the same file in other ways. The worst this does: a record
+/// looks missing ([`PairingCheck::Missing`] or [`PairingCheck::OtherFile`], so the tunnel stays
+/// off), or a shared name confirms the very server and key the user confirmed. It never
+/// confirms another server: a record only confirms the exact server and key it holds.
 pub fn record_name(config: &Path) -> String {
     use blake2::Digest;
     use blake2::digest::consts::U16;
@@ -277,9 +285,11 @@ impl Default for RegistryStore {
 #[cfg(windows)]
 impl RegistryStore {
     /// A store that finds out the Windows user with `lookup` (`None`: it can't). The real one
-    /// is [`linkfuse_core::hardening::current_user_sid`].
-    pub fn with_lookup(lookup: fn() -> Option<String>) -> RegistryStore {
-        RegistryStore { user: UserSid { lookup, sid: std::sync::OnceLock::new() } }
+    /// is [`linkfuse_core::hardening::current_user_sid`]. The window passes its own, which
+    /// reads the answer of a `whoami` it ran on another thread: then the store never runs
+    /// `whoami` on the window's thread.
+    pub fn with_lookup(lookup: impl Fn() -> Option<String> + Send + Sync + 'static) -> RegistryStore {
+        RegistryStore { user: UserSid { lookup: Box::new(lookup), sid: std::sync::OnceLock::new() } }
     }
 
     fn path(config: &Path) -> String {
@@ -291,10 +301,16 @@ impl RegistryStore {
 /// tests that only make a store never run `whoami`). Only an answer is kept: when Windows
 /// can't tell, it is asked again the next time.
 #[cfg(windows)]
-#[derive(Debug)]
 struct UserSid {
-    lookup: fn() -> Option<String>,
+    lookup: Box<dyn Fn() -> Option<String> + Send + Sync>,
     sid: std::sync::OnceLock<String>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for UserSid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserSid").field("sid", &self.sid).finish_non_exhaustive()
+    }
 }
 
 #[cfg(windows)]

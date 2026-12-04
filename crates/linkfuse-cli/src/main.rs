@@ -1174,7 +1174,8 @@ mod record_tests {
         let store = MemoryStore::new();
         let run = |answer: &str, elevated: &dyn Fn() -> bool| {
             let mut out = Vec::new();
-            let r = confirm(&cfg, Some(&path), &store, elevated, &mut Cursor::new(answer.as_bytes().to_vec()), &mut out);
+            let mut input = Cursor::new(answer.as_bytes().to_vec());
+            let r = confirm(&cfg, Some(&path), &store, elevated, &mut input, &mut out);
             (r, String::from_utf8(out).expect("utf-8"))
         };
 
@@ -1206,7 +1207,8 @@ mod record_tests {
 
         // "y" works too, on a fresh store.
         let fresh = MemoryStore::new();
-        confirm(&cfg, Some(&path), &fresh, &yes, &mut Cursor::new(b"y\n".to_vec()), &mut Vec::new()).expect("confirmed");
+        confirm(&cfg, Some(&path), &fresh, &yes, &mut Cursor::new(b"y\n".to_vec()), &mut Vec::new())
+            .expect("confirmed");
         assert_eq!(fresh.read(&path).expect("read"), Some(want));
 
         // A record with another server is never replaced, and nothing is asked.
@@ -1226,7 +1228,8 @@ mod record_tests {
         // No pairing, or no config file: nothing to confirm, nothing written.
         let empty = MemoryStore::new();
         let mut out = Vec::new();
-        confirm(&Config::default(), Some(&path), &empty, &yes, &mut Cursor::new(Vec::new()), &mut out).expect("nothing");
+        confirm(&Config::default(), Some(&path), &empty, &yes, &mut Cursor::new(Vec::new()), &mut out)
+            .expect("nothing");
         assert!(String::from_utf8(out).expect("utf-8").contains("nothing to confirm"));
         confirm(&cfg, None, &empty, &yes, &mut Cursor::new(Vec::new()), &mut Vec::new()).expect("no file");
         assert_eq!(empty.read(&path).expect("read"), None);
@@ -1354,6 +1357,9 @@ mod record_tests {
             .expect("script");
         // The install asks: no `--yes`, and its output isn't captured (the question must show).
         assert!(install.contains("& $cli server confirm\r\n"), "install.ps1 does not ask to confirm a 0.6 pairing");
-        assert!(!install.contains("--yes") && !install.contains("server confirm 2>&1"), "install.ps1 must not answer for the user");
+        assert!(
+            !install.contains("--yes") && !install.contains("server confirm 2>&1"),
+            "install.ps1 must not answer for the user"
+        );
     }
 }

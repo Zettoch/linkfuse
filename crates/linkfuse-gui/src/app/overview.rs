@@ -657,7 +657,7 @@ mod tests {
             config.tunnel.server = Some("203.0.113.9:443".parse().expect("addr"));
             config.tunnel.server_key = Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into());
         }
-        RunInfo { listening: vec![], system, config }
+        RunInfo { listening: vec![], system, config, tunnel_refused: false }
     }
 
     fn status(state: Option<TunnelState>) -> TunnelStatus {

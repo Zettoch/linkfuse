@@ -513,6 +513,12 @@ async fn writer_catch_up(writer: &DeviceWriter) -> Option<u64> {
 /// `writer_catch_up`, but not again while the writer is still stuck: once it waited for the
 /// device, the loop only yields for it again after it has run (its run count moved). A device
 /// that is stuck for long would otherwise cost two yields per batch, for nothing.
+///
+/// Leaving the skip needs the writer to run while the loop skips, and the loop doesn't yield
+/// for it then. When the socket has nothing, the loop waits and the writer runs. A socket that
+/// is always ready relies on tokio's coop budget: after a task has used its budget (128 ready
+/// operations), tokio's socket and timer futures return `Pending` once, so the other tasks on
+/// this thread run, the writer too.
 #[derive(Debug, Default)]
 struct CatchUp {
     /// The writer's run count when it was last found waiting for the device.

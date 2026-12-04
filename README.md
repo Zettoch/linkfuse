@@ -23,9 +23,10 @@ makes pairing safer.
 > lets it bypass LinkFuse instead, and `ipv6 = "route"` carries it through LinkFuse over the
 > links that have IPv6), and `ping`/`tracert` don't go through it. LinkFuse takes IPv6 only
 > while one of your connections has internet IPv6: without it anywhere, Windows has no
-> internet IPv6, and apps use IPv4 at once. On a PC that does have IPv6, apps that try IPv6 first (curl, for example) take
-> about 200 ms longer to connect to dual-stack sites, because Windows reports a refused IPv6
-> attempt only after about 2 seconds, so they wait their own timer before they use IPv4.
+> internet IPv6, and apps use IPv4 at once. On a PC that does have IPv6, apps that try IPv6
+> first (curl, for example) take about 200 ms longer to connect to dual-stack sites, because
+> Windows reports a refused IPv6 attempt only after about 2 seconds, so they wait their own
+> timer before they use IPv4.
 >
 > A *single* connection (one plain download, one video stream, a speed test that
 > uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
@@ -58,13 +59,15 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
 - when the programs come from `target\release`, checks that they are not a stale build. Their
   version must be the one in `Cargo.toml`. No file a program was built from may be newer than
   the program. Cargo lists those files in `target\release\linkfuse-gui.d` and `linkfuse.d`. So
-  an edit to a test, the server or icongen doesn't count, and a rebuild clears the warning. If
-  a list can't be used, it checks every source file instead: `Cargo.toml`, `Cargo.lock`, the
-  `.rs` and `Cargo.toml` files under `crates`, and `assets\icons`. It says which check ran. If
-  something is off, it shows what and asks "Install anyway? (y/N)". The default is no. The
-  check reads file times only and runs no other program. It always prints the version and
-  build time of what it installs. Programs next to the script (a release folder) are not
-  checked. If one program is next to the script and the other in `target\release`, it says so;
+  an edit to a test, the server or icongen doesn't count, and a rebuild clears the warning.
+  `Cargo.toml` and `Cargo.lock` are not in those lists, so a change to them alone isn't
+  flagged (the version is still checked). If a list can't be used, it checks every source file
+  instead: `Cargo.toml`, `Cargo.lock`, the `.rs` and `Cargo.toml` files under `crates`, and
+  `assets\icons`. It says which check ran. If something is off, it shows what and asks
+  "Install anyway? (y/N)". The default is no. The check reads only file times and cargo's
+  lists, and runs no other program. It always prints the version and build time of what it
+  installs. Programs next to the script (a release folder) are not checked. If one program is
+  next to the script and the other in `target\release`, it says so;
 - copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
   `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
@@ -688,17 +691,18 @@ way. Its config file has its own pairing record.
   address that is not local; a gateway is not needed). Every adapter counts, also ones
   LinkFuse doesn't use, such as a VPN. Only then does LinkFuse's adapter get its IPv6 address
   (`fd4c:696e:6b46::1`, a private one) and the routes `::/1` and `8000::/1`. Without them
-  Windows has no internet IPv6, so apps use IPv4 at once, and no IPv6 can bypass LinkFuse.
-  Why: Windows reports a refused connection only after about 2 seconds (it tries again after
-  the reset), so with the address and routes always there, apps that try IPv6 first waited
-  about 200 ms on each new connection. LinkFuse sees a change at its next adapter scan
-  (`links.refresh_secs`), so when a connection gets IPv6 while LinkFuse runs, LinkFuse refuses
-  or carries it within a second or two. IPv6 connections opened in that moment go direct and
-  stay direct until they close. IPv6 also goes direct while LinkFuse can't add its address or
-  routes; it says so in a warning and keeps trying. When IPv6 goes away, LinkFuse waits about
-  10 seconds before it removes them, so a connection that drops IPv6 for a moment doesn't
-  make it switch back and forth. On a PC that has IPv6, apps that try IPv6 first still wait
-  their ~200 ms in block mode.
+  Windows has no internet IPv6, so apps use IPv4 at once, and no IPv6 can bypass LinkFuse,
+  except IPv6 that has only a private (ULA) address, as with NAT66 (rare): that doesn't count
+  as internet IPv6. Why: Windows reports a refused connection only after about 2 seconds (it
+  tries again after the reset), so with the address and routes always there, apps that try
+  IPv6 first waited about 200 ms on each new connection. LinkFuse sees a change at its next
+  adapter scan (`links.refresh_secs`), so when a connection gets IPv6 while LinkFuse runs,
+  LinkFuse refuses or carries it within a second or two. IPv6 connections opened in that
+  moment go direct and stay direct until they close. IPv6 also goes direct while LinkFuse
+  can't add its address or routes; it says so in a warning and keeps trying. When IPv6 goes
+  away, LinkFuse waits about 10 seconds before it removes them, so a connection that drops
+  IPv6 for a moment doesn't make it switch back and forth. On a PC that has IPv6, apps that
+  try IPv6 first still wait their ~200 ms in block mode.
 - **DNS while the tunnel is set up** (whole-system mode): LinkFuse makes 198.18.0.2 the DNS
   server of its own adapter and answers DNS itself, so the tunnel's domain rules can see which
   name a program looked up. It also gives its adapter the lowest interface metric, so Windows
@@ -795,6 +799,7 @@ Done:
 3. ✅ Desktop window with tray icon and start at login (Windows)
 4. ✅ Encrypted tunnel to your own server, with seamless failover between links (0.6)
 5. ✅ A faster tunnel and a pairing record only an administrator can change (0.7)
+6. ✅ Clean-up: IPv6 sites connect at once, and small fixes from the 0.7 reviews (0.7.1)
 
 Planned:
 

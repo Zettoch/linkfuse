@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 0.7
 
-0.3.0 to 0.6.0 are released; 0.7.0 waits for its final live test. Developing and testing needs
+0.3.0 to 0.7.0 are released; 0.7.1 waits for its final live test. Developing and testing needs
 Smart App Control off: with it on, newly built programs (and often the compiler's own helpers)
 are blocked until Microsoft clears them.
 
@@ -302,14 +302,48 @@ ping 6 ms idle, 4 during a download and 9 during an upload.
 - Some home networks answer a connection to any address and port themselves. Then a port check
   on the direct path still says "open".
 - At a rekey (every 2 minutes), a batch sealed under the old key can reach the socket after a
-  reply under the new key, and the PC drops it. The window is a few microseconds long.
+  reply under the new key, and the PC drops it. The window is a few microseconds long. Fixed
+  in 0.7.1.
 - A download alone is about 12 % slower in the loopback benchmark with two threads than with
   one, because the threads wake each other. With both directions busy it is much faster.
 - A phone that never answers keeps its 3 s handshake wait on every try.
 - Connections being made, and pre-dials that nobody has claimed yet, hold a `max_connections`
   slot. At the limit a port check shows "refused".
 - `install.ps1` flags a build when only test code, the server or icongen changed, and a
-  rebuild can't clear that. Answer yes to install anyway.
+  rebuild can't clear that. Answer yes to install anyway. Fixed in 0.7.1.
+
+## 0.7.1: clean-up (not released yet)
+
+Goal: finish the small items that the 0.7 reviews left for later, and find the test that
+failed once. Plan: `docs/superpowers/plans/2026-11-29-v0.7.1.md`. The tunnel's protocol is
+unchanged.
+
+### Done
+
+- **IPv6 sites without the 200 ms wait** (whole-system mode): *Block* and *Route* give
+  LinkFuse's adapter its IPv6 address and routes only while some connection has internet IPv6.
+  Before, a PC without IPv6 still got IPv6 addresses for names, apps tried them first, and
+  Windows reports a refused connection only after about 2 s, so apps waited their own ~200 ms
+  timer before they used IPv4.
+- **The test that failed once**: the tunnel key test. Windows sometimes refuses to replace the
+  old key file for a moment (a scanner holds it; seen for up to 1.2 s). Replacing the key now
+  tries again for up to 3 s, and five more tests no longer depend on the wall clock.
+- **Server**: a batch sealed under the old key before a rekey is sealed again under the new
+  one; a GSO send that the path's MTU refuses is remembered for that address; AEAD tests with
+  known answers (RFC 8439 and OpenSSL), so the arm64 NEON code is checked against fixed bytes.
+- **Direct TCP** (whole-system mode): a held connection waits at most 20 s; a timed-out
+  connect gets no reset; a full table no longer drops every held connection.
+- **Window**: asking Windows who the user is no longer blocks it ("Checking your Windows
+  user…"); clearer *Save* texts.
+- **Install check**: `install.ps1` compares each program with the files cargo lists in
+  `target\release\<program>.d`, so a rebuild always clears its warning.
+
+### Known limits
+
+- With `ipv6 = "block"` on a PC that has internet IPv6, apps that try IPv6 first still wait
+  about 200 ms.
+- IPv6 that has only a private (ULA) address, as with NAT66, doesn't count as internet IPv6:
+  LinkFuse doesn't take IPv6 then, and it can bypass LinkFuse. This is rare.
 
 ## After 0.7
 
@@ -320,9 +354,6 @@ ping 6 ms idle, 4 during a download and 9 during an upload.
   relays, so the gain there is small.
 - **Traffic priority** (small packets first) on the server, for the ping under a full load and
   the upload during a download (see 0.7's known limits).
-- **A small item**: curl and other apps that try IPv6 first wait about 200 ms to connect to
-  sites with an AAAA record in whole-system mode, because the IPv6 attempts aren't refused fast
-  enough. It is older than 0.7.
 - **1.0**: feature freeze, a full security review, documentation, release. Before it, find out
   why the tunnel stops at about 300 Mbit/s and make it faster where it can be, and polish.
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).

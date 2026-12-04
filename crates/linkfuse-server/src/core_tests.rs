@@ -2927,17 +2927,26 @@ mod download_side {
         let (mut server, client, server_key) = bare_server(t.clock());
         let (tx, mut rx) = watch::channel(SendSide::default());
         let mut seen: Vec<SendSide> = vec![SendSide::default()];
+        // How many `Arc`s each send half of `side` has.
+        let arcs = |side: &SendSide| {
+            let count = |s: &Option<Arc<Sealer>>| s.as_ref().map_or(0, Arc::strong_count);
+            (count(&side.current), count(&side.previous))
+        };
         let mut step = |server: &Server, what: &str, changed: bool| {
             let side = server.send_side();
+            let before = arcs(&side);
             for (i, old) in seen.iter().enumerate() {
                 assert_eq!(server.is_published(old), *old == side, "{what}: side {i}");
             }
             assert!(server.is_published(&side), "{what}");
+            assert_eq!(arcs(&side), before, "{what}: is_published made no new Arc");
             server.publish(&tx);
             assert_eq!(rx.has_changed().ok(), Some(changed), "{what}");
             assert!(*rx.borrow_and_update() == side, "{what}");
+            let published = arcs(&side);
             server.publish(&tx);
             assert_eq!(rx.has_changed().ok(), Some(false), "{what}: published twice");
+            assert_eq!(arcs(&side), published, "{what}: an unchanged publish made no new Arc");
             seen.push(side);
         };
         step(&server, "no session", false);

@@ -80,7 +80,10 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
 
    On an arm64 server the build uses the NEON code of ChaCha20 (the encryption), which is much
    faster than the plain code. The source turns this on in `.cargo/config.toml`, so run the
-   script from the source folder and do not set `RUSTFLAGS`.
+   script from the source folder and do not set `RUSTFLAGS`. To check that this code encrypts
+   correctly on your server, run `~/.cargo/bin/cargo test -p linkfuse-wire aead_` in the
+   source folder, as your own user (not with `sudo`). These tests compare the encryption with
+   known answers. All of them must pass.
 
 The script also does this:
 

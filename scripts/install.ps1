@@ -124,8 +124,9 @@ function Test-LinkBelow([string] $Prefix, [string] $Path, [hashtable] $Seen) {
 # at most $DepInfoMaxBytes, one line, about $Program, every file a full path below the source
 # folder, and no file or folder on the way to it a link. Returns @{ Why; Count; Newest; Gone }.
 # Why says why the list can't be used ($null when it can). Count is how many files it lists,
-# Newest the newest of them, and Gone the first one that is not there any more.
-# This reads file times only.
+# Newest the newest of them, and Gone the first one that is not there any more. A listed
+# folder (a build script may list one) counts with its own time.
+# This reads only the list and file times.
 function Read-DepInfo([string] $DepFile, [string] $Program, [string] $SrcRoot) {
     $out = @{ Why = $null; Count = 0; Newest = $null; Gone = $null }
     $name = [IO.Path]::GetFileName($DepFile)
@@ -187,6 +188,10 @@ function Read-DepInfo([string] $DepFile, [string] $Program, [string] $SrcRoot) {
             $link = Test-LinkBelow $prefix $full $seen
             if ($link) { $out.Why = "$name lists a file that is a link, or is in a linked folder"; return $out }
             $f = New-Object IO.FileInfo $full
+            if (-not $f.Exists) {
+                $d = New-Object IO.DirectoryInfo $full
+                if ($d.Exists) { $f = $d }
+            }
             if ($null -eq $link -or -not $f.Exists) {
                 if ($null -eq $out.Gone) { $out.Gone = $full }
                 continue

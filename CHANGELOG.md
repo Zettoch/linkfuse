@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.7.1 (2026-12-04)
+
+A clean-up release: small fixes and polish from 0.7, and one older delay fixed. The tunnel's
+protocol is unchanged: a 0.7.1 PC works with a 0.7.0 server, and the other way round.
+
+### Fixed
+
+- **IPv6 sites connect at once again** (whole-system mode): on a PC without internet IPv6,
+  apps that try IPv6 first (curl, for example) waited about 200 ms on every new connection to
+  a site with an IPv6 address. Windows reports a refused connection only after about 2 s, so
+  they waited for their own timer. Now *Block* and *Route* give LinkFuse's adapter its IPv6
+  address and routes only while one of your connections has internet IPv6. Without it, Windows
+  has no internet IPv6 and apps use IPv4 at once.
+- A new tunnel key (`server pair --new-key`) no longer fails at once when a virus scanner holds
+  the old key file for a moment: LinkFuse tries again for up to 3 s.
+- The window no longer freezes while it asks Windows who you are. Until the answer comes, the
+  Tunnel card says "Checking your Windows user…". *Pair again…* is hidden while your Windows
+  user is unknown.
+- Tests that sometimes failed on a busy PC now pass every time.
+
+### Changed
+
+- Clearer *Save* texts: with the tunnel's mode Off it says new connections go direct; it says
+  when the pairing record can't be read, or when your Windows user can't be found; and a
+  setting changed outside the window that needs a restart says it applies at the next start.
+- Direct TCP connections in whole-system mode: a program's connection waits at most 20 s for
+  LinkFuse's own connect (Windows gives up after about 20 to 30 s anyway). A connect that
+  timed out is no longer answered with a reset, only one that was refused. A full table of
+  waiting connections no longer forgets all of them at once. A direct connection that never
+  got an answer is forgotten after 30 s (it was 24 hours).
+- The server: after a key change, packets already sealed with the old key are sealed again
+  with the new one, so the PC doesn't drop them. On a path with a small MTU it stops trying
+  the big batched send again on every batch. The benchmark exits with clear codes and prints
+  the server's own error.
+- The tunnel client logs one line for a batch of packets it can't open yet, not one per
+  packet.
+- `install.ps1` checks a build against the files cargo built it from (the lists in
+  `target\release`), not every source file. So an edit to a test, the server or icongen no
+  longer flags a build, and a rebuild always clears the warning.
+
+### Known limits
+
+- With `ipv6 = "block"` on a PC that has internet IPv6, apps that try IPv6 first still wait
+  their ~200 ms. IPv6 that has only a private address (such as NAT66) doesn't count as internet
+  IPv6, so it can bypass LinkFuse (rare).
+
 ## 0.7.0 (2026-11-29)
 
 A faster tunnel, and a pairing that a program running as you can't change. On an Oracle Cloud

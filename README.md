@@ -702,7 +702,8 @@ way. Its config file has its own pairing record.
   adapter scan (`links.refresh_secs`), so when a connection gets IPv6 while LinkFuse runs,
   LinkFuse refuses or carries it within a second or two. IPv6 connections opened in that
   moment go direct and stay direct until they close. IPv6 also goes direct while LinkFuse
-  can't add its address or routes; it says so in a warning and keeps trying. When IPv6 goes
+  can't add its address or routes; it says so in a warning and tries again after 5 seconds,
+  then less often, at most a minute apart. When IPv6 goes
   away, LinkFuse waits about 10 seconds before it removes them, so a connection that drops
   IPv6 for a moment doesn't make it switch back and forth. On a PC that has IPv6, apps that
   try IPv6 first still wait their ~200 ms in block mode.

@@ -35,9 +35,25 @@
 //! slow device write does not hold up the socket.
 //!
 //! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
-//! whose destination is a public address (`is_blocked_destination`); anything else is dropped.
-//! `Keepalive` is answered with a `Keepalive` on the same path, with the same payload, so the
-//! client can time each path. `PathActive` is one byte: the path id to send on.
+//! whose destination is a public address (`linkfuse_wire::is_never_tunnelled`); anything else
+//! is dropped. `Keepalive` is answered with a `Keepalive` on the same path, with the same
+//! payload, so the client can time each path. `PathActive` is one byte: the path id to send on.
+//!
+//! 0.8 features (bonding, send twice) are used only with a client that said `Hello`:
+//! - Until then the server refuses datagrams with header flags, and opens a `Control` datagram
+//!   only when it is as long as a sealed `Hello`; any other control message is dropped and moves
+//!   no path. It never sends flags or control messages to such a client (a 0.7 PC).
+//! - A `Hello` is answered with `Hello` on the same path. The client's features are kept until
+//!   a handshake starts a new client state; a rekey keeps them.
+//! - A copy (`Flags::COPY`) is delivered but never sets or moves a path's address, nor the path
+//!   to send on. Each copy counts, for the path reports, on the path it arrived on: the second
+//!   one too, though the replay window refuses it, when its bytes are those of the first.
+//! - Bonded uploads go through the session's reorder buffer (a 50 ms hold); every other counter
+//!   is noted in it. A new session releases what the old one held, then starts over.
+//! - `PathPlan` replaces the plan when every path it names is known.
+//! - While bonded or copied uploads came in the last second, a `PathReport` about uploads goes
+//!   out every 100 ms on the path to send on.
+//! - The flags of uploads teach the flow table (`flows`) how to treat the replies.
 
 use std::collections::VecDeque;
 use std::io;
@@ -46,18 +62,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use linkfuse_wire::NEVER_TUNNELLED;
-use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
+use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
+use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
+use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer};
 use linkfuse_wire::session::{
-    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Responder, Rotating, Sealer, Session,
+    HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Opened, Responder, Rotating, Sealer,
+    Session, SessionError, TAG_LEN,
 };
+use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
+use crate::flows::FlowTable;
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -80,6 +100,26 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// The warning about inits refused as old is logged at most this often.
 pub(crate) const OLD_INIT_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a bonded upload waits for a lower counter. The server cannot measure how much the
+/// paths' delays differ, so it waits half the longest hold.
+const UPLOAD_HOLD: Duration = Duration::from_millis(MAX_HOLD.as_millis() as u64 / 2);
+
+/// How often a path report goes out while bonded or copied uploads come.
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+
+/// Path reports go out until this long after the last bonded or copied upload.
+const REPORT_WHILE: Duration = Duration::from_secs(1);
+
+/// The length of a sealed `Hello`: the only control message opened before the client's
+/// `Hello`.
+const HELLO_LEN: usize = HEADER_LEN + 2 + TAG_LEN;
+
+/// How many delivered copies are remembered, so the second copy of each can be counted.
+const SEEN_COPIES: usize = 64;
+
+/// The most empty buffers kept for packets that go into the reorder buffer.
+const SPARES: usize = 64;
 
 /// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
 ///
@@ -149,14 +189,6 @@ impl Ipv4Net {
             addr: Ipv4Addr::from(u32::from(addr) & mask),
             prefix,
         })
-    }
-
-    /// A constant network. The host bits must already be zero and the prefix at most 32.
-    const fn from_parts(addr: [u8; 4], prefix: u8) -> Ipv4Net {
-        Ipv4Net {
-            addr: Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]),
-            prefix,
-        }
     }
 
     fn mask_of(prefix: u8) -> Option<u32> {
@@ -354,6 +386,10 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut download_stopped = std::pin::pin!(download_stopped);
+    // The timer for held uploads and path reports (`Server::next_wake`), and the time it is set
+    // for. Unset, it never wakes the loop: a 0.7 client never sets it.
+    let mut wake = std::pin::pin!(tokio::time::sleep(TICK));
+    let mut wake_at: Option<Instant> = None;
     loop {
         // True after a full batch: more may be waiting.
         let mut full = false;
@@ -363,14 +399,12 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
                     full = datagrams.len() >= BATCH;
                     let mut failed = None;
                     for (from, range) in datagrams.drain(..) {
-                        match server.on_datagram(socket.received(range), from) {
-                            Action::Nothing => {}
-                            Action::Send(to) => socket.queue(to, &server.out),
-                            Action::Device => {
-                                if let Err(e) = writer.push(&mut server.plain) {
-                                    failed = Some(e);
-                                }
-                            }
+                        let action = server.on_datagram(socket.received(range), from);
+                        if let Err(e) = to_device(&mut server, &mut writer, &action) {
+                            failed = Some(e);
+                        }
+                        if let Action::Send(to) = action {
+                            socket.queue(to, &server.out);
                         }
                     }
                     // Before anything of this batch goes out: once a reply or a written packet
@@ -389,9 +423,35 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
             _ = tick.tick() => {
                 let now = (server.clock)();
                 server.drop_expired(now);
+                // Packets an expired session held go out now.
+                to_device(&mut server, &mut writer, &Action::Nothing)?;
                 server.publish(&publish);
             }
+            () = &mut wake, if wake_at.is_some() => {
+                let now = (server.clock)();
+                let report = server.on_timer(now);
+                let failed = to_device(&mut server, &mut writer, &Action::Nothing).err();
+                if let Some(to) = report {
+                    socket.queue(to, &server.out);
+                }
+                server.publish(&publish);
+                socket.flush().await;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                // Set it again below, even for the same time.
+                wake_at = None;
+            }
             e = &mut download_stopped => return Err(e),
+        }
+        let next = server.next_wake();
+        if next != wake_at {
+            if let Some(at) = next {
+                let now = (server.clock)();
+                let deadline = tokio::time::Instant::now() + at.saturating_duration_since(now);
+                wake.as_mut().reset(deadline);
+            }
+            wake_at = next;
         }
         // Let the device writer run before the next batch: after a full batch, and while it has
         // `BATCH` or more packets queued. It shares this thread, and a busy socket would
@@ -713,7 +773,8 @@ async fn write_device<D: PacketDevice>(
     }
 }
 
-/// What the loop does after a datagram.
+/// What the loop does after a datagram. Besides that, it always writes `Server::released` to
+/// the device first.
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Nothing,
@@ -721,6 +782,35 @@ enum Action {
     Send(SocketAddr),
     /// Write `Server::plain` to the device.
     Device,
+}
+
+/// Hands the device packets of one step to the writer, in order: those the reorder buffer
+/// released, then `Server::plain` when the action says so. Every packet is handed over even
+/// after an error; the error is returned at the end.
+fn to_device(server: &mut Server, writer: &mut DeviceWriter, action: &Action) -> io::Result<()> {
+    let mut result = Ok(());
+    if !server.released.is_empty() {
+        // Taken out and put back, so the list keeps its room.
+        let mut released = std::mem::take(&mut server.released);
+        for mut packet in released.drain(..) {
+            if let Err(e) = writer.push(&mut packet) {
+                result = Err(e);
+            }
+            // `packet` is an empty buffer of the writer's set now (or the dropped packet):
+            // the next packet that is held goes into it.
+            if server.spares.len() < SPARES {
+                packet.clear();
+                server.spares.push(packet);
+            }
+        }
+        server.released = released;
+    }
+    if *action == Action::Device
+        && let Err(e) = writer.push(&mut server.plain)
+    {
+        result = Err(e);
+    }
+    result
 }
 
 /// A token bucket: `HANDSHAKES_PER_SECOND` tokens at most, one more every
@@ -817,7 +907,8 @@ impl SeenInits {
     }
 }
 
-/// All server state. Its size is fixed: one client, 256 path slots.
+/// All server state. Its size is bounded: one client, 256 path slots, one reorder buffer, one
+/// flow table.
 struct Server {
     keypair: StaticKeypair,
     client: PublicKey,
@@ -844,6 +935,22 @@ struct Server {
     out: Vec<u8>,
     /// The opened payload.
     plain: Vec<u8>,
+    /// The features of the client's last `Hello`, those this server knows too. `None` until
+    /// the client sends one (a 0.7 PC): then no flags and no control messages either way.
+    features: Option<Features>,
+    /// The client's plan for downloads, as it sent it: its order is the client's ranking.
+    plan: Vec<PlanEntry>,
+    /// The reorder buffer and the path counts of the client's uploads.
+    uploads: Uploads,
+    /// How the replies of the client's flows are treated, learned from its uploads.
+    flows: FlowTable,
+    /// Packets for the device that the reorder buffer released, in order. The loop writes them
+    /// before `plain`.
+    released: Vec<Vec<u8>>,
+    /// Empty buffers to take `plain`'s place when it goes into the reorder buffer.
+    spares: Vec<Vec<u8>>,
+    /// A control message being encoded.
+    control: Vec<u8>,
 }
 
 impl Server {
@@ -864,11 +971,18 @@ impl Server {
             clock,
             out: Vec::with_capacity(MAX_DATAGRAM),
             plain: Vec::with_capacity(MAX_DATAGRAM),
+            features: None,
+            plan: Vec::new(),
+            uploads: Uploads::new(),
+            flows: FlowTable::new(),
+            released: Vec::new(),
+            spares: Vec::new(),
+            control: Vec::new(),
         }
     }
 
     /// Drops an expired previous session (its keys are wiped), and all sessions once the
-    /// current one has expired.
+    /// current one has expired. Then the packets held for reordering go out at once.
     fn drop_expired(&mut self, now: Instant) {
         if self
             .sessions
@@ -877,12 +991,20 @@ impl Server {
         {
             debug!("the session expired; the client must handshake again");
             self.sessions = None;
+            self.uploads.stop(&mut self.released);
         }
     }
 
     fn on_datagram(&mut self, datagram: &[u8], from: SocketAddr) -> Action {
         let now = (self.clock)();
-        let header = match Header::parse(datagram) {
+        let hello = self.features.is_some();
+        // Flags only from a client that said Hello.
+        let parsed = if hello {
+            Header::parse_flagged(datagram)
+        } else {
+            Header::parse(datagram)
+        };
+        let header = match parsed {
             Ok((header, _)) => header,
             Err(e) => {
                 debug!(%from, error = %e, "dropped a datagram");
@@ -895,13 +1017,14 @@ impl Server {
                 debug!(%from, "dropped a handshake response: the server never starts one");
                 Action::Nothing
             }
-            Kind::Data | Kind::Keepalive | Kind::PathActive => {
-                self.on_transport(datagram, header.session, from, now)
-            }
-            // Not used yet: dropped unopened, as 0.7 dropped the unknown kind.
-            Kind::Control => {
-                debug!(%from, "dropped a control message: not supported yet");
+            // Before Hello, as 0.7 dropped the unknown kind: unopened, unless it may be the
+            // Hello itself.
+            Kind::Control if !hello && datagram.len() != HELLO_LEN => {
+                debug!(%from, "dropped a control message: the client sent no Hello yet");
                 Action::Nothing
+            }
+            Kind::Data | Kind::Keepalive | Kind::PathActive | Kind::Control => {
+                self.on_transport(datagram, header.session, from, now)
             }
         }
     }
@@ -938,10 +1061,15 @@ impl Server {
                     Some(sessions) => sessions.rotate(session),
                     None => {
                         // A new client state (first start, or a restart after the session
-                        // expired). Paths from before are stale: forget them.
+                        // expired). Paths from before are stale: forget them. The client may
+                        // be another version now: it says Hello again if it is 0.8.
                         self.paths = [None; 256];
                         self.active = None;
                         self.last = None;
+                        self.features = None;
+                        self.plan.clear();
+                        self.uploads.stop(&mut self.released);
+                        self.flows.clear();
                         self.sessions = Some(Rotating::new(session));
                     }
                 }
@@ -992,40 +1120,73 @@ impl Server {
             debug!(%from, "dropped a datagram: its session expired");
             return Action::Nothing;
         }
-        let (kind, path) = match sessions.open(datagram, &mut self.plain) {
+        let hello = self.features.is_some();
+        let opened = match sessions.open_flagged(datagram, &mut self.plain, hello) {
             Ok(opened) => opened,
+            Err(SessionError::Replayed) if hello => {
+                // The second copy of a send-twice datagram comes here too.
+                self.count_second_copy(datagram, from);
+                debug!(%from, "dropped a datagram: a replay or the second copy");
+                return Action::Nothing;
+            }
             Err(e) => {
                 debug!(%from, error = %e, "dropped a datagram");
                 return Action::Nothing;
             }
         };
-
-        // The packet authenticated: remember where this path is.
-        self.paths[usize::from(path)] = Some(from);
-        self.last = Some(path);
-
-        match kind {
-            Kind::Data => match ipv4_addresses(&self.plain) {
-                Some((src, _)) if !self.client_inner.contains(src) => {
-                    debug!("dropped a data packet: its source is not the client's address");
-                    Action::Nothing
-                }
-                Some((_, dst)) if is_blocked_destination(dst) => {
-                    debug!("dropped a data packet: its destination is not a public address");
-                    Action::Nothing
-                }
-                Some(_) => Action::Device,
-                None => {
-                    debug!("dropped a data packet: not a well-formed IPv4 packet");
-                    Action::Nothing
+        let control = match opened.kind {
+            Kind::Control => match Control::decode(&self.plain) {
+                Ok(control) => Some(control),
+                Err(e) => {
+                    debug!(error = %e, "dropped a control message");
+                    None
                 }
             },
+            _ => None,
+        };
+        let is_hello = matches!(control, Some(Control::Hello { .. }));
+        if opened.kind == Kind::Control && !hello && !is_hello {
+            debug!(%from, "dropped a control message: the client sent no Hello yet");
+            return Action::Nothing;
+        }
+
+        // The packet authenticated: remember where this path is. A copy names one path but
+        // may come on the other one, so it moves nothing; it counts on the path it came on.
+        let copy = opened.flags.contains(Flags::COPY);
+        let arrived = if copy {
+            self.path_at(from)
+        } else {
+            self.paths[usize::from(opened.path)] = Some(from);
+            self.last = Some(opened.path);
+            Some(opened.path)
+        };
+        if let Some(Control::Hello { features }) = control {
+            self.features = Some(features.intersection(Features::ALL_08));
+        }
+        if self.features.is_some() {
+            self.uploads.enter(opened.session, &mut self.released);
+            if let Some(path) = arrived {
+                self.uploads.count(path, datagram.len(), opened.counter);
+            }
+            if copy {
+                self.uploads
+                    .remember_copy(opened.counter, datagram, arrived);
+            }
+            let flagged = opened.flags.contains(Flags::BONDED) || copy;
+            if opened.kind == Kind::Data && flagged {
+                self.uploads.flagged(now);
+            }
+        }
+
+        let action = match opened.kind {
+            Kind::Data => self.on_data(&opened, now),
             Kind::Keepalive => {
+                self.note(opened.counter, now);
                 if seal(
                     &mut self.sessions,
                     now,
                     Kind::Keepalive,
-                    path,
+                    opened.path,
                     &self.plain,
                     &mut self.out,
                 ) {
@@ -1035,15 +1196,198 @@ impl Server {
                 }
             }
             Kind::PathActive => {
+                self.note(opened.counter, now);
                 match self.plain[..] {
                     [p] => self.active = Some(p),
                     _ => debug!("dropped a path change: the payload is not one byte"),
                 }
                 Action::Nothing
             }
-            // `open` never returns handshake kinds, and `on_datagram` drops control messages.
-            Kind::HandshakeInit | Kind::HandshakeResp | Kind::Control => Action::Nothing,
+            Kind::Control => {
+                self.note(opened.counter, now);
+                match control {
+                    Some(control) => self.on_control(control, opened.path, from, now),
+                    None => Action::Nothing,
+                }
+            }
+            // `open_flagged` never returns handshake kinds.
+            Kind::HandshakeInit | Kind::HandshakeResp => Action::Nothing,
+        };
+        if self.features.is_some() {
+            self.uploads.settle(&mut self.released);
         }
+        action
+    }
+
+    /// A data packet that authenticated: to the device if its addresses are allowed. A bonded
+    /// one waits in the reorder buffer; it goes out in `released`.
+    fn on_data(&mut self, opened: &Opened, now: Instant) -> Action {
+        let allowed = match ipv4_addresses(&self.plain) {
+            Some((src, _)) if !self.client_inner.contains(src) => {
+                debug!("dropped a data packet: its source is not the client's address");
+                false
+            }
+            Some((_, dst)) if is_never_tunnelled(dst) => {
+                debug!("dropped a data packet: its destination is not a public address");
+                false
+            }
+            Some(_) => true,
+            None => {
+                debug!("dropped a data packet: not a well-formed IPv4 packet");
+                false
+            }
+        };
+        if self.features.is_none() {
+            return if allowed {
+                Action::Device
+            } else {
+                Action::Nothing
+            };
+        }
+        if !allowed {
+            self.note(opened.counter, now);
+            return Action::Nothing;
+        }
+        self.flows.learn(&self.plain, opened.flags, now);
+        if opened.flags.contains(Flags::BONDED) {
+            let spare = self
+                .spares
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(MAX_DATAGRAM));
+            let packet = std::mem::replace(&mut self.plain, spare);
+            self.uploads
+                .reorder
+                .push(opened.counter, true, packet, now, &mut self.released);
+            Action::Nothing
+        } else {
+            self.note(opened.counter, now);
+            Action::Device
+        }
+    }
+
+    /// A control message from a client that said Hello (or this one is the Hello).
+    fn on_control(&mut self, control: Control, path: u8, from: SocketAddr, now: Instant) -> Action {
+        match control {
+            Control::Hello { .. } => {
+                self.control.clear();
+                Control::Hello {
+                    features: Features::ALL_08,
+                }
+                .encode(&mut self.control);
+                if seal(
+                    &mut self.sessions,
+                    now,
+                    Kind::Control,
+                    path,
+                    &self.control,
+                    &mut self.out,
+                ) {
+                    Action::Send(from)
+                } else {
+                    Action::Nothing
+                }
+            }
+            Control::PathPlan(entries) => {
+                // `decode` has checked the count, the shares and duplicates.
+                if entries
+                    .iter()
+                    .all(|e| self.paths[usize::from(e.path)].is_some())
+                {
+                    self.plan = entries;
+                } else {
+                    debug!("ignored a path plan: it names a path that is not known");
+                }
+                Action::Nothing
+            }
+            // Download reports and measuring come in later steps.
+            Control::PathReport(_)
+            | Control::MeasureRequest { .. }
+            | Control::MeasureResult { .. } => Action::Nothing,
+        }
+    }
+
+    /// Notes a counter that brought no packet to the reorder buffer, so it fills its gap.
+    fn note(&mut self, counter: u64, now: Instant) {
+        if self.features.is_some() {
+            self.uploads.reorder.note(counter, now, &mut self.released);
+        }
+    }
+
+    /// The path whose address is `from`, if any.
+    fn path_at(&self, from: SocketAddr) -> Option<u8> {
+        (0..=u8::MAX)
+            .zip(self.paths.iter())
+            .find_map(|(path, addr)| (*addr == Some(from)).then_some(path))
+    }
+
+    /// A datagram the replay window refused: when it is the second copy of a delivered copy,
+    /// it counts on the path it came on. Its bytes must be those of the first copy, which
+    /// authenticated.
+    fn count_second_copy(&mut self, datagram: &[u8], from: SocketAddr) {
+        let Ok((header, _)) = Header::parse_flagged(datagram) else {
+            return;
+        };
+        if !header.flags.contains(Flags::COPY) || self.uploads.session != Some(header.session) {
+            return;
+        }
+        if let Some(path) = self.path_at(from) {
+            self.uploads
+                .count_second_copy(header.counter, datagram, path);
+        }
+    }
+
+    /// When the loop must call `on_timer`: a held upload's hold runs out, or a path report is
+    /// due. `None`: no timer needed.
+    fn next_wake(&self) -> Option<Instant> {
+        self.features?;
+        let held = self.uploads.reorder.next_deadline();
+        match (held, self.uploads.next_report) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Releases the held uploads whose hold ran out (into `released`), and seals a path report
+    /// into `out` when one is due. Returns where to send it.
+    fn on_timer(&mut self, now: Instant) -> Option<SocketAddr> {
+        self.features?;
+        self.uploads.reorder.poll(now, &mut self.released);
+        if !self.uploads.next_report.is_some_and(|t| t <= now) {
+            return None;
+        }
+        let flowing = self
+            .uploads
+            .flagged
+            .is_some_and(|t| now.saturating_duration_since(t) < REPORT_WHILE);
+        if !flowing {
+            self.uploads.next_report = None;
+            return None;
+        }
+        self.uploads.next_report = Some(now + REPORT_EVERY);
+        let (path, to) = self.return_path()?;
+        // The counts are about the session the client sends in; report under that one only.
+        let sending = self.sessions.as_ref()?.sending().id();
+        if self.uploads.session != Some(sending) {
+            return None;
+        }
+        self.control.clear();
+        Control::PathReport(self.uploads.take_report()).encode(&mut self.control);
+        seal(
+            &mut self.sessions,
+            now,
+            Kind::Control,
+            path,
+            &self.control,
+            &mut self.out,
+        )
+        .then_some(to)
+    }
+
+    /// The paths whose address is known, by path id.
+    fn known_paths(&self) -> impl Iterator<Item = (u8, SocketAddr)> + '_ {
+        (0..=u8::MAX)
+            .zip(self.paths.iter())
+            .filter_map(|(path, addr)| addr.map(|addr| (path, addr)))
     }
 
     /// The path to send on and its address.
@@ -1071,6 +1415,9 @@ impl Server {
             current,
             previous,
             to: self.return_path(),
+            features: self.features,
+            plan: self.plan.clone(),
+            paths: self.known_paths().collect(),
         }
     }
 
@@ -1084,9 +1431,10 @@ impl Server {
         }
     }
 
-    /// True when `side` equals `send_side()`: the same send halves (by pointer) and the same
-    /// return path. It compares without taking an `Arc` of a send half: that would write to
-    /// the memory next to the send counter, which the download thread writes for every packet.
+    /// True when `side` equals `send_side()`: the same send halves (by pointer), the same
+    /// return path, features, plan and paths. It compares without taking an `Arc` of a send
+    /// half: that would write to the memory next to the send counter, which the download thread
+    /// writes for every packet.
     fn is_published(&self, side: &SendSide) -> bool {
         let holds = |held: &Option<Arc<Sealer>>, session: &Session| {
             held.as_deref().is_some_and(|s| session.has_sealer(s))
@@ -1105,12 +1453,194 @@ impl Server {
                 holds(&side.current, current) && previous
             }
         };
-        sealers && side.to == self.return_path()
+        sealers
+            && side.to == self.return_path()
+            && side.features == self.features
+            && side.plan == self.plan
+            && side.paths.iter().copied().eq(self.known_paths())
+    }
+}
+
+/// The client's uploads in one session, once it said `Hello`: the reorder buffer for bonded
+/// packets, and what each path got, for the path reports (`ReportEntry`).
+struct Uploads {
+    /// The session counted now. `None` before the first datagram and after `stop`.
+    session: Option<u32>,
+    reorder: ReorderBuffer,
+    /// True until the session's first datagram was handled: then the gaps below it are given
+    /// up, so nothing waits for counters from before the count started.
+    fresh: bool,
+    /// Per path, in the order first seen. At most `MAX_PATHS`.
+    counts: Vec<PathCount>,
+    /// The copies delivered last, at most `SEEN_COPIES`, oldest first.
+    copies: VecDeque<SeenCopy>,
+    /// When the last bonded or copied upload came.
+    flagged: Option<Instant>,
+    /// When the next path report is due. `None` while none is.
+    next_report: Option<Instant>,
+}
+
+/// What one path got in this session.
+struct PathCount {
+    path: u8,
+    /// Bytes since the last report.
+    bytes: u64,
+    /// Datagrams so far; wraps.
+    packets: u32,
+    highest: u64,
+    /// The counter of the last datagram, to find the path used least recently.
+    last: u64,
+}
+
+/// A delivered copy: its counter, the hash of its bytes, and the paths it was counted on.
+struct SeenCopy {
+    counter: u64,
+    hash: [u8; 32],
+    counted: [Option<u8>; 2],
+}
+
+impl Uploads {
+    fn new() -> Uploads {
+        let mut reorder = ReorderBuffer::new(MAX_HOLD, MAX_HELD);
+        reorder.set_hold(UPLOAD_HOLD);
+        Uploads {
+            session: None,
+            reorder,
+            fresh: false,
+            counts: Vec::new(),
+            copies: VecDeque::new(),
+            flagged: None,
+            next_report: None,
+        }
+    }
+
+    /// Makes `session` the one counted. A new one starts over: what the old one held goes to
+    /// `out` first. Within a session counters only grow, and `Rotating` refuses the old
+    /// session once the new one is used, so this happens once per rekey.
+    fn enter(&mut self, session: u32, out: &mut Vec<Vec<u8>>) {
+        if self.session == Some(session) {
+            return;
+        }
+        self.reorder.flush(out);
+        self.reorder.reset();
+        self.counts.clear();
+        self.copies.clear();
+        self.session = Some(session);
+        self.fresh = true;
+    }
+
+    /// After a datagram: on the session's first one, gives up the gaps below it. A bonded
+    /// first packet goes out at once.
+    fn settle(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.fresh {
+            self.fresh = false;
+            self.reorder.flush(out);
+        }
+    }
+
+    /// Stops counting (no session, or a new client state). What was held goes to `out`.
+    fn stop(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.reorder.flush(out);
+        self.reorder.reset();
+        self.counts.clear();
+        self.copies.clear();
+        self.session = None;
+        self.fresh = false;
+        self.flagged = None;
+        self.next_report = None;
+    }
+
+    /// A bonded or copied upload came: reports go out for the next second.
+    fn flagged(&mut self, now: Instant) {
+        self.flagged = Some(now);
+        if self.next_report.is_none() {
+            self.next_report = Some(now + REPORT_EVERY);
+        }
+    }
+
+    /// Counts a datagram of `len` bytes with `counter` on `path`.
+    fn count(&mut self, path: u8, len: usize, counter: u64) {
+        let i = match self.counts.iter().position(|c| c.path == path) {
+            Some(i) => i,
+            None => {
+                if self.counts.len() >= MAX_PATHS {
+                    // A report holds at most MAX_PATHS: forget the path used least recently.
+                    let oldest = self
+                        .counts
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, c)| c.last)
+                        .map(|(i, _)| i);
+                    if let Some(oldest) = oldest {
+                        self.counts.remove(oldest);
+                    }
+                }
+                self.counts.push(PathCount {
+                    path,
+                    bytes: 0,
+                    packets: 0,
+                    highest: 0,
+                    last: 0,
+                });
+                self.counts.len() - 1
+            }
+        };
+        let c = &mut self.counts[i];
+        c.bytes = c.bytes.saturating_add(len as u64);
+        c.packets = c.packets.wrapping_add(1);
+        c.highest = c.highest.max(counter);
+        c.last = c.last.max(counter);
+    }
+
+    /// Remembers a delivered copy, counted on `arrived`, so its second copy can be counted.
+    fn remember_copy(&mut self, counter: u64, datagram: &[u8], arrived: Option<u8>) {
+        if self.copies.len() >= SEEN_COPIES {
+            self.copies.pop_front();
+        }
+        self.copies.push_back(SeenCopy {
+            counter,
+            hash: SeenInits::hash(datagram),
+            counted: [arrived, None],
+        });
+    }
+
+    /// Counts the second copy of a delivered one on `path`, the path it came on: once, and
+    /// only when its bytes are those of the first copy.
+    fn count_second_copy(&mut self, counter: u64, datagram: &[u8], path: u8) {
+        let Some(seen) = self.copies.iter_mut().find(|c| c.counter == counter) else {
+            return;
+        };
+        if seen.counted.contains(&Some(path)) {
+            return;
+        }
+        let Some(free) = seen.counted.iter_mut().find(|p| p.is_none()) else {
+            return;
+        };
+        if seen.hash != SeenInits::hash(datagram) {
+            return;
+        }
+        *free = Some(path);
+        self.count(path, datagram.len(), counter);
+    }
+
+    /// The report about every counted path. Its byte counts start again at 0.
+    fn take_report(&mut self) -> Vec<ReportEntry> {
+        self.counts
+            .iter_mut()
+            .map(|c| ReportEntry {
+                path: c.path,
+                bytes: std::mem::take(&mut c.bytes),
+                packets: c.packets,
+                highest: c.highest,
+                // The server cannot measure it: the PC adds its own rise (ruling R5).
+                owd_rise_us: 0,
+            })
+            .collect()
     }
 }
 
 /// What the download loop sends with, as the upload loop last published it. It holds the send
-/// halves only: the receive keys, the replay windows and the paths stay with `Server`.
+/// halves only: the receive keys and the replay windows stay with `Server`.
 #[derive(Debug, Clone, Default)]
 struct SendSide {
     /// The current session's send half. `None` without a session.
@@ -1120,6 +1650,13 @@ struct SendSide {
     previous: Option<Arc<Sealer>>,
     /// The path to send on and its address (`Server::return_path`).
     to: Option<(u8, SocketAddr)>,
+    /// The client's features; `None` before its `Hello`: then nothing but flag-less data and
+    /// keepalives may be sent.
+    features: Option<Features>,
+    /// The client's plan for downloads, in its order.
+    plan: Vec<PlanEntry>,
+    /// Every path whose address an authenticated datagram set, by path id.
+    paths: Vec<(u8, SocketAddr)>,
 }
 
 /// The same send half, not just an equal one.
@@ -1136,6 +1673,9 @@ impl PartialEq for SendSide {
         same_sealer(&self.current, &other.current)
             && same_sealer(&self.previous, &other.previous)
             && self.to == other.to
+            && self.features == other.features
+            && self.plan == other.plan
+            && self.paths == other.paths
     }
 }
 
@@ -1254,26 +1794,11 @@ fn seal(
     true
 }
 
-/// Destinations the server never forwards to. The PC sends these ranges directly, never
-/// through the tunnel, so only a misused key or a bug could ask for them. On a cloud VM they
-/// reach the metadata service (169.254.169.254, with the VM's credentials) and the cloud's
-/// private networks. The install script's nftables rules drop the same list. The list is
-/// [`linkfuse_wire::NEVER_TUNNELLED`], shared with the PC's splitter.
-const BLOCKED_DESTINATIONS: [Ipv4Net; NEVER_TUNNELLED.len()] = {
-    let mut out = [Ipv4Net::from_parts([0, 0, 0, 0], 0); NEVER_TUNNELLED.len()];
-    let mut i = 0;
-    while i < NEVER_TUNNELLED.len() {
-        let (addr, prefix) = NEVER_TUNNELLED[i];
-        out[i] = Ipv4Net::from_parts(addr.octets(), prefix);
-        i += 1;
-    }
-    out
-};
-
-/// True when the server must not forward a packet to `dst`.
-fn is_blocked_destination(dst: Ipv4Addr) -> bool {
-    BLOCKED_DESTINATIONS.iter().any(|net| net.contains(dst))
-}
+// Destinations the server never forwards to: `linkfuse_wire::is_never_tunnelled`. The PC sends
+// these ranges directly, never through the tunnel, so only a misused key or a bug could ask for
+// them. On a cloud VM they reach the metadata service (169.254.169.254, with the VM's
+// credentials) and the cloud's private networks. The install script's nftables rules drop the
+// same list (`linkfuse_wire::NEVER_TUNNELLED`, shared with the PC's splitter).
 
 /// The source and destination addresses of a well-formed IPv4 packet: version 4, a header of at
 /// least 20 bytes that fits in the packet, and a total length equal to the packet's length.

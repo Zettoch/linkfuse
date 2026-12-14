@@ -8,6 +8,7 @@ mod batch;
 pub mod cli;
 pub mod config;
 mod core;
+mod flows;
 pub mod keyfile;
 pub mod testing;
 

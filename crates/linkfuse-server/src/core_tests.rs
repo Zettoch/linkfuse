@@ -832,13 +832,14 @@ fn blocked_destinations_are_the_local_and_special_ranges() {
         ([224, 0, 0, 0], [255, 255, 255, 255]),       // multicast, reserved, broadcast
     ];
     for (first, last) in ranges {
-        assert!(is_blocked_destination(Ipv4Addr::from(first)), "{first:?}");
-        assert!(is_blocked_destination(Ipv4Addr::from(last)), "{last:?}");
+        assert!(is_never_tunnelled(Ipv4Addr::from(first)), "{first:?}");
+        assert!(is_never_tunnelled(Ipv4Addr::from(last)), "{last:?}");
     }
-    assert!(is_blocked_destination(Ipv4Addr::new(169, 254, 169, 254)));
-    // The constants have no host bits set.
-    for net in BLOCKED_DESTINATIONS {
-        assert_eq!(Ipv4Net::new(net.addr(), net.prefix()), Some(net), "{net:?}");
+    assert!(is_never_tunnelled(Ipv4Addr::new(169, 254, 169, 254)));
+    // The shared list has no host bits set.
+    for (addr, prefix) in linkfuse_wire::NEVER_TUNNELLED {
+        let net = Ipv4Net::new(addr, prefix).expect("a prefix of at most 32");
+        assert_eq!((net.addr(), net.prefix()), (addr, prefix));
     }
     // Public addresses, including the neighbours of each range, pass.
     for ip in [
@@ -864,7 +865,7 @@ fn blocked_destinations_are_the_local_and_special_ranges() {
         [198, 20, 0, 0],
         [223, 255, 255, 255],
     ] {
-        assert!(!is_blocked_destination(Ipv4Addr::from(ip)), "{ip:?}");
+        assert!(!is_never_tunnelled(Ipv4Addr::from(ip)), "{ip:?}");
     }
 }
 
@@ -1510,22 +1511,22 @@ fn blocked_range_edges_and_public_neighbours_by_test_addresses() {
         ([198, 17, 255, 255], [198, 18, 0, 0], [198, 19, 255, 255], [198, 20, 0, 0]),
         ([223, 255, 255, 255], [224, 0, 0, 0], [255, 255, 255, 255], [0, 0, 0, 0]),
     ] {
-        assert!(is_blocked_destination(Ipv4Addr::from(first)), "first {first:?}");
-        assert!(is_blocked_destination(Ipv4Addr::from(last)), "last {last:?}");
+        assert!(is_never_tunnelled(Ipv4Addr::from(first)), "first {first:?}");
+        assert!(is_never_tunnelled(Ipv4Addr::from(last)), "last {last:?}");
         // 255.255.255.255 and 0.0.0.0 are the wrap-around neighbours of the first and last
         // ranges and are blocked themselves; every other neighbour is public.
         for outside in [before, after] {
             let wraps = outside == [255, 255, 255, 255] || outside == [0, 0, 0, 0];
-            assert_eq!(is_blocked_destination(Ipv4Addr::from(outside)), wraps, "{outside:?}");
+            assert_eq!(is_never_tunnelled(Ipv4Addr::from(outside)), wraps, "{outside:?}");
         }
     }
-    assert!(is_blocked_destination(Ipv4Addr::BROADCAST));
-    assert!(!is_blocked_destination(Ipv4Addr::new(1, 1, 1, 1)));
+    assert!(is_never_tunnelled(Ipv4Addr::BROADCAST));
+    assert!(!is_never_tunnelled(Ipv4Addr::new(1, 1, 1, 1)));
     // The documentation ranges (192.0.2/24, 198.51.100/24, 203.0.113/24) are not blocked on
     // purpose: the other tests use 203.0.113.9 as a public destination.
-    assert!(!is_blocked_destination(Ipv4Addr::new(203, 0, 113, 10)));
-    assert!(!is_blocked_destination(Ipv4Addr::new(192, 0, 2, 1)));
-    assert!(!is_blocked_destination(Ipv4Addr::new(198, 51, 100, 1)));
+    assert!(!is_never_tunnelled(Ipv4Addr::new(203, 0, 113, 10)));
+    assert!(!is_never_tunnelled(Ipv4Addr::new(192, 0, 2, 1)));
+    assert!(!is_never_tunnelled(Ipv4Addr::new(198, 51, 100, 1)));
 }
 
 #[tokio::test]
@@ -1658,10 +1659,28 @@ async fn old_init_from_the_paired_pc_is_warned_once_a_minute() {
 
 #[test]
 fn blocked_destinations_are_the_shared_never_tunnelled_list() {
-    // One list for both sides: what the server refuses, the PC always sends directly.
-    assert_eq!(BLOCKED_DESTINATIONS.len(), linkfuse_wire::NEVER_TUNNELLED.len());
-    for (net, (addr, prefix)) in BLOCKED_DESTINATIONS.iter().zip(linkfuse_wire::NEVER_TUNNELLED) {
-        assert_eq!((net.addr(), net.prefix()), (addr, prefix));
+    // One list for both sides: what the server refuses, the PC always sends directly. Data to
+    // the first and last address of each range is dropped; the neighbours pass.
+    let now = Instant::now();
+    let from = SocketAddr::from(([192, 0, 2, 7], 4000));
+    let (mut server, client, server_key) = bare_server(Arc::new(move || now));
+    let mut s = bare_handshake(&mut server, &client, &server_key, from, now);
+    let mut send = |dst: u32| {
+        let mut out = Vec::new();
+        let packet = ipv4_to(CLIENT_IP, dst.to_be_bytes(), 28, 1);
+        s.seal(Kind::Data, 0, &packet, &mut out).expect("seal");
+        server.on_datagram(&out, from)
+    };
+    for (addr, prefix) in linkfuse_wire::NEVER_TUNNELLED {
+        let first = u32::from(addr);
+        let last = first | (u32::MAX >> prefix);
+        assert_eq!(send(first), Action::Nothing, "{addr}/{prefix}");
+        assert_eq!(send(last), Action::Nothing, "{addr}/{prefix}");
+        for outside in [first.wrapping_sub(1), last.wrapping_add(1)] {
+            let blocked = linkfuse_wire::is_never_tunnelled(outside.into());
+            let want = if blocked { Action::Nothing } else { Action::Device };
+            assert_eq!(send(outside), want, "{outside:#x}");
+        }
     }
 }
 
@@ -3091,4 +3110,585 @@ async fn a_panic_in_the_download_loop_makes_run_threads_fail() {
         .expect("the join task");
     let result = joined.expect("run_threads itself did not panic");
     assert!(result.is_err(), "run_threads returns an error");
+}
+
+// ---- 0.8: Hello, flags, copies, reorder, plan, path reports, flows ----
+
+mod features {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
+    use linkfuse_wire::frame::Flags;
+    use linkfuse_wire::session::Opened;
+
+    use super::*;
+
+    /// The PC's two paths. Test addresses: nothing is sent.
+    const A: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 4000);
+    const B: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)), 4001);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A server without sockets, its clock (set by the test), and the client's session.
+    /// Path 0 is at `A`: a keepalive from there confirmed the session.
+    struct Bare {
+        server: Server,
+        client: Session,
+        keys: StaticKeypair,
+        server_key: PublicKey,
+        start: Instant,
+        offset: Arc<AtomicU64>,
+    }
+
+    impl Bare {
+        fn new() -> Bare {
+            let start = Instant::now();
+            let offset = Arc::new(AtomicU64::new(0));
+            let off = offset.clone();
+            let clock: Clock = Arc::new(move || start + ms(off.load(Ordering::SeqCst)));
+            let (mut server, keys, server_key) = bare_server(clock);
+            let client = bare_handshake(&mut server, &keys, &server_key, A, start);
+            let mut b = Bare {
+                server,
+                client,
+                keys,
+                server_key,
+                start,
+                offset,
+            };
+            let k = b.seal(Kind::Keepalive, 0, Flags::NONE, b"k");
+            assert_eq!(b.server.on_datagram(&k, A), Action::Send(A));
+            b
+        }
+
+        fn now(&self) -> Instant {
+            self.start + ms(self.offset.load(Ordering::SeqCst))
+        }
+
+        /// Sets the clock to `n` ms after the start.
+        fn at(&self, n: u64) {
+            self.offset.store(n, Ordering::SeqCst);
+        }
+
+        fn seal(&mut self, kind: Kind, path: u8, flags: Flags, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            self.client
+                .sealer()
+                .seal_flagged(kind, path, flags, payload, &mut out)
+                .expect("seal");
+            out
+        }
+
+        fn data(&mut self, path: u8, flags: Flags, packet: &[u8]) -> Vec<u8> {
+            self.seal(Kind::Data, path, flags, packet)
+        }
+
+        fn control(&mut self, path: u8, c: &Control) -> Vec<u8> {
+            let mut payload = Vec::new();
+            c.encode(&mut payload);
+            self.seal(Kind::Control, path, Flags::NONE, &payload)
+        }
+
+        /// Gives the server one datagram. Returns its action and the packets for the device,
+        /// in the order the loop writes them.
+        fn feed(&mut self, datagram: &[u8], from: SocketAddr) -> (Action, Vec<Vec<u8>>) {
+            let action = self.server.on_datagram(datagram, from);
+            let mut written = std::mem::take(&mut self.server.released);
+            if action == Action::Device {
+                written.push(self.server.plain.clone());
+            }
+            (action, written)
+        }
+
+        /// The timer, as the loop runs it: where a report goes, and the packets for the device.
+        fn timer(&mut self) -> (Option<SocketAddr>, Vec<Vec<u8>>) {
+            let to = self.server.on_timer(self.now());
+            (to, std::mem::take(&mut self.server.released))
+        }
+
+        /// Opens what the server last sealed, as the client.
+        fn open_reply(&mut self) -> (Opened, Option<Control>) {
+            let mut plain = Vec::new();
+            let opened = self
+                .client
+                .open_flagged(&self.server.out, &mut plain, true)
+                .expect("the reply opens");
+            let control = (opened.kind == Kind::Control)
+                .then(|| Control::decode(&plain).expect("a control message"));
+            (opened, control)
+        }
+
+        /// The client says `Hello` from `from` on `path`. Returns the server's answer.
+        fn hello(&mut self, from: SocketAddr, path: u8) -> Control {
+            let d = self.control(
+                path,
+                &Control::Hello {
+                    features: Features::ALL_08,
+                },
+            );
+            assert_eq!(self.server.on_datagram(&d, from), Action::Send(from));
+            let (opened, control) = self.open_reply();
+            assert_eq!(
+                (opened.kind, opened.path, opened.flags),
+                (Kind::Control, path, Flags::NONE)
+            );
+            control.expect("an answer")
+        }
+
+        /// The server's flags for a reply to `upload`, now.
+        fn treatment(&self, reply: &[u8]) -> Flags {
+            self.server.flows.treatment(reply, self.now())
+        }
+    }
+
+    /// A UDP packet from the client's port `sport` to 203.0.113.9:`dport`; `tag` is its last
+    /// byte.
+    fn udp(sport: u16, dport: u16, tag: u8) -> Vec<u8> {
+        let mut p = ipv4_from(CLIENT_IP, 40, tag);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p
+    }
+
+    /// A reply to `udp(sport, dport, _)`.
+    fn udp_reply(sport: u16, dport: u16) -> Vec<u8> {
+        let mut p = ipv4_to([203, 0, 113, 9], CLIENT_IP, 40, 0);
+        p[20..22].copy_from_slice(&dport.to_be_bytes());
+        p[22..24].copy_from_slice(&sport.to_be_bytes());
+        p
+    }
+
+    fn plan_entry(path: u8, share: u16, overflow: bool, copies: bool) -> PlanEntry {
+        PlanEntry {
+            path,
+            share,
+            overflow,
+            copies,
+        }
+    }
+
+    fn counter_of(datagram: &[u8]) -> u64 {
+        Header::parse_flagged(datagram).expect("header").0.counter
+    }
+
+    /// A client that never says `Hello` (0.7) gets only flag-less datagrams and never a
+    /// control message, whatever it sends (Review Focus 4).
+    #[tokio::test]
+    async fn a_0_7_client_never_sees_flags_or_control() {
+        let mut h = Harness::start().await;
+        let a = h.socket().await;
+        let b = h.socket().await;
+        let mut s = h.handshake(&a).await;
+        let mut got = Vec::new();
+        h.send(&a, &mut s, Kind::Data, 0, &ipv4(1)).await;
+        assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+        for tag in 1..20 {
+            h.dev.inject(&to_client(tag)).await.expect("inject");
+            got.push(recv_within(&a, ARRIVE).await.expect("a download"));
+        }
+        h.send(&b, &mut s, Kind::Keepalive, 1, b"k1").await;
+        got.push(recv_within(&b, ARRIVE).await.expect("a keepalive answer"));
+        h.send(&a, &mut s, Kind::PathActive, 0, &[1]).await;
+        barrier(&h, &a, &mut s, 0).await;
+        h.dev.inject(&to_client(30)).await.expect("inject");
+        got.push(recv_within(&b, ARRIVE).await.expect("a download on path 1"));
+        // A bonded upload and a copy are dropped unopened, and bring nothing back.
+        for flags in [Flags::BONDED, Flags::COPY.union(Flags::TWICE)] {
+            let mut d = Vec::new();
+            s.sealer()
+                .seal_flagged(Kind::Data, 0, flags, &ipv4(2), &mut d)
+                .expect("seal");
+            a.send_to(&d, h.addr).await.expect("send");
+        }
+        assert_eq!(h.dev.next_written(SILENCE).await, None);
+        assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+        assert_eq!(recv_within(&b, Duration::from_millis(100)).await, None);
+        for d in &got {
+            // `parse` is 0.7's: it refuses any flag.
+            let (header, _) = Header::parse(d).expect("a header without flags");
+            assert_ne!(header.kind, Kind::Control);
+        }
+    }
+
+    /// Before the client's `Hello`, a control message is dropped before it is opened (0.7
+    /// dropped the unknown kind): it moves no path and gets no reply. Only one as short as a
+    /// `Hello` is opened, and only a `Hello` counts.
+    #[test]
+    fn a_control_message_before_hello_is_dropped_unopened() {
+        let mut b = Bare::new();
+        let full = vec![plan_entry(0, 1000, false, false)];
+        let plan = b.control(0, &Control::PathPlan(full.clone()));
+        let before = b.server.send_side();
+        assert_eq!(b.feed(&plan, B), (Action::Nothing, vec![]));
+        // As short as a Hello: opened, but not a Hello.
+        let empty = b.control(6, &Control::PathPlan(vec![]));
+        assert_eq!(b.feed(&empty, B), (Action::Nothing, vec![]));
+        assert_eq!(b.server.send_side(), before);
+        assert_eq!((b.server.paths[0], b.server.paths[6]), (Some(A), None));
+        assert_eq!(b.server.features, None);
+        // After Hello the same plan datagram is opened and taken: its counter was not used.
+        b.hello(A, 0);
+        assert_eq!(b.feed(&plan, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.plan, full);
+    }
+
+    #[test]
+    fn hello_is_answered_and_enables_flags() {
+        let mut b = Bare::new();
+        // Before Hello a flagged datagram is refused.
+        let bonded = b.data(0, Flags::BONDED, &ipv4(1));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![]));
+        // A Hello on path 1 from B: answered there with every 0.8 feature, and the path is set.
+        assert_eq!(
+            b.hello(B, 1),
+            Control::Hello {
+                features: Features::ALL_08
+            }
+        );
+        assert_eq!(b.server.paths[1], Some(B));
+        assert_eq!(b.server.send_side().features, Some(Features::ALL_08));
+        // Now flagged datagrams are taken.
+        let bonded = b.data(0, Flags::BONDED, &ipv4(2));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![ipv4(2)]));
+        let copy = b.data(0, Flags::COPY.union(Flags::TWICE), &ipv4(3));
+        assert_eq!(b.feed(&copy, A), (Action::Device, vec![ipv4(3)]));
+        // A Hello keeps only the features this server knows too.
+        let d = b.control(
+            0,
+            &Control::Hello {
+                features: Features(0xF1),
+            },
+        );
+        assert_eq!(b.server.on_datagram(&d, A), Action::Send(A));
+        assert_eq!(b.server.features, Some(Features::BONDING));
+        // A rekey keeps them; a new client state (after the session expired) forgets them.
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        assert_eq!(b.server.features, Some(Features::BONDING));
+        b.at(200_000);
+        b.server.drop_expired(b.now());
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        assert_eq!(b.server.features, None);
+        assert_eq!(b.server.send_side().features, None);
+        let bonded = b.data(0, Flags::BONDED, &ipv4(4));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![]));
+    }
+
+    #[test]
+    fn a_copy_never_moves_a_path() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let copy = Flags::COPY.union(Flags::TWICE);
+        // A copy on path 0 from B: delivered; path 0 stays at A, and replies go there.
+        let d = b.data(0, copy, &ipv4(1));
+        assert_eq!(b.feed(&d, B), (Action::Device, vec![ipv4(1)]));
+        assert_eq!(b.server.send_side().to, Some((0, A)));
+        // A copy never makes a path either, nor the path to send on.
+        let d = b.data(3, copy, &ipv4(2));
+        assert_eq!(b.feed(&d, B), (Action::Device, vec![ipv4(2)]));
+        let side = b.server.send_side();
+        assert_eq!(side.paths, vec![(0, A)]);
+        assert_eq!(side.to, Some((0, A)));
+        // Without COPY the same datagram moves path 3 to B.
+        let d = b.data(3, Flags::NONE, &ipv4(3));
+        assert_eq!(b.feed(&d, B), (Action::Device, vec![ipv4(3)]));
+        assert_eq!(b.server.send_side().paths, vec![(0, A), (3, B)]);
+        assert_eq!(b.server.send_side().to, Some((3, B)));
+    }
+
+    #[test]
+    fn bonded_uploads_are_reordered_before_the_device() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let [d1, d2, d3] = [1, 2, 3].map(|t| b.data(0, Flags::BONDED, &ipv4(t)));
+        assert_eq!(b.feed(&d3, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&d1, A), (Action::Nothing, vec![ipv4(1)]));
+        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![ipv4(2), ipv4(3)]));
+        // A gap that is never filled: the packet above it waits 50 ms, then goes.
+        let _lost = b.data(0, Flags::BONDED, &ipv4(4));
+        let d5 = b.data(0, Flags::BONDED, &ipv4(5));
+        assert_eq!(b.feed(&d5, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.next_wake(), Some(b.start + ms(50)));
+        b.at(49);
+        assert_eq!(b.timer(), (None, vec![]));
+        b.at(50);
+        assert_eq!(b.timer(), (None, vec![ipv4(5)]));
+        // An upload without BONDED is never held, even above a gap.
+        let _lost = b.data(0, Flags::BONDED, &ipv4(6));
+        let d7 = b.data(0, Flags::NONE, &ipv4(7));
+        assert_eq!(b.feed(&d7, A), (Action::Device, vec![ipv4(7)]));
+    }
+
+    /// Datagrams that carry no data packet (keepalives, control messages) fill their gap.
+    #[test]
+    fn a_keepalive_fills_its_gap_in_the_order() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let k = b.seal(Kind::Keepalive, 0, Flags::NONE, b"k");
+        let d = b.data(0, Flags::BONDED, &ipv4(1));
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&k, A), (Action::Send(A), vec![ipv4(1)]));
+    }
+
+    /// A rekey while bonded uploads are held (Review Focus 2): the old session's held packets
+    /// go out at once when the new session starts, nothing is held for ever, and nothing comes
+    /// out twice.
+    #[test]
+    fn a_new_session_resets_the_reorder() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let d1 = b.data(0, Flags::BONDED, &ipv4(1));
+        let d2 = b.data(0, Flags::BONDED, &ipv4(2));
+        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
+        // The client rekeys and uses the new session at once; its counters start at 0 again.
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        let [e0, e1, e2] = [10, 11, 12].map(|t| b.data(0, Flags::BONDED, &ipv4(t)));
+        assert_eq!(counter_of(&e0), 0);
+        assert_eq!(b.feed(&e0, A), (Action::Nothing, vec![ipv4(2), ipv4(10)]));
+        assert_eq!(b.server.uploads.reorder.next_deadline(), None);
+        // The old session is gone: its late packet and a copy of the held one are refused.
+        assert_eq!(b.feed(&d1, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
+        // The new session is put in order by its own counters.
+        assert_eq!(b.feed(&e2, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&e1, A), (Action::Nothing, vec![ipv4(11), ipv4(12)]));
+        assert_eq!(b.server.features, Some(Features::ALL_08));
+    }
+
+    /// When the session expires, held packets go out at once instead of being lost.
+    #[test]
+    fn held_uploads_are_delivered_when_the_session_expires() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let _lost = b.data(0, Flags::BONDED, &ipv4(1));
+        let d2 = b.data(0, Flags::BONDED, &ipv4(2));
+        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
+        b.at(180_000);
+        b.server.drop_expired(b.now());
+        assert_eq!(std::mem::take(&mut b.server.released), vec![ipv4(2)]);
+        assert_eq!(b.server.next_wake(), None);
+    }
+
+    #[test]
+    fn a_bad_plan_is_ignored() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        // Path 1 is not known yet: the whole plan is ignored.
+        let unknown = vec![plan_entry(0, 600, false, true), plan_entry(1, 400, true, false)];
+        let d = b.control(0, &Control::PathPlan(unknown));
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert!(b.server.plan.is_empty());
+        // Once path 1 is known, the plan is taken as given, in its order.
+        let k = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k1");
+        assert_eq!(b.feed(&k, B), (Action::Send(B), vec![]));
+        let good = vec![plan_entry(1, 400, true, false), plan_entry(0, 600, false, true)];
+        let d = b.control(0, &Control::PathPlan(good.clone()));
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.plan, good);
+        assert_eq!(b.server.send_side().plan, good);
+        // Shares over 1000, a path twice, more than MAX_PATHS entries, an unknown bit, cut
+        // short: the plan stays as it was.
+        let mut nine = vec![2u8, 9];
+        for path in 0..9 {
+            nine.extend_from_slice(&[path, 0, 0, 0]);
+        }
+        let bad: [&[u8]; 5] = [
+            &[2, 2, 0, 0x01, 0xF4, 0, 1, 0x01, 0xF5, 0],
+            &[2, 2, 0, 0, 1, 0, 0, 0, 1, 0],
+            &nine,
+            &[2, 1, 0, 0, 1, 0x04],
+            &[2, 1, 0, 0],
+        ];
+        for payload in bad {
+            let d = b.seal(Kind::Control, 0, Flags::NONE, payload);
+            assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]), "{payload:?}");
+            assert_eq!(b.server.plan, good, "{payload:?}");
+        }
+        // An empty plan is a plan: no path for bonded downloads.
+        let d = b.control(0, &Control::PathPlan(vec![]));
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert!(b.server.plan.is_empty());
+    }
+
+    #[test]
+    fn reports_only_while_bonded_traffic_flows() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        // Plain uploads: nothing to report.
+        let plain = b.data(0, Flags::NONE, &ipv4(1));
+        assert_eq!(b.feed(&plain, A), (Action::Device, vec![ipv4(1)]));
+        assert_eq!(b.server.next_wake(), None);
+        b.at(500);
+        assert_eq!(b.timer(), (None, vec![]));
+        // A bonded upload at 1 s: a report every 100 ms on the path to send on, for 1 s.
+        b.at(1_000);
+        let bonded = b.data(0, Flags::BONDED, &ipv4(2));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![ipv4(2)]));
+        assert_eq!(b.server.next_wake(), Some(b.start + ms(1_100)));
+        b.at(1_099);
+        assert_eq!(b.timer(), (None, vec![]));
+        b.at(1_100);
+        assert_eq!(b.timer(), (Some(A), vec![]));
+        let (opened, report) = b.open_reply();
+        assert_eq!((opened.path, opened.flags), (0, Flags::NONE));
+        // Counted since the Hello: the Hello, the plain upload and the bonded one.
+        let highest = counter_of(&bonded);
+        let bytes = (HELLO_LEN + plain.len() + bonded.len()) as u64;
+        let entry = |bytes| ReportEntry {
+            path: 0,
+            bytes,
+            packets: 3,
+            highest,
+            owd_rise_us: 0,
+        };
+        assert_eq!(report, Some(Control::PathReport(vec![entry(bytes)])));
+        // The next one: nothing new arrived, so no bytes, the same totals.
+        b.at(1_200);
+        assert_eq!(b.timer().0, Some(A));
+        assert_eq!(b.open_reply().1, Some(Control::PathReport(vec![entry(0)])));
+        // Up to 1 s after the last bonded upload; then they stop.
+        for t in (1_300..2_000).step_by(100) {
+            b.at(t);
+            assert_eq!(b.timer().0, Some(A), "at {t} ms");
+        }
+        b.at(2_000);
+        assert_eq!(b.timer().0, None);
+        assert_eq!(b.server.next_wake(), None);
+        // A copy starts them again.
+        b.at(5_000);
+        let copy = b.data(0, Flags::COPY.union(Flags::TWICE), &ipv4(3));
+        assert_eq!(b.feed(&copy, A), (Action::Device, vec![ipv4(3)]));
+        b.at(5_100);
+        assert_eq!(b.timer().0, Some(A));
+    }
+
+    /// A send-twice datagram comes twice, once per path. Each copy counts on the path it came
+    /// on, though the replay window refuses the second one; nothing else counts.
+    #[test]
+    fn each_copy_counts_on_the_path_it_came_on() {
+        let mut b = Bare::new();
+        let k = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k1");
+        assert_eq!(b.feed(&k, B), (Action::Send(B), vec![]));
+        b.hello(A, 0);
+        let copy = b.data(0, Flags::COPY.union(Flags::TWICE), &ipv4(1));
+        assert_eq!(b.feed(&copy, B), (Action::Device, vec![ipv4(1)]));
+        // A changed datagram with the same header is not the copy: not counted.
+        let mut forged = copy.clone();
+        if let Some(last) = forged.last_mut() {
+            *last ^= 1;
+        }
+        assert_eq!(b.feed(&forged, A), (Action::Nothing, vec![]));
+        // The real second copy is counted; a third one is not.
+        assert_eq!(b.feed(&copy, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&copy, A), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&copy, B), (Action::Nothing, vec![]));
+        // A path that got no copy counts only its own datagrams.
+        let c = b.data(2, Flags::NONE, &ipv4(2));
+        let third = SocketAddr::from(([192, 0, 2, 9], 4002));
+        assert_eq!(b.feed(&c, third), (Action::Device, vec![ipv4(2)]));
+        assert_eq!(b.feed(&copy, third), (Action::Nothing, vec![]));
+        // The report goes on the path to send on: the last one used, path 2.
+        b.at(100);
+        assert_eq!(b.timer().0, Some(third));
+        let Some(Control::PathReport(entries)) = b.open_reply().1 else {
+            panic!("a path report");
+        };
+        let counter = counter_of(&copy);
+        let entry = |path, bytes: usize, packets, highest| ReportEntry {
+            path,
+            bytes: bytes as u64,
+            packets,
+            highest,
+            owd_rise_us: 0,
+        };
+        assert_eq!(
+            entries,
+            vec![
+                entry(0, HELLO_LEN + copy.len(), 2, counter),
+                entry(1, copy.len(), 1, counter),
+                entry(2, c.len(), 1, counter_of(&c)),
+            ]
+        );
+    }
+
+    #[test]
+    fn flags_learned_from_uploads_apply_to_replies() {
+        let mut b = Bare::new();
+        // Before Hello nothing is learned: a 0.7 client's replies stay normal.
+        let d = b.data(0, Flags::NONE, &udp(5000, 443, 1));
+        assert_eq!(b.feed(&d, A).0, Action::Device);
+        assert_eq!(b.server.flows.len(), 0);
+        b.hello(A, 0);
+        let d = b.data(0, Flags::BONDED, &udp(5000, 443, 2));
+        b.feed(&d, A);
+        let game = Flags::TWICE.union(Flags::COPY).union(Flags::INTERACTIVE);
+        let d = b.data(0, game, &udp(6000, 3074, 3));
+        b.feed(&d, A);
+        assert_eq!(b.treatment(&udp_reply(5000, 443)), Flags::BONDED);
+        assert_eq!(
+            b.treatment(&udp_reply(6000, 3074)),
+            Flags::TWICE.union(Flags::INTERACTIVE)
+        );
+        assert_eq!(b.treatment(&udp_reply(7000, 443)), Flags::NONE);
+        // An upload that is dropped (not from the client's address) teaches nothing.
+        let mut foreign = udp(8000, 443, 4);
+        foreign[12..16].copy_from_slice(&[198, 18, 0, 9]);
+        let d = b.data(0, Flags::BONDED, &foreign);
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.flows.len(), 2);
+        // An unflagged upload of the flow makes its replies normal again.
+        let d = b.data(0, Flags::NONE, &udp(5000, 443, 5));
+        b.feed(&d, A);
+        assert_eq!(b.treatment(&udp_reply(5000, 443)), Flags::NONE);
+    }
+
+    /// The loop itself: the timer releases a held upload with no other datagram coming, and
+    /// path reports go out while bonded uploads flow, then stop.
+    #[tokio::test]
+    async fn the_loop_releases_held_uploads_and_sends_reports_on_its_own() {
+        let mut h = Harness::start().await;
+        let sock = h.socket().await;
+        let mut s = h.handshake(&sock).await;
+        let mut payload = Vec::new();
+        Control::Hello {
+            features: Features::ALL_08,
+        }
+        .encode(&mut payload);
+        h.send(&sock, &mut s, Kind::Control, 0, &payload).await;
+        let d = recv_within(&sock, ARRIVE).await.expect("the answer to Hello");
+        let mut plain = Vec::new();
+        let opened = s.open_flagged(&d, &mut plain, true).expect("it opens");
+        assert_eq!(opened.kind, Kind::Control);
+        assert_eq!(
+            Control::decode(&plain),
+            Ok(Control::Hello {
+                features: Features::ALL_08
+            })
+        );
+        let mut lost = Vec::new();
+        s.sealer()
+            .seal_flagged(Kind::Data, 0, Flags::BONDED, &ipv4(1), &mut lost)
+            .expect("seal");
+        let mut d = Vec::new();
+        s.sealer()
+            .seal_flagged(Kind::Data, 0, Flags::BONDED, &ipv4(2), &mut d)
+            .expect("seal");
+        sock.send_to(&d, h.addr).await.expect("send");
+        assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(2)));
+        let mut reports = 0;
+        while let Some(d) = recv_within(&sock, ms(500)).await {
+            let o = s.open_flagged(&d, &mut plain, true).expect("it opens");
+            assert_eq!(o.kind, Kind::Control);
+            assert!(matches!(
+                Control::decode(&plain),
+                Ok(Control::PathReport(_))
+            ));
+            reports += 1;
+        }
+        assert!((3..=11).contains(&reports), "{reports} reports");
+    }
 }

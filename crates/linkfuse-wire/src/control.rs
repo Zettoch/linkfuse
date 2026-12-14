@@ -7,11 +7,13 @@
 //!
 //! Layout: one type byte, then fixed-size fields, big-endian. A path plan or a path report is
 //! a count byte and that many entries. Decoding is strict: a message with a wrong length,
-//! unknown bits in an entry, a duplicate path or more than `MAX_PATHS` entries is refused.
+//! unknown bits in an entry, a counter out of range, a duplicate path or more than `MAX_PATHS`
+//! entries is refused.
 //! Decoding never panics and allocates only the entry list.
 
 use std::net::Ipv4Addr;
 
+use crate::session::REKEY_AFTER_MESSAGES;
 use crate::{MAX_PATHS, is_never_tunnelled};
 
 /// The features one side offers in its `Hello`.
@@ -57,15 +59,24 @@ pub struct PlanEntry {
     pub copies: bool,
 }
 
-/// What one side received on one path since its last report.
+/// What one side received on one path. The receiver cannot tell on which path a missing
+/// counter was sent, so it reports what it got, and the sender works out the loss from what
+/// it sent (`multipath::SentLog`).
+///
+/// Every authenticated datagram counts, of any kind. A copy (`Flags::COPY`) counts on the path
+/// it arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportEntry {
     pub path: u8,
+    /// Bytes received on the path since the last report: whole datagrams, header and tag
+    /// included.
     pub bytes: u64,
+    /// Datagrams received on the path in this session so far. It wraps at 2^32.
     pub packets: u32,
-    /// Datagrams missing by counter gaps.
-    pub lost: u32,
-    /// How much the one-way delay rose, in microseconds.
+    /// The highest counter received on the path in this session. Below
+    /// `session::REKEY_AFTER_MESSAGES`, as every counter is.
+    pub highest: u64,
+    /// How much the one-way delay rose, in microseconds. 0 when the sender cannot measure it.
     pub owd_rise_us: u32,
 }
 
@@ -152,7 +163,7 @@ impl Control {
                     out.push(e.path);
                     out.extend_from_slice(&e.bytes.to_be_bytes());
                     out.extend_from_slice(&e.packets.to_be_bytes());
-                    out.extend_from_slice(&e.lost.to_be_bytes());
+                    out.extend_from_slice(&e.highest.to_be_bytes());
                     out.extend_from_slice(&e.owd_rise_us.to_be_bytes());
                 }
             }
@@ -214,9 +225,12 @@ impl Control {
                         path: r.u8()?,
                         bytes: r.u64()?,
                         packets: r.u32()?,
-                        lost: r.u32()?,
+                        highest: r.u64()?,
                         owd_rise_us: r.u32()?,
                     };
+                    if entry.highest >= REKEY_AFTER_MESSAGES {
+                        return Err(ControlError::Malformed);
+                    }
                     if entries.iter().any(|e| e.path == entry.path) {
                         return Err(ControlError::DuplicatePath(entry.path));
                     }
@@ -335,14 +349,14 @@ mod tests {
                     path: 1,
                     bytes: u64::MAX,
                     packets: u32::MAX,
-                    lost: 7,
+                    highest: REKEY_AFTER_MESSAGES - 1,
                     owd_rise_us: 12_345,
                 },
                 ReportEntry {
                     path: 255,
                     bytes: 0,
                     packets: 0,
-                    lost: 0,
+                    highest: 0,
                     owd_rise_us: 0,
                 },
             ]),
@@ -411,12 +425,12 @@ mod tests {
                 path: 9,
                 bytes: 0x0102_0304_0506_0708,
                 packets: 0x1112_1314,
-                lost: 0x2122_2324,
+                highest: 0x0A21_2223_2425_2627,
                 owd_rise_us: 0x3132_3334,
             }])),
             [
-                3, 1, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x12, 0x13, 0x14, 0x21, 0x22, 0x23, 0x24,
-                0x31, 0x32, 0x33, 0x34
+                3, 1, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x12, 0x13, 0x14, 0x0A, 0x21, 0x22, 0x23,
+                0x24, 0x25, 0x26, 0x27, 0x31, 0x32, 0x33, 0x34
             ]
         );
         assert_eq!(
@@ -526,12 +540,20 @@ mod tests {
         let mut report = vec![3, 2];
         for _ in 0..2 {
             report.push(6);
-            report.extend_from_slice(&[0; 20]);
+            report.extend_from_slice(&[0; 24]);
         }
         assert_eq!(
             Control::decode(&report),
             Err(ControlError::DuplicatePath(6))
         );
+        // A report's highest counter is below REKEY_AFTER_MESSAGES, as every counter is.
+        let mut report = vec![3, 1, 0];
+        report.extend_from_slice(&[0; 12]);
+        report.extend_from_slice(&REKEY_AFTER_MESSAGES.to_be_bytes());
+        report.extend_from_slice(&[0; 4]);
+        assert_eq!(Control::decode(&report), Err(ControlError::Malformed));
+        report[15..23].copy_from_slice(&(REKEY_AFTER_MESSAGES - 1).to_be_bytes());
+        assert!(Control::decode(&report).is_ok());
         // Unknown bits in a plan entry's flag byte.
         assert_eq!(
             Control::decode(&[2, 1, 0, 0, 1, 0x04]),
@@ -594,14 +616,14 @@ mod tests {
                     path,
                     bytes: 1,
                     packets: 1,
-                    lost: 0,
+                    highest: 0,
                     owd_rise_us: 0,
                 })
                 .collect(),
         );
         let bytes = encoded(&report);
         assert_eq!(bytes[1] as usize, MAX_PATHS);
-        assert_eq!(bytes.len(), 2 + MAX_PATHS * 21);
+        assert_eq!(bytes.len(), 2 + MAX_PATHS * 25);
     }
 
     /// See `encode_report_with_too_many_entries`.

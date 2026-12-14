@@ -4,10 +4,12 @@
 pub mod rate;
 mod reorder;
 pub mod scheduler;
+mod sent;
 
-pub use rate::PathRate;
+pub use rate::{PathRate, ReportInterval};
 pub use reorder::ReorderBuffer;
 pub use scheduler::Scheduler;
+pub use sent::{SENT_LOG, SentLog};
 
 use std::time::Duration;
 

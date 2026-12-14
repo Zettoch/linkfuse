@@ -16,7 +16,19 @@
 
 use std::time::{Duration, Instant};
 
-use crate::control::ReportEntry;
+/// What a path delivered in one report interval, as the sender works it out from the
+/// receiver's report (`SentLog::on_report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReportInterval {
+    /// Bytes the receiver got on the path in the interval.
+    pub bytes: u64,
+    /// Datagrams the receiver got on the path in the interval.
+    pub packets: u32,
+    /// Datagrams sent on the path that the receiver found missing in the interval.
+    pub lost: u32,
+    /// How much the one-way delay rose, in microseconds (see the module text).
+    pub owd_rise_us: u32,
+}
 
 /// The rate of a path before its first report, in bits per second.
 pub const START_RATE_BPS: u64 = 10_000_000;
@@ -92,10 +104,11 @@ impl PathRate {
         self.sent = self.sent.saturating_add(bytes as u64);
     }
 
-    /// Takes the receiver's report about the path, received at `now`. It covers the time since
-    /// the report before, or since the first send after a pause. A report with no such time
-    /// (the first one before any send) only starts the measurement.
-    pub fn on_report(&mut self, r: &ReportEntry, now: Instant) {
+    /// Takes the receiver's report about the path, received at `now`, as `SentLog::on_report`
+    /// turned it into an interval. It covers the time since the report before, or since the
+    /// first send after a pause. A report with no such time (the first one before any send)
+    /// only starts the measurement.
+    pub fn on_report(&mut self, r: &ReportInterval, now: Instant) {
         let interval = self
             .start
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
@@ -146,9 +159,8 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
-    fn report(bytes: u64, packets: u32, lost: u32, owd_rise_us: u32) -> ReportEntry {
-        ReportEntry {
-            path: 0,
+    fn report(bytes: u64, packets: u32, lost: u32, owd_rise_us: u32) -> ReportInterval {
+        ReportInterval {
             bytes,
             packets,
             lost,
@@ -202,7 +214,7 @@ mod tests {
         /// `sent` bytes go into the line over `dt`. Returns the receiver's report for `dt`.
         /// Its `owd_rise_us` is the lowest delay of a packet in the interval above the line's
         /// base delay, as this module defines it.
-        fn step(&mut self, sent: f64, dt: Duration) -> ReportEntry {
+        fn step(&mut self, sent: f64, dt: Duration) -> ReportInterval {
             const PACKET: f64 = 1250.0;
             const SAMPLES: usize = 16;
             let before = self.queue / self.speed * 1e6;

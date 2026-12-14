@@ -756,7 +756,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::ReportEntry;
+    use crate::multipath::rate::ReportInterval;
 
     const MS: Duration = Duration::from_millis(1);
     const MBIT: u64 = 1_000_000;
@@ -793,8 +793,7 @@ mod tests {
     /// not full raise the rate to `bps` or more, then one full report sets it.
     fn set_rate(s: &mut Scheduler, path: u8, bps: u64, t: Instant) {
         let rate = s.rate_mut(path).expect("path is set");
-        let report = |bytes, owd_rise_us| ReportEntry {
-            path,
+        let report = |bytes, owd_rise_us| ReportInterval {
             bytes,
             packets: 100,
             lost: 0,

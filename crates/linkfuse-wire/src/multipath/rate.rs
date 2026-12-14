@@ -1,15 +1,18 @@
 //! A path's sending rate, estimated from the receiver's path reports.
 //!
 //! The scheduler paces bonded packets on a path at this rate. It starts at `START_RATE_BPS`.
-//! Each report covers the time since the one before. If the path was full in that time (more
-//! than 1 % of its datagrams lost, or the one-way delay rose by more than 5 ms), the rate
-//! becomes 0.9 times what the receiver got. If not, and the sender kept the path busy, the
-//! rate rises by 10 %. So a path that slows down is paced below its speed after one report,
-//! and a path that is not full any more gets its speed back: a rate never stays down for good.
-//! It never goes below `MIN_RATE_BPS`.
+//! Each report covers the time since the one before. Only a report of a busy interval changes
+//! the rate: one in which the sender sent at least half of what the rate allowed. If the path
+//! was full in that time (more than 1 % of its datagrams lost, or the one-way delay rose by
+//! more than 5 ms), the rate becomes 0.9 times what the receiver got, but a full report never
+//! raises it. If the path was not full, the rate rises by 10 %. So a path that slows down is
+//! paced below its speed after one report, and a path that is not full any more gets its
+//! speed back: a rate never stays down for good. It never goes below `MIN_RATE_BPS`.
 //!
-//! `owd_rise_us` in a report is how far the one-way delay is above its lowest recent value:
-//! the queue the path has built up.
+//! `owd_rise_us` in a report: the lowest one-way delay of the datagrams received on the path
+//! in the interval, minus the path's base delay (the lowest one-way delay seen on it
+//! recently). This is the queue the path has kept for the whole interval. Taking the lowest
+//! delay leaves out jitter: a few late datagrams do not make a path full.
 
 use std::time::{Duration, Instant};
 
@@ -37,7 +40,7 @@ const FULL_FACTOR: f64 = 0.9;
 const RISE_FACTOR: f64 = 1.1;
 
 /// The path was busy when the sender sent at least this share of what the rate allowed.
-/// Below it the sender, not the path, set the pace, so the rate does not rise.
+/// Below it the sender, not the path, set the pace, so the rate does not change.
 const BUSY_SHARE: f64 = 0.5;
 
 /// A pause in sending longer than this ends the measurement. It starts again at the next send.
@@ -105,10 +108,17 @@ impl PathRate {
         let datagrams = u64::from(r.packets) + u64::from(r.lost);
         let lossy = r.lost > 0 && r.lost as f64 > FULL_LOSS * datagrams as f64;
         self.full = lossy || r.owd_rise_us > FULL_OWD_RISE_US;
+        // An interval the sender did not fill says nothing about the path's speed.
+        let busy = sent as f64 * 8.0 >= BUSY_SHARE * self.rate as f64 * secs;
+        if !busy {
+            return;
+        }
         if self.full {
+            // Only ever lower: reports that arrive bunched make the interval look short and
+            // the delivered rate high.
             let delivered = r.bytes as f64 * 8.0 / secs;
-            self.rate = clamp(delivered * FULL_FACTOR);
-        } else if sent as f64 * 8.0 >= BUSY_SHARE * self.rate as f64 * secs {
+            self.rate = clamp(delivered * FULL_FACTOR).min(self.rate);
+        } else {
             self.rate = clamp(self.rate as f64 * RISE_FACTOR);
         }
     }
@@ -153,6 +163,10 @@ mod tests {
         /// The most bytes the queue holds; more are lost.
         buffer: f64,
         queue: f64,
+        /// With jitter: the state of the noise generator.
+        jitter: Option<u64>,
+        /// Intervals in which some packet was delayed more than 5 ms by the noise alone.
+        noisy: u32,
     }
 
     impl FakeLine {
@@ -163,18 +177,64 @@ mod tests {
                 // 50 ms of the line's speed.
                 buffer: speed * 0.05,
                 queue: 0.0,
+                jitter: None,
+                noisy: 0,
             }
         }
 
+        /// The same line, but each packet's delay also varies by up to 20 ms (10 ms either
+        /// side of a middle value). In each interval at least one packet gets no extra delay.
+        fn with_jitter(bps: u64) -> FakeLine {
+            FakeLine {
+                jitter: Some(1),
+                ..FakeLine::new(bps)
+            }
+        }
+
+        /// The next noise value, 0 to 20 ms, in microseconds.
+        fn noise(state: &mut u64) -> f64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (*state >> 33) as f64 / (1u64 << 31) as f64 * 20_000.0
+        }
+
         /// `sent` bytes go into the line over `dt`. Returns the receiver's report for `dt`.
+        /// Its `owd_rise_us` is the lowest delay of a packet in the interval above the line's
+        /// base delay, as this module defines it.
         fn step(&mut self, sent: f64, dt: Duration) -> ReportEntry {
             const PACKET: f64 = 1250.0;
+            const SAMPLES: usize = 16;
+            let before = self.queue / self.speed * 1e6;
             self.queue += sent;
             let lost = (self.queue - self.buffer).max(0.0);
             self.queue -= lost;
             let delivered = self.queue.min(self.speed * dt.as_secs_f64());
             self.queue -= delivered;
-            let owd_rise = self.queue / self.speed * 1e6;
+            let after = self.queue / self.speed * 1e6;
+            let owd_rise = match self.jitter.as_mut() {
+                // Without noise: the queue at the end of the interval.
+                None => after,
+                Some(state) => {
+                    // The queue delay of packets through the interval, plus the noise.
+                    let mut lowest = f64::MAX;
+                    let mut highest = 0.0f64;
+                    for k in 0..SAMPLES {
+                        let queued = before + (after - before) * k as f64 / (SAMPLES - 1) as f64;
+                        let noise = if k == SAMPLES / 2 {
+                            0.0
+                        } else {
+                            FakeLine::noise(state)
+                        };
+                        lowest = lowest.min(queued + noise);
+                        highest = highest.max(noise);
+                    }
+                    if highest > 5_000.0 {
+                        self.noisy += 1;
+                    }
+                    lowest
+                }
+            };
             report(
                 delivered as u64,
                 (delivered / PACKET).round() as u32,
@@ -191,13 +251,13 @@ mod tests {
         assert!(!r.is_full());
     }
 
-    #[test]
-    fn rate_converges() {
-        const LINE: u64 = 20_000_000;
+    /// A sender that keeps `line` busy at its rate for 6 s, with a report every 10 ms. Checks
+    /// that the rate is never above 1.25 times `bps` for more than 30 ms in a row. Returns the
+    /// rates after 3 s, and how much of the line was used after 3 s, in bits per second.
+    fn converge(line: &mut FakeLine, bps: u64) -> (Vec<u64>, f64) {
         let t0 = Instant::now();
         let step = 10 * MS;
         let mut rate = PathRate::new();
-        let mut line = FakeLine::new(LINE);
         let mut later = Vec::new();
         let mut delivered_later = 0u64;
         // The longest time the rate stayed above 1.25 times the line, in reports.
@@ -209,7 +269,7 @@ mod tests {
             rate.on_sent(sent as usize, now);
             let r = line.step(sent, step);
             rate.on_report(&r, now + step);
-            if rate.rate_bps() > LINE * 5 / 4 {
+            if rate.rate_bps() > bps * 5 / 4 {
                 run += 1;
                 longest_run = longest_run.max(run);
             } else {
@@ -220,6 +280,17 @@ mod tests {
                 delivered_later += r.bytes;
             }
         }
+        assert!(
+            longest_run <= 3,
+            "{longest_run} reports in a row above 1.25x"
+        );
+        (later, delivered_later as f64 * 8.0 / 3.0)
+    }
+
+    #[test]
+    fn rate_converges() {
+        const LINE: u64 = 20_000_000;
+        let (later, used) = converge(&mut FakeLine::new(LINE), LINE);
         // After 3 s the rate swings around the line's speed: a full report sets it to 0.9 times
         // the line, then it rises by 10 % per report until the queue grows again.
         let low = LINE * 9 / 10;
@@ -232,14 +303,69 @@ mod tests {
             (LINE * 39 / 40..=high).contains(&mean),
             "mean rate after 3 s: {mean}"
         );
-        // Never above 1.25 times for more than 30 ms in a row.
-        assert!(
-            longest_run <= 3,
-            "{longest_run} reports in a row above 1.25x"
-        );
         // The line is kept busy: at least 95 % of its speed is used.
-        let used = delivered_later as f64 * 8.0 / 3.0;
         assert!(used >= LINE as f64 * 0.95, "used {used} bit/s");
+    }
+
+    #[test]
+    fn jitter_does_not_drag_the_rate_down() {
+        const LINE: u64 = 20_000_000;
+        let mut line = FakeLine::with_jitter(LINE);
+        let (later, used) = converge(&mut line, LINE);
+        // The noise alone delays some packet by more than 5 ms in nearly every interval. Only
+        // the lowest delay counts, so the rate behaves as on a quiet line.
+        assert!(line.noisy >= 500, "noisy intervals: {}", line.noisy);
+        let low = LINE * 9 / 10;
+        assert!(later.iter().all(|&r| r >= low), "{:?}", later.iter().min());
+        let mean = later.iter().sum::<u64>() / later.len() as u64;
+        assert!(mean >= LINE * 39 / 40, "mean rate after 3 s: {mean}");
+        assert!(used >= LINE as f64 * 0.95, "used {used} bit/s");
+    }
+
+    #[test]
+    fn jitter_alone_never_makes_a_path_full() {
+        let t0 = Instant::now();
+        let step = 100 * MS;
+        let mut r = PathRate::new();
+        // A fast line with a steady 4 Mbit/s on it: no queue, only noise.
+        let mut line = FakeLine::with_jitter(1_000_000_000);
+        for i in 0..300u32 {
+            let now = t0 + step * i;
+            r.on_sent(50_000, now);
+            let report = line.step(50_000.0, step);
+            r.on_report(&report, now + step);
+            assert!(!r.is_full(), "full at report {i}");
+        }
+        // The sender used only part of the rate: it stayed where it was.
+        assert_eq!(r.rate_bps(), START_RATE_BPS);
+    }
+
+    #[test]
+    fn app_limited_full_report_does_not_cut_the_rate() {
+        let t0 = Instant::now();
+        let mut r = PathRate::new();
+        // 10 Mbit/s for 100 ms allows 125,000 bytes; the app sent only 10,000 (the tail of a
+        // download). The delay rose, so the path is full, but the little that arrived says
+        // nothing about the path's speed.
+        r.on_sent(10_000, t0);
+        r.on_report(&report(10_000, 8, 0, 6_000), t0 + 100 * MS);
+        assert!(r.is_full());
+        assert_eq!(r.rate_bps(), START_RATE_BPS);
+    }
+
+    #[test]
+    fn full_report_never_raises_the_rate() {
+        let t0 = Instant::now();
+        let mut r = PathRate::new();
+        r.on_sent(125_000, t0);
+        r.on_report(&report(125_000, 100, 0, 6_000), t0 + 100 * MS);
+        assert_eq!(r.rate_bps(), 9_000_000);
+        // Two reports arrive 1 ms apart. The second covers 100 ms at the receiver, but here it
+        // covers 1 ms: a delivered rate of 900 Mbit/s. A full report only ever lowers the rate.
+        r.on_sent(112_500, t0 + 100 * MS);
+        r.on_report(&report(112_500, 90, 0, 6_000), t0 + 101 * MS);
+        assert!(r.is_full());
+        assert_eq!(r.rate_bps(), 9_000_000);
     }
 
     #[test]
@@ -300,9 +426,10 @@ mod tests {
         let step = 100 * MS;
         let mut r = PathRate::new();
         let mut now = t0;
-        // Two seconds of a line that loses 5 % and delivers 1 Mbit/s.
+        // Two seconds of a line that loses 9 % and delivers 1 Mbit/s, kept busy.
         for _ in 0..20 {
-            r.on_sent(20_000, now);
+            let sent = r.rate_bps() as f64 / 8.0 * step.as_secs_f64();
+            r.on_sent(sent as usize, now);
             now += step;
             r.on_report(&report(12_500, 10, 1, 0), now);
         }
@@ -327,7 +454,7 @@ mod tests {
         assert_eq!(r.rate_bps(), START_RATE_BPS);
         // After a long pause, the interval starts at the first send, not at the old report.
         let later = t0 + Duration::from_secs(5);
-        r.on_sent(50_000, later);
+        r.on_sent(100_000, later);
         r.on_report(&report(50_000, 40, 0, 6_000), later + 100 * MS);
         // 50,000 bytes in 100 ms: 4 Mbit/s, full: 3.6 Mbit/s (not 50,000 bytes over 5.1 s).
         assert_eq!(r.rate_bps(), 3_600_000);

@@ -5,18 +5,22 @@
 //! is one queue in arrival order. Each packet then takes a path by its flags:
 //!
 //! - No `BONDED` or `TWICE`: the active path, at once, as in 0.7.
-//! - `TWICE` (also with `BONDED`): the two paths with the lowest round-trip time that may carry
-//!   copies, at once. With fewer than two such paths, the active path.
+//! - `TWICE` (also with `BONDED`): two paths that may carry copies, at once. These are the
+//!   paths marked for copies if any are marked, else the two with the lowest round-trip time.
+//!   With fewer than two such paths, the active path.
 //! - `BONDED`: spread over the bondable paths in proportion to their rates. Each path is paced
 //!   by a token bucket at its rate. A capped path takes only what the uncapped paths cannot
-//!   (overflow). With fewer than two bondable paths there is no bonding and no pacing: the one
-//!   bondable path, or with none, the active path.
+//!   (overflow): a packet goes on it only after waiting more than 5 ms in the queue. With one
+//!   bondable path there is no bonding and no pacing: the packet goes on that path. With no
+//!   uncapped bondable path there is no bonding either: the packet goes on the active path,
+//!   like a plain one, so a phone never carries a bonded flow alone.
 //!
 //! The flags come out as they went in: they tell the other end how to treat the flow.
 //!
 //! A path is bondable while it is alive, may carry extra traffic (`extra_ok`), and its
 //! round-trip time is at most twice the best one plus 20 ms. A path far slower to answer than
-//! the best one would make the bonded packets wait for it at the receiver.
+//! the best one would make the bonded packets wait for it at the receiver. When no path has a
+//! round-trip time (the server), there is no such rule, and paths rank by their order.
 //!
 //! Every packet sent counts against its path's bucket, paced or not, so the bonded packets on
 //! the active path leave room for the plain ones.
@@ -47,6 +51,11 @@ const MAX_DEBT: Duration = Duration::from_millis(100);
 /// The leave-out rule's margin: a path is bondable up to twice the best srtt plus this.
 const LEAVE_OUT_MARGIN: Duration = Duration::from_millis(20);
 
+/// A bonded packet may go on a capped path (overflow) only after it has waited longer than this
+/// in the queue. A short burst waits less and goes on the uncapped paths; when the uncapped
+/// paths cannot keep up, packets wait longer and the capped paths help.
+const OVERFLOW_AFTER: Duration = Duration::from_millis(5);
+
 /// A packet's priority class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -66,18 +75,26 @@ pub fn classify(packet: &[u8], flags: Flags) -> Class {
 }
 
 /// What the scheduler needs to know about one path.
+///
+/// The PC knows each path's round-trip time. The server does not: it passes the PC's plan in
+/// plan order, with `srtt: None` on every path, `capped` from the entry's `overflow` and
+/// `copies` from its `copies`. When no path has an srtt, every alive `extra_ok` path is
+/// bondable, and paths rank by their `set_paths` order instead of by srtt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathView {
     pub path: u8,
     pub alive: bool,
-    /// The smoothed round-trip time. `None` before the first measurement: such a path is not
-    /// used for bonding or copies.
+    /// The smoothed round-trip time. `None` before the first measurement. While other paths
+    /// have one, such a path is not used for bonding or copies.
     pub srtt: Option<Duration>,
     /// The link has a data cap: it takes bonded packets only as overflow.
     pub capped: bool,
     /// The path may carry bonded or copied packets: healthy, not degraded, and if capped then
     /// listed and under its cap.
     pub extra_ok: bool,
+    /// The path is chosen for copies. When any alive `extra_ok` path is marked, copies go only
+    /// on marked paths.
+    pub copies: bool,
 }
 
 /// Where one packet goes.
@@ -157,6 +174,19 @@ impl PathState {
     }
 }
 
+/// A waiting packet: its bytes, its flags and when it was queued.
+type Queued = (Vec<u8>, Flags, Instant);
+
+/// How bonded packets go, from the bondable paths.
+enum Bonding {
+    /// No uncapped bondable path: as plain packets, on the active path.
+    Off,
+    /// One bondable path, uncapped: on it, not paced.
+    Single(usize),
+    /// Two or more, at least one uncapped: paced and spread.
+    On,
+}
+
 /// Chooses the path for each packet and paces bonded packets. Keep one per sender.
 pub struct Scheduler {
     priority: bool,
@@ -166,8 +196,8 @@ pub struct Scheduler {
     bondable: Vec<usize>,
     /// The two paths for copies, if there are two.
     twice: Option<(u8, u8)>,
-    interactive: VecDeque<(Vec<u8>, Flags)>,
-    bulk: VecDeque<(Vec<u8>, Flags)>,
+    interactive: VecDeque<Queued>,
+    bulk: VecDeque<Queued>,
     /// The latest time any call passed in.
     now: Option<Instant>,
 }
@@ -221,32 +251,42 @@ impl Scheduler {
         }
         self.active = active;
 
-        let usable = |s: &PathState| s.view.alive && s.view.extra_ok && s.view.srtt.is_some();
+        // Without any srtt (the server), every alive extra_ok path counts, in the given order.
+        let no_rtts = self.paths.iter().all(|s| s.view.srtt.is_none());
+        let usable =
+            |s: &PathState| s.view.alive && s.view.extra_ok && (no_rtts || s.view.srtt.is_some());
         let best = self
             .paths
             .iter()
             .filter(|s| usable(s))
             .filter_map(|s| s.view.srtt)
             .min();
-        self.bondable.clear();
-        if let Some(best) = best {
-            let limit = best.saturating_mul(2).saturating_add(LEAVE_OUT_MARGIN);
-            let bondable = self
-                .paths
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| usable(s) && s.view.srtt.is_some_and(|srtt| srtt <= limit));
-            self.bondable.extend(bondable.map(|(i, _)| i));
-        }
-        let mut by_srtt: Vec<(Duration, u8)> = self
+        // The leave-out rule. Without srtts there is nothing to leave out by.
+        let limit = best.map(|best| best.saturating_mul(2).saturating_add(LEAVE_OUT_MARGIN));
+        let near = |s: &PathState| match (s.view.srtt, limit) {
+            (Some(srtt), Some(limit)) => srtt <= limit,
+            _ => no_rtts,
+        };
+        let bondable = self
             .paths
             .iter()
-            .filter(|s| usable(s))
-            .filter_map(|s| s.view.srtt.map(|srtt| (srtt, s.view.path)))
+            .enumerate()
+            .filter(|(_, s)| usable(s) && near(s));
+        self.bondable = bondable.map(|(i, _)| i).collect();
+
+        // Copies: the marked paths if any are marked, else all usable ones; the best two by
+        // srtt, or by order without srtts.
+        let any_marked = self.paths.iter().any(|s| usable(s) && s.view.copies);
+        let mut ranked: Vec<(Duration, usize, u8)> = self
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| usable(s) && (s.view.copies || !any_marked))
+            .map(|(i, s)| (s.view.srtt.unwrap_or_default(), i, s.view.path))
             .collect();
-        by_srtt.sort_unstable();
-        self.twice = match by_srtt[..] {
-            [(_, a), (_, b), ..] => Some((a, b)),
+        ranked.sort_unstable();
+        self.twice = match ranked[..] {
+            [(_, _, a), (_, _, b), ..] => Some((a, b)),
             _ => None,
         };
     }
@@ -272,7 +312,7 @@ impl Scheduler {
         if queue.len() >= bound {
             return false;
         }
-        queue.push_back((packet, flags));
+        queue.push_back((packet, flags, now));
         true
     }
 
@@ -289,11 +329,11 @@ impl Scheduler {
             } else {
                 &self.bulk
             };
-            let Some((packet, flags)) = queue.front() else {
+            let Some((packet, flags, queued)) = queue.front() else {
                 continue;
             };
-            let (len, flags) = (packet.len(), *flags);
-            let Some(send) = self.choose(len, flags) else {
+            let (len, flags, queued) = (packet.len(), *flags, *queued);
+            let Some(send) = self.choose(len, flags, queued, now) else {
                 continue;
             };
             let queue = if interactive {
@@ -301,7 +341,7 @@ impl Scheduler {
             } else {
                 &mut self.bulk
             };
-            let (packet, flags) = queue.pop_front()?;
+            let (packet, flags, _) = queue.pop_front()?;
             match send {
                 Send::One(a) => self.charge(a, len, now),
                 Send::Twice(a, b) => {
@@ -321,27 +361,25 @@ impl Scheduler {
         [&self.interactive, &self.bulk]
             .into_iter()
             .filter_map(|queue| queue.front())
-            .filter_map(|(packet, flags)| self.ready_at(packet.len(), *flags, now))
+            .filter_map(|(packet, flags, queued)| self.ready_at(packet.len(), *flags, *queued, now))
             .min()
     }
 
     /// The paths that carry bonded packets, with their share in per mille, in `set_paths`
     /// order. The uncapped paths share 1000 by their rates; a capped one has 0 (it takes only
-    /// overflow), unless all are capped. One path: no bonding, it has 1000.
+    /// overflow). One path: no bonding, it has 1000. No uncapped bondable path: no bonding,
+    /// empty.
     pub fn bonding_set(&self) -> Vec<(u8, u16)> {
-        let one = |i: usize| self.paths[i].view.path;
-        match self.bondable[..] {
-            [] => Vec::new(),
-            [i] => vec![(one(i), 1000)],
-            _ => {
-                let all_capped = self.bondable.iter().all(|&i| self.paths[i].view.capped);
-                let counts = |s: &PathState| all_capped || !s.view.capped;
+        match self.bonding() {
+            Bonding::Off => Vec::new(),
+            Bonding::Single(i) => vec![(self.paths[i].view.path, 1000)],
+            Bonding::On => {
                 let rate = |s: &PathState| u128::from(s.rate.rate_bps());
                 let total: u128 = self
                     .bondable
                     .iter()
                     .map(|&i| &self.paths[i])
-                    .filter(|s| counts(s))
+                    .filter(|s| !s.view.capped)
                     .map(rate)
                     .sum();
                 let mut set: Vec<(u8, u16)> = self
@@ -349,7 +387,7 @@ impl Scheduler {
                     .iter()
                     .map(|&i| {
                         let s = &self.paths[i];
-                        let share = if counts(s) && total > 0 {
+                        let share = if !s.view.capped && total > 0 {
                             // At most 1000, so it fits.
                             (rate(s) * 1000 / total) as u16
                         } else {
@@ -381,8 +419,20 @@ impl Scheduler {
         }
     }
 
-    /// Where a packet of `len` bytes with `flags` goes now. `None`: it must wait.
-    fn choose(&mut self, len: usize, flags: Flags) -> Option<Send> {
+    /// How bonded packets go now.
+    fn bonding(&self) -> Bonding {
+        if !self.bondable.iter().any(|&i| !self.paths[i].view.capped) {
+            return Bonding::Off;
+        }
+        match self.bondable[..] {
+            [only] => Bonding::Single(only),
+            _ => Bonding::On,
+        }
+    }
+
+    /// Where a packet of `len` bytes with `flags`, queued at `queued`, goes at `now`. `None`:
+    /// it must wait.
+    fn choose(&mut self, len: usize, flags: Flags, queued: Instant, now: Instant) -> Option<Send> {
         if flags.contains(Flags::TWICE) {
             return match self.twice {
                 Some((a, b)) => Some(Send::Twice(a, b)),
@@ -392,34 +442,56 @@ impl Scheduler {
         if !flags.contains(Flags::BONDED) {
             return self.active.map(Send::One);
         }
-        match self.bondable[..] {
-            [] => self.active.map(Send::One),
+        match self.bonding() {
+            Bonding::Off => self.active.map(Send::One),
             // No bonding: no pacing.
-            [only] => Some(Send::One(self.paths[only].view.path)),
-            _ => self.pick_bonded(len).map(Send::One),
+            Bonding::Single(only) => Some(Send::One(self.paths[only].view.path)),
+            Bonding::On => {
+                let overflow = now.saturating_duration_since(queued) > OVERFLOW_AFTER;
+                self.pick_bonded(len, overflow).map(Send::One)
+            }
         }
     }
 
-    /// When a packet of `len` bytes with `flags` may go: what `choose` would wait for.
-    fn ready_at(&self, len: usize, flags: Flags, now: Instant) -> Option<Instant> {
+    /// When a packet of `len` bytes with `flags`, queued at `queued`, may go: what `choose`
+    /// would wait for.
+    fn ready_at(&self, len: usize, flags: Flags, queued: Instant, now: Instant) -> Option<Instant> {
         let unpaced = if flags.contains(Flags::TWICE) {
             self.twice.is_some() || self.active.is_some()
-        } else if !flags.contains(Flags::BONDED) || self.bondable.is_empty() {
+        } else if !flags.contains(Flags::BONDED) {
             self.active.is_some()
-        } else if self.bondable.len() == 1 {
-            true
         } else {
-            let paths = self.bondable.iter().map(|&i| &self.paths[i]);
-            return paths.filter_map(|s| s.ready_at(len)).min();
+            match self.bonding() {
+                Bonding::Off => self.active.is_some(),
+                Bonding::Single(_) => true,
+                Bonding::On => {
+                    // A capped path only once the packet has waited `OVERFLOW_AFTER`.
+                    let overflow = queued
+                        .checked_add(OVERFLOW_AFTER + Duration::from_nanos(1))
+                        .unwrap_or(queued);
+                    let paths = self.bondable.iter().map(|&i| &self.paths[i]);
+                    return paths
+                        .filter_map(|s| {
+                            let ready = s.ready_at(len)?;
+                            Some(if s.view.capped {
+                                ready.max(overflow)
+                            } else {
+                                ready
+                            })
+                        })
+                        .min();
+                }
+            }
         };
         unpaced.then_some(now)
     }
 
     /// A bondable path for a bonded packet of `len` bytes, by smooth weighted round robin on
-    /// the rates among the uncapped paths whose bucket allows it; if there are none, among the
-    /// capped ones. `None`: no bucket allows it yet.
-    fn pick_bonded(&mut self, len: usize) -> Option<u8> {
-        for capped in [false, true] {
+    /// the rates among the uncapped paths whose bucket allows it; if there are none and
+    /// `overflow`, among the capped ones. `None`: no bucket allows it yet.
+    fn pick_bonded(&mut self, len: usize, overflow: bool) -> Option<u8> {
+        let kinds: &[bool] = if overflow { &[false, true] } else { &[false] };
+        for &capped in kinds {
             let mut total = 0i128;
             let mut best: Option<(usize, i128)> = None;
             for &i in &self.bondable {
@@ -466,6 +538,17 @@ mod tests {
             srtt: Some(Duration::from_millis(srtt_ms)),
             capped: false,
             extra_ok: true,
+            copies: false,
+        }
+    }
+
+    /// A path as the server sees it: no round-trip time.
+    fn server_view(path: u8, capped: bool, copies: bool) -> PathView {
+        PathView {
+            srtt: None,
+            capped,
+            copies,
+            ..view(path, 0)
         }
     }
 
@@ -476,21 +559,31 @@ mod tests {
         p
     }
 
-    /// Sets `path`'s rate to about `bps` with two reports: one that starts the measurement and
-    /// one of a full 100 ms interval.
+    /// Sets `path`'s rate to about `bps` with busy 100 ms intervals: reports of a path that is
+    /// not full raise the rate to `bps` or more, then one full report sets it.
     fn set_rate(s: &mut Scheduler, path: u8, bps: u64, t: Instant) {
         let rate = s.rate_mut(path).expect("path is set");
-        let report = |bytes| ReportEntry {
+        let report = |bytes, owd_rise_us| ReportEntry {
             path,
             bytes,
             packets: 100,
             lost: 0,
-            owd_rise_us: 6_000,
+            owd_rise_us,
         };
-        rate.on_report(&report(0), t);
-        // 0.9 times the delivered rate is `bps`.
-        let bytes = (bps as f64 / 8.0 * 0.1 / 0.9).round() as u64;
-        rate.on_report(&report(bytes), t + 100 * MS);
+        let mut now = t;
+        loop {
+            // All that the rate allows in 100 ms: busy.
+            let busy = rate.rate_bps() / 80;
+            rate.on_sent(busy as usize, now);
+            now += 100 * MS;
+            if rate.rate_bps() >= bps {
+                // 0.9 times the delivered rate is `bps`.
+                let bytes = (bps as f64 / 8.0 * 0.1 / 0.9).round() as u64;
+                rate.on_report(&report(bytes, 6_000), now);
+                break;
+            }
+            rate.on_report(&report(busy, 0), now);
+        }
         let got = rate.rate_bps();
         assert!(got.abs_diff(bps) < 1_000, "rate {got}, wanted {bps}");
     }
@@ -869,6 +962,157 @@ mod tests {
     }
 
     #[test]
+    fn bursts_under_light_load_stay_off_the_capped_path() {
+        let t0 = Instant::now();
+        let start = t0 + 100 * MS;
+        let mut phone = view(2, 15);
+        phone.capped = true;
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[view(1, 10), phone], t0);
+        set_rate(&mut s, 1, 20 * MBIT, t0);
+        set_rate(&mut s, 2, 20 * MBIT, t0);
+        // 20 kB bursts, 15 Mbit/s on average. A burst is more than the uncapped bucket holds
+        // (12.5 kB), but it goes out within 5 ms.
+        let mut sent = [0u64; 3];
+        let mut credit = 0.0;
+        for i in 0..2000u32 {
+            let now = start + MS * i;
+            credit += 15e6 / 8.0 / 1000.0;
+            if credit >= 20_000.0 {
+                credit -= 20_000.0;
+                for _ in 0..16 {
+                    assert!(s.enqueue(packet(1250, 0), Flags::BONDED, now));
+                }
+            }
+            for (p, _, send) in drain(&mut s, now) {
+                let Send::One(path) = send else {
+                    panic!("bonded packets go on one path");
+                };
+                sent[usize::from(path)] += p.len() as u64;
+            }
+        }
+        assert_eq!(sent[2], 0);
+        assert!(sent[1] >= 15 * MBIT / 8 * 2 * 95 / 100, "{}", sent[1]);
+        // Sustained 30 Mbit/s: the uncapped path cannot keep up, so the phone takes the rest.
+        let later = start + Duration::from_secs(2);
+        let sent = run(
+            &mut s,
+            later,
+            Duration::from_secs(2),
+            30 * MBIT,
+            1200,
+            Flags::BONDED,
+        );
+        assert!(sent[2] > 0);
+        assert!(sent[1] >= 20 * MBIT / 8 * 2 * 95 / 100, "{}", sent[1]);
+    }
+
+    #[test]
+    fn no_uncapped_bondable_path_means_no_bonding() {
+        let t0 = Instant::now();
+        let start = t0 + 100 * MS;
+        // The uncapped line is degraded; only the phone may carry bonded packets.
+        let mut ethernet = view(1, 10);
+        ethernet.extra_ok = false;
+        let mut phone = view(2, 10);
+        phone.capped = true;
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[ethernet, phone], t0);
+        let sent = run(
+            &mut s,
+            start,
+            Duration::from_secs(1),
+            30 * MBIT,
+            1200,
+            Flags::BONDED,
+        );
+        assert_eq!(sent[2], 0);
+        assert!(sent[1] >= 30 * MBIT / 8 * 95 / 100, "{}", sent[1]);
+        assert_eq!(s.bonding_set(), vec![]);
+    }
+
+    #[test]
+    fn server_style_paths_without_rtts_still_bond() {
+        let t0 = Instant::now();
+        let start = t0 + 100 * MS;
+        // The plan's paths, in plan order, with no round-trip times; path 3 is overflow.
+        let paths = [
+            server_view(1, false, false),
+            server_view(2, false, false),
+            server_view(3, true, false),
+        ];
+        let new = || {
+            let mut s = Scheduler::new(true);
+            s.set_paths(Some(1), &paths, t0);
+            for path in 1..=3 {
+                set_rate(&mut s, path, 20 * MBIT, t0);
+            }
+            s
+        };
+        let mut s = new();
+        assert_eq!(s.bonding_set(), vec![(1, 500), (2, 500), (3, 0)]);
+        // Less than the two uncapped paths carry: the overflow path stays unused.
+        let sent = run(
+            &mut s,
+            start,
+            Duration::from_secs(2),
+            30 * MBIT,
+            1200,
+            Flags::BONDED,
+        );
+        assert_eq!(sent[3], 0);
+        let got = share(sent[1], sent[1] + sent[2]);
+        assert!((got - 0.5).abs() <= 0.05, "path 1 got {got}");
+        // More than they carry: the overflow path takes the rest.
+        let mut s = new();
+        let sent = run(
+            &mut s,
+            start,
+            Duration::from_secs(2),
+            60 * MBIT,
+            1200,
+            Flags::BONDED,
+        );
+        assert!(sent[3] > 0);
+        for path in [1, 2] {
+            assert!(sent[path] >= 20 * MBIT / 8 * 2 * 95 / 100, "{}", sent[path]);
+        }
+    }
+
+    #[test]
+    fn twice_uses_the_paths_marked_for_copies() {
+        let t0 = Instant::now();
+        let first = |s: &mut Scheduler| {
+            assert!(s.enqueue(packet(1000, 0), Flags::TWICE, t0));
+            s.dequeue(t0).map(|(_, _, send)| send)
+        };
+        let mut s = Scheduler::new(true);
+        // Marked paths win over a lower round-trip time.
+        let marked = |p, ms| PathView {
+            copies: true,
+            ..view(p, ms)
+        };
+        s.set_paths(Some(1), &[view(1, 10), marked(2, 20), marked(3, 30)], t0);
+        assert_eq!(first(&mut s), Some(Send::Twice(2, 3)));
+        // The server: no round-trip times, copies marked by the plan.
+        let paths = [
+            server_view(1, false, true),
+            server_view(2, false, false),
+            server_view(3, true, true),
+        ];
+        s.set_paths(Some(1), &paths, t0);
+        assert_eq!(first(&mut s), Some(Send::Twice(1, 3)));
+        // Nothing marked and no round-trip times: the first two in `set_paths` order.
+        let paths = [
+            server_view(2, false, false),
+            server_view(1, false, false),
+            server_view(3, false, false),
+        ];
+        s.set_paths(Some(1), &paths, t0);
+        assert_eq!(first(&mut s), Some(Send::Twice(2, 1)));
+    }
+
+    #[test]
     fn queues_are_bounded() {
         let t0 = Instant::now();
         let mut s = Scheduler::new(true);
@@ -920,15 +1164,13 @@ mod tests {
         for (&(_, got), want) in set.iter().zip([167u16, 333, 500]) {
             assert!(got.abs_diff(want) <= 1, "{set:?}");
         }
-        // All capped: they share by their rates.
+        // All capped: no bonding.
         let capped = |p| PathView {
             capped: true,
             ..view(p, 10)
         };
         s.set_paths(Some(1), &[capped(1), capped(2)], t0);
-        let set = s.bonding_set();
-        assert_eq!(set.iter().map(|&(_, sh)| u32::from(sh)).sum::<u32>(), 1000);
-        assert!(set[0].1.abs_diff(333) <= 1, "{set:?}");
+        assert_eq!(s.bonding_set(), vec![]);
         // No usable path: empty.
         let dead = PathView {
             alive: false,
@@ -965,6 +1207,9 @@ mod tests {
             srtts in proptest::collection::vec(1u64..80, 3),
             extra_ok in proptest::collection::vec(proptest::prelude::any::<bool>(), 2),
             capped in proptest::collection::vec(proptest::prelude::any::<bool>(), 3),
+            copies in proptest::collection::vec(proptest::prelude::any::<bool>(), 3),
+            // As on the server: no path has a round-trip time.
+            no_rtts in proptest::prelude::any::<bool>(),
             priority in proptest::prelude::any::<bool>(),
         ) {
             let t0 = Instant::now();
@@ -972,7 +1217,9 @@ mod tests {
                 .map(|i| PathView {
                     capped: capped[i],
                     extra_ok: i == 0 || extra_ok[i - 1],
-                    ..view(i as u8 + 1, srtts[i])
+                    copies: copies[i],
+                    srtt: if no_rtts { None } else { Some(Duration::from_millis(srtts[i])) },
+                    ..view(i as u8 + 1, 0)
                 })
                 .collect();
             let mut s = Scheduler::new(priority);

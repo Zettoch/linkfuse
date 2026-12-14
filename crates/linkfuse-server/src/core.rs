@@ -898,6 +898,11 @@ impl Server {
             Kind::Data | Kind::Keepalive | Kind::PathActive => {
                 self.on_transport(datagram, header.session, from, now)
             }
+            // Not used yet: dropped unopened, as 0.7 dropped the unknown kind.
+            Kind::Control => {
+                debug!(%from, "dropped a control message: not supported yet");
+                Action::Nothing
+            }
         }
     }
 
@@ -1036,8 +1041,8 @@ impl Server {
                 }
                 Action::Nothing
             }
-            // `open` never returns handshake kinds.
-            Kind::HandshakeInit | Kind::HandshakeResp => Action::Nothing,
+            // `open` never returns handshake kinds, and `on_datagram` drops control messages.
+            Kind::HandshakeInit | Kind::HandshakeResp | Kind::Control => Action::Nothing,
         }
     }
 

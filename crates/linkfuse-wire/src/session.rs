@@ -49,7 +49,7 @@ use snow::types::{Cipher, Dh, Hash, Random};
 use zeroize::Zeroize;
 
 use crate::NOISE_PARAMS;
-use crate::frame::{FrameError, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
+use crate::frame::{Flags, FrameError, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use crate::keys::{KEY_LEN, PublicKey, StaticKeypair};
 use crate::replay::ReplayWindow;
 
@@ -149,6 +149,16 @@ pub enum SessionError {
     Decrypt,
     #[error("the datagram was already received or is too old")]
     Replayed,
+}
+
+/// What an opened transport datagram's header said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    pub kind: Kind,
+    pub path: u8,
+    pub flags: Flags,
+    /// The datagram's counter: the order in which the peer sealed it, across all paths.
+    pub counter: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -727,16 +737,36 @@ impl Sealer {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
+        self.seal_flagged(kind, path, Flags::NONE, payload, out)
+    }
+
+    /// Like `seal`, with header flags. Send flags only to a peer that said it reads them: a 0.7
+    /// peer drops a datagram with flags. Without flags the bytes are the same as `seal`'s.
+    pub fn seal_flagged(
+        &self,
+        kind: Kind,
+        path: u8,
+        flags: Flags,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
         out.clear();
         if matches!(kind, Kind::HandshakeInit | Kind::HandshakeResp) {
             return Err(SessionError::WrongKind);
+        }
+        if !Flags::KNOWN.contains(flags) {
+            return Err(SessionError::Frame(FrameError::UnknownFlags(flags.0)));
         }
         if payload.len() > MAX_INNER {
             return Err(SessionError::TooLong);
         }
         // The counter is used up before encrypting, so it is never used twice.
         let counter = self.take_counter().ok_or(SessionError::Exhausted)?;
-        Header::new(kind, self.id, path, counter).write(out);
+        Header {
+            flags,
+            ..Header::new(kind, self.id, path, counter)
+        }
+        .write(out);
         out.extend_from_slice(payload);
         let (header, body) = out.split_at_mut(HEADER_LEN);
         let tag = self.key.seal_in_place(counter, header, body);
@@ -838,10 +868,24 @@ impl Session {
     }
 
     /// Opens one datagram. The payload is written to `out` (cleared first); returns the kind
-    /// and path. A datagram that fails any check changes nothing.
+    /// and path. A datagram that fails any check changes nothing. Refuses header flags, as 0.7
+    /// did: it is `open_flagged` with `flags_ok` false.
     pub fn open(&mut self, datagram: &[u8], out: &mut Vec<u8>) -> Result<(Kind, u8), SessionError> {
+        self.open_flagged(datagram, out, false)
+            .map(|o| (o.kind, o.path))
+    }
+
+    /// Opens one datagram, like `open`, and returns what its header said. With `flags_ok`
+    /// false a datagram with flags is refused (`Reserved`); with it true the known flags are
+    /// taken. The flags are part of the authenticated header.
+    pub fn open_flagged(
+        &mut self,
+        datagram: &[u8],
+        out: &mut Vec<u8>,
+        flags_ok: bool,
+    ) -> Result<Opened, SessionError> {
         out.clear();
-        let (header, body) = Header::parse(datagram)?;
+        let (header, body) = parse_header(datagram, flags_ok)?;
         if matches!(header.kind, Kind::HandshakeInit | Kind::HandshakeResp) {
             return Err(SessionError::WrongKind);
         }
@@ -875,7 +919,12 @@ impl Session {
             out.clear();
             return Err(SessionError::Replayed);
         }
-        Ok((header.kind, header.path))
+        Ok(Opened {
+            kind: header.kind,
+            path: header.path,
+            flags: header.flags,
+            counter: header.counter,
+        })
     }
 
     /// True once a new handshake is due: the session is 120 s old, or has sent 2^60 messages.
@@ -979,12 +1028,24 @@ impl Rotating {
     }
 
     /// Opens with the current session, then with the previous one. A packet that opens under
-    /// the current session confirms it and drops the previous one.
+    /// the current session confirms it and drops the previous one. Refuses header flags, as
+    /// 0.7 did: it is `open_flagged` with `flags_ok` false.
     pub fn open(&mut self, datagram: &[u8], out: &mut Vec<u8>) -> Result<(Kind, u8), SessionError> {
-        let (header, _) = Header::parse(datagram)?;
+        self.open_flagged(datagram, out, false)
+            .map(|o| (o.kind, o.path))
+    }
+
+    /// Like `open`, and returns what the header said. `flags_ok` as in `Session::open_flagged`.
+    pub fn open_flagged(
+        &mut self,
+        datagram: &[u8],
+        out: &mut Vec<u8>,
+        flags_ok: bool,
+    ) -> Result<Opened, SessionError> {
+        let (header, _) = parse_header(datagram, flags_ok)?;
         let mut error = SessionError::WrongSession;
         if header.session == self.current.id() {
-            match self.current.open(datagram, out) {
+            match self.current.open_flagged(datagram, out, flags_ok) {
                 Ok(r) => {
                     self.confirmed = true;
                     self.previous = None;
@@ -996,9 +1057,18 @@ impl Rotating {
         if let Some(previous) = self.previous.as_mut()
             && header.session == previous.id()
         {
-            return previous.open(datagram, out);
+            return previous.open_flagged(datagram, out, flags_ok);
         }
         Err(error)
+    }
+}
+
+/// `Header::parse`, or `Header::parse_flagged` when flags are allowed.
+fn parse_header(datagram: &[u8], flags_ok: bool) -> Result<(Header, &[u8]), FrameError> {
+    if flags_ok {
+        Header::parse_flagged(datagram)
+    } else {
+        Header::parse(datagram)
     }
 }
 

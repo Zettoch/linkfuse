@@ -3,10 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control;
 pub mod frame;
 pub mod keys;
 pub mod replay;
 pub mod session;
+
+/// The most paths (links) one tunnel uses, and the most entries in a path plan or report.
+pub const MAX_PATHS: usize = 8;
 
 /// Destinations that never go through the tunnel, as (network, prefix length). The server
 /// refuses to forward to them, and the PC always sends them directly. On a cloud VM they would

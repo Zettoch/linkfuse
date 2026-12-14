@@ -823,6 +823,10 @@ impl<N: Net> Client<N> {
             Ok((h, _)) if h.kind == Kind::HandshakeInit => {
                 debug!("dropped a handshake init: the client never answers one");
             }
+            // Not used yet: dropped unopened, as 0.7 dropped the unknown kind.
+            Ok((h, _)) if h.kind == Kind::Control => {
+                debug!("dropped a control message: not supported yet");
+            }
             Ok(_) => return self.on_transport(i, data, now),
             Err(e) => debug!(error = %e, "dropped a tunnel datagram"),
         }
@@ -874,7 +878,7 @@ impl<N: Net> Client<N> {
                     }
                 }
             }
-            Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp => {}
+            Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp | Kind::Control => {}
         }
         let up = self.shared.is_up();
         if !up || (kind == Kind::Keepalive && Some(self.paths[i].link.id) == self.active) {

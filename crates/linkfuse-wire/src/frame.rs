@@ -1,8 +1,12 @@
 //! The fixed 16-byte header at the start of every tunnel datagram.
 //!
-//! Layout, in order: version (1 byte), kind (1), path (1), reserved (1, always 0),
-//! session (4, big-endian), counter (8, big-endian). The header is also the
-//! associated data of the encryption, so a changed header fails to decrypt.
+//! Layout, in order: version (1 byte), kind (1), path (1), flags (1), session (4, big-endian),
+//! counter (8, big-endian). The header is also the associated data of the encryption, so a
+//! changed header fails to decrypt.
+//!
+//! The flags byte was a reserved byte, always 0, up to 0.7. A 0.7 peer refuses a datagram
+//! whose byte is not 0, so flags are sent only to a peer whose `Hello` said it reads them.
+//! `Header::parse` still refuses them, as 0.7 did; `Header::parse_flagged` takes the known ones.
 
 /// The protocol version. Both ends must use the same one.
 pub const VERSION: u8 = 1;
@@ -22,6 +26,8 @@ pub enum Kind {
     Data = 3,
     Keepalive = 4,
     PathActive = 5,
+    /// A control message (0.8, `crate::control`). A 0.7 peer drops it as an unknown kind.
+    Control = 6,
 }
 
 impl Kind {
@@ -32,8 +38,38 @@ impl Kind {
             3 => Some(Kind::Data),
             4 => Some(Kind::Keepalive),
             5 => Some(Kind::PathActive),
+            6 => Some(Kind::Control),
             _ => None,
         }
+    }
+}
+
+/// The per-datagram flags in header byte 3 (0.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Flags(pub u8);
+
+impl Flags {
+    /// No flags: the header byte is 0, as in 0.7.
+    pub const NONE: Flags = Flags(0);
+    /// Bonded: the receiver puts it back in order before delivery.
+    pub const BONDED: Flags = Flags(0x01);
+    /// A send-twice copy. It never moves a path's address.
+    pub const COPY: Flags = Flags(0x02);
+    /// Interactive traffic (small packets, games): sent before bulk traffic.
+    pub const INTERACTIVE: Flags = Flags(0x04);
+    /// The flow wants copies downstream too.
+    pub const TWICE: Flags = Flags(0x08);
+    /// Every flag this version knows. Other bits are refused.
+    pub const KNOWN: Flags = Flags(0x0F);
+
+    /// True when every bit of `other` is set here.
+    pub const fn contains(self, other: Flags) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The bits of both.
+    pub const fn union(self, other: Flags) -> Flags {
+        Flags(self.0 | other.0)
     }
 }
 
@@ -50,6 +86,8 @@ pub enum FrameError {
     BadKind(u8),
     #[error("the reserved header byte is not 0")]
     Reserved,
+    #[error("the header flags {0:#04x} have bits this version does not know")]
+    UnknownFlags(u8),
 }
 
 /// The header of one datagram.
@@ -60,10 +98,12 @@ pub struct Header {
     pub session: u32,
     pub path: u8,
     pub counter: u64,
+    /// Byte 3. `Flags::NONE` in every datagram up to 0.7.
+    pub flags: Flags,
 }
 
 impl Header {
-    /// A header of this protocol's `VERSION`.
+    /// A header of this protocol's `VERSION`, without flags.
     pub fn new(kind: Kind, session: u32, path: u8, counter: u64) -> Header {
         Header {
             version: VERSION,
@@ -71,12 +111,22 @@ impl Header {
             session,
             path,
             counter,
+            flags: Flags::NONE,
         }
     }
 
     /// Reads the header at the start of `buf`. Returns it and the bytes after it.
-    /// It does not allocate.
+    /// It does not allocate. Like 0.7, it refuses a header with flags (`Reserved`).
     pub fn parse(buf: &[u8]) -> Result<(Header, &[u8]), FrameError> {
+        Header::parse_with(buf, false)
+    }
+
+    /// Like `parse`, but takes the known flags. Refuses unknown flag bits (`UnknownFlags`).
+    pub fn parse_flagged(buf: &[u8]) -> Result<(Header, &[u8]), FrameError> {
+        Header::parse_with(buf, true)
+    }
+
+    fn parse_with(buf: &[u8], flags_ok: bool) -> Result<(Header, &[u8]), FrameError> {
         // Check the size first, before looking at any byte.
         if buf.len() > MAX_DATAGRAM {
             return Err(FrameError::TooLong);
@@ -84,13 +134,16 @@ impl Header {
         let (head, rest) = buf
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(FrameError::TooShort)?;
-        let [version, kind, path, reserved, s0, s1, s2, s3, c @ ..] = *head;
+        let [version, kind, path, flags, s0, s1, s2, s3, c @ ..] = *head;
         if version != VERSION {
             return Err(FrameError::BadVersion(version));
         }
         let kind = Kind::from_byte(kind).ok_or(FrameError::BadKind(kind))?;
-        if reserved != 0 {
+        if flags != 0 && !flags_ok {
             return Err(FrameError::Reserved);
+        }
+        if !Flags::KNOWN.contains(Flags(flags)) {
+            return Err(FrameError::UnknownFlags(flags));
         }
         let header = Header {
             version,
@@ -98,13 +151,14 @@ impl Header {
             session: u32::from_be_bytes([s0, s1, s2, s3]),
             path,
             counter: u64::from_be_bytes(c),
+            flags: Flags(flags),
         };
         Ok((header, rest))
     }
 
     /// Appends the 16 header bytes to `out`.
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&[self.version, self.kind as u8, self.path, 0]);
+        out.extend_from_slice(&[self.version, self.kind as u8, self.path, self.flags.0]);
         out.extend_from_slice(&self.session.to_be_bytes());
         out.extend_from_slice(&self.counter.to_be_bytes());
     }
@@ -122,6 +176,7 @@ mod tests {
             session: 0x0102_0304,
             path: 7,
             counter: 0x1122_3344_5566_7788,
+            flags: Flags::NONE,
         }
     }
 
@@ -150,6 +205,7 @@ mod tests {
             Kind::Data,
             Kind::Keepalive,
             Kind::PathActive,
+            Kind::Control,
         ] {
             let mut out = Vec::new();
             Header { kind, ..sample() }.write(&mut out);
@@ -168,10 +224,88 @@ mod tests {
     }
 
     #[test]
+    fn flags_round_trip() {
+        for flags in [
+            Flags::BONDED,
+            Flags::COPY,
+            Flags::INTERACTIVE,
+            Flags::TWICE,
+            Flags::KNOWN,
+        ] {
+            let h = Header { flags, ..sample() };
+            let mut out = Vec::new();
+            h.write(&mut out);
+            assert_eq!(out[3], flags.0);
+            out.extend_from_slice(b"rest");
+            let (parsed, rest) = Header::parse_flagged(&out).expect("parses");
+            assert_eq!(parsed, h);
+            assert_eq!(parsed.flags, flags);
+            assert_eq!(rest, b"rest");
+        }
+        // No flags: both parsers agree.
+        let mut out = Vec::new();
+        sample().write(&mut out);
+        assert_eq!(Header::parse_flagged(&out), Header::parse(&out));
+        assert_eq!(Header::parse(&out).map(|(h, _)| h.flags), Ok(Flags::NONE));
+    }
+
+    #[test]
+    fn parse_refuses_flags_like_0_7() {
+        let mut out = Vec::new();
+        Header {
+            flags: Flags::BONDED,
+            ..sample()
+        }
+        .write(&mut out);
+        assert_eq!(out[3], 0x01);
+        assert_eq!(Header::parse(&out), Err(FrameError::Reserved));
+    }
+
+    #[test]
+    fn unknown_flag_bits_are_refused() {
+        let mut out = Vec::new();
+        sample().write(&mut out);
+        for b in 0..=255u8 {
+            out[3] = b;
+            let got = Header::parse_flagged(&out).map(|(h, _)| h.flags);
+            if b & !Flags::KNOWN.0 == 0 {
+                assert_eq!(got, Ok(Flags(b)), "flags byte {b:#x}");
+            } else {
+                assert_eq!(got, Err(FrameError::UnknownFlags(b)), "flags byte {b:#x}");
+            }
+        }
+        out[3] = 0x10;
+        assert_eq!(
+            Header::parse_flagged(&out),
+            Err(FrameError::UnknownFlags(0x10))
+        );
+    }
+
+    #[test]
+    fn flags_contains_and_union() {
+        let both = Flags::BONDED.union(Flags::TWICE);
+        assert_eq!(both, Flags(0x09));
+        assert!(both.contains(Flags::BONDED));
+        assert!(both.contains(Flags::TWICE));
+        assert!(both.contains(Flags::NONE));
+        assert!(!both.contains(Flags::COPY));
+        assert!(!both.contains(Flags::BONDED.union(Flags::COPY)));
+        assert!(Flags::KNOWN.contains(both));
+        assert_eq!(
+            Flags::BONDED
+                .union(Flags::COPY)
+                .union(Flags::INTERACTIVE)
+                .union(Flags::TWICE),
+            Flags::KNOWN
+        );
+        assert_eq!(Flags::default(), Flags::NONE);
+    }
+
+    #[test]
     fn bad_kind_is_refused() {
         let mut out = Vec::new();
         sample().write(&mut out);
-        for k in [0u8, 6, 255] {
+        for k in [0u8, 7, 255] {
             out[1] = k;
             assert_eq!(Header::parse(&out), Err(FrameError::BadKind(k)));
         }
@@ -241,6 +375,7 @@ mod tests {
                 3 => Ok(Kind::Data),
                 4 => Ok(Kind::Keepalive),
                 5 => Ok(Kind::PathActive),
+                6 => Ok(Kind::Control),
                 _ => Err(FrameError::BadKind(b)),
             };
             assert_eq!(got, want, "kind byte {b}");
@@ -291,6 +426,7 @@ mod tests {
             session: 0xDEAD_BEEF,
             path: 0xEE,
             counter: u64::MAX - 1,
+            flags: Flags::NONE,
         }
         .write(&mut out);
         assert_eq!(&out[4..8], &[0xDE, 0xAD, 0xBE, 0xEF]);
@@ -326,6 +462,7 @@ mod tests {
             Just(Kind::Data),
             Just(Kind::Keepalive),
             Just(Kind::PathActive),
+            Just(Kind::Control),
         ]
     }
 
@@ -360,6 +497,13 @@ mod tests {
         ) {
             if let Ok((header, rest)) = Header::parse(&bytes) {
                 prop_assert_eq!(rest.len(), bytes.len() - HEADER_LEN);
+                let mut out = Vec::new();
+                header.write(&mut out);
+                prop_assert_eq!(&out[..], &bytes[..HEADER_LEN]);
+            }
+            if let Ok((header, rest)) = Header::parse_flagged(&bytes) {
+                prop_assert_eq!(rest.len(), bytes.len() - HEADER_LEN);
+                prop_assert!(Flags::KNOWN.contains(header.flags));
                 let mut out = Vec::new();
                 header.write(&mut out);
                 prop_assert_eq!(&out[..], &bytes[..HEADER_LEN]);

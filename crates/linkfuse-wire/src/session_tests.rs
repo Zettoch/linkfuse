@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::frame::{FrameError, HEADER_LEN, Header, Kind};
+use crate::frame::{Flags, FrameError, HEADER_LEN, Header, Kind};
 use crate::keys::StaticKeypair;
 
 thread_local! {
@@ -982,6 +982,213 @@ fn session_seal_output_is_unchanged() {
             "010507001122334400000000000000023270f65a17dbf38b26a34e45a182285954f646d0d5",
         ]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header flags (0.8).
+// ---------------------------------------------------------------------------------------------
+
+/// The pinned bytes of `session_seal_output_is_unchanged`, sealed with `seal_flagged` and no
+/// flags: a 0.7 peer gets exactly the bytes it got before.
+#[test]
+fn flagless_seal_is_unchanged() {
+    let session = Session::from_keys(0x1122_3344, &[0x07; 32], &[0x09; 32], false, Instant::now());
+    let sealer = session.sealer();
+    let mut sealed = Vec::new();
+    let mut out = Vec::new();
+    for (kind, path, payload) in [
+        (Kind::Data, 2, &b"first payload"[..]),
+        (Kind::Keepalive, 0, &b""[..]),
+        (Kind::PathActive, 7, &[0xa5; 5][..]),
+    ] {
+        sealer
+            .seal_flagged(kind, path, Flags::NONE, payload, &mut out)
+            .expect("seal");
+        sealed.push(hex(&out));
+    }
+    assert_eq!(
+        sealed,
+        [
+            "0103020011223344000000000000000051ed5b7f144b749cb91e6b61ad17c45cfd9d00363e2a8cac177fca4bc4",
+            "0104000011223344000000000000000116bc010ce9a7c4255a4d60329b2e1f14",
+            "010507001122334400000000000000023270f65a17dbf38b26a34e45a182285954f646d0d5",
+        ]
+    );
+}
+
+fn seal_flagged(s: &Session, kind: Kind, path: u8, flags: Flags, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    s.sealer()
+        .seal_flagged(kind, path, flags, payload, &mut out)
+        .expect("seal");
+    out
+}
+
+#[test]
+fn flags_are_authenticated() {
+    let mut p = handshake(Instant::now());
+    let real = seal_flagged(&p.client, Kind::Data, 1, Flags::BONDED, b"payload");
+    assert_eq!(real[3], Flags::BONDED.0);
+    let mut out = Vec::new();
+    for other in [0x00u8, 0x03, 0x02, 0x04, 0x08, 0x0F] {
+        let mut bad = real.clone();
+        bad[3] = other;
+        assert_eq!(
+            p.server.open_flagged(&bad, &mut out, true),
+            Err(SessionError::Decrypt),
+            "flags {other:#x}"
+        );
+        assert!(out.is_empty());
+    }
+    // The altered copies marked nothing: the real one opens, once.
+    let opened = p.server.open_flagged(&real, &mut out, true).expect("opens");
+    assert_eq!(opened.flags, Flags::BONDED);
+    assert_eq!(out, b"payload");
+    assert_eq!(
+        p.server.open_flagged(&real, &mut out, true),
+        Err(SessionError::Replayed)
+    );
+}
+
+#[test]
+fn open_without_flags_ok_refuses_a_flagged_datagram() {
+    let mut p = handshake(Instant::now());
+    let flagged = seal_flagged(&p.client, Kind::Data, 0, Flags::COPY, b"copy");
+    let mut out = Vec::new();
+    assert_eq!(
+        p.server.open_flagged(&flagged, &mut out, false),
+        Err(SessionError::Frame(FrameError::Reserved))
+    );
+    // `open` is the 0.7 call: it refuses flags too.
+    assert_eq!(
+        p.server.open(&flagged, &mut out),
+        Err(SessionError::Frame(FrameError::Reserved))
+    );
+    assert!(out.is_empty());
+    // The refusals did not touch the replay window.
+    let opened = p
+        .server
+        .open_flagged(&flagged, &mut out, true)
+        .expect("opens");
+    assert_eq!(opened.flags, Flags::COPY);
+    // A flag-less datagram opens either way.
+    let plain = seal(&mut p.client, Kind::Data, 0, b"plain");
+    let opened = p
+        .server
+        .open_flagged(&plain, &mut out, false)
+        .expect("opens");
+    assert_eq!(opened.flags, Flags::NONE);
+    assert_eq!(out, b"plain");
+}
+
+#[test]
+fn opened_reports_counter_and_flags() {
+    let mut p = handshake(Instant::now());
+    let mut out = Vec::new();
+    let flags = [
+        Flags::NONE,
+        Flags::BONDED,
+        Flags::BONDED.union(Flags::INTERACTIVE),
+        Flags::COPY.union(Flags::TWICE),
+        Flags::KNOWN,
+    ];
+    let sealed: Vec<Vec<u8>> = flags
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| seal_flagged(&p.client, Kind::Data, i as u8, f, &[i as u8]))
+        .collect();
+    // Out of order: the counter is the sealing order, not the arrival order.
+    for i in (0..flags.len()).rev() {
+        let opened = p
+            .server
+            .open_flagged(&sealed[i], &mut out, true)
+            .expect("opens");
+        assert_eq!(
+            opened,
+            Opened {
+                kind: Kind::Data,
+                path: i as u8,
+                flags: flags[i],
+                counter: i as u64,
+            }
+        );
+        assert_eq!(out, [i as u8]);
+    }
+}
+
+#[test]
+fn seal_flagged_refuses_unknown_flags_and_keeps_the_counter() {
+    let p = handshake(Instant::now());
+    let mut out = vec![1, 2, 3];
+    for bits in [0x10u8, 0x80, 0xFF] {
+        assert_eq!(
+            p.client
+                .sealer()
+                .seal_flagged(Kind::Data, 0, Flags(bits), b"x", &mut out),
+            Err(SessionError::Frame(FrameError::UnknownFlags(bits)))
+        );
+        assert!(out.is_empty());
+    }
+    assert_eq!(next_send(&p.client), 0);
+}
+
+#[test]
+fn control_messages_open_without_flags_ok() {
+    // `Hello` goes out before the peer said what it understands, so a `Control` datagram
+    // without flags opens with `flags_ok` false.
+    let mut p = handshake(Instant::now());
+    let d = seal(&mut p.client, Kind::Control, 0, &[1, 7]);
+    let mut out = Vec::new();
+    let opened = p.server.open_flagged(&d, &mut out, false).expect("opens");
+    assert_eq!(opened.kind, Kind::Control);
+    assert_eq!(out, [1, 7]);
+}
+
+#[test]
+fn rotating_open_flagged_confirms_and_reports() {
+    let now = Instant::now();
+    let p = handshake(now);
+    let old_client = p.client;
+    let mut server = Rotating::new(p.server);
+    let mut out = Vec::new();
+
+    // Sent under the old keys, still in flight during the rekey.
+    let old = seal_flagged(&old_client, Kind::Data, 1, Flags::COPY, b"old");
+
+    let (init, msg) = Initiator::new(&p.client_key, &p.server_key.public, now).expect("init");
+    let (s2, resp) = Responder::new()
+        .respond(&p.server_key, &p.client_key.public, &msg, now)
+        .expect("respond");
+    server.rotate(s2);
+    let new_client = init.finish(&resp).expect("finish");
+    assert!(server.previous().is_some());
+
+    // The previous session opens flagged datagrams too.
+    let opened = server.open_flagged(&old, &mut out, true).expect("opens");
+    assert_eq!((opened.flags, opened.counter), (Flags::COPY, 0));
+    assert_eq!(out, b"old");
+
+    // Flags refused without `flags_ok`, and the refusal confirms nothing.
+    let d = seal_flagged(&new_client, Kind::Data, 2, Flags::BONDED, b"new");
+    assert_eq!(
+        server.open_flagged(&d, &mut out, false),
+        Err(SessionError::Frame(FrameError::Reserved))
+    );
+    assert!(server.previous().is_some());
+    let opened = server.open_flagged(&d, &mut out, true).expect("opens");
+    assert_eq!(
+        opened,
+        Opened {
+            kind: Kind::Data,
+            path: 2,
+            flags: Flags::BONDED,
+            counter: 0,
+        }
+    );
+    assert_eq!(out, b"new");
+    // It confirmed the new session and dropped the previous one.
+    assert!(server.previous().is_none());
+    assert_eq!(server.sending().id(), new_client.id());
 }
 
 // ---------------------------------------------------------------------------------------------

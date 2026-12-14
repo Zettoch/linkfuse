@@ -6,6 +6,7 @@
 pub mod control;
 pub mod frame;
 pub mod keys;
+pub mod multipath;
 pub mod replay;
 pub mod session;
 

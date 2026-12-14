@@ -12,9 +12,9 @@
 //!   by a token bucket at its rate. A capped path takes only what the uncapped paths cannot
 //!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
 //!   head of a queue has waited more than 5 ms, and that has lasted 100 ms without a break.
-//!   A burst such as a web page stays off it. Once on, overflow stays on until the uncapped
-//!   paths have kept up alone for 1 s; while on, a capped path takes a packet only when no
-//!   uncapped bucket has the tokens. With one
+//!   A burst such as a web page stays off it. Once on, overflow stays on until no such head
+//!   has waited more than 5 ms for 1 s. While on, a capped path takes a packet only when such
+//!   a head has waited more than 5 ms and no uncapped bucket has the tokens. With one
 //!   bondable path there is no bonding and no pacing: the packet goes on that path. With no
 //!   uncapped bondable path there is no bonding either: the packet goes on the active path,
 //!   like a plain one, so a phone never carries a bonded flow alone.
@@ -64,9 +64,9 @@ const OVERFLOW_AFTER: Duration = Duration::from_millis(5);
 /// before this; only sustained load uses a capped link.
 const OVERFLOW_SUSTAIN: Duration = Duration::from_millis(100);
 
-/// Once on, overflow stays on until the uncapped paths have kept up alone for this long: no
-/// head waited longer than `OVERFLOW_AFTER`, and no packet needed a capped path. So sustained
-/// load keeps it on, without cycles of waiting.
+/// Once on, overflow stays on until the uncapped paths have kept up for this long: no head
+/// waited longer than `OVERFLOW_AFTER`. A capped path takes packets only for a head that waited
+/// that long, so sustained load keeps it on, without cycles of long waits.
 const OVERFLOW_RELEASE: Duration = Duration::from_secs(1);
 
 /// A packet's priority class.
@@ -220,8 +220,8 @@ pub struct Scheduler {
     caught_up: Option<Instant>,
     /// Overflow to capped paths is on.
     overflow_on: bool,
-    /// Overflow is on: since when the uncapped paths have kept up alone, neither behind nor
-    /// helped by a capped path. `None` while they do not.
+    /// Overflow is on: since when the uncapped paths have kept up (not behind). `None` while
+    /// they do not.
     keeping_up: Option<Instant>,
 }
 
@@ -363,7 +363,7 @@ impl Scheduler {
                 continue;
             };
             let (len, flags) = (packet.len(), *flags);
-            let Some(send) = self.choose(len, flags) else {
+            let Some(send) = self.choose(len, flags, now) else {
                 continue;
             };
             let queue = if interactive {
@@ -496,13 +496,19 @@ impl Scheduler {
         Some(self.caught_up.map_or(from, |t| from.max(t)))
     }
 
+    /// Whether the uncapped paths are behind at `now`.
+    fn behind(&self, now: Instant) -> bool {
+        self.behind_at().is_some_and(|at| at <= now)
+    }
+
     /// Notes at `now` whether the uncapped paths are behind, and turns overflow on or off.
     ///
     /// Off: overflow turns on once they have been behind for `OVERFLOW_SUSTAIN` without a
     /// break. On: it turns off once they have kept up alone for `OVERFLOW_RELEASE`: no head
-    /// waited longer than `OVERFLOW_AFTER` and no packet needed a capped path (`pick_bonded`
-    /// clears `keeping_up`). The heads only change in `dequeue` and `set_paths`, and both call
-    /// this, so a change that happened between calls is dated exactly.
+    /// waited longer than `OVERFLOW_AFTER`. A capped path takes a packet only while they are
+    /// behind, so it never restarts the release time on its own. The oldest bonded head only
+    /// changes in `dequeue` and `set_paths`, and both call this, so a change that happened
+    /// between calls is dated exactly. (`enqueue` only adds a newer head.)
     fn watch(&mut self, now: Instant) {
         let behind_at = self.behind_at();
         let behind = behind_at.is_some_and(|at| at <= now);
@@ -548,30 +554,29 @@ impl Scheduler {
     }
 
     /// The first time from `t` on at which a capped path may take overflow, if the heads stay
-    /// as they are and nothing goes before. Follows `watch`.
+    /// as they are and nothing goes before: overflow is on and the uncapped paths are behind.
+    /// Follows `watch`.
     fn overflow_from(&self, t: Instant) -> Option<Instant> {
+        let behind_at = self.behind_at()?;
         if self.overflow_on {
-            let Some(since) = self.keeping_up else {
-                // Behind: it stays on while the heads stay.
-                return Some(t);
-            };
-            let Some(release) = since.checked_add(OVERFLOW_RELEASE) else {
-                return Some(t);
-            };
-            let behind_at = self.behind_at();
-            if t < release || behind_at.is_some_and(|at| at < release) {
-                return Some(t);
+            // It stays on until the release, and for good once they fall behind before it.
+            let release = self
+                .keeping_up
+                .and_then(|since| since.checked_add(OVERFLOW_RELEASE));
+            if release.is_none_or(|release| behind_at < release) {
+                return Some(t.max(behind_at));
             }
-            // Off at `release`; on again after being behind for `OVERFLOW_SUSTAIN`.
-            let on = behind_at?.max(release).checked_add(OVERFLOW_SUSTAIN)?;
+            // Off at the release; on again after being behind for `OVERFLOW_SUSTAIN`.
+            let on = behind_at.max(release?).checked_add(OVERFLOW_SUSTAIN)?;
             return Some(t.max(on));
         }
         let on = self.behind_from()?.checked_add(OVERFLOW_SUSTAIN)?;
         Some(t.max(on))
     }
 
-    /// Where a packet of `len` bytes with `flags` goes now (`watch` ran). `None`: it must wait.
-    fn choose(&mut self, len: usize, flags: Flags) -> Option<Send> {
+    /// Where a packet of `len` bytes with `flags` goes at `now` (`watch` ran). `None`: it must
+    /// wait.
+    fn choose(&mut self, len: usize, flags: Flags, now: Instant) -> Option<Send> {
         if flags.contains(Flags::TWICE) {
             return match self.twice {
                 Some((a, b)) => Some(Send::Twice(a, b)),
@@ -586,8 +591,10 @@ impl Scheduler {
             // No bonding: no pacing.
             Bonding::Single(only) => Some(Send::One(self.paths[only].view.path)),
             Bonding::On => {
-                // `overflow_on` is up to date: `watch` ran at `now`.
-                self.pick_bonded(len, self.overflow_on).map(Send::One)
+                // `overflow_on` is up to date: `watch` ran at `now`. A capped path only for a
+                // head that waited: a burst that has not waited stays off it.
+                let overflow = self.overflow_on && self.behind(now);
+                self.pick_bonded(len, overflow).map(Send::One)
             }
         }
     }
@@ -603,13 +610,14 @@ impl Scheduler {
                 Bonding::Off => self.active.is_some(),
                 Bonding::Single(_) => true,
                 Bonding::On => {
-                    // A capped path only while the overflow rule allows it.
+                    // A capped path only while the overflow rule allows it. From `now` on: the
+                    // rule may have changed since the bucket was ready.
                     let paths = self.bondable.iter().map(|&i| &self.paths[i]);
                     return paths
                         .filter_map(|s| {
                             let ready = s.ready_at(len)?;
                             if s.view.capped {
-                                self.overflow_from(ready)
+                                self.overflow_from(ready.max(now))
                             } else {
                                 Some(ready)
                             }
@@ -644,12 +652,7 @@ impl Scheduler {
             if let Some((i, _)) = best {
                 let s = &mut self.paths[i];
                 s.current -= total;
-                let path = s.view.path;
-                if capped {
-                    // The uncapped paths did not keep up alone: the release time restarts.
-                    self.keeping_up = None;
-                }
-                return Some(path);
+                return Some(s.view.path);
             }
         }
         None
@@ -1218,6 +1221,58 @@ mod tests {
         let later = later + 400 * MS;
         let sent = run_bursts(&mut s, later, Duration::from_secs(1));
         assert_eq!(sent[2], 0);
+    }
+
+    #[test]
+    fn next_ready_sees_a_release_that_passed_without_a_dequeue() {
+        let t0 = Instant::now();
+        let start = t0 + 100 * MS;
+        let mut phone = view(2, 15);
+        phone.capped = true;
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[view(1, 10), phone], t0);
+        set_rate(&mut s, 1, 20 * MBIT, t0);
+        set_rate(&mut s, 2, 20 * MBIT, t0);
+        // Overflow on, then the load ends and the queue drains: the release time runs.
+        run(
+            &mut s,
+            start,
+            Duration::from_secs(1),
+            30 * MBIT,
+            1200,
+            Flags::BONDED,
+        );
+        let mut now = start + Duration::from_secs(1);
+        for _ in 0..100_000 {
+            let Some(ready) = s.next_ready() else { break };
+            now = now.max(ready);
+            drain(&mut s, now);
+        }
+        assert!(s.next_ready().is_none(), "the queue drains");
+        assert!(s.overflow_on);
+        let since = s.keeping_up.expect("the uncapped path keeps up alone");
+        // Shortly before the release, plain packets put the uncapped bucket deep in debt; the
+        // phone's bucket is full.
+        let d = since + 950 * MS;
+        for _ in 0..250 {
+            assert!(s.enqueue(packet(1000, 0), Flags::NONE, d));
+        }
+        assert_eq!(drain(&mut s, d).len(), 250);
+        // A bonded packet comes after the release time, with no dequeue in between. Overflow
+        // has ended, so the phone may not take it: next_ready is later than now.
+        let mut now = since + 1030 * MS;
+        assert!(s.enqueue(packet(1200, 1), Flags::BONDED, now));
+        for _ in 0..1000 {
+            let ready = s.next_ready().expect("the bonded packet waits");
+            assert!(ready > now, "ready at once but nothing goes");
+            now = ready;
+            if let Some((_, _, send)) = s.dequeue(now) {
+                assert_eq!(send, Send::One(1), "the phone after the release");
+                assert!(s.next_ready().is_none());
+                return;
+            }
+        }
+        panic!("the bonded packet never went");
     }
 
     #[test]

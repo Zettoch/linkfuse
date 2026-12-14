@@ -43,11 +43,14 @@
 //! - Until then the server refuses datagrams with header flags, and opens a `Control` datagram
 //!   only when it is as long as a sealed `Hello`; any other control message is dropped and moves
 //!   no path. It never sends flags or control messages to such a client (a 0.7 PC).
-//! - A `Hello` is answered with `Hello` on the same path. The client's features are kept until
-//!   a handshake starts a new client state; a rekey keeps them.
+//! - A `Hello` is always answered with `Hello` on the same path. The client's features are kept
+//!   until a handshake starts a new client state: after a rekey the server still takes flags
+//!   and control messages. It sends them (a Hello's answer aside) only in a session the client
+//!   said Hello in; the 0.8 PC says Hello in every new session.
 //! - A copy (`Flags::COPY`) is delivered but never sets or moves a path's address, nor the path
-//!   to send on. Each copy counts, for the path reports, on the path it arrived on: the second
-//!   one too, though the replay window refuses it, when its bytes are those of the first.
+//!   to send on: a `PathActive` with COPY is ignored. Each copy counts, for the path reports, on
+//!   the path it arrived on: the second one too, though the replay window refuses it, when its
+//!   bytes are those of the first.
 //! - Bonded uploads go through the session's reorder buffer (a 50 ms hold); every other counter
 //!   is noted in it. A new session releases what the old one held, then starts over.
 //! - `PathPlan` replaces the plan when every path it names is known.
@@ -118,8 +121,10 @@ const HELLO_LEN: usize = HEADER_LEN + 2 + TAG_LEN;
 /// How many delivered copies are remembered, so the second copy of each can be counted.
 const SEEN_COPIES: usize = 64;
 
-/// The most empty buffers kept for packets that go into the reorder buffer.
-const SPARES: usize = 64;
+/// The most empty buffers kept for packets that go into the reorder buffer: as many as it
+/// holds, so a full buffer needs no new allocation once it has been full before. At most
+/// `MAX_HELD` buffers of `MAX_DATAGRAM` bytes, about 1.5 MB.
+const SPARES: usize = MAX_HELD;
 
 /// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
 ///
@@ -938,6 +943,9 @@ struct Server {
     /// The features of the client's last `Hello`, those this server knows too. `None` until
     /// the client sends one (a 0.7 PC): then no flags and no control messages either way.
     features: Option<Features>,
+    /// The sessions a `Hello` came in, the latest last: flags and control messages are sent
+    /// only in these. Two are enough: only the current and the previous session can seal.
+    hello_sessions: [Option<u32>; 2],
     /// The client's plan for downloads, as it sent it: its order is the client's ranking.
     plan: Vec<PlanEntry>,
     /// The reorder buffer and the path counts of the client's uploads.
@@ -972,6 +980,7 @@ impl Server {
             out: Vec::with_capacity(MAX_DATAGRAM),
             plain: Vec::with_capacity(MAX_DATAGRAM),
             features: None,
+            hello_sessions: [None; 2],
             plan: Vec::new(),
             uploads: Uploads::new(),
             flows: FlowTable::new(),
@@ -1067,6 +1076,7 @@ impl Server {
                         self.active = None;
                         self.last = None;
                         self.features = None;
+                        self.hello_sessions = [None; 2];
                         self.plan.clear();
                         self.uploads.stop(&mut self.released);
                         self.flows.clear();
@@ -1162,6 +1172,9 @@ impl Server {
         };
         if let Some(Control::Hello { features }) = control {
             self.features = Some(features.intersection(Features::ALL_08));
+            if !self.hello_in(opened.session) {
+                self.hello_sessions = [self.hello_sessions[1], Some(opened.session)];
+            }
         }
         if self.features.is_some() {
             self.uploads.enter(opened.session, &mut self.released);
@@ -1198,6 +1211,8 @@ impl Server {
             Kind::PathActive => {
                 self.note(opened.counter, now);
                 match self.plain[..] {
+                    // A copy never moves the path to send on.
+                    _ if copy => debug!("ignored a path change: it is a copy"),
                     [p] => self.active = Some(p),
                     _ => debug!("dropped a path change: the payload is not one byte"),
                 }
@@ -1365,9 +1380,10 @@ impl Server {
         }
         self.uploads.next_report = Some(now + REPORT_EVERY);
         let (path, to) = self.return_path()?;
-        // The counts are about the session the client sends in; report under that one only.
+        // The counts are about the session the client sends in; report under that one only,
+        // and only once the client said Hello in it.
         let sending = self.sessions.as_ref()?.sending().id();
-        if self.uploads.session != Some(sending) {
+        if self.uploads.session != Some(sending) || !self.hello_in(sending) {
             return None;
         }
         self.control.clear();
@@ -1381,6 +1397,23 @@ impl Server {
             &mut self.out,
         )
         .then_some(to)
+    }
+
+    /// True when a `Hello` came in `session`.
+    fn hello_in(&self, session: u32) -> bool {
+        self.hello_sessions.contains(&Some(session))
+    }
+
+    /// Whether a Hello came in the current session and in the previous one (false without
+    /// one).
+    fn hellos(&self) -> (bool, bool) {
+        match self.sessions.as_ref() {
+            None => (false, false),
+            Some(sessions) => (
+                self.hello_in(sessions.current().id()),
+                sessions.previous().is_some_and(|p| self.hello_in(p.id())),
+            ),
+        }
     }
 
     /// The paths whose address is known, by path id.
@@ -1411,11 +1444,14 @@ impl Server {
                 (Some(current), previous)
             }
         };
+        let (hello_current, hello_previous) = self.hellos();
         SendSide {
             current,
             previous,
             to: self.return_path(),
             features: self.features,
+            hello_current,
+            hello_previous,
             plan: self.plan.clone(),
             paths: self.known_paths().collect(),
         }
@@ -1456,6 +1492,7 @@ impl Server {
         sealers
             && side.to == self.return_path()
             && side.features == self.features
+            && (side.hello_current, side.hello_previous) == self.hellos()
             && side.plan == self.plan
             && side.paths.iter().copied().eq(self.known_paths())
     }
@@ -1487,9 +1524,8 @@ struct PathCount {
     bytes: u64,
     /// Datagrams so far; wraps.
     packets: u32,
+    /// The highest counter so far. The lowest one is the path used least recently.
     highest: u64,
-    /// The counter of the last datagram, to find the path used least recently.
-    last: u64,
 }
 
 /// A delivered copy: its counter, the hash of its bytes, and the paths it was counted on.
@@ -1569,7 +1605,7 @@ impl Uploads {
                         .counts
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, c)| c.last)
+                        .min_by_key(|(_, c)| c.highest)
                         .map(|(i, _)| i);
                     if let Some(oldest) = oldest {
                         self.counts.remove(oldest);
@@ -1580,7 +1616,6 @@ impl Uploads {
                     bytes: 0,
                     packets: 0,
                     highest: 0,
-                    last: 0,
                 });
                 self.counts.len() - 1
             }
@@ -1589,7 +1624,6 @@ impl Uploads {
         c.bytes = c.bytes.saturating_add(len as u64);
         c.packets = c.packets.wrapping_add(1);
         c.highest = c.highest.max(counter);
-        c.last = c.last.max(counter);
     }
 
     /// Remembers a delivered copy, counted on `arrived`, so its second copy can be counted.
@@ -1653,6 +1687,11 @@ struct SendSide {
     /// The client's features; `None` before its `Hello`: then nothing but flag-less data and
     /// keepalives may be sent.
     features: Option<Features>,
+    /// True when a `Hello` came in the current session: only then may it carry flags and
+    /// control messages (`features_now`).
+    hello_current: bool,
+    /// The same for the previous session.
+    hello_previous: bool,
     /// The client's plan for downloads, in its order.
     plan: Vec<PlanEntry>,
     /// Every path whose address an authenticated datagram set, by path id.
@@ -1674,6 +1713,8 @@ impl PartialEq for SendSide {
             && same_sealer(&self.previous, &other.previous)
             && self.to == other.to
             && self.features == other.features
+            && self.hello_current == other.hello_current
+            && self.hello_previous == other.hello_previous
             && self.plan == other.plan
             && self.paths == other.paths
     }
@@ -1692,6 +1733,21 @@ impl SendSide {
         if self.previous.as_ref().is_some_and(|p| p.is_expired(now)) {
             self.previous = None;
         }
+    }
+
+    /// The features a download may use now: the client's, when a `Hello` came in the session
+    /// that seals. `None`: no flags and no control messages.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the download side uses it in Task 5")
+    )]
+    fn features_now(&self) -> Option<Features> {
+        let hello = if self.previous.is_some() {
+            self.hello_previous
+        } else {
+            self.current.is_some() && self.hello_current
+        };
+        self.features.filter(|_| hello)
     }
 
     /// The send half that seals now, as `Rotating::sealer`.

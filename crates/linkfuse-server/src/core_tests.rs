@@ -3328,6 +3328,31 @@ mod features {
         assert_eq!(b.server.send_side(), before);
         assert_eq!((b.server.paths[0], b.server.paths[6]), (Some(A), None));
         assert_eq!(b.server.features, None);
+        // As short as a Hello but not authentic (a changed tag), and the same one again (a
+        // replay): dropped, from any address, with no reply.
+        assert_eq!(empty.len(), HELLO_LEN);
+        let mut garbage = empty.clone();
+        if let Some(last) = garbage.last_mut() {
+            *last ^= 1;
+        }
+        let mut forged_hello = b.control(
+            5,
+            &Control::Hello {
+                features: Features::ALL_08,
+            },
+        );
+        if let Some(last) = forged_hello.last_mut() {
+            *last ^= 1;
+        }
+        for (d, from) in [(&garbage, B), (&forged_hello, B), (&empty, A), (&empty, B)] {
+            assert_eq!(b.feed(d, from), (Action::Nothing, vec![]));
+            assert_eq!(b.server.send_side(), before);
+            assert_eq!(b.server.features, None);
+            assert_eq!(
+                (b.server.paths[0], b.server.paths[5], b.server.paths[6]),
+                (Some(A), None, None)
+            );
+        }
         // After Hello the same plan datagram is opened and taken: its counter was not used.
         b.hello(A, 0);
         assert_eq!(b.feed(&plan, A), (Action::Nothing, vec![]));
@@ -3397,6 +3422,53 @@ mod features {
         assert_eq!(b.feed(&d, B), (Action::Device, vec![ipv4(3)]));
         assert_eq!(b.server.send_side().paths, vec![(0, A), (3, B)]);
         assert_eq!(b.server.send_side().to, Some((3, B)));
+        // A path change that is a copy is ignored; the same without COPY is taken.
+        let d = b.seal(Kind::PathActive, 0, copy, &[0]);
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.active, None);
+        assert_eq!(b.server.send_side().to, Some((3, B)));
+        let d = b.seal(Kind::PathActive, 0, Flags::NONE, &[0]);
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.send_side().to, Some((0, A)));
+    }
+
+    /// A rekey (ruling R1'): the server takes flags and control messages in the new session at
+    /// once, but sends them (a Hello's answer aside) only once the client said Hello in the
+    /// session the server sends in.
+    #[test]
+    fn a_new_session_sends_no_flags_or_control_until_its_hello() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        assert_eq!(b.server.send_side().features_now(), Some(Features::ALL_08));
+        let bonded = b.data(0, Flags::BONDED, &ipv4(1));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![ipv4(1)]));
+        // A rekey. Until the client uses the new session, the server sends in the old one,
+        // which had the Hello: reports go on.
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        b.at(100);
+        assert_eq!(b.timer().0, Some(A));
+        assert_eq!(b.server.send_side().features_now(), Some(Features::ALL_08));
+        // The client uses the new session, with flags and a plan, and no Hello: both taken.
+        let bonded = b.data(0, Flags::BONDED, &ipv4(2));
+        assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![ipv4(2)]));
+        let full = vec![plan_entry(0, 1000, false, false)];
+        let d = b.control(0, &Control::PathPlan(full.clone()));
+        assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        assert_eq!(b.server.plan, full);
+        // The server sends in the new session now: no flags and no report in it.
+        let side = b.server.send_side();
+        assert_eq!(side.features, Some(Features::ALL_08));
+        assert_eq!(side.features_now(), None);
+        b.at(200);
+        assert_eq!(b.timer().0, None);
+        // The Hello in the new session is answered; then flags and reports resume.
+        b.at(250);
+        b.hello(A, 0);
+        assert_eq!(b.server.send_side().features_now(), Some(Features::ALL_08));
+        b.at(300);
+        assert_eq!(b.timer().0, Some(A));
+        assert!(matches!(b.open_reply().1, Some(Control::PathReport(_))));
     }
 
     #[test]

@@ -75,10 +75,14 @@ impl FlowTable {
     /// from the flags of the datagram that carried it. An upload without such flags makes the
     /// flow normal again.
     pub(crate) fn learn(&mut self, upload_packet: &[u8], flags: Flags, now: Instant) {
+        let flags = Flags(flags.0 & LEARNED.0);
+        // Most uploads have no such flags: with no flow marked, there is nothing to do.
+        if flags == Flags::NONE && self.flows.is_empty() {
+            return;
+        }
         let Some(key) = upload_key(upload_packet) else {
             return;
         };
-        let flags = Flags(flags.0 & LEARNED.0);
         if flags == Flags::NONE {
             self.flows.remove(&key);
             return;

@@ -32,8 +32,8 @@ enum Slot {
     Held(Vec<u8>),
 }
 
-/// Puts one session's bonded packets back in counter order. Keep one per session and call
-/// `reset` when the session changes: counters start again at 0.
+/// Puts one session's bonded packets back in counter order. Keep one per session. When the
+/// session changes, call `flush` and then `reset`: counters start again at 0.
 pub struct ReorderBuffer {
     max_hold: Duration,
     hold: Duration,
@@ -173,9 +173,11 @@ impl ReorderBuffer {
         self.order.clear();
     }
 
-    /// Forgets every counter, for a new session: its counters start again at 0. Held
-    /// packets are dropped: call `flush` first to deliver them.
+    /// Forgets every counter, for a new session: its counters start again at 0. When the
+    /// session changes, callers must call `flush` first, so no held packet is lost. A debug
+    /// build panics if packets are still held.
     pub fn reset(&mut self) {
+        debug_assert!(self.held == 0, "flush before reset");
         self.base = 0;
         self.ring.clear();
         self.order.clear();
@@ -521,7 +523,10 @@ mod tests {
         }
         b.push(7, true, pkt(7), t0, &mut out);
         assert_eq!(take(&mut out), vec![0, 1, 2, 3, 4]);
-        // A new session: its counters start again at 0.
+        // A new session: the old one's held packets go out first, then its counters are
+        // forgotten. The new session's counters start again at 0.
+        b.flush(&mut out);
+        assert_eq!(take(&mut out), vec![7]);
         b.reset();
         assert_eq!(b.next_deadline(), None);
         b.poll(t0 + Duration::from_secs(1), &mut out);
@@ -533,6 +538,20 @@ mod tests {
         );
         b.push(0, true, pkt(0), t0 + Duration::from_secs(1), &mut out);
         assert_eq!(take(&mut out), vec![0, 1]);
+        b.poll(t0 + Duration::from_secs(2), &mut out);
+        assert!(out.is_empty(), "nothing else comes out");
+        assert_eq!(b.next_deadline(), None);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "flush before reset")]
+    fn reset_with_held_packets_panics_in_debug_builds() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        b.push(1, true, pkt(1), t0, &mut out);
+        b.reset();
     }
 
     /// One step of a random run: a packet, a note or nothing for a counter, after some time.

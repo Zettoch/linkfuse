@@ -39,5 +39,51 @@ pub const NEVER_TUNNELLED: [(std::net::Ipv4Addr, u8); 10] = {
     ]
 };
 
+/// True when `addr` is in one of the ranges of `NEVER_TUNNELLED`.
+pub fn is_never_tunnelled(addr: std::net::Ipv4Addr) -> bool {
+    NEVER_TUNNELLED.iter().any(|&(net, prefix)| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+        u32::from(addr) & mask == u32::from(net)
+    })
+}
+
 /// The Noise pattern and algorithms of the tunnel.
 pub const NOISE_PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn is_never_tunnelled_covers_each_range_exactly() {
+        for (net, prefix) in NEVER_TUNNELLED {
+            let first = u32::from(net);
+            let last = first | (u32::MAX >> prefix);
+            for addr in [first, last] {
+                assert!(is_never_tunnelled(Ipv4Addr::from(addr)), "{net}/{prefix}");
+            }
+        }
+        for addr in [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(9, 255, 255, 255),
+            Ipv4Addr::new(11, 0, 0, 0),
+            Ipv4Addr::new(100, 63, 255, 255),
+            Ipv4Addr::new(100, 128, 0, 0),
+            Ipv4Addr::new(172, 32, 0, 0),
+            Ipv4Addr::new(198, 20, 0, 0),
+            Ipv4Addr::new(223, 255, 255, 255),
+        ] {
+            assert!(!is_never_tunnelled(addr), "{addr}");
+        }
+        for addr in [
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            assert!(is_never_tunnelled(addr), "{addr}");
+        }
+    }
+}

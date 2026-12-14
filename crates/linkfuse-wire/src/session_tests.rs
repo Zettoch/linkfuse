@@ -1110,6 +1110,7 @@ fn opened_reports_counter_and_flags() {
                 path: i as u8,
                 flags: flags[i],
                 counter: i as u64,
+                session: p.client.id(),
             }
         );
         assert_eq!(out, [i as u8]);
@@ -1165,7 +1166,10 @@ fn rotating_open_flagged_confirms_and_reports() {
 
     // The previous session opens flagged datagrams too.
     let opened = server.open_flagged(&old, &mut out, true).expect("opens");
-    assert_eq!((opened.flags, opened.counter), (Flags::COPY, 0));
+    assert_eq!(
+        (opened.flags, opened.counter, opened.session),
+        (Flags::COPY, 0, old_client.id())
+    );
     assert_eq!(out, b"old");
 
     // Flags refused without `flags_ok`, and the refusal confirms nothing.
@@ -1183,6 +1187,7 @@ fn rotating_open_flagged_confirms_and_reports() {
             path: 2,
             flags: Flags::BONDED,
             counter: 0,
+            session: new_client.id(),
         }
     );
     assert_eq!(out, b"new");

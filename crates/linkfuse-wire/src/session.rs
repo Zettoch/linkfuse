@@ -159,6 +159,9 @@ pub struct Opened {
     pub flags: Flags,
     /// The datagram's counter: the order in which the peer sealed it, across all paths.
     pub counter: u64,
+    /// The id of the session that opened it. Under `Rotating` this may be the previous
+    /// session's, whose counters are its own.
+    pub session: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -885,7 +888,7 @@ impl Session {
         flags_ok: bool,
     ) -> Result<Opened, SessionError> {
         out.clear();
-        let (header, body) = parse_header(datagram, flags_ok)?;
+        let (header, body) = Header::parse_with(datagram, flags_ok)?;
         if matches!(header.kind, Kind::HandshakeInit | Kind::HandshakeResp) {
             return Err(SessionError::WrongKind);
         }
@@ -924,6 +927,7 @@ impl Session {
             path: header.path,
             flags: header.flags,
             counter: header.counter,
+            session: header.session,
         })
     }
 
@@ -1042,7 +1046,7 @@ impl Rotating {
         out: &mut Vec<u8>,
         flags_ok: bool,
     ) -> Result<Opened, SessionError> {
-        let (header, _) = parse_header(datagram, flags_ok)?;
+        let (header, _) = Header::parse_with(datagram, flags_ok)?;
         let mut error = SessionError::WrongSession;
         if header.session == self.current.id() {
             match self.current.open_flagged(datagram, out, flags_ok) {
@@ -1060,15 +1064,6 @@ impl Rotating {
             return previous.open_flagged(datagram, out, flags_ok);
         }
         Err(error)
-    }
-}
-
-/// `Header::parse`, or `Header::parse_flagged` when flags are allowed.
-fn parse_header(datagram: &[u8], flags_ok: bool) -> Result<(Header, &[u8]), FrameError> {
-    if flags_ok {
-        Header::parse_flagged(datagram)
-    } else {
-        Header::parse(datagram)
     }
 }
 

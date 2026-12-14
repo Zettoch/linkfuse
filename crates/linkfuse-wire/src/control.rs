@@ -12,7 +12,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::{MAX_PATHS, NEVER_TUNNELLED};
+use crate::{MAX_PATHS, is_never_tunnelled};
 
 /// The features one side offers in its `Hello`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -122,11 +122,15 @@ const ALL_SHARES: u32 = 1000;
 
 impl Control {
     /// Appends the encoded message to `out`. A plan or report keeps only its first
-    /// `MAX_PATHS` entries; send no more than that.
+    /// `MAX_PATHS` entries; send no more than that (debug builds stop on more).
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Control::Hello { features } => out.extend_from_slice(&[HELLO, features.0]),
             Control::PathPlan(entries) => {
+                debug_assert!(
+                    entries.len() <= MAX_PATHS,
+                    "a plan has more than MAX_PATHS entries"
+                );
                 let entries = &entries[..entries.len().min(MAX_PATHS)];
                 out.extend_from_slice(&[PATH_PLAN, entries.len() as u8]);
                 for e in entries {
@@ -138,6 +142,10 @@ impl Control {
                 }
             }
             Control::PathReport(entries) => {
+                debug_assert!(
+                    entries.len() <= MAX_PATHS,
+                    "a report has more than MAX_PATHS entries"
+                );
                 let entries = &entries[..entries.len().min(MAX_PATHS)];
                 out.extend_from_slice(&[PATH_REPORT, entries.len() as u8]);
                 for e in entries {
@@ -242,14 +250,6 @@ impl Control {
         }
         Ok(message)
     }
-}
-
-/// True when `addr` is in one of the ranges of `NEVER_TUNNELLED`.
-fn is_never_tunnelled(addr: Ipv4Addr) -> bool {
-    NEVER_TUNNELLED.iter().any(|&(net, prefix)| {
-        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-        u32::from(addr) & mask == u32::from(net)
-    })
 }
 
 /// Reads fixed-size big-endian fields from the front of a slice.
@@ -583,7 +583,30 @@ mod tests {
         }
     }
 
+    /// Too many entries is a bug of the caller: debug builds stop on it, release builds keep
+    /// the first `MAX_PATHS` entries.
     #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "MAX_PATHS"))]
+    fn encode_report_with_too_many_entries() {
+        let report = Control::PathReport(
+            (0..=MAX_PATHS as u8)
+                .map(|path| ReportEntry {
+                    path,
+                    bytes: 1,
+                    packets: 1,
+                    lost: 0,
+                    owd_rise_us: 0,
+                })
+                .collect(),
+        );
+        let bytes = encoded(&report);
+        assert_eq!(bytes[1] as usize, MAX_PATHS);
+        assert_eq!(bytes.len(), 2 + MAX_PATHS * 21);
+    }
+
+    /// See `encode_report_with_too_many_entries`.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "MAX_PATHS"))]
     fn encode_writes_at_most_max_paths_entries() {
         let plan = Control::PathPlan(
             (0..20u8)

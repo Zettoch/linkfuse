@@ -122,11 +122,14 @@ impl Header {
     }
 
     /// Like `parse`, but takes the known flags. Refuses unknown flag bits (`UnknownFlags`).
+    /// Handshake messages never carry flags: on them any flag is refused (`Reserved`), as 0.7
+    /// does.
     pub fn parse_flagged(buf: &[u8]) -> Result<(Header, &[u8]), FrameError> {
         Header::parse_with(buf, true)
     }
 
-    fn parse_with(buf: &[u8], flags_ok: bool) -> Result<(Header, &[u8]), FrameError> {
+    /// `parse_flagged` when `flags_ok`, else `parse`.
+    pub(crate) fn parse_with(buf: &[u8], flags_ok: bool) -> Result<(Header, &[u8]), FrameError> {
         // Check the size first, before looking at any byte.
         if buf.len() > MAX_DATAGRAM {
             return Err(FrameError::TooLong);
@@ -139,7 +142,8 @@ impl Header {
             return Err(FrameError::BadVersion(version));
         }
         let kind = Kind::from_byte(kind).ok_or(FrameError::BadKind(kind))?;
-        if flags != 0 && !flags_ok {
+        let handshake = matches!(kind, Kind::HandshakeInit | Kind::HandshakeResp);
+        if flags != 0 && (!flags_ok || handshake) {
             return Err(FrameError::Reserved);
         }
         if !Flags::KNOWN.contains(Flags(flags)) {
@@ -279,6 +283,26 @@ mod tests {
             Header::parse_flagged(&out),
             Err(FrameError::UnknownFlags(0x10))
         );
+    }
+
+    #[test]
+    fn handshake_headers_never_take_flags() {
+        for kind in [Kind::HandshakeInit, Kind::HandshakeResp] {
+            for flags in [Flags::BONDED, Flags::COPY, Flags::KNOWN, Flags(0x10)] {
+                let mut out = Vec::new();
+                Header {
+                    kind,
+                    flags,
+                    ..sample()
+                }
+                .write(&mut out);
+                assert_eq!(Header::parse_flagged(&out), Err(FrameError::Reserved));
+                assert_eq!(Header::parse(&out), Err(FrameError::Reserved));
+            }
+            let mut out = Vec::new();
+            Header { kind, ..sample() }.write(&mut out);
+            assert_eq!(Header::parse_flagged(&out).map(|(h, _)| h.kind), Ok(kind));
+        }
     }
 
     #[test]

@@ -1,9 +1,13 @@
 //! Multipath (0.8): what both ends need to spread one session's packets over several paths.
 //! No I/O and no clock: callers pass the time in.
 
+pub mod rate;
 mod reorder;
+pub mod scheduler;
 
+pub use rate::PathRate;
 pub use reorder::ReorderBuffer;
+pub use scheduler::Scheduler;
 
 use std::time::Duration;
 

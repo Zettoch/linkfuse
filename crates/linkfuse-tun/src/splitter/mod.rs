@@ -54,7 +54,7 @@
 //! says so: a reply on a live tunnel flow, or an ICMP error about one. The server could send
 //! anything; this keeps it as closed as the home router keeps the internet.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -132,7 +132,18 @@ pub const GAME_DESTINATIONS_MAX: usize = 256;
 
 /// [`Splitter::game_destinations`] of the running splitter, for the part that measures game
 /// routes (empty once whole-system mode has stopped).
-pub type GameDestinations = Arc<dyn Fn(Instant) -> Vec<(Arc<str>, Ipv4Addr)> + Send + Sync>;
+pub type GameDestinations = Arc<dyn Fn(Instant) -> Vec<GameDestination> + Send + Sync>;
+
+/// A remote address a listed game talks to now (see [`Splitter::game_destinations`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameDestination {
+    /// The game's program, by its listed name.
+    pub game: Arc<str>,
+    pub addr: Ipv4Addr,
+    /// At least one of the game's flows to `addr` is UDP. A game's own traffic mostly is; its
+    /// TCP is often a login or a shop.
+    pub udp: bool,
+}
 
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -658,17 +669,22 @@ impl FlowTable {
     }
 
     /// The listed games of the live flows, with each remote address they talk to: every
-    /// address once per game, sorted, at most [`GAME_DESTINATIONS_MAX`]. Changes nothing.
-    pub fn game_destinations(&self, now: Instant) -> Vec<(Arc<str>, Ipv4Addr)> {
-        let mut found = BTreeSet::new();
+    /// address once per game, at most [`GAME_DESTINATIONS_MAX`]. Sorted by game, then the
+    /// addresses with UDP flows first, then by address. Changes nothing.
+    pub fn game_destinations(&self, now: Instant) -> Vec<GameDestination> {
+        let mut found: BTreeMap<(Arc<str>, Ipv4Addr), bool> = BTreeMap::new();
         for (key, flow) in &self.flows {
             if let Some(game) = &flow.game
                 && !flow.expired(key.proto, self.udp_idle, now)
             {
-                found.insert((Arc::clone(game), *key.dst.ip()));
+                *found.entry((Arc::clone(game), *key.dst.ip())).or_default() |= key.proto == UDP;
             }
         }
-        found.into_iter().take(GAME_DESTINATIONS_MAX).collect()
+        let mut list: Vec<GameDestination> =
+            found.into_iter().map(|((game, addr), udp)| GameDestination { game, addr, udp }).collect();
+        list.sort_by(|a, b| a.game.cmp(&b.game).then(b.udp.cmp(&a.udp)).then(a.addr.cmp(&b.addr)));
+        list.truncate(GAME_DESTINATIONS_MAX);
+        list
     }
 
     /// Notes a packet that the remote side sent back to the program (its addresses swapped):
@@ -997,7 +1013,7 @@ impl Splitter {
 
     /// The listed games of the live flows, with each remote address they talk to (see
     /// [`FlowTable::game_destinations`]).
-    pub fn game_destinations(&self, now: Instant) -> Vec<(Arc<str>, Ipv4Addr)> {
+    pub fn game_destinations(&self, now: Instant) -> Vec<GameDestination> {
         self.flows.game_destinations(now)
     }
 

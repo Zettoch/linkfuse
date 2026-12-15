@@ -734,17 +734,7 @@ impl LinkTable {
     /// while one is up, also while they're busy: the game link must not flip with every download.
     pub fn pick_low_latency(&self, want_v4: bool, want_v6: bool, exclude: &[usize]) -> Option<Arc<Link>> {
         let links = rd(&self.links);
-        let (chosen, by_saver) = self.passes(&links, true).find_map(|pass| {
-            let cands: Vec<LatCandidate> = links
-                .iter()
-                .map(|l| LatCandidate {
-                    id: l.id,
-                    score: l.latency().map(|x| x.score()),
-                    eligible: pass.allows(l, want_v4, want_v6, exclude),
-                })
-                .collect();
-            latency::choose(&cands, self.game_link()).map(|id| (id, pass.saver != Saver::Off))
-        })?;
+        let (chosen, by_saver) = self.choose_low_latency(&links, |pass, l| pass.allows(l, want_v4, want_v6, exclude))?;
         let link = links.get(chosen).cloned()?;
         self.note_pick(&links, &link, by_saver);
         let prev = self.game_link.swap(chosen, Relaxed);
@@ -758,6 +748,33 @@ impl LinkTable {
             );
         }
         Some(link)
+    }
+
+    /// The link `pick_low_latency(true, false, &[])` would choose for a new game flow now, by the
+    /// same passes (data saver's included), but without choosing it: the game link stays and
+    /// nothing is counted. A link over its daily cap is never returned, unlike there. For a
+    /// measurement made beside the games' traffic (the direct ping to a game's server).
+    pub fn peek_low_latency_v4(&self) -> Option<Arc<Link>> {
+        let links = rd(&self.links);
+        let (chosen, _) = self.choose_low_latency(&links, |pass, l| pass.allows(l, true, false, &[]) && !l.is_capped())?;
+        links.get(chosen).cloned()
+    }
+
+    /// The choice behind `pick_low_latency`: the first pass with an eligible link decides, and
+    /// the current game link stays unless another is clearly better. Returns the link's index
+    /// and whether data saver's pass chose it.
+    fn choose_low_latency(
+        &self,
+        links: &[Arc<Link>],
+        eligible: impl Fn(SelectionPass, &Link) -> bool,
+    ) -> Option<(usize, bool)> {
+        self.passes(links, true).find_map(|pass| {
+            let cands: Vec<LatCandidate> = links
+                .iter()
+                .map(|l| LatCandidate { id: l.id, score: l.latency().map(|x| x.score()), eligible: eligible(pass, l) })
+                .collect();
+            latency::choose(&cands, self.game_link()).map(|id| (id, pass.saver != Saver::Off))
+        })
     }
 
     /// The link that should carry the tunnel now. `current`: the link it uses now, if any.
@@ -1521,6 +1538,48 @@ data_saver = \"when_full\"").expect("valid"));
             phone.record_probe(Some(Duration::from_millis(20)), 2);
         }
         assert_eq!(t.pick_low_latency(true, false, &[]).map(|l| l.id), Some(phone.id));
+    }
+
+    #[test]
+    fn peeking_at_the_game_link_follows_its_choice_without_making_it() {
+        let ids = |l: Option<Arc<Link>>| l.map(|l| l.id);
+        // Data saver on: Ethernet at 25 ms beats a phone with a cap at 20 ms.
+        let t = LinkTable::new(Config::default());
+        let v4 = LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None };
+        let eth = t.add_static("Ethernet", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 1);
+        t.add_static("no IPv4", LinkKind::Ethernet, LinkAddrs::default(), 1);
+        phone.set_data_cap(Some(1 << 30));
+        for _ in 0..4 {
+            eth.record_probe(Some(Duration::from_millis(25)), 2);
+            phone.record_probe(Some(Duration::from_millis(20)), 2);
+        }
+        assert_eq!(ids(t.peek_low_latency_v4()), Some(eth.id));
+        assert_eq!(t.game_link(), None, "peeking chooses nothing");
+        assert_eq!(ids(t.pick_low_latency(true, false, &[])), Some(eth.id), "the same as the choice");
+
+        // Ethernet down: the phone, as game traffic would use it.
+        eth.record_probe(None, 1);
+        assert_eq!(ids(t.peek_low_latency_v4()), Some(phone.id));
+        assert_eq!(t.game_link(), Some(eth.id), "the game link stays");
+        // The phone used up: never, though game traffic would still use it (better than nothing).
+        phone.set_data_cap(Some(1));
+        phone.add_down(10);
+        assert!(phone.is_capped());
+        assert_eq!(ids(t.peek_low_latency_v4()), None);
+        assert_eq!(ids(t.pick_low_latency(true, false, &[])), Some(phone.id));
+
+        // In "backup" mode, peeking at the backup starts no backup episode.
+        let t = LinkTable::new(Config::from_toml("[links]\ndata_saver = \"backup\"").expect("valid"));
+        let home = t.add_static("home", LinkKind::Ethernet, v4, 1);
+        let phone = t.add_static("phone", LinkKind::Usb, v4, 1);
+        phone.set_data_cap(Some(1 << 30));
+        home.record_probe(None, 1);
+        phone.record_probe(Some(Duration::from_millis(20)), 2);
+        assert_eq!(ids(t.peek_low_latency_v4()), Some(phone.id));
+        assert!(t.backup_episode().is_none());
+        assert_eq!(ids(t.pick_low_latency(true, false, &[])), Some(phone.id));
+        assert!(t.backup_episode().is_some(), "choosing it does");
     }
 
     #[test]

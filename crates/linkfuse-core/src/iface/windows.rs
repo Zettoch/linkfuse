@@ -19,6 +19,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     IP_ADAPTER_ADDRESSES_LH, IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, IpSuffixOriginRandom, NL_DAD_STATE,
     NL_SUFFIX_ORIGIN, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
@@ -58,13 +59,24 @@ pub fn list() -> Result<Vec<Interface>, Error> {
     Err(Error::Os(ERROR_BUFFER_OVERFLOW.0))
 }
 
-/// Room after the reply for an ICMP error's data: an IP header with options (at most 60 bytes)
-/// and the first 8 bytes of the packet it is about.
-const ICMP_ERROR_ROOM: usize = 60 + 8;
+/// The 8 more bytes `IcmpSendEcho2Ex` asks for: the size of an ICMP error message.
+const ICMP_ERROR_MESSAGE: usize = 8;
 
-/// The reply buffer's size in bytes, as `IcmpSendEcho2Ex` documents it: one `ICMP_ECHO_REPLY`,
-/// the request's data, 8 more bytes (an ICMP error message), and room for an ICMP error's data.
-const REPLY_BUFFER_BYTES: usize = size_of::<ICMP_ECHO_REPLY>() + PING_PAYLOAD.len() + 8 + ICMP_ERROR_ROOM;
+/// The room `IcmpSendEcho2Ex` asks for, for an `IO_STATUS_BLOCK` structure.
+const IO_STATUS_BLOCK_ROOM: usize = size_of::<IO_STATUS_BLOCK>();
+
+/// Room beyond what the documentation asks for, for an ICMP error's data: an IP header with
+/// options (at most 60 bytes) and the first 8 bytes of the packet it is about.
+const ICMP_ERROR_DATA_ROOM: usize = 60 + 8;
+
+/// The reply buffer's size in bytes. `IcmpSendEcho2Ex` documents it as at least one
+/// `ICMP_ECHO_REPLY` plus the request's data, plus 8 more bytes (an ICMP error message), plus
+/// space for an `IO_STATUS_BLOCK`. Room for an ICMP error's data comes on top.
+const REPLY_BUFFER_BYTES: usize = size_of::<ICMP_ECHO_REPLY>()
+    + PING_PAYLOAD.len()
+    + ICMP_ERROR_MESSAGE
+    + IO_STATUS_BLOCK_ROOM
+    + ICMP_ERROR_DATA_ROOM;
 
 /// An ICMP handle from `IcmpCreateFile`, closed when dropped, so on every path.
 struct IcmpHandle(HANDLE);
@@ -289,8 +301,11 @@ mod tests {
 
     #[test]
     fn the_reply_buffer_is_sized_as_documented() {
-        // One reply, our data, 8 bytes for an ICMP error, and room for the error's data.
-        assert!(REPLY_BUFFER_BYTES >= size_of::<ICMP_ECHO_REPLY>() + PING_PAYLOAD.len() + 8 + 60 + 8);
+        // As documented: one reply, our data, 8 bytes for an ICMP error message and an
+        // IO_STATUS_BLOCK (16 bytes on 64-bit Windows). On top: room for an error's data.
+        let documented = size_of::<ICMP_ECHO_REPLY>() + PING_PAYLOAD.len() + 8 + size_of::<IO_STATUS_BLOCK>();
+        assert_eq!(size_of::<IO_STATUS_BLOCK>(), 2 * size_of::<usize>());
+        assert!(REPLY_BUFFER_BYTES >= documented + 60 + 8);
         assert!(u32::try_from(REPLY_BUFFER_BYTES.div_ceil(8) * 8).is_ok());
     }
 }

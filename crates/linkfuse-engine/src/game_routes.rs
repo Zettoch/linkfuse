@@ -3,12 +3,15 @@
 //!
 //! Every [`EVERY`], while whole-system mode runs with the tunnel, a games list exists and send
 //! twice is off, the task asks the splitter which addresses the listed games talk to now. For
-//! each game set to "auto", for up to [`ADDRESSES_PER_GAME`] of them, it measures:
+//! each game set to "auto", for up to [`ADDRESSES_PER_GAME`] of them (the ones it talks to over
+//! UDP first: that is its game traffic), it measures:
 //!
-//! - through the server: the tunnel's own round-trip time plus the server's ping to the address
-//!   (`TunnelSlot::measure`; only with a server that has the measure feature);
-//! - direct: one ping to the address from the link the game's direct flows use (the game link,
-//!   else the healthy link with the lowest latency), with `linkfuse_core::iface::ping_from`.
+//! - through the server: the round trip of a measure request, from the PC to the server, the
+//!   server's ping to the address, and back (`TunnelSlot::measure`; only with a server that has
+//!   the measure feature);
+//! - direct: one ping to the address from the link a new direct game flow would use now (the
+//!   same choice, data saver included; never a link over its daily cap), with
+//!   `linkfuse_core::iface::ping_from`.
 //!
 //! The server is asked first. Without its answer nothing is pinged and nothing is recorded: a
 //! game never measured goes direct. With both answers for at least one address, the averages are
@@ -76,13 +79,16 @@ impl Measuring {
         if !rules.has_games() || rules.send_twice() || rules.mode() == TunnelMode::Off {
             return 0;
         }
-        // The "auto" games that run, each with up to 3 of its addresses (listed name as key).
+        // The "auto" games that run, each with up to 3 of its addresses (listed name as key),
+        // the ones with UDP flows first. The sort keeps the order within each kind.
+        let mut found = (self.destinations)(now);
+        found.sort_by_key(|d| !d.udp);
         let mut games: BTreeMap<Arc<str>, Vec<Ipv4Addr>> = BTreeMap::new();
-        for (game, addr) in (self.destinations)(now) {
-            let Some((name, GameRouteChoice::Auto)) = rules.listed_game(&game) else { continue };
+        for d in found {
+            let Some((name, GameRouteChoice::Auto)) = rules.listed_game(&d.game) else { continue };
             let addrs = games.entry(name).or_default();
-            if addrs.len() < ADDRESSES_PER_GAME && !addrs.contains(&addr) {
-                addrs.push(addr);
+            if addrs.len() < ADDRESSES_PER_GAME && !addrs.contains(&d.addr) {
+                addrs.push(d.addr);
             }
         }
         if games.is_empty() {
@@ -117,8 +123,13 @@ impl Measuring {
     async fn measure(&self, src: Ipv4Addr, addr: Ipv4Addr) -> Option<(Duration, Duration)> {
         let via = tokio::time::timeout(MEASURE_TIMEOUT, (self.measurer)(addr)).await.ok().flatten()?;
         let pinger = Arc::clone(&self.pinger);
-        // The ping blocks its thread for up to a second: not on the runtime's threads.
-        let direct = tokio::task::spawn_blocking(move || pinger(src, addr, PING_TIMEOUT)).await.ok().flatten()?;
+        // The ping blocks its thread for up to a second: not on the runtime's threads. A panic
+        // there is this task's panic, as with the save.
+        let direct = match tokio::task::spawn_blocking(move || pinger(src, addr, PING_TIMEOUT)).await {
+            Ok(direct) => direct?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => return None,
+        };
         let (direct_ms, via_ms) = (direct.as_millis() as u64, via.as_millis() as u64);
         tracing::debug!(%addr, direct_ms, via_ms, "game server measured");
         Some((direct, via))
@@ -177,30 +188,32 @@ pub(crate) fn spawn(m: Measuring) -> JoinHandle<()> {
     })
 }
 
-/// The time to `addr` through the server: the tunnel's round-trip time plus the server's own
-/// ping to `addr`. `None` while the tunnel is not up, or when its server can't measure.
+/// The time to `addr` through the server: the round trip of one measure request, timed here
+/// from asking the tunnel to send it until the server's result comes back. That covers the way
+/// to the server and back as well as the server's own ping to `addr`, so it is the whole route.
+/// `None` while the tunnel is not up, when its server can't measure, or when the server refuses
+/// or doesn't answer.
 pub(crate) fn slot_measurer(slot: Arc<TunnelSlot>) -> Measurer {
     Arc::new(move |addr| {
         let slot = Arc::clone(&slot);
         Box::pin(async move {
-            let Some(TunnelState::Up { rtt_ms, features, .. }) = slot.state() else { return None };
+            let Some(TunnelState::Up { features, .. }) = slot.state() else { return None };
             if !features.contains(Features::MEASURE) {
                 return None;
             }
-            let server = slot.measure(addr)?.await.ok()??;
-            Some(Duration::from_millis(u64::from(rtt_ms)) + server)
+            let sent = tokio::time::Instant::now();
+            // The result holds the server's ping alone; only whether there is one matters here.
+            slot.measure(addr)?.await.ok()??;
+            Some(sent.elapsed())
         })
     })
 }
 
-/// The address the direct ping goes out from: the game link's (as the games' direct UDP flows
-/// use it), else the healthy link with the lowest latency. Links without an IPv4 address don't
-/// count. `None` without a healthy link.
+/// The address the direct ping goes out from: the link a game's new direct UDP flow would use
+/// now, by the same choice (data saver included; see `LinkTable::peek_low_latency_v4`), but
+/// without making it. A link over its daily cap is never pinged from. `None` without a link.
 pub(crate) fn direct_source(table: &LinkTable) -> Option<Ipv4Addr> {
-    let links: Vec<_> = table.links().into_iter().filter(|l| l.is_healthy() && l.addrs().v4.is_some()).collect();
-    let srtt = |l: &linkfuse_core::link::Link| l.latency().map_or(f32::INFINITY, |x| x.srtt_ms);
-    let game = table.game_link().and_then(|id| links.iter().find(|l| l.id == id));
-    game.or_else(|| links.iter().min_by(|a, b| srtt(a).total_cmp(&srtt(b)))).and_then(|l| l.addrs().v4)
+    table.peek_low_latency_v4().and_then(|l| l.addrs().v4)
 }
 
 /// The measuring task for a whole-system start with the tunnel; `None` without it.
@@ -231,6 +244,7 @@ mod tests {
     use linkfuse_core::config::{BondingConfig, GameEntry, GamesConfig, TunnelConfig};
     use linkfuse_core::game_routes::{GameRoutes, Learned};
     use linkfuse_core::tunnel_rules::TunnelRules;
+    use linkfuse_tun::splitter::GameDestination;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -261,7 +275,7 @@ mod tests {
     /// Fakes: the splitter's game flows, the pings and the server's answers, with what each saw.
     #[derive(Default)]
     struct Fakes {
-        flows: Mutex<Vec<(Arc<str>, Ipv4Addr)>>,
+        flows: Mutex<Vec<GameDestination>>,
         asked_for_flows: AtomicUsize,
         direct: Mutex<HashMap<Ipv4Addr, Duration>>,
         via: Mutex<HashMap<Ipv4Addr, Duration>>,
@@ -270,8 +284,13 @@ mod tests {
     }
 
     impl Fakes {
+        /// A UDP flow of `game` to `addr`.
         fn flow(&self, game: &str, addr: Ipv4Addr) {
-            self.flows.lock().expect("lock").push((Arc::from(game), addr));
+            self.flows.lock().expect("lock").push(GameDestination { game: Arc::from(game), addr, udp: true });
+        }
+        /// Only TCP flows of `game` to `addr`.
+        fn tcp_flow(&self, game: &str, addr: Ipv4Addr) {
+            self.flows.lock().expect("lock").push(GameDestination { game: Arc::from(game), addr, udp: false });
         }
         fn times(&self, addr: Ipv4Addr, direct: Option<u64>, via: Option<u64>) {
             if let Some(d) = direct {
@@ -437,10 +456,38 @@ mod tests {
         assert_eq!((got.route("cs2.exe"), got.route("valorant.exe")), (Learned::Server, Learned::Direct));
     }
 
+    #[tokio::test]
+    async fn the_addresses_with_udp_flows_come_first() {
+        // Three addresses with only TCP flows (a login, a shop) come first in the list, then the
+        // game's UDP server: the UDP one is measured, and the TCP ones fill the rest.
+        let (m, fakes) = measuring(rules(false, &[("cs2.exe", GameRouteChoice::Auto)]), None);
+        let tcp: Vec<Ipv4Addr> = (1..=3).map(|i| Ipv4Addr::new(23, 1, 1, i)).collect();
+        for a in &tcp {
+            fakes.tcp_flow("cs2.exe", *a);
+            fakes.times(*a, Some(50), Some(20));
+        }
+        fakes.flow("cs2.exe", GAME);
+        fakes.times(GAME, Some(50), Some(20));
+        assert_eq!(m.round(Instant::now()).await, 1);
+        assert_eq!(fakes.measured(), vec![GAME, tcp[0], tcp[1]]);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the pinger broke")]
+    async fn a_panic_in_the_direct_ping_is_the_tasks_panic() {
+        let (mut m, fakes) = measuring(rules(false, &[("cs2.exe", GameRouteChoice::Auto)]), None);
+        m.pinger = Arc::new(|_, _, _| panic!("the pinger broke"));
+        fakes.flow("cs2.exe", GAME);
+        fakes.times(GAME, Some(50), Some(20));
+        m.round(Instant::now()).await;
+    }
+
     /// A tunnel client that is up with `features`, and whose server answers each measurement
-    /// with 15 ms.
+    /// with `server` after `took`. Its keep-alives have no round trip yet (`rtt_ms` 0).
     struct Client {
         features: Features,
+        server: Option<Duration>,
+        took: Duration,
         asked: Arc<AtomicUsize>,
     }
 
@@ -451,14 +498,18 @@ mod tests {
         fn measure(&self, _: Ipv4Addr) -> Option<tokio::sync::oneshot::Receiver<Option<Duration>>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let _ = tx.send(Some(ms(15)));
+            let (server, took) = (self.server, self.took);
+            tokio::spawn(async move {
+                tokio::time::sleep(took).await;
+                let _ = tx.send(server);
+            });
             Some(rx)
         }
         fn is_up(&self) -> bool {
             true
         }
         fn state(&self) -> TunnelState {
-            TunnelState::Up { path: "home".into(), rtt_ms: 20, features: self.features, bonding: Vec::new() }
+            TunnelState::Up { path: "home".into(), rtt_ms: 0, features: self.features, bonding: Vec::new() }
         }
         fn is_running(&self) -> bool {
             true
@@ -468,11 +519,12 @@ mod tests {
         }
     }
 
-    async fn slot_with(features: Features) -> (Arc<TunnelSlot>, Arc<AtomicUsize>) {
+    async fn slot_with(features: Features, server: Option<Duration>) -> (Arc<TunnelSlot>, Arc<AtomicUsize>) {
         let asked = Arc::new(AtomicUsize::new(0));
         let a = Arc::clone(&asked);
-        let start: linkfuse_tun::tunnel::StartClient =
-            Box::new(move |_, _| Box::new(Client { features, asked: Arc::clone(&a) }));
+        let start: linkfuse_tun::tunnel::StartClient = Box::new(move |_, _| {
+            Box::new(Client { features, server, took: ms(40), asked: Arc::clone(&a) })
+        });
         let slot = Arc::new(TunnelSlot::new(start, Arc::default()));
         let params = linkfuse_tun::tunnel::TunnelParams {
             server: "203.0.113.9:443".parse().expect("addr"),
@@ -484,12 +536,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn through_the_server_is_the_tunnel_time_plus_the_servers_ping() {
-        let (slot, asked) = slot_with(Features::ALL_08).await;
-        assert_eq!(slot_measurer(Arc::clone(&slot))(GAME).await, Some(ms(35)), "20 ms + 15 ms");
+    async fn through_the_server_is_the_round_trip_of_the_measure_request() {
+        // The answer comes 40 ms after the request; the server's own ping in it was 15 ms. The
+        // route through the server took the 40 ms: to the server, its ping, and back. The
+        // keep-alives' round trip (none yet) plays no part: the old sum gave 0 + 15 ms.
+        let (slot, asked) = slot_with(Features::ALL_08, Some(ms(15))).await;
+        let via = slot_measurer(Arc::clone(&slot))(GAME).await.expect("measured");
+        assert!(via >= ms(40) && via < ms(2_000), "{via:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // The server refuses (or its ping got no answer): nothing.
+        let (slot, asked) = slot_with(Features::ALL_08, None).await;
+        assert_eq!(slot_measurer(Arc::clone(&slot))(GAME).await, None);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         // A server without the measure feature isn't asked.
-        let (slot, asked) = slot_with(Features::BONDING.union(Features::TWICE)).await;
+        let (slot, asked) = slot_with(Features::BONDING.union(Features::TWICE), Some(ms(15))).await;
         assert_eq!(slot_measurer(Arc::clone(&slot))(GAME).await, None);
         assert_eq!(asked.load(Ordering::SeqCst), 0);
         // No client (mode Off): nothing.
@@ -498,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn the_direct_ping_goes_out_on_the_game_link_else_the_fastest_healthy_one() {
+    fn the_direct_ping_goes_out_where_a_new_game_flow_would() {
         use linkfuse_core::link::LinkAddrs;
         use linkfuse_core::{Config, LinkKind};
         let table = LinkTable::new(Config::default());
@@ -510,6 +570,7 @@ mod tests {
         wifi.record_probe(Some(ms(30)), 2);
         eth.record_probe(Some(ms(5)), 2);
         assert_eq!(direct_source(&table), Some(Ipv4Addr::new(10, 0, 0, 5)), "the lowest latency");
+        assert_eq!(table.game_link(), None, "looking chooses nothing");
         // The game link, as the games' direct UDP flows use it (here: Ethernet).
         assert!(table.pick_low_latency(true, false, &[]).is_some());
         let game = table.game_link().expect("chosen");
@@ -520,6 +581,23 @@ mod tests {
         }
         assert!(!eth.is_healthy());
         assert_eq!(direct_source(&table), Some(Ipv4Addr::new(192, 168, 1, 20)));
+
+        // Data saver on: Ethernet at 25 ms, not the phone with a cap at 20 ms.
+        let table = LinkTable::new(Config::default());
+        let eth = table.add_static("Ethernet", LinkKind::Ethernet, v4([10, 0, 0, 5]), 1);
+        let phone = table.add_static("phone", LinkKind::Usb, v4([192, 168, 42, 7]), 1);
+        phone.set_data_cap(Some(1 << 30));
+        for _ in 0..4 {
+            eth.record_probe(Some(ms(25)), 2);
+            phone.record_probe(Some(ms(20)), 2);
+        }
+        assert_eq!(direct_source(&table), Some(Ipv4Addr::new(10, 0, 0, 5)));
+        // The phone used up, with Ethernet down: no link to ping from.
+        phone.set_data_cap(Some(1));
+        phone.restore_usage(10);
+        assert!(phone.is_capped());
+        eth.record_probe(None, 1);
+        assert_eq!(direct_source(&table), None);
     }
 
     #[tokio::test]

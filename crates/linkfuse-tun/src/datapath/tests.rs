@@ -3114,7 +3114,8 @@ fn the_game_destinations_follow_the_splitter_and_never_keep_it_alive() {
     let pkt = udp_from(SocketAddrV4::new(APP_IP, 51_000), SocketAddrV4::new(game, 27015), &[1]);
     let Verdict::NeedApp(key) = lock(&s).route(&pkt, now) else { panic!("a listed game needs its program") };
     assert!(lock(&s).resolve_app(key, Some("cs2.exe"), now).is_some());
-    assert_eq!(destinations(now), vec![(Arc::from("cs2.exe"), game)]);
+    let want = crate::splitter::GameDestination { game: Arc::from("cs2.exe"), addr: game, udp: true };
+    assert_eq!(destinations(now), vec![want]);
     // Whole-system mode stopped: the splitter is gone, and the measuring finds nothing.
     drop(s);
     assert!(destinations(now).is_empty());

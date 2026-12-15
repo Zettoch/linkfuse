@@ -2961,13 +2961,21 @@ fn game_destinations_lists_live_game_flows() {
     start_as(&mut rig, &udp(51_003, other, 27015), Some("cs2.exe"), now);
     start_as(&mut rig, &udp(51_004, other, 7000), Some("valorant.exe"), now);
     start_as(&mut rig, &udp(51_005, SITE, 443), Some("chrome.exe"), now);
-    let mut got = rig.splitter.game_destinations(now);
-    got.sort();
-    let want: Vec<(Arc<str>, Ipv4Addr)> =
-        vec![(Arc::from("cs2.exe"), GAME), (Arc::from("cs2.exe"), other), (Arc::from("valorant.exe"), other)];
+    let dest = |game: &str, addr, udp| GameDestination { game: Arc::from(game), addr, udp };
+    let got = rig.splitter.game_destinations(now);
+    let want = vec![dest("cs2.exe", GAME, true), dest("cs2.exe", other, true), dest("valorant.exe", other, true)];
     assert_eq!(got, want, "direct and tunnelled game flows, each address once per game");
     // Ended flows drop out.
     assert!(rig.splitter.game_destinations(now + UDP_IDLE).is_empty());
+
+    // An address with only TCP flows (a login, a shop) comes after the ones with UDP flows.
+    let mut rig = Rig::new(full(TunnelMode::AllExcept, BondingConfig::default(), games(false, &list)));
+    let login = Ipv4Addr::new(23, 1, 1, 1);
+    start_as(&mut rig, &syn(52_001, login, 443), Some("cs2.exe"), now);
+    start_as(&mut rig, &udp(52_002, other, 27015), Some("cs2.exe"), now);
+    start_as(&mut rig, &syn(52_003, other, 443), Some("cs2.exe"), now); // UDP too: still UDP
+    let got = rig.splitter.game_destinations(now);
+    assert_eq!(got, vec![dest("cs2.exe", other, true), dest("cs2.exe", login, false)]);
 }
 
 #[test]

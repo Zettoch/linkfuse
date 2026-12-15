@@ -3,7 +3,7 @@
 //! The icon is the LinkFuse mark, drawn at the tray's exact size: green while LinkFuse runs, amber
 //! while it starts or stops, and white (dark taskbar) or grey (light taskbar) when it's stopped.
 //! A left click opens the window. The right-click menu starts and stops LinkFuse, switches the
-//! main settings (also the tunnel's mode), and has the only Quit (the window's X just hides the
+//! main settings (also the tunnel's mode and bonding), and has the only Quit (the window's X just hides the
 //! window). While the tunnel should run but doesn't, a line under the status says why.
 //!
 //! [`TrayModel::new`] works out everything the tray shows from the app's state (tested without a
@@ -40,6 +40,8 @@ pub enum TrayAction {
     ToggleLink(String),
     /// Which new connections use the tunnel to the user's server.
     TunnelMode(TunnelMode),
+    /// Switch bonding on or off (applied at once).
+    ToggleBonding,
     Quit,
 }
 
@@ -70,6 +72,7 @@ mod id {
     pub const TUNNEL_ALL: &str = "tunnel-all";
     pub const TUNNEL_ONLY_LISTED: &str = "tunnel-only-listed";
     pub const TUNNEL_ALL_EXCEPT: &str = "tunnel-all-except";
+    pub const BONDING: &str = "bonding";
     pub const LINKS_MENU: &str = "links-menu";
     pub const NO_LINKS: &str = "no-links";
     /// Followed by the adapter's name.
@@ -100,6 +103,7 @@ pub fn action_for(item_id: &str) -> Option<TrayAction> {
         id::TUNNEL_ALL => TrayAction::TunnelMode(TunnelMode::All),
         id::TUNNEL_ONLY_LISTED => TrayAction::TunnelMode(TunnelMode::OnlyListed),
         id::TUNNEL_ALL_EXCEPT => TrayAction::TunnelMode(TunnelMode::AllExcept),
+        id::BONDING => TrayAction::ToggleBonding,
         id::QUIT => TrayAction::Quit,
         other => TrayAction::ToggleLink(other.strip_prefix(id::LINK).filter(|n| !n.is_empty())?.to_string()),
     })
@@ -188,6 +192,11 @@ pub struct TrayModel {
     pub tunnel: Option<TunnelMode>,
     /// The tunnel's modes can be picked: paired, whole-system mode, and settings can change.
     pub tunnel_enabled: bool,
+    /// "Bonding" as saved; `None` if the settings can't be read.
+    pub bonding: Option<bool>,
+    /// Bonding can be switched: as [`TrayModel::tunnel_enabled`] (it uses the tunnel). It
+    /// applies at once, without a restart.
+    pub bonding_enabled: bool,
     /// The greyed-out line under the status while the tunnel should run but doesn't, with a
     /// short reason, like "Tunnel off: pairing not confirmed".
     pub tunnel_line: Option<String>,
@@ -292,6 +301,8 @@ impl TrayModel {
             links: i.settings.map(|s| connection_items(i.adapters, s, i.include)).unwrap_or_default(),
             tunnel: i.settings.map(|s| if paired { s.tunnel_mode } else { TunnelMode::Off }),
             tunnel_enabled: idle && paired && whole_system,
+            bonding: i.settings.map(|s| s.bonding.enabled),
+            bonding_enabled: idle && paired && whole_system,
             tunnel_line,
         }
     }
@@ -318,6 +329,7 @@ struct Items {
     ipv6_modes: [(Ipv6Mode, CheckMenuItem); 3],
     tunnel: Submenu,
     tunnel_modes: [(TunnelMode, CheckMenuItem); 4],
+    bonding: CheckMenuItem,
     links: Submenu,
     /// The connection items now in `links` (their names and labels), and the items themselves.
     link_items: Vec<(LinkItem, CheckMenuItem)>,
@@ -398,6 +410,7 @@ impl Tray {
             ipv6_modes,
             tunnel,
             tunnel_modes,
+            bonding: check(id::BONDING, "Bonding (whole-system mode)"),
             links: Submenu::with_id(id::LINKS_MENU, "Connections", true),
             link_items: Vec::new(),
             no_links: None,
@@ -405,10 +418,11 @@ impl Tray {
         // Always enabled: "All settings…" is in it.
         let settings_menu = Submenu::with_id(id::SETTINGS_MENU, "Settings", true);
         let all_settings = item(id::ALL_SETTINGS, "All settings…", true);
-        let settings_entries: [&dyn IsMenuItem; 12] = [
+        let settings_entries: [&dyn IsMenuItem; 13] = [
             &items.notifications,
             &items.autostart,
             &items.tunnel,
+            &items.bonding,
             &separator(),
             &items.note,
             &items.game,
@@ -526,6 +540,8 @@ impl Tray {
         show_links(it, &model.links);
         it.tunnel.set_enabled(model.tunnel_enabled);
         show_choices(&it.tunnel_modes, model.tunnel, model.tunnel_enabled);
+        it.bonding.set_checked(model.bonding == Some(true));
+        it.bonding.set_enabled(model.bonding_enabled);
         self.shown = Some(model.clone());
     }
 }

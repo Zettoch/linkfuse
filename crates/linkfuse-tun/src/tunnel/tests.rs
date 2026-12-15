@@ -627,6 +627,14 @@ impl Rig {
         }
     }
 
+    /// Whether the features are known (the Hello settled); `None` while not up.
+    fn features_known(&self) -> Option<bool> {
+        match self.state() {
+            TunnelState::Up { features_known, .. } => Some(features_known),
+            _ => None,
+        }
+    }
+
     /// The path plans the client sent so far.
     fn plans(&self) -> Vec<Vec<PlanEntry>> {
         self.client().shared.sent_plans.lock().expect("lock").clone()
@@ -763,11 +771,23 @@ fn the_up_flag_follows_every_state_change() {
     // `send` reads only this flag, not the whole state.
     let s = Shared::new();
     assert!(!s.is_up(), "connecting");
-    s.set(TunnelState::Up { path: "home".into(), rtt_ms: 1, features: Features(0), bonding: Vec::new() });
+    s.set(TunnelState::Up {
+        path: "home".into(),
+        rtt_ms: 1,
+        features: Features(0),
+        features_known: false,
+        bonding: Vec::new(),
+    });
     assert!(s.is_up());
     s.set(TunnelState::Unavailable { since: std::time::Instant::now() });
     assert!(!s.is_up());
-    s.set(TunnelState::Up { path: "phone".into(), rtt_ms: 9, features: Features(0), bonding: Vec::new() });
+    s.set(TunnelState::Up {
+        path: "phone".into(),
+        rtt_ms: 9,
+        features: Features(0),
+        features_known: false,
+        bonding: Vec::new(),
+    });
     assert!(s.is_up());
     s.set(TunnelState::Connecting);
     assert!(!s.is_up());
@@ -2136,6 +2156,34 @@ async fn a_0_7_server_leaves_features_off_without_delay() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_features_are_known_only_once_the_hello_settles() {
+    // A 0.7 server: up at once, but "no features" is only final after the last Hello try. The
+    // window's notice waits for that, so it never flashes while the answer may still come.
+    let mut r = Rig::build_with(true, ClientOptions::default(), true).await;
+    r.wait_up_on("home", 3 * SEC).await;
+    assert_eq!(r.features(), Some(Features(0)));
+    assert_eq!(r.features_known(), Some(false), "the Hello still waits for its answer");
+    let took = r.wait_until(10 * SEC, |r| r.features_known() == Some(true)).await.expect("settled");
+    assert!(took >= 3 * SEC && took <= 6 * SEC, "settled after {took:?}");
+    assert_eq!(r.features(), Some(Features(0)), "the server lacks them");
+    // A rekey asks again, but what was found stays known: the notice doesn't go away meanwhile.
+    let handshakes = r.net.handshakes();
+    let start = Instant::now();
+    while start.elapsed() < 130 * SEC {
+        r.step(Duration::from_millis(50)).await;
+        assert_eq!(r.features_known(), Some(true), "{:?}", r.state());
+    }
+    assert!(r.net.handshakes() > handshakes, "a rekey happened");
+
+    // A 0.8 server: known with its answer.
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    let took = r.wait_until(SEC, |r| r.features_known() == Some(true)).await.expect("settled");
+    assert!(took < SEC / 2, "settled after {took:?}");
+    assert_eq!(r.features(), Some(Features::ALL_08));
+}
+
+#[tokio::test(start_paused = true)]
 async fn hello_answer_turns_features_on() {
     let mut r = Rig::new().await;
     r.wait_up_on("home", 2 * SEC).await;
@@ -2404,9 +2452,11 @@ async fn a_server_back_as_0_7_after_no_path_answers_turns_features_off() {
     r.restart_server().await;
     r.net.lose_kind(Kind::Control);
     r.wait_until(30 * SEC, |r| r.features() == Some(Features(0))).await.expect("features off");
+    assert_eq!(r.features_known(), Some(false), "asked again: not known until the Hello settles");
     // The Hello tries end; from then on no datagram has flags.
     r.run_for(6 * SEC, Duration::from_millis(50)).await;
     assert_eq!(r.features(), Some(Features(0)));
+    assert_eq!(r.features_known(), Some(true));
     let from = Instant::now();
     r.device_packets().await;
     for seq in 0..20 {

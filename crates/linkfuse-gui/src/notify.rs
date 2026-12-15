@@ -343,7 +343,13 @@ mod tests {
 
     /// The tunnel up on `path`, without the 0.8 features.
     fn up_on(path: impl Into<String>, rtt_ms: u32) -> TunnelState {
-        TunnelState::Up { path: path.into(), rtt_ms, features: Default::default(), bonding: Vec::new() }
+        TunnelState::Up {
+            path: path.into(),
+            rtt_ms,
+            features: Default::default(),
+            features_known: false,
+            bonding: Vec::new(),
+        }
     }
 
     fn snap(present: bool, up: bool, capped: bool) -> LinkSnapshot {

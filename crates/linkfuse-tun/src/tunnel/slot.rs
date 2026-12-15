@@ -305,7 +305,13 @@ mod tests {
         }
         fn state(&self) -> TunnelState {
             if self.up {
-                TunnelState::Up { path: "home".into(), rtt_ms: 20, features: Features(0), bonding: Vec::new() }
+                TunnelState::Up {
+                    path: "home".into(),
+                    rtt_ms: 20,
+                    features: Features(0),
+                    features_known: false,
+                    bonding: Vec::new(),
+                }
             } else {
                 TunnelState::Connecting
             }

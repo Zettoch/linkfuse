@@ -2,7 +2,7 @@
 //! to the user's server (when it is set up), then a card per connection.
 
 use super::LinkFuseApp;
-use super::tunnel_card::{problem_text, sentence};
+use super::tunnel_card::{problem_text, sentence, server_notice};
 use crate::charts::{self, Series};
 use crate::controller::{Phase, RunInfo, lock};
 use crate::history::Rate;
@@ -74,6 +74,16 @@ impl View {
     /// could not start: this PC's key is missing or damaged, or the adapter refused it).
     fn tunnel_missing(&self) -> bool {
         self.phase == Phase::Running && self.tunnel.is_none() && self.tunnel_wanted()
+    }
+
+    /// Bonding is on in the running settings.
+    fn bonding_on(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.config.bonding.enabled)
+    }
+
+    /// Bonding or send twice is on: the server notice matters (see `tunnel_card::server_notice`).
+    fn wants_server_features(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.config.bonding.enabled || i.config.games.send_twice)
     }
 
     /// Whole-system mode runs paired with a mode other than Off: the tunnel should run.
@@ -310,6 +320,20 @@ impl LinkFuseApp {
     }
 }
 
+/// The tunnel card's bonding lines, while bonding is on (`enabled`) and more than one link
+/// carries the tunnel's traffic: "Bonding: Ethernet 2 + Ethernet 3", and each link's share,
+/// like "Ethernet 2 62% · Ethernet 3 38%".
+fn bonding_line(state: Option<&TunnelState>, enabled: bool) -> Option<(String, String)> {
+    let Some(TunnelState::Up { bonding, .. }) = state else { return None };
+    if !enabled || bonding.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = bonding.iter().map(|(n, _)| n.as_str()).collect();
+    // Per mille, rounded to whole percent.
+    let shares: Vec<String> = bonding.iter().map(|(n, s)| format!("{n} {}%", (u32::from(*s) + 5) / 10)).collect();
+    Some((format!("Bonding: {}", names.join(" + ")), shares.join(" · ")))
+}
+
 /// The tunnel's card: its state, the link that carries it and this month's total, with a banner
 /// while the server can't be reached. Returns whether anything was shown.
 fn tunnel_card(ui: &mut Ui, v: &View) -> bool {
@@ -330,7 +354,17 @@ fn tunnel_card(ui: &mut Ui, v: &View) -> bool {
                 });
             });
             detail_row(ui, &[("Server", t.server.to_string())]);
+            if let Some((line, shares)) = bonding_line(t.state.as_ref(), v.bonding_on()) {
+                ui.label(RichText::new(line).color(TEXT));
+                ui.label(RichText::new(shares).small().color(TEXT_DIM));
+            }
             ui.label(RichText::new(tunnel_month_text(t.month_bytes)).small().color(TEXT_DIM));
+            if v.wants_server_features()
+                && let Some(notice) = server_notice(t.state.as_ref())
+            {
+                ui.add_space(6.0);
+                widgets::banner(ui, Tone::Warning, notice, 1.0);
+            }
             // A stopped client isn't retrying: say why instead of "LinkFuse keeps trying".
             let banner = if stopped { problem.is_none().then_some(STOPPED_TEXT) } else { tunnel_banner(state) };
             if let Some(text) = banner {
@@ -508,7 +542,13 @@ mod tests {
 
     /// The tunnel up on `path`, without the 0.8 features.
     fn up_on(path: impl Into<String>, rtt_ms: u32) -> TunnelState {
-        TunnelState::Up { path: path.into(), rtt_ms, features: Default::default(), bonding: Vec::new() }
+        TunnelState::Up {
+            path: path.into(),
+            rtt_ms,
+            features: Default::default(),
+            features_known: false,
+            bonding: Vec::new(),
+        }
     }
 
     fn snap(present: bool, up: bool, capped: bool, rtt: Option<u32>) -> LinkSnapshot {
@@ -849,5 +889,52 @@ mod tests {
         v.phase = Phase::Stopped;
         v.tunnel = Some(status(None));
         assert!(!draw_tunnel_card(&v));
+    }
+
+    // ---- 0.8: bonding and the server notice (Task 10) ----
+
+    fn bonded(shares: &[(&str, u16)], features: linkfuse_tun::tunnel::Features, known: bool) -> TunnelState {
+        TunnelState::Up {
+            path: "Ethernet 2".into(),
+            rtt_ms: 12,
+            features,
+            features_known: known,
+            bonding: shares.iter().map(|(n, s)| (n.to_string(), *s)).collect(),
+        }
+    }
+
+    #[test]
+    fn overview_bonding_line() {
+        use linkfuse_tun::tunnel::Features;
+        let two = bonded(&[("Ethernet 2", 618), ("Ethernet 3", 382)], Features::ALL_08, true);
+        let (line, shares) = bonding_line(Some(&two), true).expect("a line");
+        assert_eq!(line, "Bonding: Ethernet 2 + Ethernet 3");
+        assert_eq!(shares, "Ethernet 2 62% · Ethernet 3 38%");
+        let three = bonded(&[("Ethernet 2", 500), ("Wi-Fi", 300), ("Ethernet 3", 200)], Features::ALL_08, true);
+        assert_eq!(bonding_line(Some(&three), true).expect("a line").0, "Bonding: Ethernet 2 + Wi-Fi + Ethernet 3");
+        // Bonding off, only one link carrying it, nothing flowing, or no tunnel: no line.
+        assert_eq!(bonding_line(Some(&two), false), None, "bonding is off");
+        assert_eq!(bonding_line(Some(&bonded(&[("Ethernet 2", 1000)], Features::ALL_08, true)), true), None);
+        assert_eq!(bonding_line(Some(&bonded(&[], Features::ALL_08, true)), true), None);
+        for other in [None, Some(TunnelState::Connecting)] {
+            assert_eq!(bonding_line(other.as_ref(), true), None);
+        }
+
+        // The view: bonding on in the running settings, and the card draws with the line and
+        // with the server notice (send twice on, a 0.7 server).
+        let mut v = blank_view();
+        let mut info = run_info(true, TunnelMode::All, true);
+        info.config.bonding.enabled = true;
+        v.info = Some(info.clone());
+        assert!(v.bonding_on());
+        v.tunnel = Some(status(Some(two.clone())));
+        assert!(draw_tunnel_card(&v));
+        info.config.bonding.enabled = false;
+        info.config.games.send_twice = true;
+        v.info = Some(info);
+        assert!(!v.bonding_on());
+        assert!(v.wants_server_features());
+        v.tunnel = Some(status(Some(bonded(&[], Features(0), true))));
+        assert!(draw_tunnel_card(&v));
     }
 }

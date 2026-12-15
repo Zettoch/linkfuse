@@ -133,9 +133,10 @@ impl LinkFuseApp {
         let mut autostart_click = None;
         let mut reload = false;
         // The tunnel needs whole-system mode: the mode running now, else the one chosen.
-        let (system, tunnel_problem) = {
+        let (system, tunnel_problem, tunnel_live) = {
             let s = lock(&self.shared);
-            (s.info.as_ref().map_or(self.system, |i| i.system), s.tunnel_problem.clone())
+            let system = s.info.as_ref().map_or(self.system, |i| i.system);
+            (system, s.tunnel_problem.clone(), tunnel_card::TunnelLive::take(&s))
         };
         let mut tunnel_action = None;
 
@@ -164,7 +165,9 @@ impl LinkFuseApp {
                 let seen = live.unwrap_or_else(|| form.adapters.clone());
                 caps_card(ui, form, &seen);
                 ui.add_space(GAP);
-                tunnel_action = tunnel_card::tunnel_card(ui, form, system, tunnel_problem.as_deref());
+                tunnel_action = tunnel_card::tunnel_card(ui, form, system, tunnel_problem.as_deref(), &tunnel_live);
+                ui.add_space(GAP);
+                tunnel_card::games_card(ui, form, system, &tunnel_live);
                 ui.add_space(GAP);
                 widgets::card(ui, Id::unique("set-app"), |ui| {
                     widgets::section_label(ui, "App");
@@ -315,6 +318,18 @@ fn caps_card(ui: &mut Ui, form: &mut SettingsForm, seen: &[String]) {
             let detail = cap_detail(cap.is_some(), connected, form.suggestion(&name));
             if cap_row(ui, &name, detail, &mut cap) {
                 put_cap(&mut form.edit.data_caps, &name, cap);
+            }
+            // A capped link carries bonded traffic only when allowed here (and bonding is on).
+            if cap.is_some() {
+                let links = &mut form.edit.bonding.capped_links;
+                let mut on = tunnel_card::bonding_link(links, &name);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    if widgets::toggle(ui, &mut on, true, &format!("Use {name} for bonding")).changed() {
+                        tunnel_card::set_bonding_link(links, &name, on);
+                    }
+                    ui.label(RichText::new("Use for bonding").small().color(TEXT_DIM));
+                });
             }
             ui.add_space(6.0);
         }

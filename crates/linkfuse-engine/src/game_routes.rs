@@ -509,7 +509,13 @@ mod tests {
             true
         }
         fn state(&self) -> TunnelState {
-            TunnelState::Up { path: "home".into(), rtt_ms: 0, features: self.features, bonding: Vec::new() }
+            TunnelState::Up {
+                path: "home".into(),
+                rtt_ms: 0,
+                features: self.features,
+                features_known: true,
+                bonding: Vec::new(),
+            }
         }
         fn is_running(&self) -> bool {
             true

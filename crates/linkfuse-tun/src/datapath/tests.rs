@@ -508,7 +508,7 @@ async fn a_new_connection_while_the_tunnel_is_down_goes_direct_at_once() {
 
 /// The tunnel up on `path`, without the 0.8 features.
 fn up_on(path: &str, rtt_ms: u32) -> TunnelState {
-    TunnelState::Up { path: path.into(), rtt_ms, features: Features(0), bonding: Vec::new() }
+    TunnelState::Up { path: path.into(), rtt_ms, features: Features(0), features_known: false, bonding: Vec::new() }
 }
 
 /// A tunnel client that is always up and records what it is sent.

@@ -5,7 +5,8 @@
 
 use crate::history::History;
 use crate::notify::{Toasts, Watcher, episode_message};
-use linkfuse_core::config::TunnelConfig;
+use linkfuse_core::config::{BondingConfig, GamesConfig, TunnelConfig};
+use linkfuse_core::game_routes::GameRoute;
 use linkfuse_core::{CapMove, Config};
 use linkfuse_engine::{
     Engine, EngineOptions, EngineStatus, Problem, TunnelChange, Verdict, Watchdog, load_config, problem,
@@ -53,6 +54,12 @@ pub struct Shared {
     /// or by the last tunnel change ([`TunnelChange::Unavailable`]). Cleared by the next change
     /// that works, and at each stop; replaced at each start.
     pub tunnel_problem: Option<String>,
+    /// Why the last bonding and games change was not applied (the settings were saved). The
+    /// window takes it to show it.
+    pub apply_error: Option<String>,
+    /// What was learned for the listed games set to Automatic (none for a game never
+    /// measured), from the running engine.
+    pub game_routes: Vec<GameRoute>,
 }
 
 impl Shared {
@@ -77,6 +84,8 @@ impl Default for Shared {
             history: History::default(),
             cap_moves: Vec::new(),
             tunnel_problem: None,
+            apply_error: None,
+            game_routes: Vec::new(),
         }
     }
 }
@@ -106,6 +115,9 @@ pub enum Command {
     /// mode runs without the tunnel (it wasn't paired at start), LinkFuse restarts instead,
     /// reading the saved settings.
     RestartTunnel(TunnelConfig),
+    /// Bonding and games edits (already saved), as the settings file has them now: applied to
+    /// new connections at once, without a restart.
+    SetBondingAndGames { bonding: BondingConfig, games: GamesConfig },
 }
 
 /// The controller task. `repaint` asks the window to redraw.
@@ -178,6 +190,11 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                             notify = engine.as_ref().is_some_and(|e| e.config().notifications.enabled);
                         }
                     }
+                    Command::SetBondingAndGames { bonding, games } => {
+                        // Stopped: the next start reads the saved settings.
+                        change_bonding_and_games(&mut engine, &shared, &bonding, &games);
+                        repaint();
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -219,6 +236,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     let now = Instant::now();
                     let moves = e.take_cap_moves();
                     let episodes = e.take_backup_events();
+                    let game_routes = learned_routes(e);
                     if notify {
                         watcher.set_backup_home(status.backup.as_ref().map(|b| b.home.clone()));
                         for (title, text) in watcher.observe(&status.links, now) {
@@ -247,6 +265,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     s.cap_moves.extend(moves);
                     s.history.push(&status.links, now);
                     s.status = Some(status);
+                    s.game_routes = game_routes;
                     drop(s);
                     repaint();
                 }
@@ -328,6 +347,44 @@ async fn change_tunnel(engine: &mut Option<Engine>, shared: &SharedState, cfg: &
     };
     drop(s);
     (change == TunnelChange::RestartNeeded).then(|| e.system())
+}
+
+/// Applies saved bonding and games settings to the running engine, at once (nothing without
+/// one: the next start reads the file). The window's copy of the running settings follows;
+/// when the engine refuses them, the window gets why.
+fn change_bonding_and_games(
+    engine: &mut Option<Engine>,
+    shared: &SharedState,
+    bonding: &BondingConfig,
+    games: &GamesConfig,
+) {
+    let Some(e) = engine.as_mut() else { return };
+    let result = e.set_bonding_and_games(bonding, games);
+    // The engine's stored form (lower-case programs), as the window shows it.
+    let (bonding, games) = (e.config().bonding.clone(), e.config().games.clone());
+    let mut s = lock(shared);
+    match result {
+        Ok(()) => {
+            if let Some(info) = &mut s.info {
+                info.config.bonding = bonding;
+                info.config.games = games;
+            }
+            s.apply_error = None;
+        }
+        Err(why) => s.apply_error = Some(why),
+    }
+}
+
+/// What the engine learned for the running settings' Automatic games, in their order.
+fn learned_routes(e: &Engine) -> Vec<GameRoute> {
+    use linkfuse_core::config::GameRouteChoice;
+    e.config()
+        .games
+        .apps
+        .iter()
+        .filter(|g| g.route == GameRouteChoice::Auto)
+        .filter_map(|g| e.game_route(&g.name))
+        .collect()
 }
 
 /// Puts the engine's tunnel status into the window's status, leaving the rest for the next
@@ -438,7 +495,8 @@ mod tests {
             eprintln!("skipped: no network link that LinkFuse would use on this machine");
             return;
         }
-        let cfg = Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
+        let toml = "[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"";
+        let cfg = Config::from_toml(toml).expect("valid");
         let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
         let shared: SharedState = Arc::default();
         lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg, tunnel_refused: false });
@@ -626,7 +684,8 @@ mod tests {
             eprintln!("skipped: no network link that LinkFuse would use on this machine");
             return;
         }
-        let cfg = Config::from_toml("[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"").expect("valid");
+        let toml = "[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"";
+        let cfg = Config::from_toml(toml).expect("valid");
         let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
         let shared: SharedState = Arc::default();
         {
@@ -648,5 +707,57 @@ mod tests {
         stop(&mut engine, &shared, "test", &|| {});
         let s = lock(&shared);
         assert_eq!((s.phase, s.tunnel_problem.clone(), s.info.is_none(), s.status.is_none()), (Phase::Stopped, None, true, true));
+    }
+
+    // ---- 0.8: bonding and games (Task 10) ----
+
+    #[tokio::test]
+    async fn bonding_and_games_without_an_engine_do_nothing() {
+        let shared: SharedState = Arc::default();
+        let mut engine = None;
+        change_bonding_and_games(&mut engine, &shared, &BondingConfig::default(), &GamesConfig::default());
+        assert_eq!(lock(&shared).apply_error, None);
+    }
+
+    /// Proxy mode keeps this off the real network (it binds 127.0.0.1:0) but needs a usable
+    /// link, so it skips without.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bonding_and_games_apply_live_or_say_why_not() {
+        use linkfuse_core::config::{GameEntry, GameRouteChoice};
+        let t = linkfuse_core::LinkTable::new(Config::default());
+        if t.refresh().is_err() || t.links().is_empty() {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+            return;
+        }
+        let toml = "[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"";
+        let cfg = Config::from_toml(toml).expect("valid");
+        let e = Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start");
+        let shared: SharedState = Arc::default();
+        lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg, tunnel_refused: false });
+        let mut engine = Some(e);
+        let bonding =
+            BondingConfig { enabled: true, capped_links: vec!["Ethernet 3".into()], ..BondingConfig::default() };
+        let games = GamesConfig {
+            send_twice: true,
+            apps: vec![GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto }],
+        };
+        change_bonding_and_games(&mut engine, &shared, &bonding, &games);
+        {
+            let s = lock(&shared);
+            assert_eq!(s.apply_error, None);
+            let info = s.info.as_ref().expect("info");
+            assert_eq!((&info.config.bonding, &info.config.games), (&bonding, &games), "the window's copy follows");
+        }
+        assert!(engine.as_ref().expect("engine").table().bonding_allowed("ethernet 3"), "applied live");
+        // Refused: the window says why; nothing changes.
+        let bad = BondingConfig { apps: vec!["not a program".into()], ..bonding.clone() };
+        change_bonding_and_games(&mut engine, &shared, &bad, &games);
+        let why = lock(&shared).apply_error.clone().expect("why");
+        assert!(why.contains("bonding.apps"), "{why}");
+        assert_eq!(lock(&shared).info.as_ref().expect("info").config.bonding, bonding);
+        // The next change that works clears it.
+        change_bonding_and_games(&mut engine, &shared, &bonding, &GamesConfig::default());
+        assert_eq!(lock(&shared).apply_error, None);
+        engine.take().expect("engine").stop("test");
     }
 }

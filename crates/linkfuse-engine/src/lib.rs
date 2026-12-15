@@ -17,7 +17,7 @@ pub mod settings;
 pub mod tunnel;
 pub mod tunnel_key;
 
-pub use linkfuse_tun::tunnel::TunnelState;
+pub use linkfuse_tun::tunnel::{Features, TunnelState};
 pub use tunnel::{TunnelChange, TunnelStatus};
 
 use anyhow::{Context, Result, bail};

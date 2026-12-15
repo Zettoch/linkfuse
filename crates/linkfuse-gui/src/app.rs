@@ -24,7 +24,7 @@ use anyhow::Context as _;
 use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, pos2, vec2};
 use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelConfig, TunnelMode};
 use linkfuse_core::metered::{self, CapReason};
-use linkfuse_core::{desktop, iface};
+use linkfuse_core::{Config, desktop, iface};
 use linkfuse_engine::pairing_record::PairingStore;
 use linkfuse_engine::settings::{self, Settings};
 use linkfuse_engine::{load_config, paths};
@@ -81,8 +81,8 @@ impl SettingsForm {
     }
 }
 
-/// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications and
-/// the tunnel's settings apply at once; everything else is read at start).
+/// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications, the
+/// tunnel's settings, bonding and games apply at once; everything else is read at start).
 fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     let mut edit = edit.clone();
     edit.notifications = saved.notifications;
@@ -91,7 +91,17 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     edit.tunnel_server_key.clone_from(&saved.tunnel_server_key);
     edit.tunnel_apps.clone_from(&saved.tunnel_apps);
     edit.tunnel_domains.clone_from(&saved.tunnel_domains);
+    edit.tunnel_priority = saved.tunnel_priority;
+    edit.bonding.clone_from(&saved.bonding);
+    edit.games.clone_from(&saved.games);
     edit != *saved
+}
+
+/// The Save message when the engine refused bonding or games settings that were saved (see
+/// `Shared::apply_error`).
+fn show_apply_error(form: &mut SettingsForm, why: String) {
+    form.message = Some((false, format!("Saved, but not applied: {}", tunnel_card::sentence(&why))));
+    form.message_at = Instant::now();
 }
 
 /// [`save_form_checked`] when every pairing has its record (for tests).
@@ -151,14 +161,23 @@ fn save_form_checked(
             let restarting = restart && phase == Phase::Running;
             // A restart reads the file, so the tunnel needs no command of its own then.
             let tunnel = tunnel_card::tunnel_change(&before, &form.saved).filter(|_| !restarting);
+            // Bonding and games go first: the tunnel's new rules are built with them. The file's
+            // values, never the engine's copy (that keeps a capped link's name from before a phone
+            // moved).
+            let bonding_games = tunnel_card::bonding_or_games_changed(&before, &form.saved) && !restarting;
+            if bonding_games {
+                commands.push(Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() });
+            }
             match tunnel {
                 Some(tunnel_card::TunnelEdit::Rules) => commands.push(Command::SetTunnelRules(cfg.tunnel)),
                 Some(tunnel_card::TunnelEdit::Server) => commands.push(Command::RestartTunnel(cfg.tunnel)),
                 None => {}
             }
             // A running whole-system LinkFuse takes the tunnel change at once.
-            let live_tunnel =
-                phase == Phase::Running && system && tunnel.is_some() && tunnel_card::is_paired(&form.saved);
+            let live_tunnel = phase == Phase::Running
+                && system
+                && (tunnel.is_some() || bonding_games)
+                && tunnel_card::is_paired(&form.saved);
             let text = if restarting {
                 commands.push(Command::Restart { system });
                 "Saved. LinkFuse is restarting with the new settings."
@@ -710,6 +729,15 @@ impl LinkFuseApp {
         self.refresh_saved(true);
     }
 
+    /// The engine refused saved bonding or games settings: the Settings screen says why, as it
+    /// says a save's result (the engine has logged it too).
+    fn take_apply_error(&mut self) {
+        let Some(why) = lock(&self.shared).apply_error.take() else { return };
+        if let Some(form) = &mut self.form {
+            show_apply_error(form, why);
+        }
+    }
+
     /// Read the settings file again for the tray if it changed since the last read (or `force`).
     fn refresh_saved(&mut self, force: bool) {
         let stamp = paths::config_path().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.modified().ok(), m.len()));
@@ -889,22 +917,12 @@ impl LinkFuseApp {
         if !matches!(phase, Phase::Running | Phase::Stopped) {
             return; // greyed out while LinkFuse starts or stops
         }
-        let adapters = &self.adapters;
-        let result = (|| -> anyhow::Result<Option<(Change, TunnelConfig)>> {
-            let path = paths::config_path().context("%APPDATA% is not set")?;
-            let (cfg, _, _) = load_config(None)?;
-            let now = Settings::from_config(&cfg);
-            let Some(change) = Change::from_action(action, &now, adapters, &cfg.links.include) else {
-                return Ok(None);
-            };
-            let mut wanted = now;
-            change.apply(&mut wanted);
-            let saved = settings::save(&path, &wanted)?;
-            Ok(Some((change, saved.tunnel)))
-        })();
+        let result = paths::config_path()
+            .context("%APPDATA% is not set")
+            .and_then(|path| save_tray_change(&path, action, &self.adapters));
         match result {
             Ok(None) => {}
-            Ok(Some((change, tunnel))) => {
+            Ok(Some((change, cfg))) => {
                 tracing::info!("tray: {}", change.describe());
                 // The Settings screen shows the same, and won't write the old value back.
                 if let Some(form) = &mut self.form {
@@ -912,18 +930,8 @@ impl LinkFuseApp {
                     change.apply(&mut form.edit);
                 }
                 self.refresh_saved(true);
-                match change {
-                    Change::Notifications(on) => {
-                        let _ = self.commands.send(Command::SetNotifications { on, announce: on });
-                    }
-                    // Applied to new connections without a restart (ignored while stopped).
-                    Change::TunnelMode(_) => {
-                        let _ = self.commands.send(Command::SetTunnelRules(tunnel));
-                    }
-                    _ if change.restarts() && phase == Phase::Running => {
-                        let _ = self.commands.send(Command::Restart { system: self.system });
-                    }
-                    _ => {}
+                for command in tray_commands(&change, &cfg, phase, self.system) {
+                    let _ = self.commands.send(command);
                 }
             }
             Err(e) => {
@@ -1015,6 +1023,39 @@ impl LinkFuseApp {
     }
 }
 
+/// A tray settings item: change that one setting in the settings file at `path`, starting from
+/// what the file holds now (the defaults without a file). Only that key is written. The change
+/// and the file's settings afterwards; `None` when nothing changes.
+fn save_tray_change(path: &Path, action: &TrayAction, adapters: &[String]) -> anyhow::Result<Option<(Change, Config)>> {
+    let cfg = if path.is_file() {
+        Config::load(path).with_context(|| format!("loading {}", path.display()))?
+    } else {
+        Config::default()
+    };
+    let now = Settings::from_config(&cfg);
+    let Some(change) = Change::from_action(action, &now, adapters, &cfg.links.include) else {
+        return Ok(None);
+    };
+    let mut wanted = now;
+    change.apply(&mut wanted);
+    Ok(Some((change, settings::save(path, &wanted)?)))
+}
+
+/// The controller's commands for a setting changed from the tray, with `cfg` the settings file
+/// as saved: applied at once where the engine can (ignored while stopped), else a restart.
+fn tray_commands(change: &Change, cfg: &Config, phase: Phase, system: bool) -> Vec<Command> {
+    match change {
+        Change::Notifications(on) => vec![Command::SetNotifications { on: *on, announce: *on }],
+        // Applied to new connections without a restart.
+        Change::TunnelMode(_) => vec![Command::SetTunnelRules(cfg.tunnel.clone())],
+        Change::Bonding(_) => {
+            vec![Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() }]
+        }
+        _ if change.restarts() && phase == Phase::Running => vec![Command::Restart { system }],
+        _ => Vec::new(),
+    }
+}
+
 /// One setting changed from the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
@@ -1025,6 +1066,7 @@ enum Change {
     Ipv6(Ipv6Mode),
     Link { name: String, on: bool },
     TunnelMode(TunnelMode),
+    Bonding(bool),
 }
 
 impl Change {
@@ -1049,6 +1091,7 @@ impl Change {
             TrayAction::TunnelMode(mode) if tunnel_card::is_paired(now) && *mode != now.tunnel_mode => {
                 Change::TunnelMode(*mode)
             }
+            TrayAction::ToggleBonding => Change::Bonding(!now.bonding.enabled),
             _ => return None,
         })
     }
@@ -1062,12 +1105,13 @@ impl Change {
             Change::Ipv6(mode) => s.ipv6 = *mode,
             Change::Link { name, on } => s.set_excluded(name, !on),
             Change::TunnelMode(mode) => s.tunnel_mode = *mode,
+            Change::Bonding(on) => s.bonding.enabled = *on,
         }
     }
 
     /// Whether a running LinkFuse restarts to use the change (the others apply at once).
     fn restarts(&self) -> bool {
-        !matches!(self, Change::Notifications(_) | Change::TunnelMode(_))
+        !matches!(self, Change::Notifications(_) | Change::TunnelMode(_) | Change::Bonding(_))
     }
 
     fn describe(&self) -> String {
@@ -1080,6 +1124,7 @@ impl Change {
             Change::Ipv6(mode) => format!("IPv6 {mode:?}"),
             Change::Link { name, on } => format!("connection {name} {}", onoff(*on)),
             Change::TunnelMode(mode) => format!("tunnel mode {}", mode.as_str()),
+            Change::Bonding(on) => format!("bonding {}", onoff(*on)),
         }
     }
 }
@@ -1120,6 +1165,7 @@ impl eframe::App for LinkFuseApp {
         self.poll_metered_job();
         self.poll_setup_job();
         self.take_cap_moves();
+        self.take_apply_error();
         if self.tray.is_some() {
             // What the tray shows: the settings file, the taskbar's theme and the adapters can
             // change at any time (also outside LinkFuse), so look again every few seconds.
@@ -1309,6 +1355,13 @@ mod tests {
         tunnel.tunnel_server = Some("203.0.113.9:443".parse().expect("addr"));
         tunnel.tunnel_server_key = Some(SERVER_KEY.into());
         assert!(!needs_restart(&tunnel, &saved));
+        // So do priority, bonding and games (0.8).
+        let mut live = s();
+        live.tunnel_priority = false;
+        live.bonding.enabled = true;
+        live.bonding.capped_links.push("Ethernet 3".into());
+        live.games.send_twice = true;
+        assert!(!needs_restart(&live, &saved));
     }
 
     #[test]
@@ -1352,6 +1405,7 @@ mod tests {
             TrayAction::Ipv6(Ipv6Mode::Pass),
             TrayAction::ToggleLink("Wi-Fi".into()),
             TrayAction::TunnelMode(TunnelMode::All),
+            TrayAction::ToggleBonding,
         ];
         for action in only_show {
             assert_eq!(tray_action_in_setup(action.clone()), TrayAction::Show, "{action:?}");
@@ -1380,7 +1434,8 @@ mod tests {
                 | TrayAction::ToggleLink(_)
                 | TrayAction::TunnelMode(
                     TunnelMode::Off | TunnelMode::All | TunnelMode::OnlyListed | TunnelMode::AllExcept,
-                ) => TrayAction::Show,
+                )
+                | TrayAction::ToggleBonding => TrayAction::Show,
             }
         }
         let all = [
@@ -1405,6 +1460,7 @@ mod tests {
             TrayAction::TunnelMode(TunnelMode::All),
             TrayAction::TunnelMode(TunnelMode::OnlyListed),
             TrayAction::TunnelMode(TunnelMode::AllExcept),
+            TrayAction::ToggleBonding,
             TrayAction::Quit,
         ];
         for action in all {
@@ -2284,5 +2340,173 @@ mod tests {
         let before = wanted.clone();
         Change::TunnelMode(TunnelMode::OnlyListed).apply(&mut wanted);
         assert_eq!(wanted, Settings { tunnel_mode: TunnelMode::OnlyListed, ..before });
+    }
+
+    // ---- 0.8: bonding, games and priority (Task 10) ----
+
+    use linkfuse_core::config::{BondingConfig, BondingScope, GameEntry, GameRouteChoice, GamesConfig};
+
+    /// The bonding and games commands sent.
+    fn bonding_commands(cmds: &[Command]) -> Vec<(BondingConfig, GamesConfig)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::SetBondingAndGames { bonding, games } => Some((bonding.clone(), games.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bonding_toggle_saves_only_that_key() {
+        // A file with comments and other settings; the tray's Bonding item changes one key.
+        let (dir, path) = tmp_config("tray-bonding");
+        let original = format!(
+            "# my notes\n[links]\nauto_weights = false # mine\n\n[tunnel]\nmode = \"all\"\n\
+             server = \"203.0.113.9:443\"\nserver_key = \"{SERVER_KEY}\"\n\n\
+             [bonding]\n# my phone\ncapped_links = [\"Ethernet 3\"]\n"
+        );
+        std::fs::write(&path, &original).expect("write");
+        let (change, cfg) = save_tray_change(&path, &TrayAction::ToggleBonding, &[]).expect("saved").expect("a change");
+        assert_eq!(change, Change::Bonding(true));
+        assert!(!change.restarts(), "applied live");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let added: Vec<&str> = text.lines().filter(|l| !original.lines().any(|o| o == *l)).collect();
+        let removed: Vec<&str> = original.lines().filter(|o| !text.lines().any(|l| l == *o)).collect();
+        assert!(removed.is_empty(), "nothing else changed: {removed:?}\n{text}");
+        assert!(added.iter().any(|l| l.trim() == "enabled = true"), "{added:?}");
+        assert!(added.iter().all(|l| l.trim() == "enabled = true" || l.trim_start().starts_with('#')), "{added:?}");
+        // The file's values go to the engine (the capped link as the file names it).
+        assert!(cfg.bonding.enabled && cfg.bonding.capped_links == ["Ethernet 3"]);
+        let cmds = tray_commands(&change, &cfg, Phase::Running, true);
+        assert_eq!(bonding_commands(&cmds), [(cfg.bonding.clone(), cfg.games.clone())]);
+        assert_eq!(restarts(&cmds), 0);
+        // And off again: the same key.
+        let (change, cfg) = save_tray_change(&path, &TrayAction::ToggleBonding, &[]).expect("saved").expect("a change");
+        assert_eq!(change, Change::Bonding(false));
+        assert!(!cfg.bonding.enabled);
+        let text = std::fs::read_to_string(&path).expect("read");
+        let added: Vec<&str> = text.lines().filter(|l| !original.lines().any(|o| o == *l)).collect();
+        assert!(added.iter().all(|l| l.trim() == "enabled = false" || l.trim_start().starts_with('#')), "{added:?}");
+        assert!(original.lines().all(|o| text.lines().any(|l| l == o)), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_bonding_item_toggles() {
+        use crate::tray::{TrayInput, TrayModel, action_for};
+        assert_eq!(action_for("bonding"), Some(TrayAction::ToggleBonding));
+        let mut now = paired_settings(TunnelMode::All);
+        assert_eq!(Change::from_action(&TrayAction::ToggleBonding, &now, &[], &[]), Some(Change::Bonding(true)));
+        Change::Bonding(true).apply(&mut now);
+        assert!(now.bonding.enabled);
+        assert_eq!(Change::from_action(&TrayAction::ToggleBonding, &now, &[], &[]), Some(Change::Bonding(false)));
+        assert!(Change::Bonding(true).describe().contains("bonding on"));
+        // While the setup is open it only shows the window.
+        assert_eq!(tray_action_in_setup(TrayAction::ToggleBonding), TrayAction::Show);
+
+        // The menu item: checked as the file says, clickable when the tunnel's modes are.
+        let adapters = ["Ethernet 2".to_string()];
+        let input = |phase: Phase, s: &Settings| -> TrayModel {
+            TrayModel::new(&TrayInput {
+                phase,
+                failed: false,
+                running: (phase == Phase::Running).then_some((true, 1)),
+                system: true,
+                settings: Some(s),
+                include: &[],
+                adapters: &adapters,
+                autostart: None,
+                autostart_busy: false,
+                in_setup: false,
+                tunnel_off: false,
+                tunnel_problem: None,
+            })
+        };
+        let m = input(Phase::Running, &now);
+        assert_eq!((m.bonding, m.bonding_enabled), (Some(true), true));
+        let off = Settings { bonding: BondingConfig::default(), ..now.clone() };
+        assert_eq!(input(Phase::Stopped, &off).bonding, Some(false));
+        assert!(!input(Phase::Starting, &now).bonding_enabled, "not while starting");
+        assert!(!input(Phase::Running, &s()).bonding_enabled, "not until paired");
+    }
+
+    #[test]
+    fn games_form_round_trip() {
+        let (dir, path, mut f) = saved_form("games-form", paired_settings(TunnelMode::AllExcept));
+        // What the Games card and the Bonding block put in the form.
+        f.edit.games.apps.push(GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto });
+        f.edit.games.apps.push(GameEntry { name: "dota2.exe".into(), route: GameRouteChoice::Direct });
+        f.edit.games.apps.push(GameEntry { name: "valorant.exe".into(), route: GameRouteChoice::Server });
+        f.edit.games.send_twice = true;
+        f.edit.bonding = BondingConfig {
+            enabled: true,
+            scope: BondingScope::Listed,
+            apps: vec!["chrome.exe".into()],
+            capped_links: vec!["Ethernet 3".into()],
+        };
+        f.edit.tunnel_priority = false;
+        assert!(!needs_restart(&f.edit, &f.saved), "bonding, games and priority apply live");
+        let edited = f.edit.clone();
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let live = "Saved. New connections follow the new tunnel settings.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(live));
+        // The file holds the form, and reads back as the same settings.
+        let cfg = linkfuse_core::Config::load(&path).expect("saved");
+        assert_eq!(Settings::from_config(&cfg), edited);
+        assert_eq!(f.saved, edited);
+        // The engine gets the file's values; the priority goes with the tunnel's rules.
+        assert_eq!(bonding_commands(&cmds), [(cfg.bonding.clone(), cfg.games.clone())]);
+        let sent = tunnel_commands(&cmds);
+        assert_eq!(sent.len(), 1, "{cmds:?}");
+        assert_eq!(sent[0], ("rules", cfg.tunnel.clone()));
+        assert!(!sent[0].1.priority);
+        assert_eq!(restarts(&cmds), 0);
+        // Bonding and games go before the rules (the rules are built with them).
+        let first = cmds.iter().position(|c| matches!(c, Command::SetBondingAndGames { .. }));
+        let rules = cmds.iter().position(|c| matches!(c, Command::SetTunnelRules(_)));
+        assert!(first < rules, "{cmds:?}");
+
+        // A route change alone: only bonding and games.
+        f.edit.games.apps[0].route = GameRouteChoice::Server;
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(bonding_commands(&cmds).len(), 1);
+        assert!(tunnel_commands(&cmds).is_empty(), "{cmds:?}");
+        assert_eq!(linkfuse_core::Config::load(&path).expect("saved").games.apps[0].route, GameRouteChoice::Server);
+        // Nothing changed: nothing sent. "Save and restart" reads the file instead.
+        assert!(bonding_commands(&save_form(&mut f, Some(&path), false, Phase::Running, true)).is_empty());
+        f.edit.bonding.enabled = false;
+        f.edit.game_enabled = !f.edit.game_enabled;
+        let cmds = save_form(&mut f, Some(&path), true, Phase::Running, true);
+        assert_eq!((restarts(&cmds), bonding_commands(&cmds).len()), (1, 0), "{cmds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_games_and_bonding_apps_are_added_by_save_or_refused() {
+        let (dir, path, mut f) = saved_form("games-typed", paired_settings(TunnelMode::All));
+        f.tunnel.new_game = " CS2.exe ".into();
+        f.tunnel.new_bonding_app = "Chrome.exe".into();
+        assert!(f.has_pending_entries());
+        let _ = save_form(&mut f, Some(&path), false, Phase::Stopped, true);
+        let cfg = linkfuse_core::Config::load(&path).expect("saved");
+        assert_eq!(cfg.games.apps, [GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto }]);
+        assert_eq!(cfg.bonding.apps, ["chrome.exe"]);
+        assert!(f.tunnel.new_game.is_empty() && f.tunnel.new_bonding_app.is_empty());
+        // A name Add would refuse: nothing is saved.
+        f.tunnel.new_game = "not a game".into();
+        let before = std::fs::read_to_string(&path).expect("read");
+        assert!(save_form(&mut f, Some(&path), false, Phase::Stopped, true).is_empty());
+        assert!(f.tunnel.game_error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_apply_error_shows_as_the_save_message() {
+        let mut f = form(s());
+        show_apply_error(&mut f, "bonding.apps: \"x\" must be a program file name".into());
+        let (ok, text) = f.message.clone().expect("message");
+        assert!(!ok);
+        assert_eq!(text, "Saved, but not applied: Bonding.apps: \"x\" must be a program file name.");
     }
 }

@@ -239,6 +239,9 @@ struct Client<N: Net> {
     /// `None` before: then everything works as in 0.7.1.
     features: Option<Features>,
     hello: Option<HelloTry>,
+    /// The Hello after the last full handshake got no answer in any of its tries: the server
+    /// lacks the features (0.7). With `features`, whether the features are known.
+    hello_unanswered: bool,
     scheduler: Scheduler,
     /// Packets in the scheduler's queues.
     queued: usize,
@@ -308,6 +311,7 @@ pub(crate) async fn run<N: Net>(
         options,
         features: None,
         hello: None,
+        hello_unanswered: false,
         queued: 0,
         sent_log: SentLog::new(),
         down: DownCounts::default(),
@@ -1019,6 +1023,7 @@ impl<N: Net> Client<N> {
             // answers, 0.7.1's behaviour.
             self.reset_multipath();
             self.features = None;
+            self.hello_unanswered = false;
             self.shared.set_features(Features::default());
         }
         self.paths[i].health.on_valid();
@@ -1051,8 +1056,11 @@ impl<N: Net> Client<N> {
         };
         if h.sent >= HELLO_TRIES {
             self.hello = None;
-            if self.features.is_none() {
+            if self.features.is_none() && !self.hello_unanswered {
                 info!("the tunnel server does not answer Hello: no bonding, send twice or measuring");
+                // Settled: the window may now say that the server lacks the features.
+                self.hello_unanswered = true;
+                self.set_up();
             }
             return;
         }
@@ -1667,6 +1675,7 @@ impl<N: Net> Client<N> {
             path: p.link.name.clone(),
             rtt_ms,
             features: self.features.unwrap_or_default(),
+            features_known: self.features.is_some() || self.hello_unanswered,
             bonding,
         };
         let before = self.shared.get();

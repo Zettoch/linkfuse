@@ -15,12 +15,15 @@ use crate::controller::{Command, Phase, Shared, lock};
 use crate::theme::*;
 use crate::widgets::{self, ButtonStyle, Tone};
 use eframe::egui::{self, Align, Id, Layout, RichText, Ui};
-use linkfuse_core::config::{MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode};
+use linkfuse_core::config::{
+    BondingScope, GameEntry, GameRouteChoice, MAX_GAMES, MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode,
+};
+use linkfuse_core::game_routes::{GameRoute, Learned};
 use linkfuse_core::tunnel_rules::{normalize_app, normalize_domain};
 use linkfuse_engine::pairing::{self, PublicKey, fingerprint};
 use linkfuse_engine::pairing_record::{self, PairingCheck, PairingRecord, PairingStore};
 use linkfuse_engine::settings::{self, Settings};
-use linkfuse_engine::{paths, tunnel_key};
+use linkfuse_engine::{Features, TunnelState, paths, tunnel_key};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -120,6 +123,8 @@ fn window_message(msg: &str) -> String {
 pub(super) enum ListKind {
     Apps,
     Sites,
+    /// The apps bonding is limited to (`bonding.apps`).
+    BondingApps,
 }
 
 /// `text` as a message quotes it: cut to a few words.
@@ -137,12 +142,12 @@ pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> R
     let text = text.trim();
     if text.is_empty() {
         return Err(match kind {
-            ListKind::Apps => "Type a program's file name first, like discord.exe.".into(),
+            ListKind::Apps | ListKind::BondingApps => "Type a program's file name first, like discord.exe.".into(),
             ListKind::Sites => "Type a site first, like example.com.".into(),
         });
     }
     let entry = match kind {
-        ListKind::Apps => normalize_app(text),
+        ListKind::Apps | ListKind::BondingApps => normalize_app(text),
         ListKind::Sites => normalize_domain(text),
     }
     .map_err(|why| format!("{} {why}.", shown(text)))?;
@@ -162,7 +167,7 @@ pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> R
 fn add_pending(list: &mut Vec<String>, text: &mut String, error: &mut Option<String>, kind: ListKind) -> bool {
     let typed = text.trim();
     let listed = match kind {
-        ListKind::Apps => normalize_app(typed),
+        ListKind::Apps | ListKind::BondingApps => normalize_app(typed),
         ListKind::Sites => normalize_domain(typed),
     }
     .is_ok_and(|entry| list.contains(&entry));
@@ -182,6 +187,117 @@ fn add_pending(list: &mut Vec<String>, text: &mut String, error: &mut Option<Str
             false
         }
     }
+}
+
+/// Add the game typed as `text` (spaces around it ignored) to `games` in its stored form, with
+/// the route Automatic. Refused, with the message to show under the field: as [`add_entry`]
+/// for apps, with [`MAX_GAMES`] the most.
+pub(super) fn add_game(games: &mut Vec<GameEntry>, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Type a game's file name first, like cs2.exe.".into());
+    }
+    let name = normalize_app(text).map_err(|why| format!("{} {why}.", shown(text)))?;
+    if games.iter().any(|g| g.name == name) {
+        return Err(format!("{name} is already in the list."));
+    }
+    if games.len() >= MAX_GAMES {
+        return Err(format!("The list is full: it can hold {MAX_GAMES} games. Remove one first."));
+    }
+    games.push(GameEntry { name, route: GameRouteChoice::Auto });
+    Ok(())
+}
+
+/// [`add_pending`] for the Games field.
+fn add_pending_game(games: &mut Vec<GameEntry>, text: &mut String, error: &mut Option<String>) -> bool {
+    let typed = text.trim();
+    let listed = normalize_app(typed).is_ok_and(|name| games.iter().any(|g| g.name == name));
+    let result = if typed.is_empty() || listed { Ok(()) } else { add_game(games, typed) };
+    match result {
+        Ok(()) => {
+            text.clear();
+            *error = None;
+            true
+        }
+        Err(e) => {
+            *error = Some(e);
+            false
+        }
+    }
+}
+
+/// Whether `links` (`bonding.capped_links`) lists `name`, ignoring case.
+pub(super) fn bonding_link(links: &[String], name: &str) -> bool {
+    links.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// "Use for bonding" for the capped link `name`: list it once (`on`), or take it out in any
+/// spelling.
+pub(super) fn set_bonding_link(links: &mut Vec<String>, name: &str, on: bool) {
+    if on {
+        if !bonding_link(links, name) {
+            links.push(name.to_string());
+        }
+    } else {
+        links.retain(|l| !l.eq_ignore_ascii_case(name));
+    }
+}
+
+/// The tunnel's live state, for the notes in the Bonding block and the Games card.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TunnelLive {
+    /// The client's state; `None` without a running tunnel.
+    pub(super) state: Option<TunnelState>,
+    /// What was learned for the Automatic games (see `Shared::game_routes`).
+    pub(super) game_routes: Vec<GameRoute>,
+}
+
+impl TunnelLive {
+    /// From the controller's shared state.
+    pub(super) fn take(s: &Shared) -> Self {
+        Self {
+            state: s.status.as_ref().and_then(|st| st.tunnel.as_ref()).and_then(|t| t.state.clone()),
+            game_routes: s.game_routes.clone(),
+        }
+    }
+}
+
+/// What the window says where bonding and send twice are when the server can't do them.
+pub(super) const SERVER_NOTICE: &str = "Update your server to use bonding and send twice.";
+
+/// [`SERVER_NOTICE`] once the tunnel is up and its server is known to lack bonding or send
+/// twice. Not while the server's answer may still come (a few seconds after each new
+/// session): it would flash on a server that has them.
+pub(super) fn server_notice(state: Option<&TunnelState>) -> Option<&'static str> {
+    match state {
+        Some(TunnelState::Up { features, features_known: true, .. })
+            if !features.contains(Features::BONDING.union(Features::TWICE)) =>
+        {
+            Some(SERVER_NOTICE)
+        }
+        _ => None,
+    }
+}
+
+/// The note next to a listed game: for an Automatic one, the last result, or that it can't be
+/// measured yet. `None` for a fixed route.
+pub(super) fn game_note(choice: GameRouteChoice, learned: Option<&GameRoute>) -> Option<String> {
+    if choice != GameRouteChoice::Auto {
+        return None;
+    }
+    let Some(r) = learned else { return Some("can't measure, going direct".into()) };
+    let (name, chosen, other) = match r.route {
+        Learned::Server => ("through the server", r.via, r.direct),
+        Learned::Direct => ("direct", r.direct, r.via),
+    };
+    let faster = other.saturating_sub(chosen).as_millis();
+    Some(if faster >= 1 { format!("{name}: {faster} ms faster") } else { format!("{name}: about the same") })
+}
+
+/// Whether listed games would go direct now: they need the tunnel on (paired, a mode other
+/// than Off, whole-system mode).
+pub(super) fn games_need_tunnel(s: &Settings, system: bool) -> bool {
+    !(system && is_paired(s) && s.tunnel_mode != TunnelMode::Off)
 }
 
 /// What the line under this PC's public key says.
@@ -519,6 +635,12 @@ pub(super) struct TunnelForm {
     pub(super) new_site: String,
     pub(super) app_error: Option<String>,
     pub(super) site_error: Option<String>,
+    /// Typed into the bonded apps' field (Bonding, only listed apps).
+    pub(super) new_bonding_app: String,
+    pub(super) bonding_app_error: Option<String>,
+    /// Typed into the Games card's field.
+    pub(super) new_game: String,
+    pub(super) game_error: Option<String>,
     /// The last pairing or key change: (ok, text). A success fades like the save message.
     pub(super) note: Option<(bool, String)>,
     /// When `note` came (`None`: just now).
@@ -552,6 +674,8 @@ impl TunnelForm {
         self.errors = PairingErrors::default();
         self.app_error = None;
         self.site_error = None;
+        self.bonding_app_error = None;
+        self.game_error = None;
         self
     }
 
@@ -622,11 +746,19 @@ pub(super) fn tunnel_change(before: &Settings, after: &Settings) -> Option<Tunne
     } else if before.tunnel_mode != after.tunnel_mode
         || before.tunnel_apps != after.tunnel_apps
         || before.tunnel_domains != after.tunnel_domains
+        // The engine starts a new client for it (a running one keeps its priority).
+        || before.tunnel_priority != after.tunnel_priority
     {
         Some(TunnelEdit::Rules)
     } else {
         None
     }
+}
+
+/// Whether `[bonding]` or `[games]` changed from `before` to `after`: a running LinkFuse
+/// applies them to new connections at once (`Command::SetBondingAndGames`).
+pub(super) fn bonding_or_games_changed(before: &Settings, after: &Settings) -> bool {
+    before.bonding != after.bonding || before.games != after.games
 }
 
 /// The `[tunnel]` section the settings stand for.
@@ -724,19 +856,28 @@ impl SettingsForm {
         Ok(cfg)
     }
 
-    /// Whether text was typed in the Apps or Sites field and not added yet.
+    /// Whether text was typed in a list's field (Apps, Sites, bonded apps, Games) and not added
+    /// yet.
     pub(super) fn has_pending_entries(&self) -> bool {
-        !self.tunnel.new_app.trim().is_empty() || !self.tunnel.new_site.trim().is_empty()
+        let t = &self.tunnel;
+        [&t.new_app, &t.new_site, &t.new_bonding_app, &t.new_game].iter().any(|s| !s.trim().is_empty())
     }
 
-    /// On Save: add the text typed in the Apps and Sites fields but not added yet, with the
-    /// same checks as Add, so it is never dropped quietly. False if either is refused (its
-    /// field then says why, and the form must not be saved).
+    /// On Save: add the text typed in the list fields but not added yet, with the same checks as
+    /// Add, so it is never dropped quietly. False if any is refused (its field then says why,
+    /// and the form must not be saved).
     pub(super) fn add_pending_entries(&mut self) -> bool {
         let t = &mut self.tunnel;
         let apps = add_pending(&mut self.edit.tunnel_apps, &mut t.new_app, &mut t.app_error, ListKind::Apps);
         let sites = add_pending(&mut self.edit.tunnel_domains, &mut t.new_site, &mut t.site_error, ListKind::Sites);
-        apps && sites
+        let bonded = add_pending(
+            &mut self.edit.bonding.apps,
+            &mut t.new_bonding_app,
+            &mut t.bonding_app_error,
+            ListKind::BondingApps,
+        );
+        let game = add_pending_game(&mut self.edit.games.apps, &mut t.new_game, &mut t.game_error);
+        apps && sites && bonded && game
     }
 
     /// Discard: the text typed in the list fields goes too.
@@ -744,8 +885,12 @@ impl SettingsForm {
         let t = &mut self.tunnel;
         t.new_app.clear();
         t.new_site.clear();
+        t.new_bonding_app.clear();
+        t.new_game.clear();
         t.app_error = None;
         t.site_error = None;
+        t.bonding_app_error = None;
+        t.game_error = None;
     }
 }
 
@@ -871,8 +1016,14 @@ impl LinkFuseApp {
 }
 
 /// The whole card. `system`: whole-system mode is (or will be) used. `problem`: why a running
-/// LinkFuse couldn't apply the last tunnel change.
-pub(super) fn tunnel_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, problem: Option<&str>) -> Option<TunnelAction> {
+/// LinkFuse couldn't apply the last tunnel change. `live`: the running tunnel, for its notes.
+pub(super) fn tunnel_card(
+    ui: &mut Ui,
+    form: &mut SettingsForm,
+    system: bool,
+    problem: Option<&str>,
+    live: &TunnelLive,
+) -> Option<TunnelAction> {
     let mut action = None;
     widgets::card(ui, Id::unique("set-tunnel"), |ui| {
         widgets::section_label(ui, "Tunnel");
@@ -901,8 +1052,153 @@ pub(super) fn tunnel_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, pr
         list_editor(ui, ListKind::Apps, &mut form.edit.tunnel_apps, &mut t.new_app, &mut t.app_error);
         ui.add_space(8.0);
         list_editor(ui, ListKind::Sites, &mut form.edit.tunnel_domains, &mut t.new_site, &mut t.site_error);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        bonding_block(ui, form, live);
     });
     action
+}
+
+/// Bonding: on or off, for all tunnel traffic or only listed apps, and those apps.
+fn bonding_block(ui: &mut Ui, form: &mut SettingsForm, live: &TunnelLive) {
+    let b = &mut form.edit.bonding;
+    widgets::toggle_row(
+        ui,
+        "Bonding",
+        "Traffic through the tunnel uses several of your connections at once, so one download can be faster than any \
+         single connection.",
+        &mut b.enabled,
+        true,
+    );
+    if let Some(notice) = server_notice(live.state.as_ref()) {
+        ui.add_space(4.0);
+        widgets::banner(ui, Tone::Warning, notice, 1.0);
+    }
+    if !b.enabled {
+        return;
+    }
+    ui.add_space(6.0);
+    let scopes = [(BondingScope::All, "All tunnel traffic"), (BondingScope::Listed, "Only listed apps")];
+    widgets::segmented(ui, Id::unique("bonding-scope"), &scopes, &mut b.scope, true);
+    let capped = "Connections with a daily cap join only when Use for bonding is on for them, under Daily data caps.";
+    ui.label(RichText::new(capped).small().color(TEXT_DIM));
+    if b.scope == BondingScope::Listed {
+        ui.add_space(6.0);
+        let t = &mut form.tunnel;
+        list_editor(ui, ListKind::BondingApps, &mut b.apps, &mut t.new_bonding_app, &mut t.bonding_app_error);
+    }
+}
+
+/// The game route choices, as the segmented control shows them.
+const GAME_ROUTES: [(GameRouteChoice, &str); 3] = [
+    (GameRouteChoice::Auto, "Automatic"),
+    (GameRouteChoice::Direct, "Always direct"),
+    (GameRouteChoice::Server, "Always through the server"),
+];
+
+/// The Games card: the listed games with their routes and last results, a field to add one,
+/// and Send twice. `system` and `live` as for [`tunnel_card`].
+pub(super) fn games_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, live: &TunnelLive) {
+    widgets::card(ui, Id::unique("set-games"), |ui| {
+        widgets::section_label(ui, "Games");
+        ui.label(
+            RichText::new(
+                "Each listed game takes the faster route, direct or through your server, and goes first in the tunnel. \
+                 Automatic measures both.",
+            )
+            .small()
+            .color(TEXT_FAINT),
+        );
+        if games_need_tunnel(&form.edit, system) {
+            ui.label(RichText::new("Games need the tunnel on. Until it is, they go direct.").small().color(AMBER));
+        }
+        if let Some(notice) = server_notice(live.state.as_ref()) {
+            ui.add_space(4.0);
+            widgets::banner(ui, Tone::Warning, notice, 1.0);
+        }
+        ui.add_space(6.0);
+        let games = &mut form.edit.games;
+        ui.label(RichText::new(format!("Listed games ({} of {MAX_GAMES})", games.apps.len())).color(TEXT));
+        if games.apps.is_empty() {
+            ui.label(RichText::new("None yet.").small().color(TEXT_FAINT));
+        }
+        let mut remove = None;
+        for (i, game) in games.apps.iter_mut().enumerate() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(chip_name(&game.name)).font(mono(13.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(ui, "Remove", ButtonStyle::Ghost, true).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+            widgets::segmented(ui, Id::unique(("game-route", game.name.as_str())), &GAME_ROUTES, &mut game.route, true);
+            let learned = live.game_routes.iter().find(|r| r.game == game.name);
+            if let Some(note) = game_note(game.route, learned) {
+                ui.label(RichText::new(note).small().color(TEXT_DIM));
+            }
+        }
+        if let Some(i) = remove {
+            games.apps.remove(i);
+            form.tunnel.game_error = None;
+        }
+        let t = &mut form.tunnel;
+        let full = games.apps.len() >= MAX_GAMES;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 90.0).max(120.0);
+            let edit = ui.add_enabled(
+                !full,
+                egui::TextEdit::singleline(&mut t.new_game)
+                    .hint_text("cs2.exe")
+                    .char_limit(MAX_FIELD_CHARS)
+                    .desired_width(width),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if edit.changed() {
+                t.game_error = None;
+            }
+            let can_add = !full && !t.new_game.trim().is_empty();
+            let clicked = widgets::button(ui, "Add", ButtonStyle::Secondary, can_add).clicked();
+            if (clicked || enter) && !full {
+                match add_game(&mut games.apps, &t.new_game) {
+                    Ok(()) => {
+                        t.new_game.clear();
+                        t.game_error = None;
+                    }
+                    Err(e) => t.game_error = Some(e),
+                }
+            }
+        });
+        if full {
+            ui.label(RichText::new(format!("The list is full: it can hold {MAX_GAMES} games.")).small().color(AMBER));
+        }
+        if let Some(e) = &t.game_error {
+            ui.label(RichText::new(e.as_str()).small().color(RED));
+        }
+        ui.label(RichText::new("Games are matched by file name, for example cs2.exe.").small().color(TEXT_FAINT));
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        widgets::toggle_row(
+            ui,
+            "Send twice",
+            "Game traffic goes out on two connections at once, so one lost packet doesn't cause lag. Send twice goes \
+             through your server, whatever the route above says.",
+            &mut games.send_twice,
+            true,
+        );
+    });
+}
+
+/// A game's name as its row shows it: cut like a list entry's chip.
+fn chip_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((cut, _)) => format!("{}…", &name[..cut]),
+        None => name.to_string(),
+    }
 }
 
 fn mode_row(ui: &mut Ui, edit: &mut Settings, system: bool) {
@@ -1087,6 +1383,11 @@ fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut S
             "Sites",
             "example.com or *.example.com",
             "List both example.com and *.example.com to cover a site and its subdomains.",
+        ),
+        ListKind::BondingApps => (
+            "Bonded apps",
+            "chrome.exe",
+            "Only flows through the tunnel are bonded. A listed app whose traffic goes direct is not.",
         ),
     };
     ui.label(RichText::new(format!("{title} ({} of {MAX_TUNNEL_ENTRIES})", list.len())).color(TEXT));
@@ -1630,6 +1931,16 @@ mod tests {
 
     /// Draw the card for two frames without a window; the action it asked for, if any.
     fn draw(form: &mut SettingsForm, system: bool, problem: Option<&str>) -> Option<TunnelAction> {
+        draw_live(form, system, problem, &TunnelLive::default())
+    }
+
+    /// [`draw`] with the tunnel's live state.
+    fn draw_live(
+        form: &mut SettingsForm,
+        system: bool,
+        problem: Option<&str>,
+        live: &TunnelLive,
+    ) -> Option<TunnelAction> {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut action = None;
@@ -1638,7 +1949,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 1400.0))),
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| action = tunnel_card(ui, form, system, problem)).textures_delta.clear();
+            ctx.run_ui(input, |ui| action = tunnel_card(ui, form, system, problem, live)).textures_delta.clear();
         }
         action
     }
@@ -2250,5 +2561,154 @@ mod tests {
         assert!(blank_form(unpaired()).save_pairing(&broken, server, &key(4), Some(&store)).is_err());
         assert_eq!(store.read(&broken).expect("read"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 0.8: bonding, games and the server notice (Task 10) ----
+
+    use linkfuse_core::config::{BondingScope, GameEntry, GameRouteChoice};
+    use linkfuse_core::game_routes::{GameRoute, Learned};
+    use linkfuse_engine::TunnelState;
+    use linkfuse_tun::tunnel::Features;
+    use std::time::Duration;
+
+    fn up(features: Features, features_known: bool) -> TunnelState {
+        TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 20, features, features_known, bonding: Vec::new() }
+    }
+
+    #[test]
+    fn server_notice_without_features() {
+        assert_eq!(SERVER_NOTICE, "Update your server to use bonding and send twice.");
+        // A 0.7 server: once its Hello settled without an answer.
+        assert_eq!(server_notice(Some(&up(Features(0), true))), Some(SERVER_NOTICE));
+        // While the answer may still come (up to 5 s after each full handshake): nothing, so the
+        // notice never flashes on a 0.8 server.
+        assert_eq!(server_notice(Some(&up(Features(0), false))), None);
+        // A 0.8 server.
+        assert_eq!(server_notice(Some(&up(Features::ALL_08, true))), None);
+        // One that has only one of the two.
+        assert_eq!(server_notice(Some(&up(Features::BONDING.union(Features::MEASURE), true))), Some(SERVER_NOTICE));
+        assert_eq!(server_notice(Some(&up(Features::TWICE, true))), Some(SERVER_NOTICE));
+        // No tunnel up: nothing is known about the server.
+        let unavailable = TunnelState::Unavailable { since: std::time::Instant::now() };
+        for state in [None, Some(TunnelState::Connecting), Some(unavailable)] {
+            assert_eq!(server_notice(state.as_ref()), None, "{state:?}");
+        }
+    }
+
+    fn learned(route: Learned, direct_ms: u64, via_ms: u64) -> GameRoute {
+        GameRoute {
+            game: "cs2.exe".into(),
+            route,
+            direct: Duration::from_millis(direct_ms),
+            via: Duration::from_millis(via_ms),
+        }
+    }
+
+    #[test]
+    fn each_automatic_game_says_its_last_result() {
+        let auto = GameRouteChoice::Auto;
+        let note = |r: Learned, direct: u64, via: u64| game_note(auto, Some(&learned(r, direct, via)));
+        assert_eq!(game_note(auto, None).as_deref(), Some("can't measure, going direct"));
+        assert_eq!(note(Learned::Server, 50, 38).as_deref(), Some("through the server: 12 ms faster"));
+        assert_eq!(note(Learned::Direct, 20, 45).as_deref(), Some("direct: 25 ms faster"));
+        // Within the margin the route stays as it was: no "faster" for the slower one.
+        assert_eq!(note(Learned::Server, 30, 31).as_deref(), Some("through the server: about the same"));
+        assert_eq!(note(Learned::Direct, 30, 30).as_deref(), Some("direct: about the same"));
+        // A fixed route says nothing more.
+        for fixed in [GameRouteChoice::Direct, GameRouteChoice::Server] {
+            assert_eq!(game_note(fixed, None), None);
+            assert_eq!(game_note(fixed, Some(&learned(Learned::Server, 50, 38))), None);
+        }
+    }
+
+    #[test]
+    fn games_are_added_once_in_stored_form_and_checked_like_apps() {
+        let mut games = Vec::new();
+        assert_eq!(add_game(&mut games, " CS2.exe "), Ok(()));
+        assert_eq!(games, [GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto }]);
+        assert_eq!(add_game(&mut games, "cs2.EXE"), Err("cs2.exe is already in the list.".into()));
+        assert!(add_game(&mut games, "").expect_err("empty").contains("like cs2.exe"));
+        assert!(add_game(&mut games, "C:\\Games\\cs2.exe").expect_err("folder").contains("without a folder"));
+        let mut full: Vec<GameEntry> = (0..linkfuse_core::config::MAX_GAMES)
+            .map(|i| GameEntry { name: format!("g{i}.exe"), route: GameRouteChoice::Auto })
+            .collect();
+        assert!(add_game(&mut full, "new.exe").expect_err("full").contains("64"));
+    }
+
+    #[test]
+    fn use_for_bonding_lists_a_link_once_in_any_case() {
+        let mut links = vec!["Ethernet 3".to_string()];
+        set_bonding_link(&mut links, "ETHERNET 3", true);
+        assert_eq!(links, ["Ethernet 3"]);
+        set_bonding_link(&mut links, "Wi-Fi", true);
+        assert_eq!(links, ["Ethernet 3", "Wi-Fi"]);
+        assert!(bonding_link(&links, "wi-fi"));
+        set_bonding_link(&mut links, "ethernet 3", false);
+        assert_eq!(links, ["Wi-Fi"]);
+        assert!(!bonding_link(&links, "Ethernet 3"));
+    }
+
+    #[test]
+    fn priority_is_a_rules_change_and_bonding_and_games_are_their_own() {
+        let a = paired(TunnelMode::All);
+        assert_eq!(tunnel_change(&a, &Settings { tunnel_priority: false, ..a.clone() }), Some(TunnelEdit::Rules));
+        let mut b = a.clone();
+        b.bonding.enabled = true;
+        assert_eq!(tunnel_change(&a, &b), None);
+        assert!(bonding_or_games_changed(&a, &b));
+        let mut g = a.clone();
+        g.games.send_twice = true;
+        assert!(bonding_or_games_changed(&a, &g));
+        assert!(!bonding_or_games_changed(&a, &Settings { tunnel_priority: false, ..a.clone() }));
+    }
+
+    #[test]
+    fn games_need_the_tunnel_on() {
+        assert!(!games_need_tunnel(&paired(TunnelMode::All), true));
+        assert!(!games_need_tunnel(&paired(TunnelMode::OnlyListed), true));
+        assert!(games_need_tunnel(&paired(TunnelMode::Off), true), "mode Off");
+        assert!(games_need_tunnel(&unpaired(), true), "not paired");
+        assert!(games_need_tunnel(&paired(TunnelMode::All), false), "proxy mode");
+    }
+
+    fn draw_games(form: &mut SettingsForm, system: bool, live: &TunnelLive) {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 1400.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| games_card(ui, form, system, live)).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn the_bonding_block_and_the_games_card_draw_in_every_state_and_change_nothing_by_themselves() {
+        let lives = [
+            TunnelLive::default(),
+            TunnelLive { state: Some(up(Features(0), true)), game_routes: Vec::new() },
+            TunnelLive { state: Some(up(Features::ALL_08, true)), game_routes: vec![learned(Learned::Server, 50, 38)] },
+        ];
+        for live in &lives {
+            for settings in [unpaired(), paired(TunnelMode::Off), paired(TunnelMode::All)] {
+                let mut s = settings;
+                s.bonding.enabled = true;
+                s.bonding.scope = BondingScope::Listed;
+                s.bonding.apps = vec!["chrome.exe".into()];
+                s.games.send_twice = true;
+                s.games.apps = vec![
+                    GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto },
+                    GameEntry { name: "x".repeat(200) + ".exe", route: GameRouteChoice::Server },
+                ];
+                for system in [true, false] {
+                    let mut form = blank_form(s.clone());
+                    form.tunnel.game_error = Some("An error.".into());
+                    assert_eq!(draw_live(&mut form, system, None, live), None);
+                    draw_games(&mut form, system, live);
+                    assert_eq!(form.edit, form.saved);
+                }
+            }
+        }
     }
 }

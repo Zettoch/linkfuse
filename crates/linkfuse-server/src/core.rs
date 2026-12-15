@@ -2012,21 +2012,25 @@ impl Download {
     /// Gives the scheduler the path to send on and the plan's paths, in plan order (the
     /// server has no round-trip times: `srtt` is `None`, and the order ranks them). A 0.7
     /// client never gets here.
+    ///
+    /// After a rekey, until the Hello in the session that seals, the paths stay but none may
+    /// carry bonded packets or copies (R1'): everything goes on the return path, unpaced and
+    /// without flags, and each path keeps its rate for when the Hello comes.
     fn update_paths(&mut self) {
-        let features = self.side.features_now();
-        if features.is_none() && !self.planned && self.scheduled == 0 {
+        let hello = self.side.features_now().is_some();
+        if self.side.features.is_none() && !self.planned && self.scheduled == 0 {
             return;
         }
         self.views.clear();
-        if features.is_some() {
+        if self.side.features.is_some() {
             for entry in &self.side.plan {
                 self.views.push(PathView {
                     path: entry.path,
                     alive: self.side.paths.iter().any(|&(p, _)| p == entry.path),
                     srtt: None,
                     capped: entry.overflow,
-                    extra_ok: true,
-                    copies: entry.copies,
+                    extra_ok: hello,
+                    copies: hello && entry.copies,
                 });
             }
         }

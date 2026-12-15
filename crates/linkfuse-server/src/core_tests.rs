@@ -4006,6 +4006,85 @@ mod features {
         assert!(rate(&mut down, 0) < 10_000_000, "{}", rate(&mut down, 0));
     }
 
+    /// A rekey whose first datagram is data, before the new session's Hello (R1'): nothing
+    /// flagged goes out until the Hello, but the paths keep the rates the reports set.
+    #[test]
+    fn path_rates_survive_a_rekey_until_its_hello() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.path_b();
+        b.hello(A, 0);
+        // The Hello's answer went on path 0: the PC got it too.
+        let mut sent = vec![(A, b.server.out.clone())];
+        b.learn(Flags::BONDED, 5000, 443);
+        b.plan(vec![
+            plan_entry(0, 500, false, false),
+            plan_entry(1, 500, false, false),
+        ]);
+        let mut down = b.download();
+        for t in 0..100u64 {
+            b.at(t);
+            sent.extend(pump(&mut down, &[reply(5000, 443, 1400, 0)]));
+        }
+        // Both paths busy, nothing lost: both rates rise by 10 %.
+        let entry = |path: u8, to: SocketAddr| {
+            let got: Vec<&Vec<u8>> = sent
+                .iter()
+                .filter(|(addr, _)| *addr == to)
+                .map(|(_, d)| d)
+                .collect();
+            ReportEntry {
+                path,
+                bytes: got.iter().map(|d| d.len() as u64).sum(),
+                packets: u32::try_from(got.len()).expect("count"),
+                highest: got.iter().map(|d| counter_of(d)).max().expect("some"),
+                owd_rise_us: 0,
+            }
+        };
+        let report = Control::PathReport(vec![entry(0, A), entry(1, B)]);
+        b.at(100);
+        let d = b.control(0, &report);
+        assert_eq!(b.feed(&d, A).0, Action::Nothing);
+        let rx = link.feedback.as_mut().expect("the channel");
+        while let Ok(note) = rx.try_recv() {
+            down.on_feedback(note);
+        }
+        let rate =
+            |down: &mut Download, path| down.sched.rate_mut(path).expect("a path").rate_bps();
+        let both = |down: &mut Download| (rate(down, 0), rate(down, 1));
+        assert_eq!(both(&mut down), (11_000_000, 11_000_000));
+
+        // A rekey the client uses at once, with data before its Hello.
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        let d = b.data(0, Flags::NONE, &ipv4(9));
+        assert_eq!(b.feed(&d, A).0, Action::Device);
+        down.set_side(b.server.send_side());
+        assert_eq!(down.side.features_now(), None);
+        assert_eq!(both(&mut down), (11_000_000, 11_000_000));
+        let mut window = Vec::new();
+        for t in 101..150u64 {
+            b.at(t);
+            window.extend(pump(&mut down, &[reply(5000, 443, 1400, 0)]));
+        }
+        assert_eq!(window.len(), 49);
+        for (to, datagram) in &window {
+            assert_eq!(*to, A, "the return path only");
+            assert!(Header::parse(datagram).is_ok(), "no flags before the Hello");
+        }
+
+        // The Hello: bonding resumes at the rates the paths had.
+        b.at(150);
+        b.hello(A, 0);
+        down.set_side(b.server.send_side());
+        assert_eq!(both(&mut down), (11_000_000, 11_000_000));
+        b.at(151);
+        let sent = pump(&mut down, &[reply(5000, 443, 1400, 0)]);
+        assert_eq!(sent.len(), 1);
+        let (header, _) = Header::parse_flagged(&sent[0].1).expect("a header");
+        assert_eq!(header.flags, Flags::BONDED);
+    }
+
     /// A capped path (the phone) in the plan takes only overflow: with light traffic, and with
     /// short bursts, nothing goes on it.
     #[test]

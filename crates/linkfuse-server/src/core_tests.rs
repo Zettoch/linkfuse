@@ -14,6 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::measure::FakePinger;
 use crate::testing::{FakeDeviceHandle, fake_device};
 
 /// How long a test waits to be sure nothing comes.
@@ -41,15 +42,20 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start() -> Harness {
-        Harness::start_with(None).await
+        Harness::start_with(None, None).await
     }
 
     /// A server whose clock stands still unless the test moves it.
     async fn start_frozen() -> Harness {
-        Harness::start_with(Some(Instant::now())).await
+        Harness::start_with(Some(Instant::now()), None).await
     }
 
-    async fn start_with(frozen: Option<Instant>) -> Harness {
+    /// A server that measures with `pinger`.
+    async fn start_measuring(pinger: FakePinger) -> Harness {
+        Harness::start_with(None, Some(SharedPinger::new(pinger))).await
+    }
+
+    async fn start_with(frozen: Option<Instant>, pinger: Option<SharedPinger>) -> Harness {
         test_log();
         let keypair = StaticKeypair::generate();
         let server = keypair.public;
@@ -67,6 +73,7 @@ impl Harness {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger,
         };
         let task = tokio::spawn(run_with_clock(cfg, socket, device, clock));
         Harness {
@@ -1728,6 +1735,7 @@ mod batches {
                 keypair,
                 client: client.public,
                 client_inner: DEFAULT_CLIENT_INNER,
+                pinger: None,
             };
             let (socket, sender) = fake_sockets(&net);
             let task = tokio::spawn(run_on(cfg, socket, sender, device, Arc::new(Instant::now)));
@@ -2024,6 +2032,7 @@ mod batches {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
         let clock: Clock = Arc::new(Instant::now);
@@ -2085,6 +2094,7 @@ mod batches {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
         let clock: Clock = Arc::new(Instant::now);
@@ -2156,6 +2166,7 @@ mod batches {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
         let clock: Clock = Arc::new(Instant::now);
@@ -2230,6 +2241,7 @@ mod batches {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
         let clock: Clock = Arc::new(Instant::now);
@@ -2322,6 +2334,7 @@ mod batches {
             keypair,
             client: client.public,
             client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
         let clock: Clock = Arc::new(Instant::now);
@@ -2550,6 +2563,7 @@ fn bare_server(clock: Clock) -> (Server, StaticKeypair, PublicKey) {
         keypair,
         client: client.public,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: None,
     };
     (Server::new(cfg, clock), client, server)
 }
@@ -2712,6 +2726,7 @@ fn an_upload_during_a_flooding_download_is_not_starved() {
         keypair,
         client: client.public,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: None,
     };
     let download = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3147,6 +3162,7 @@ async fn a_panic_in_the_download_loop_makes_run_threads_fail() {
         keypair,
         client: client.public,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: None,
     };
     // The download loop reads the clock for each device packet; on its thread, it panics.
     let clock: Clock = Arc::new(|| {
@@ -4235,5 +4251,358 @@ mod features {
         let sent = pump(&mut down, &packets);
         check(&mut b, sent);
         assert_eq!(down.scheduled, 0);
+    }
+
+    /// The server measures a game server's round-trip time when the PC asks (`measure`).
+    mod measuring {
+        use crate::measure::{Done, IN_FLIGHT, Job, Measure, PER_SECOND, Refused};
+
+        use super::*;
+
+        /// A game server: a public address.
+        const GAME: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 50);
+
+        fn encoded(c: &Control) -> Vec<u8> {
+            let mut payload = Vec::new();
+            c.encode(&mut payload);
+            payload
+        }
+
+        /// The client says Hello with `features` on path 0, and gets the server's Hello.
+        async fn hello(h: &Harness, sock: &UdpSocket, s: &mut Session, features: Features) {
+            h.send(sock, s, Kind::Control, 0, &encoded(&Control::Hello { features }))
+                .await;
+            let (kind, _, payload) = recv_open(sock, s).await;
+            assert_eq!(
+                (kind, Control::decode(&payload)),
+                (
+                    Kind::Control,
+                    Ok(Control::Hello {
+                        features: Features::ALL_08
+                    })
+                )
+            );
+        }
+
+        /// The client asks to measure `addr` with `id`, on `path`.
+        async fn ask(
+            h: &Harness,
+            sock: &UdpSocket,
+            s: &mut Session,
+            path: u8,
+            id: u16,
+            addr: Ipv4Addr,
+        ) {
+            let request = encoded(&Control::MeasureRequest { id, addr });
+            h.send(sock, s, Kind::Control, path, &request).await;
+        }
+
+        /// The next datagram on `sock` within `wait`, opened: its path and its control message.
+        /// `None` when nothing came. Anything but a control message fails the test.
+        async fn answer(
+            sock: &UdpSocket,
+            s: &mut Session,
+            wait: Duration,
+        ) -> Option<(u8, Control)> {
+            let datagram = recv_within(sock, wait).await?;
+            let mut plain = Vec::new();
+            let (kind, path) = s.open(&datagram, &mut plain).expect("it opens");
+            assert_eq!(kind, Kind::Control);
+            Some((path, Control::decode(&plain).expect("a control message")))
+        }
+
+        fn result(id: u16, rtt_us: Option<u32>) -> Control {
+            Control::MeasureResult { id, rtt_us }
+        }
+
+        /// A request in a datagram on `path`.
+        fn request(b: &mut Bare, path: u8, id: u16, addr: Ipv4Addr) -> Vec<u8> {
+            b.control(path, &Control::MeasureRequest { id, addr })
+        }
+
+        /// The jobs the server admitted since the last call.
+        fn jobs(b: &mut Bare) -> Vec<Job> {
+            b.server.measure.take_jobs().collect()
+        }
+
+        fn ids(jobs: &[Job]) -> Vec<u16> {
+            jobs.iter().map(|j| j.id).collect()
+        }
+
+        #[tokio::test]
+        async fn measure_answers_with_the_pingers_result() {
+            let silent = Ipv4Addr::new(198, 51, 100, 7);
+            let pinger =
+                FakePinger::new(Duration::ZERO).answer(GAME, Duration::from_micros(12_345));
+            let h = Harness::start_measuring(pinger.clone()).await;
+            let a = h.socket().await;
+            let b = h.socket().await;
+            let mut s = h.handshake(&a).await;
+            hello(&h, &a, &mut s, Features::ALL_08).await;
+            // A request on path 1 from another socket: answered there, on path 1.
+            ask(&h, &b, &mut s, 1, 7, GAME).await;
+            assert_eq!(answer(&b, &mut s, ARRIVE).await, Some((1, result(7, Some(12_345)))));
+            // No answer from the address: the result says so.
+            ask(&h, &a, &mut s, 0, 8, silent).await;
+            assert_eq!(answer(&a, &mut s, ARRIVE).await, Some((0, result(8, None))));
+            assert_eq!(pinger.pings(), 2);
+            assert_eq!(recv_within(&a, Duration::from_millis(100)).await, None);
+            assert_eq!(recv_within(&b, Duration::from_millis(100)).await, None);
+        }
+
+        /// A server without a pinger answers every request with "no answer".
+        #[tokio::test]
+        async fn without_a_pinger_every_result_is_no_answer() {
+            let h = Harness::start().await;
+            let a = h.socket().await;
+            let mut s = h.handshake(&a).await;
+            hello(&h, &a, &mut s, Features::ALL_08).await;
+            ask(&h, &a, &mut s, 0, 3, GAME).await;
+            assert_eq!(answer(&a, &mut s, ARRIVE).await, Some((0, result(3, None))));
+        }
+
+        #[tokio::test]
+        async fn measure_refuses_blocked_addresses() {
+            let pinger = FakePinger::new(Duration::ZERO).answer(GAME, Duration::from_millis(9));
+            let h = Harness::start_measuring(pinger.clone()).await;
+            let a = h.socket().await;
+            let mut s = h.handshake(&a).await;
+            hello(&h, &a, &mut s, Features::ALL_08).await;
+            let blocked = [
+                Ipv4Addr::new(169, 254, 169, 254),
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(172, 16, 0, 1),
+                Ipv4Addr::new(192, 168, 1, 1),
+                Ipv4Addr::new(100, 64, 0, 1),
+                Ipv4Addr::new(127, 0, 0, 1),
+                Ipv4Addr::new(198, 18, 0, 2),
+                Ipv4Addr::new(0, 0, 0, 0),
+                Ipv4Addr::new(224, 0, 0, 1),
+                Ipv4Addr::BROADCAST,
+            ];
+            for (id, addr) in (1u16..).zip(blocked) {
+                ask(&h, &a, &mut s, 0, id, addr).await;
+            }
+            assert_eq!(recv_within(&a, SILENCE).await, None);
+            assert_eq!(pinger.pings(), 0);
+            // They used no part of the rate limit: a good request is answered.
+            ask(&h, &a, &mut s, 0, 99, GAME).await;
+            assert_eq!(answer(&a, &mut s, ARRIVE).await, Some((0, result(99, Some(9_000)))));
+
+            // `decode` refuses them first; the server checks again on its own.
+            let mut m = Measure::new(SharedPinger::none());
+            let now = Instant::now();
+            for addr in blocked {
+                assert_eq!(m.request(1, addr, 0, 0, now), Err(Refused::Blocked), "{addr}");
+            }
+            assert_eq!((m.take_jobs().count(), m.in_flight()), (0, 0));
+        }
+
+        /// Only a client whose Hello offered MEASURE gets measurements; a 0.7 client's request
+        /// is dropped unopened.
+        #[test]
+        fn measure_needs_the_feature() {
+            let mut b = Bare::new();
+            let before = request(&mut b, 0, 1, GAME);
+            assert_eq!(b.feed(&before, A), (Action::Nothing, vec![]));
+            let d = b.control(
+                0,
+                &Control::Hello {
+                    features: Features::BONDING.union(Features::TWICE),
+                },
+            );
+            assert_eq!(b.server.on_datagram(&d, A), Action::Send(A));
+            let d = request(&mut b, 0, 2, GAME);
+            assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+            assert!(jobs(&mut b).is_empty());
+            b.hello(A, 0);
+            let d = request(&mut b, 0, 3, GAME);
+            assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+            assert_eq!(ids(&jobs(&mut b)), [3]);
+        }
+
+        /// Six requests at once: four are answered, two are dropped without an answer.
+        #[tokio::test]
+        async fn measure_is_rate_limited() {
+            let pinger = FakePinger::new(Duration::ZERO).answer(GAME, Duration::from_millis(4));
+            let h = Harness::start_measuring(pinger.clone()).await;
+            let a = h.socket().await;
+            let mut s = h.handshake(&a).await;
+            hello(&h, &a, &mut s, Features::ALL_08).await;
+            for id in 1..=6 {
+                ask(&h, &a, &mut s, 0, id, GAME).await;
+            }
+            let mut answered = Vec::new();
+            while let Some((_, control)) = answer(&a, &mut s, SILENCE).await {
+                match control {
+                    Control::MeasureResult { id, rtt_us } => {
+                        assert_eq!(rtt_us, Some(4_000));
+                        answered.push(id);
+                    }
+                    other => panic!("not a result: {other:?}"),
+                }
+            }
+            answered.sort_unstable();
+            assert_eq!(answered, [1, 2, 3, 4]);
+            assert_eq!(pinger.pings(), PER_SECOND);
+        }
+
+        /// The limit is per second: a request is admitted again a second after the oldest one.
+        #[test]
+        fn the_rate_limit_frees_up_after_a_second() {
+            let mut b = Bare::new();
+            b.hello(A, 0);
+            for (t, id) in [(0, 1), (300, 2), (600, 3), (900, 4), (999, 5)] {
+                b.at(t);
+                let d = request(&mut b, 0, id, GAME);
+                assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+                // Each job is done at once: no limit on jobs in flight here.
+                drop(jobs(&mut b));
+            }
+            assert_eq!(b.server.measure.in_flight(), 0);
+            let mut admitted = Vec::new();
+            for (t, id) in [(1_000, 6), (1_100, 7), (1_300, 8), (1_300, 9)] {
+                b.at(t);
+                let d = request(&mut b, 0, id, GAME);
+                b.feed(&d, A);
+                admitted.extend(ids(&jobs(&mut b)));
+            }
+            // 6 replaces the one of 0 ms, 8 the one of 300 ms; 7 and 9 come too early.
+            assert_eq!(admitted, [6, 8]);
+            let mut m = Measure::new(SharedPinger::none());
+            let now = Instant::now();
+            for id in 0..PER_SECOND {
+                assert_eq!(m.request(0, GAME, 0, 0, now), Ok(()), "{id}");
+                drop(m.take_jobs());
+            }
+            assert_eq!(m.request(0, GAME, 0, 0, now), Err(Refused::RateLimit));
+        }
+
+        /// At most `IN_FLIGHT` measurements run at once: a place is free again only once the
+        /// result was answered (or the job was dropped).
+        #[test]
+        fn measurements_in_flight_are_bounded() {
+            let mut b = Bare::new();
+            b.hello(A, 0);
+            let mut held = Vec::new();
+            for id in 0..6u16 {
+                // A second apart, so the rate limit does not count.
+                b.at(u64::from(id) * 1_000);
+                let d = request(&mut b, 0, id, GAME);
+                b.feed(&d, A);
+                held.extend(jobs(&mut b));
+            }
+            assert_eq!(ids(&held), [0, 1, 2, 3]);
+            assert_eq!(b.server.measure.in_flight(), IN_FLIGHT);
+            // A finished measurement holds its place until it is answered.
+            let done: Done = held.remove(0).finish(Some(Duration::from_millis(1)));
+            b.at(7_000);
+            let d = request(&mut b, 0, 7, GAME);
+            b.feed(&d, A);
+            assert!(jobs(&mut b).is_empty());
+            assert_eq!(b.server.on_measured(done), Some(A));
+            assert_eq!(b.server.measure.in_flight(), IN_FLIGHT - 1);
+            let d = request(&mut b, 0, 8, GAME);
+            b.feed(&d, A);
+            let eight = jobs(&mut b);
+            assert_eq!(ids(&eight), [8]);
+            // A job that is dropped (its task ended or panicked) frees its place too.
+            assert_eq!(b.server.measure.in_flight(), IN_FLIGHT);
+            drop(held);
+            assert_eq!(b.server.measure.in_flight(), 1);
+            drop(eight);
+            assert_eq!(b.server.measure.in_flight(), 0);
+            let mut m = Measure::new(SharedPinger::none());
+            let now = Instant::now();
+            let mut kept = Vec::new();
+            for second in 0..IN_FLIGHT {
+                let at = now + Duration::from_secs(second as u64);
+                assert_eq!(m.request(0, GAME, 0, 0, at), Ok(()));
+                kept.extend(m.take_jobs());
+            }
+            let later = now + Duration::from_secs(60);
+            assert_eq!(m.request(0, GAME, 0, 0, later), Err(Refused::Busy));
+            drop(kept);
+            assert_eq!(m.request(0, GAME, 0, 0, later), Ok(()));
+        }
+
+        /// The answer goes on the request's path, sealed in the session that seals now, and only
+        /// when the client said Hello in it (R1'). After a new client state, old results are
+        /// dropped.
+        #[test]
+        fn the_answer_goes_on_the_requests_path_in_a_hello_session() {
+            let mut b = Bare::new();
+            b.hello(A, 0);
+            let mut queued = Vec::new();
+            for (t, id) in [(0, 1), (300, 2), (600, 3)] {
+                b.at(t);
+                let d = request(&mut b, 1, id, GAME);
+                assert_eq!(b.feed(&d, B), (Action::Nothing, vec![]));
+                queued.extend(jobs(&mut b));
+            }
+            assert_eq!(ids(&queued), [1, 2, 3]);
+            assert_eq!(queued[0].path, 1);
+            let mut queued = queued.into_iter();
+            let mut next = |rtt_ms: u64| {
+                queued
+                    .next()
+                    .expect("a job")
+                    .finish(Some(Duration::from_millis(rtt_ms)))
+            };
+            assert_eq!(b.server.on_measured(next(21)), Some(B));
+            let (opened, control) = b.open_reply();
+            assert_eq!((opened.kind, opened.path, opened.flags), (Kind::Control, 1, Flags::NONE));
+            assert_eq!(control, Some(result(1, Some(21_000))));
+            // A rekey; the client uses the new session but has not said Hello in it yet.
+            let now = b.now();
+            b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+            let k = b.seal(Kind::Keepalive, 0, Flags::NONE, b"k");
+            assert_eq!(b.server.on_datagram(&k, A), Action::Send(A));
+            assert_eq!(b.server.on_measured(next(22)), None);
+            // After its Hello the next answer goes out, in the new session.
+            b.hello(A, 0);
+            assert_eq!(b.server.on_measured(next(23)), Some(B));
+            let (opened, control) = b.open_reply();
+            assert_eq!((opened.kind, opened.path), (Kind::Control, 1));
+            assert_eq!(control, Some(result(3, Some(23_000))));
+            // A result from before a new client state is dropped.
+            b.at(1_000);
+            let d = request(&mut b, 1, 4, GAME);
+            b.feed(&d, B);
+            let old = jobs(&mut b).pop().expect("a job");
+            b.at(200_000);
+            b.server.drop_expired(b.now());
+            let now = b.now();
+            b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+            let k = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k");
+            assert_eq!(b.server.on_datagram(&k, B), Action::Send(B));
+            b.hello(B, 1);
+            assert_eq!(b.server.on_measured(old.finish(None)), None);
+            assert_eq!(b.server.measure.in_flight(), 0);
+        }
+
+        /// A ping that takes 2 s: data, downloads and keepalives go on meanwhile, then the answer
+        /// comes.
+        #[tokio::test]
+        async fn measure_never_blocks_the_upload_loop() {
+            let pinger =
+                FakePinger::new(Duration::from_secs(2)).answer(GAME, Duration::from_millis(5));
+            let mut h = Harness::start_measuring(pinger.clone()).await;
+            let a = h.socket().await;
+            let mut s = h.handshake(&a).await;
+            hello(&h, &a, &mut s, Features::ALL_08).await;
+            let asked = std::time::Instant::now();
+            ask(&h, &a, &mut s, 0, 1, GAME).await;
+            h.send(&a, &mut s, Kind::Data, 0, &ipv4(1)).await;
+            assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(1)));
+            h.dev.inject(&to_client(2)).await.expect("inject");
+            let (kind, _, payload) = recv_open(&a, &mut s).await;
+            assert_eq!((kind, payload), (Kind::Data, to_client(2)));
+            barrier(&h, &a, &mut s, 0).await;
+            assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+            assert_eq!(pinger.pings(), 1);
+            assert_eq!(answer(&a, &mut s, ARRIVE).await, Some((0, result(1, Some(5_000)))));
+            assert!(asked.elapsed() >= Duration::from_secs(2), "{:?}", asked.elapsed());
+        }
     }
 }

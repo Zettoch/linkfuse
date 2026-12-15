@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use linkfuse_server::cli::{self, Command, USAGE};
 use linkfuse_server::config::{self, Config, DEFAULT_CONFIG_TEXT};
 use linkfuse_server::keyfile;
+use linkfuse_server::measure::{IcmpPinger, SharedPinger};
 use linkfuse_server::{
     DEFAULT_CLIENT_INNER, MAX_READ_BATCH, PacketDevice, ServerConfig, checked_read_len,
 };
@@ -261,6 +262,7 @@ fn serve(
         keypair,
         client,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: Some(SharedPinger::new(IcmpPinger::new())),
     };
     linkfuse_server::run_threads(server_cfg, socket, Arc::new(device), download).map_err(stopped)
 }

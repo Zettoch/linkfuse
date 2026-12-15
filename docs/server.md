@@ -15,6 +15,10 @@ What it does and does not do:
   private networks.
 - It runs as the user `linkfuse`, with only the right to use port 443. systemd makes its
   network device before it starts, so the server cannot change the network settings.
+- When the PC asks, it measures its own round-trip time to a game server with ping, so
+  LinkFuse can pick the faster route for the game. It does this at most 4 times a second, and
+  never to local, private or special addresses. Many game servers don't answer ping; then the
+  PC sends the game direct.
 
 The server is tested live on Ubuntu 26.04 on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
@@ -92,6 +96,10 @@ The script also does this:
   the config `/etc/linkfuse/server.toml`;
 - turns on IPv4 forwarding (`/etc/sysctl.d/90-linkfuse.conf`). It warns when the iptables
   FORWARD chain does not stop other forwarded traffic;
+- lets the group `linkfuse` use ping sockets, in the same file
+  (`net.ipv4.ping_group_range`). The server pings with them, without any extra rights. The
+  script only widens the range to take the group in; on Ubuntu it already allows every group.
+  Without it, the server can't measure for the PC, and its log says so once;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;
@@ -192,8 +200,9 @@ sudo systemctl daemon-reload
 sudo rm /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf
 ```
 
-Turn off IPv4 forwarding only if nothing else on the machine needs it (for example Docker or
-another VPN):
+The ping setting (`net.ipv4.ping_group_range`) goes back to the system's own at the next
+restart. Turn off IPv4 forwarding only if nothing else on the machine needs it (for example
+Docker or another VPN):
 
 ```bash
 sudo sysctl -w net.ipv4.ip_forward=0

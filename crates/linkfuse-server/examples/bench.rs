@@ -198,6 +198,7 @@ fn run(opts: &Options) -> io::Result<bool> {
         keypair: server_pair,
         client: client_pair.public,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: None,
     };
     // Two threads, one per direction, as the daemon runs it.
     let server = thread::spawn(move || -> io::Result<()> {

@@ -11,7 +11,7 @@
 //! smoke_client <test> --server <ip:port> --server-key <base64> --key-file <file> --target <ip>
 //! ```
 //!
-//! Tests: handshake, udp, icmp, bad-source, blocked, paths, garbage, restart, mss.
+//! Tests: handshake, udp, icmp, bad-source, blocked, paths, garbage, restart, mss, measure.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use linkfuse_wire::control::{Control, Features};
 use linkfuse_wire::frame::{Header, Kind};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::{HANDSHAKE_INIT_LEN, Initiator, Session};
@@ -157,6 +158,7 @@ fn run_test(test: &str, opts: &Options) -> ExitCode {
         "garbage" => test_garbage(opts, &mut report),
         "restart" => test_restart(opts, &mut report),
         "mss" => test_mss(opts, &mut report),
+        "measure" => test_measure(opts, &mut report),
         other => {
             eprintln!("unknown test {other}");
             return ExitCode::from(2);
@@ -727,6 +729,95 @@ fn test_mss(opts: &Options, report: &mut Report) -> io::Result<()> {
     );
     // Close the half-open connection.
     t.send(0, Kind::Data, 0, &tcp_rst(CLIENT, opts.target, sport, ECHO_PORT, seq.wrapping_add(1)))?;
+    Ok(())
+}
+
+/// Says Hello with `MEASURE`, then asks the server for its round-trip time to the target.
+/// Passes when the result has a time: the server's ping socket works. Then asks for the
+/// addresses the tunnel never carries: no result may come (run.sh checks that the target saw
+/// no ping to them).
+fn test_measure(opts: &Options, report: &mut Report) -> io::Result<()> {
+    let mut t = Tunnel::open(opts, 1)?;
+    let control = |r: &Received| (r.kind == Kind::Control).then(|| Control::decode(&r.payload));
+    let mut hello = Vec::new();
+    Control::Hello {
+        features: Features::MEASURE,
+    }
+    .encode(&mut hello);
+    t.send(0, Kind::Control, 0, &hello)?;
+    let got = t.wait_for(ANSWER, |r| matches!(control(r), Some(Ok(Control::Hello { .. }))))?;
+    match got.as_ref().and_then(control) {
+        Some(Ok(Control::Hello { features })) => report.check(
+            features.contains(Features::MEASURE),
+            "10 hello",
+            format!("the server offers features {:#04x}", features.0),
+        ),
+        _ => {
+            report.fail("10 hello", "no Hello came back");
+            return Ok(());
+        }
+    }
+    let id = (nonce() & 0xFFFF) as u16;
+    let mut ask = Vec::new();
+    Control::MeasureRequest {
+        id,
+        addr: opts.target,
+    }
+    .encode(&mut ask);
+    let sent = Instant::now();
+    t.send(0, Kind::Control, 0, &ask)?;
+    let is_result = |r: &Received| {
+        matches!(control(r), Some(Ok(Control::MeasureResult { id: i, .. })) if i == id)
+    };
+    // The server waits at most 1 s for the ping's replies.
+    let got = t.wait_for(Duration::from_secs(3), is_result)?;
+    match got.as_ref().and_then(control) {
+        Some(Ok(Control::MeasureResult {
+            rtt_us: Some(us), ..
+        })) => report.check(
+            true,
+            "10 measure",
+            format!(
+                "the server's round-trip time to {}: {us} us (result after {} ms)",
+                opts.target,
+                sent.elapsed().as_millis()
+            ),
+        ),
+        Some(Ok(Control::MeasureResult { rtt_us: None, .. })) => report.fail(
+            "10 measure",
+            format!(
+                "the result says no answer from {} (ping_group_range? see the server's log)",
+                opts.target
+            ),
+        ),
+        _ => report.fail("10 measure", "no result came back"),
+    }
+    // Never-tunnelled addresses: the server neither measures nor answers.
+    let blocked = [
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
+        Ipv4Addr::new(100, 64, 0, 1),
+    ];
+    for (i, addr) in (1u16..).zip(blocked) {
+        let mut ask = Vec::new();
+        Control::MeasureRequest {
+            id: id.wrapping_add(i),
+            addr,
+        }
+        .encode(&mut ask);
+        t.send(0, Kind::Control, 0, &ask)?;
+    }
+    let got = t.wait_for(QUIET, |r| r.kind == Kind::Control)?;
+    report.check(
+        got.is_none(),
+        "10 no measuring of never-tunnelled addresses",
+        match got.as_ref().and_then(control) {
+            None => "nothing came back".to_string(),
+            Some(c) => format!("an answer came back: {c:?}"),
+        },
+    );
     Ok(())
 }
 

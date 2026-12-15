@@ -421,6 +421,7 @@ async fn start_server(addr: SocketAddr, key: &StaticKeypair, client: &StaticKeyp
         keypair: copy_key(key),
         client: client.public,
         client_inner: DEFAULT_CLIENT_INNER,
+        pinger: None,
     };
     let task = tokio::spawn(linkfuse_server::run(cfg, socket, device));
     (Server { task, dev }, addr)

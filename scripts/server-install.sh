@@ -14,6 +14,8 @@
 # - turns on IPv4 forwarding, and writes the nftables rules (NAT, MSS clamp, what the tunnel
 #   may reach) and the iptables rules (Oracle's Ubuntu images block everything but SSH). The
 #   service loads both when it starts and removes them when it stops;
+# - lets the service's group use ping sockets (net.ipv4.ping_group_range), so the server can
+#   measure round-trip times for the PC;
 # - installs and enables the systemd service, and starts it once the PC's key is set.
 #
 # Running it again updates the server in place: it rebuilds, reinstalls and restarts.
@@ -217,7 +219,35 @@ if ! printf '%s\n' "${forward_rules}" | grep -Eq '^-P FORWARD DROP$' &&
     say "interfaces too. Consider: sudo iptables -P FORWARD DROP"
 fi
 
-printf 'net.ipv4.ip_forward = 1\n' >"${SYSCTL_FILE}"
+# The server measures round-trip times for the PC (for game routes) with a ping socket. That
+# needs no extra rights, only the service's group in net.ipv4.ping_group_range. The range is
+# widened to take the group in, never narrowed: systemd's default already allows every group.
+# A second run reads the range the first one set, so it writes the same file again.
+SERVICE_GID="$(getent group "${SERVICE_USER}" | cut -d: -f3 || true)"
+if ! [[ "${SERVICE_GID}" =~ ^[0-9]+$ ]]; then
+    fail "could not find the group ${SERVICE_USER}."
+fi
+ping_low=""
+ping_high=""
+read -r ping_low ping_high <<<"$(sysctl -n net.ipv4.ping_group_range)" || true
+if ! [[ "${ping_low}" =~ ^[0-9]+$ && "${ping_high}" =~ ^[0-9]+$ ]]; then
+    fail "could not read net.ipv4.ping_group_range."
+fi
+if [ "${ping_low}" -gt "${ping_high}" ]; then
+    # An empty range (the kernel's default "1 0"): no group may use ping sockets yet.
+    ping_low="${SERVICE_GID}"
+    ping_high="${SERVICE_GID}"
+else
+    if [ "${SERVICE_GID}" -lt "${ping_low}" ]; then
+        ping_low="${SERVICE_GID}"
+    fi
+    if [ "${SERVICE_GID}" -gt "${ping_high}" ]; then
+        ping_high="${SERVICE_GID}"
+    fi
+fi
+
+printf 'net.ipv4.ip_forward = 1\nnet.ipv4.ping_group_range = %s %s\n' \
+    "${ping_low}" "${ping_high}" >"${SYSCTL_FILE}"
 chmod 0644 -- "${SYSCTL_FILE}"
 sysctl -q -p "${SYSCTL_FILE}"
 

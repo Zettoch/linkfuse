@@ -57,6 +57,9 @@
 //! - While bonded or copied uploads came in the last second, a `PathReport` about uploads goes
 //!   out every 100 ms on the path to send on.
 //! - The flags of uploads teach the flow table (`flows`) how to treat the replies.
+//! - A `MeasureRequest`, from a client whose Hello offered `MEASURE`, starts a measurement in a
+//!   task of its own (`measure`), within its limits. The upload loop never waits for it: the
+//!   result comes back through a channel, and the answer goes out on the request's path.
 //!
 //! Downloads (0.8): the download loop takes everything the device reader has, then sends it in
 //! rounds of up to `BATCH` datagrams. Small packets (`scheduler::classify`) go first in each
@@ -92,11 +95,12 @@ use linkfuse_wire::session::{
 use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
 use crate::flows::SharedFlows;
+use crate::measure::{Done, IN_FLIGHT, Measure, SharedPinger};
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -194,6 +198,9 @@ pub struct ServerConfig {
     pub client: PublicKey,
     /// The client's inner addresses. Data from any other source address is dropped.
     pub client_inner: Ipv4Net,
+    /// Measures round-trip times for the client (`measure`). `None`: every measurement
+    /// answers "no answer".
+    pub pinger: Option<SharedPinger>,
 }
 
 /// The default inner network of the client: 198.18.0.0/30.
@@ -421,6 +428,10 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     // for. Unset, it never wakes the loop: a 0.7 client never sets it.
     let mut wake = std::pin::pin!(tokio::time::sleep(TICK));
     let mut wake_at: Option<Instant> = None;
+    // The measurements for the client run as tasks of their own; their results come back here.
+    // The set aborts them when the loop ends.
+    let mut measuring = JoinSet::new();
+    let (measured, mut results) = mpsc::channel::<Done>(IN_FLIGHT);
     loop {
         // True after a full batch: more may be waiting.
         let mut full = false;
@@ -437,6 +448,9 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
                         if let Action::Send(to) = action {
                             socket.queue(to, &server.out);
                         }
+                    }
+                    if server.measure.has_jobs() {
+                        start_measuring(&mut server, &mut measuring, &measured);
                     }
                     // Before anything of this batch goes out: once a reply or a written packet
                     // is seen, the download loop can see the change too.
@@ -473,6 +487,19 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
                 // Set it again below, even for the same time.
                 wake_at = None;
             }
+            Some(done) = results.recv() => {
+                let to = server.on_measured(done);
+                // `on_measured` may have dropped an expired session: what it held goes out.
+                let failed = to_device(&mut server, &mut writer, &Action::Nothing).err();
+                if let Some(to) = to {
+                    socket.queue(to, &server.out);
+                }
+                server.publish(&publish);
+                socket.flush().await;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+            }
             e = &mut download_stopped => return Err(e),
         }
         let next = server.next_wake();
@@ -490,6 +517,16 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
         if full || writer.queued() >= BATCH {
             catch_up.run(&writer).await;
         }
+    }
+}
+
+/// Starts the measurements the server admitted, each as a task of its own in `tasks`, which
+/// sends its result to `done`. Finished tasks are taken out of the set first, so it holds at
+/// most `IN_FLIGHT`: a job is admitted only while fewer are in flight.
+fn start_measuring(server: &mut Server, tasks: &mut JoinSet<()>, done: &mpsc::Sender<Done>) {
+    while tasks.try_join_next().is_some() {}
+    for job in server.measure.take_jobs() {
+        tasks.spawn(job.run(done.clone()));
     }
 }
 
@@ -1033,6 +1070,10 @@ struct Server {
     spares: Vec<Vec<u8>>,
     /// A control message being encoded.
     control: Vec<u8>,
+    /// Which measure requests may start (`measure`).
+    measure: Measure,
+    /// Counts the new client states, so a measurement from before one is not answered.
+    client_state: u64,
 }
 
 impl Server {
@@ -1062,6 +1103,8 @@ impl Server {
             released: Vec::new(),
             spares: Vec::new(),
             control: Vec::new(),
+            measure: Measure::new(cfg.pinger.unwrap_or_else(SharedPinger::none)),
+            client_state: 0,
         }
     }
 
@@ -1155,6 +1198,8 @@ impl Server {
                         self.plan.clear();
                         self.uploads.stop(&mut self.released);
                         self.flows.clear();
+                        // Measurements still running are for the old state: never answered.
+                        self.client_state = self.client_state.wrapping_add(1);
                         self.sessions = Some(Rotating::new(session));
                     }
                 }
@@ -1407,9 +1452,64 @@ impl Server {
                 });
                 Action::Nothing
             }
-            // Measuring comes in a later step.
-            Control::MeasureRequest { .. } | Control::MeasureResult { .. } => Action::Nothing,
+            Control::MeasureRequest { id, addr } => {
+                // `decode` has refused the addresses the tunnel never carries; `request` checks
+                // them again, then the limits. The loop starts the job.
+                let offered = self.features.is_some_and(|f| f.contains(Features::MEASURE));
+                match arrived {
+                    Some(path) if offered => {
+                        if let Err(why) =
+                            self.measure.request(id, addr, path, self.client_state, now)
+                        {
+                            debug!(?why, "dropped a measure request");
+                        }
+                    }
+                    _ => debug!("dropped a measure request: measuring was not offered"),
+                }
+                Action::Nothing
+            }
+            Control::MeasureResult { .. } => {
+                debug!("ignored a measure result: only the server sends them");
+                Action::Nothing
+            }
         }
+    }
+
+    /// A finished measurement: seals its answer into `out`, for the path the request came on.
+    /// Returns where to send it. Nothing when the client state changed since the request, the
+    /// path is gone, or the client did not say Hello in the session that seals now (R1').
+    fn on_measured(&mut self, done: Done) -> Option<SocketAddr> {
+        let now = (self.clock)();
+        self.drop_expired(now);
+        let offered = self.features.is_some_and(|f| f.contains(Features::MEASURE));
+        if done.client != self.client_state || !offered {
+            debug!("dropped a measure result: the client state changed");
+            return None;
+        }
+        let to = self.paths[usize::from(done.path)]?;
+        let sending = self.sessions.as_ref()?.sending().id();
+        if !self.hello_in(sending) {
+            debug!("dropped a measure result: no Hello in the session that seals now");
+            return None;
+        }
+        self.control.clear();
+        Control::MeasureResult {
+            id: done.id,
+            rtt_us: done.rtt_us(),
+        }
+        .encode(&mut self.control);
+        let sealed = seal(
+            &mut self.sessions,
+            now,
+            Kind::Control,
+            done.path,
+            &self.control,
+            &mut self.out,
+        );
+        if sealed {
+            self.sent_on(Some(done.path));
+        }
+        sealed.then_some(to)
     }
 
     /// Notes a counter that brought no packet to the reorder buffer, so it fills its gap.

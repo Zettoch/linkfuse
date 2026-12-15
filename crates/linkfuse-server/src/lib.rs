@@ -1,6 +1,7 @@
 //! LinkFuse tunnel server core. It answers the one allowed client over UDP and moves its
-//! packets to and from a packet device. It has no platform code: the Linux daemon gives it a
-//! TUN device, and the tests give it an in-memory fake (`testing`).
+//! packets to and from a packet device. Its only platform code is `measure::IcmpPinger` (Linux).
+//! The Linux daemon gives it a TUN device and that pinger; the tests give it an in-memory fake
+//! device (`testing`) and `measure::FakePinger`.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,7 @@ pub mod config;
 mod core;
 mod flows;
 pub mod keyfile;
+pub mod measure;
 pub mod testing;
 
 pub use crate::core::{

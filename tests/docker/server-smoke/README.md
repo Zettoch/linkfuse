@@ -49,12 +49,14 @@ Layer A, the install:
 - `systemd-analyze security` gives at most 2.0 (the score is in the results);
 - the sysctl files hold only keys local to the container, before and after the install;
 - `/proc/sys` is read-only except `net`, and `net.ipv4.ip_forward` starts at 0, as on a fresh
-  VM;
+  VM; `net.ipv4.ping_group_range` starts at "1 0" (no group may use ping sockets);
+- after the install, the group `linkfuse` is in `net.ipv4.ping_group_range`;
 - `systemctl stop` removes `lf0`, the nftables table and the iptables rules;
 - a broken config, or one that others could change, gives exit 78 and no restart loop;
-- a second run of the script updates in place;
+- a second run of the script updates in place, and writes the same sysctl file;
 - after a restart of the container (a reboot), the service starts by itself, and
-  systemd-sysctl turns `net.ipv4.ip_forward` on again (Docker starts it at 0 at every start);
+  systemd-sysctl sets `net.ipv4.ip_forward` and `net.ipv4.ping_group_range` again (Docker
+  starts them at 0 and "1 0" at every start);
 - the uninstall commands from docs/server.md leave nothing behind.
 
 Before the server starts, the test adds the iptables rules of Oracle's Ubuntu images (reject
@@ -73,7 +75,11 @@ Layer B, the tunnel:
    server keeps working;
 8. after `systemctl restart`, the client does the handshake again and traffic flows (the gap is
    in the results);
-9. the TCP MSS is clamped to 1380 in both directions.
+9. the TCP MSS is clamped to 1380 in both directions;
+10. after a `Hello` that offers measuring, a `MeasureRequest` for the target gets a result with
+    a round-trip time (the server's ping socket works; the target sees the echoes), and one for
+    a never-tunnelled address gets nothing, and the target sees no ping to it. This runs again
+    after the reboot.
 
 ## What it cannot check
 

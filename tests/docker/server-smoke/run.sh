@@ -168,9 +168,11 @@ docker network create --subnet "${SUBNET}" --gateway "${GATEWAY}" \
 # systemd as PID 1: needs --privileged (cgroups, mounts for the unit's sandbox, /dev/net/tun).
 # ip_forward starts at 0, as on a fresh VM. Docker sets it again at every start, so after the
 # reboot (A15b) only systemd-sysctl can have turned it on. A new network namespace would
-# otherwise copy the 1 of Docker's own.
+# otherwise copy the 1 of Docker's own. In the same way no group may use ping sockets at the
+# start (the kernel's default "1 0"; Docker would allow every group): only the install
+# script's 90-linkfuse.conf lets the server measure (B10).
 docker run -d --name "${SERVER}" --hostname "${SERVER}" --privileged --cgroupns=private \
-    --sysctl net.ipv4.ip_forward=0 \
+    --sysctl net.ipv4.ip_forward=0 --sysctl "net.ipv4.ping_group_range=1 0" \
     --tmpfs /run --tmpfs /run/lock \
     --network "${NET}" --ip "${SERVER_IP}" \
     -v linkfuse-smoke-cargo:/home/ubuntu/.cargo \
@@ -220,8 +222,9 @@ for d in /proc/sys/*; do
     fi
 done
 f="$(cat /proc/sys/net/ipv4/ip_forward)"
-echo "read-only:${ro}; net writable; not as expected:${bad:- none}; ip_forward=${f}"
-[ -z "${bad}" ] && [ -n "${ro}" ] && [ "${f}" = 0 ]'
+g="$(sysctl -n net.ipv4.ping_group_range | tr "\t" " ")"
+echo "read-only:${ro}; net writable; not as expected:${bad:- none}; ip_forward=${f}; ping_group_range=${g}"
+[ -z "${bad}" ] && [ -n "${ro}" ] && [ "${f}" = 0 ] && [ "${g}" = "1 0" ]'
 
 # The source, as user ubuntu's own folder (the mount points of the cache volumes are root's).
 sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
@@ -287,6 +290,10 @@ echo "${got}" | tr "\n" ";"
 [ "${got}" = "${want}" ]
 [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
 echo " ip_forward=1;"
+gid="$(getent group linkfuse | cut -d: -f3)"
+read -r lo hi <<<"$(sysctl -n net.ipv4.ping_group_range)"
+echo " ping_group_range=${lo} ${hi} (linkfuse is ${gid});"
+[ "${lo}" -le "${gid}" ] && [ "${gid}" -le "${hi}" ]
 getent passwd linkfuse | cut -d: -f1,6,7
 [ "$(getent passwd linkfuse | cut -d: -f7)" = /usr/sbin/nologin ]
 [ "$(ls /etc/linkfuse | tr "\n" " ")" = "iptables.sh nftables.conf server.key server.toml " ]'
@@ -295,7 +302,8 @@ expect A2b "after the install, sysctl.d still holds only per-namespace keys" '
 c="$(/usr/lib/systemd/systemd-sysctl --cat-config | grep -v "^#" | grep . | sed "s/ *=.*//")"
 echo "keys: $(echo "${c}" | tr "\n" " ")"
 echo "${c}" | grep -qx "net\.ipv4\.ip_forward" || { echo "net.ipv4.ip_forward is missing"; exit 1; }
-! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter|net\.ipv4\.ip_forward"'
+echo "${c}" | grep -qx "net\.ipv4\.ping_group_range" || { echo "net.ipv4.ping_group_range is missing"; exit 1; }
+! echo "${c}" | grep -vxE "net\.ipv4\.conf\.(all|default)\.rp_filter|net\.ipv4\.(ip_forward|ping_group_range)"'
 
 expect A3 "unit is enabled, not started yet" '
 e="$(systemctl is-enabled linkfuse-server)"; a="$(systemctl is-active linkfuse-server)"
@@ -450,16 +458,26 @@ fi
 client_test B6 paths
 client_test B7 garbage
 client_test B9 mss
+client_test B10 measure
 
-# What the target saw. The capture must hold the good echo (it works), and nothing of tests 4
-# and 5.
+# What the target saw. The capture must hold the good echo (it works), and nothing of tests 4,
+# 5 and 10 (the addresses the server may not measure).
 capture() { docker exec "${TARGET}" tcpdump -r /tmp/target.pcap -n "$@" 2>/dev/null || true; }
 good="$(capture "udp port 40002" | grep -c . || true)"
 leaks="$(capture "udp port 47004 or udp port 47005 or (icmp and icmp[4:2] = 0x4c47) or dst host 10.0.0.1 or dst host 192.168.1.1 or dst host 169.254.169.254 or dst host 172.16.0.1 or dst host 100.64.0.1")"
 if [ "${good}" -ge 1 ] && [ -z "${leaks}" ]; then
-    record B5 PASS "the target saw nothing of tests 4 and 5" "capture has the good echo (${good} packets of port 40002) and 0 packets to ports 47004/47005 or to ${LEAK_ADDRS[*]}"
+    record B5 PASS "the target saw nothing of tests 4, 5 and 10" "capture has the good echo (${good} packets of port 40002) and 0 packets to ports 47004/47005 or to ${LEAK_ADDRS[*]}"
 else
-    record B5 FAIL "the target saw nothing of tests 4 and 5" "good echo packets: ${good}; leaked: ${leaks}"
+    record B5 FAIL "the target saw nothing of tests 4, 5 and 10" "good echo packets: ${good}; leaked: ${leaks}"
+fi
+# The server's own ping (B10) reached the target from the server's address.
+# Its echoes are 36 bytes long (IPv4 20, ICMP 8, "linkfuse" 8): test 3's echo, which the server
+# sends on for the client, is longer.
+pings="$(capture "icmp[icmptype] = icmp-echo and src host ${SERVER_IP} and ip[2:2] = 36" | grep -c . || true)"
+if [ "${pings}" -ge 1 ]; then
+    record B10 PASS "the target saw the server's ping" "${pings} echo requests of 36 bytes from ${SERVER_IP}"
+else
+    record B10 FAIL "the target saw the server's ping" "no echo request of 36 bytes from ${SERVER_IP}"
 fi
 # The capture file is written as packets come; give the last ones a moment.
 syn=""
@@ -474,7 +492,7 @@ if [ -n "${mss}" ] && [ "${mss}" -le 1380 ]; then
 else
     record B9 FAIL "mss clamp (to the target)" "SYN at the target: ${syn:-not seen}"
 fi
-stop_timer "layer B tests 1-7, 9"
+stop_timer "layer B tests 1-7, 9, 10"
 
 log "Test 8: restart the server while the client sends."
 : >"${OUT}/restart.log"
@@ -539,7 +557,7 @@ chmod 0640 /etc/linkfuse/server.toml
 systemctl reset-failed linkfuse-server
 for want in ActiveState=failed ExecMainStatus=78 NRestarts=0; do echo " ${s} " | grep -q " ${want} " || exit 1; done'
 
-before="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
+before="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml /etc/sysctl.d/90-linkfuse.conf | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
 log "Running the install script a second time."
 start_timer
 set +e
@@ -549,17 +567,17 @@ code=$?
 set -e
 stop_timer "install 2"
 sleep 2
-after="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
-same_files="$(diff <(printf '%s\n' "${before}" | head -n 2) <(printf '%s\n' "${after}" | head -n 2) >/dev/null && echo yes || echo no)"
+after="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml /etc/sysctl.d/90-linkfuse.conf | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
+same_files="$(diff <(printf '%s\n' "${before}" | head -n 3) <(printf '%s\n' "${after}" | head -n 3) >/dev/null && echo yes || echo no)"
 new_bin="$([ "$(printf '%s\n' "${before}" | tail -n 1)" != "$(printf '%s\n' "${after}" | tail -n 1)" ] && echo yes || echo no)"
 active="$(sx 'systemctl is-active linkfuse-server' || true)"
 dups="$(sx 'iptables -S | grep -c "lf0\|dport 443"' || true)"
 if [ "${code}" = 0 ] && grep -q '^The server is running' "${OUT}/install-2.log" &&
     grep -q '^Updating Rust' "${OUT}/install-2.log" &&
     [ "${same_files}" = yes ] && [ "${new_bin}" = yes ] && [ "${active}" = active ] && [ "${dups}" = 3 ]; then
-    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running'; key and config unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
+    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running'; key, config and sysctl file unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
 else
-    record A13 FAIL "second install run updates in place" "exit ${code}; key+config same=${same_files}; binary replaced=${new_bin}; service=${active}; iptables rules=${dups}; $(tail -n 5 "${OUT}/install-2.log")"
+    record A13 FAIL "second install run updates in place" "exit ${code}; key+config+sysctl same=${same_files}; binary replaced=${new_bin}; service=${active}; iptables rules=${dups}; $(tail -n 5 "${OUT}/install-2.log")"
 fi
 if grep -q '^Warning: the iptables FORWARD chain' "${OUT}/install-2.log"; then
     record A13b FAIL "no FORWARD warning when FORWARD ends in REJECT" "the script warned"
@@ -589,12 +607,16 @@ echo "lf0, nft table and 3 iptables rules are back"'
 # Docker started the new network namespace with ip_forward=0 (A0c), so a 1 now comes from
 # systemd-sysctl and the install script's 90-linkfuse.conf.
 start_fwd="$(docker inspect -f '{{index .HostConfig.Sysctls "net.ipv4.ip_forward"}}' "${SERVER}")"
-expect A15b "systemd-sysctl turns on ip_forward at boot" "start=${start_fwd}"'
+expect A15b "systemd-sysctl turns on ip_forward and the ping range at boot" "start=${start_fwd}"'
 f="$(cat /proc/sys/net/ipv4/ip_forward)"
 a="$(systemctl is-active systemd-sysctl)"; r="$(systemctl show -p Result --value systemd-sysctl)"
-echo "ip_forward at start (docker): ${start}; after boot: ${f}; systemd-sysctl ${a} (${r})"
-[ "${start}" = 0 ] && [ "${f}" = 1 ] && [ "${a}" = active ] && [ "${r}" = success ]'
+gid="$(getent group linkfuse | cut -d: -f3)"
+read -r lo hi <<<"$(sysctl -n net.ipv4.ping_group_range)"
+echo "ip_forward at start (docker): ${start}; after boot: ${f}; ping_group_range ${lo} ${hi} (linkfuse is ${gid}); systemd-sysctl ${a} (${r})"
+[ "${start}" = 0 ] && [ "${f}" = 1 ] && [ "${a}" = active ] && [ "${r}" = success ] &&
+    [ "${lo}" -le "${gid}" ] && [ "${gid}" -le "${hi}" ]'
 client_test B2 udp
+client_test B10 measure
 
 log "Uninstall, with the commands from docs/server.md."
 # The code blocks of the "Uninstall" section, up to the next "## " heading.

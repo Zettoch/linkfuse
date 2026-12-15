@@ -1,6 +1,7 @@
-//! Network adapter discovery.
+//! Network adapter discovery, and pinging over one adapter ([`ping_from`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 #[cfg(windows)]
 mod windows;
@@ -214,6 +215,67 @@ pub fn list() -> Result<Vec<Interface>, Error> {
     }
 }
 
+/// The data each ping carries: 32 bytes, as Windows' own `ping` sends.
+pub const PING_PAYLOAD: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
+
+/// The longest timeout [`ping_from`] hands to Windows.
+const PING_TIMEOUT_MAX_MS: u32 = 10_000;
+
+/// Sends one ICMP echo request from `src` (a link's own address, so it leaves through that
+/// link) to `dst`, and returns the round-trip time of the answer. `None` without an answer from
+/// `dst` within `timeout`, for addresses that can't be pinged (unspecified, broadcast,
+/// multicast), and on other systems than Windows. Blocks the calling thread for up to
+/// `timeout`: call it off the async runtime's threads.
+pub fn ping_from(src: Ipv4Addr, dst: Ipv4Addr, timeout: Duration) -> Option<Duration> {
+    if !ping_allowed(src, dst) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        windows::ping(src, dst, ping_timeout_ms(timeout))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        None
+    }
+}
+
+/// Whether `src` and `dst` are addresses one ping can go between: neither unspecified,
+/// broadcast nor multicast.
+fn ping_allowed(src: Ipv4Addr, dst: Ipv4Addr) -> bool {
+    [src, dst].iter().all(|a| !a.is_unspecified() && !a.is_broadcast() && !a.is_multicast())
+}
+
+/// `timeout` in whole milliseconds, as Windows takes it: at least 1, at most 10 s.
+fn ping_timeout_ms(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).clamp(1, PING_TIMEOUT_MAX_MS)
+}
+
+/// One ping answer, as Windows reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct PingReply {
+    /// The status says it is an echo reply (not an error from a router on the way).
+    success: bool,
+    /// Who answered.
+    from: Ipv4Addr,
+    rtt_ms: u32,
+    /// How many bytes of data came back.
+    data_len: u16,
+}
+
+/// The round-trip time of `reply`, if it is the answer to our ping to `dst`: an echo reply,
+/// from `dst`, with our payload's size, within the longest timeout.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reply_rtt(reply: &PingReply, dst: Ipv4Addr) -> Option<Duration> {
+    let ours = reply.success
+        && reply.from == dst
+        && usize::from(reply.data_len) == PING_PAYLOAD.len()
+        && reply.rtt_ms <= PING_TIMEOUT_MAX_MS;
+    ours.then(|| Duration::from_millis(u64::from(reply.rtt_ms)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +442,53 @@ mod tests {
         for local in [&["fe80::1"][..], &["fd4c:696e:6b46::1"], &["::1"], &["10.0.0.2"], &[]] {
             assert!(!iface(local, &["fe80::1"]).has_global_v6(), "{local:?}");
         }
+    }
+
+    #[test]
+    fn ping_payload_and_arguments() {
+        assert_eq!(PING_PAYLOAD.len(), 32, "32 bytes, as Windows' own ping");
+        let (link, game) = (Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(203, 0, 113, 7));
+        assert!(ping_allowed(link, game));
+        assert!(ping_allowed(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST), "the ignored loopback test");
+        for (src, dst) in [
+            (Ipv4Addr::UNSPECIFIED, game),
+            (link, Ipv4Addr::UNSPECIFIED),
+            (link, Ipv4Addr::BROADCAST),
+            (Ipv4Addr::BROADCAST, game),
+            (link, Ipv4Addr::new(224, 0, 0, 1)),
+            (Ipv4Addr::new(239, 1, 2, 3), game),
+        ] {
+            assert!(!ping_allowed(src, dst), "{src} -> {dst}");
+        }
+        assert!(ping_from(Ipv4Addr::UNSPECIFIED, game, Duration::from_secs(1)).is_none(), "refused before any I/O");
+        // Windows takes whole milliseconds: at least 1, at most 10 s.
+        assert_eq!(ping_timeout_ms(Duration::ZERO), 1);
+        assert_eq!(ping_timeout_ms(Duration::from_micros(1500)), 1);
+        assert_eq!(ping_timeout_ms(Duration::from_millis(1000)), 1000);
+        assert_eq!(ping_timeout_ms(Duration::from_secs(3600)), 10_000);
+    }
+
+    #[test]
+    fn only_a_real_answer_to_our_ping_counts() {
+        let game = Ipv4Addr::new(203, 0, 113, 7);
+        let good = PingReply { success: true, from: game, rtt_ms: 42, data_len: 32 };
+        assert_eq!(reply_rtt(&good, game), Some(Duration::from_millis(42)));
+        assert_eq!(reply_rtt(&PingReply { rtt_ms: 0, ..good }, game), Some(Duration::ZERO), "a LAN answer");
+        // An error (unreachable, TTL expired) comes from a router on the way, not the game server.
+        assert_eq!(reply_rtt(&PingReply { success: false, ..good }, game), None);
+        assert_eq!(reply_rtt(&PingReply { from: Ipv4Addr::new(10, 0, 0, 1), ..good }, game), None);
+        assert_eq!(reply_rtt(&PingReply { data_len: 8, ..good }, game), None, "not our payload");
+        // A time beyond any timeout we use is not believed.
+        assert_eq!(reply_rtt(&PingReply { rtt_ms: 60_000, ..good }, game), None);
+    }
+
+    /// Sends real ICMP on this PC (to itself): `cargo test -p linkfuse-core -- --ignored ping_from`.
+    #[test]
+    #[ignore = "sends a real ping"]
+    fn ping_from_loopback() {
+        let rtt = ping_from(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, Duration::from_secs(1));
+        println!("loopback ping: {rtt:?}");
+        assert!(rtt.is_some_and(|d| d < Duration::from_secs(1)), "{rtt:?}");
     }
 
     #[test]

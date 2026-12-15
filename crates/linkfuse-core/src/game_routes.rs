@@ -63,12 +63,18 @@ pub struct GameRoutes {
 /// that measures (which records and saves them).
 pub type SharedGameRoutes = Arc<RwLock<GameRoutes>>;
 
-/// The file as written.
-#[derive(Serialize, Deserialize)]
+/// The file as read.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
     games: Vec<Entry>,
+}
+
+/// The file as written: [`File`], borrowing its entries.
+#[derive(Serialize)]
+struct FileOut<'a> {
+    games: &'a [Entry],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,22 +111,36 @@ impl GameRoutes {
         }
     }
 
-    /// Saves the routes at `path` atomically, without following a link there.
+    /// Saves the routes at `path` atomically, without following a link there. The file stays
+    /// within [`MAX_FILE_BYTES`], so it can always be read again: when the games don't all fit
+    /// (long names), the ones recorded longest ago are left out of the file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let file = File {
-            games: self
-                .games
-                .iter()
-                .map(|g| Entry {
-                    name: g.game.clone(),
-                    route: g.route,
-                    direct_us: micros(g.direct),
-                    server_us: micros(g.via),
-                })
-                .collect(),
-        };
-        let text = toml::to_string(&file).map_err(io::Error::other)?;
-        safe_write::write_atomic(path, format!("{HEADER}{text}").as_bytes())
+        let entries: Vec<Entry> = self
+            .games
+            .iter()
+            .map(|g| Entry {
+                name: g.game.clone(),
+                route: g.route,
+                direct_us: micros(g.direct),
+                server_us: micros(g.via),
+            })
+            .collect();
+        // Least recently recorded first: dropped from the front until the text fits.
+        for first in 0..=entries.len() {
+            let text = toml::to_string(&FileOut { games: entries.get(first..).unwrap_or_default() })
+                .map_err(io::Error::other)?;
+            let text = format!("{HEADER}{text}");
+            if text.len() as u64 <= MAX_FILE_BYTES {
+                if first > 0 {
+                    tracing::info!(
+                        left_out = first,
+                        "the learned game routes don't all fit their file; the oldest are left out"
+                    );
+                }
+                return safe_write::write_atomic(path, text.as_bytes());
+            }
+        }
+        Err(io::Error::other("the learned game routes don't fit their file"))
     }
 
     /// The route for `game` (its file name, any case): direct until measured.
@@ -132,6 +152,12 @@ impl GameRoutes {
     pub fn get(&self, game: &str) -> Option<&GameRoute> {
         let key = game.to_lowercase();
         self.games.iter().find(|g| g.game == key)
+    }
+
+    /// Whether `game` (its file name, any case) was ever measured. A game never measured goes
+    /// direct; the window can say why ("can't measure, going direct").
+    pub fn measured(&self, game: &str) -> bool {
+        self.get(game).is_some()
     }
 
     /// Records a measurement for `game` (its file name, any case): the direct round-trip time,
@@ -208,6 +234,7 @@ mod tests {
         let r = GameRoutes::default();
         assert_eq!(r.route("cs2.exe"), Learned::Direct, "never measured: direct");
         assert!(r.get("cs2.exe").is_none() && r.is_empty());
+        assert!(!r.measured("cs2.exe"), "never measured");
         let dir = tmp_dir("first");
         let loaded = GameRoutes::load(&dir.join("game-routes.toml"));
         assert_eq!(loaded, GameRoutes::default(), "no file: nothing learned");
@@ -222,6 +249,7 @@ mod tests {
         assert_eq!(r.route("cs2.exe"), Learned::Direct, "2 ms better is not enough");
         let got = r.get("cs2.exe").expect("recorded");
         assert_eq!((got.direct, got.via), (ms(40), ms(38)), "the last measurement is kept");
+        assert!(r.measured("CS2.exe") && !r.measured("dota2.exe"));
         r.record("cs2.exe", ms(40), ms(37));
         assert_eq!(r.route("cs2.exe"), Learned::Server, "3 ms better decides");
         r.record("cs2.exe", ms(39), ms(37));
@@ -309,6 +337,26 @@ mod tests {
         let size = std::fs::metadata(&path).expect("meta").len();
         assert!(size <= MAX_FILE_BYTES, "64 games fit the size limit: {size} bytes");
         assert_eq!(GameRoutes::load(&path), r);
+
+        // 64 games with the longest names allowed (255 characters) don't all fit the size limit:
+        // the file leaves out the ones recorded longest ago, and it loads again without error.
+        let name = |i: usize| format!("{i:03}{}.exe", "x".repeat(248));
+        let mut long = GameRoutes::default();
+        for i in 0..MAX_GAMES {
+            assert_eq!(name(i).chars().count(), 255);
+            long.record(&name(i), ms(50), ms(10));
+        }
+        assert_eq!(long.len(), MAX_GAMES);
+        long.save(&path).expect("save");
+        let size = std::fs::metadata(&path).expect("meta").len();
+        assert!(size <= MAX_FILE_BYTES, "kept within the size limit: {size} bytes");
+        let loaded = GameRoutes::load(&path);
+        assert!(loaded.len() >= MAX_GAMES / 2, "most of them are kept: {}", loaded.len());
+        let kept = &long.games[MAX_GAMES - loaded.len()..];
+        assert_eq!(loaded.games, kept, "the most recent ones, as recorded");
+        assert!(loaded.get(&name(MAX_GAMES - 1)).is_some() && loaded.get(&name(0)).is_none());
+        assert_eq!(long.len(), MAX_GAMES, "saving changes nothing in memory");
+
         // A bigger file is not read at all, and a file with more games than allowed is damaged.
         std::fs::write(&path, vec![b'#'; MAX_FILE_BYTES as usize + 1]).expect("write");
         assert_eq!(GameRoutes::load(&path), GameRoutes::default());

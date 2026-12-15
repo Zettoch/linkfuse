@@ -41,7 +41,8 @@ use crate::dns::{ADAPTER_DNS, is_doh_address, is_doh_endpoint};
 use crate::flows::in_net;
 use crate::predial::PreDial;
 use crate::splitter::{
-    FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, is_readable, refuse_doh,
+    FlowKey, GameDestinations, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet,
+    is_readable, refuse_doh,
 };
 use crate::tunnel::{ClientOptions, TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
 use linkfuse_core::game_routes::SharedGameRoutes;
@@ -152,6 +153,14 @@ impl TunnelSend for TunnelSlot {
 /// method is short and leaves it whole).
 pub(crate) fn lock(splitter: &Mutex<Splitter>) -> MutexGuard<'_, Splitter> {
     splitter.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The game destinations of `splitter` (see [`Splitter::game_destinations`]), each call under
+/// its lock for a moment. Holds it weakly: it never keeps the splitter alive, and finds nothing
+/// once it is gone.
+pub(crate) fn game_destinations_of(splitter: &Arc<Mutex<Splitter>>) -> GameDestinations {
+    let weak = Arc::downgrade(splitter);
+    Arc::new(move |now| weak.upgrade().map(|s| lock(&s).game_destinations(now)).unwrap_or_default())
 }
 
 /// Where captured IPv4 packets go. The splitter's lock is never held across an `.await`.

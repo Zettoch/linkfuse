@@ -660,7 +660,11 @@ way. Its config file has its own pairing record.
   doesn't write there at all if its folder in `%APPDATA%` or `%LOCALAPPDATA%` is itself a link.
 - `unsafe` is denied across the workspace, with six small, documented exceptions:
   - the adapter-listing module (`crates/linkfuse-core/src/iface/windows.rs`), which uses
-    bounded, unaligned reads. It also reads each adapter's id (a GUID, at most 64 bytes);
+    bounded, unaligned reads. It also reads each adapter's id (a GUID, at most 64 bytes). The
+    same module sends the ICMP ping that measures a game's direct route (`IcmpSendEcho2Ex`,
+    synchronous, from a link's address): 32 bytes of fixed data, a reply buffer of the size
+    Windows documents, a reply believed only when it is an echo reply from the pinged address,
+    and the ICMP handle always closed;
   - one call to `GetLocalTime` in `crates/linkfuse-core/src/clock.rs`, which takes no pointers;
   - one read-only registry call in `crates/linkfuse-core/src/desktop.rs` (whether the taskbar
     is light or dark, for the tray icon's colour), into a 4-byte value of fixed size;

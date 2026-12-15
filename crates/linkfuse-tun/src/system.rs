@@ -8,7 +8,7 @@ use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
-use crate::splitter::{FlowKey, Splitter, SplitterConfig};
+use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
 use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
@@ -119,6 +119,8 @@ pub struct SystemMode {
     tunnel: Option<Arc<TunnelSlot>>,
     /// Why a tunnel asked for at start is not used (see [`SystemMode::tunnel_refused`]).
     tunnel_refused: Option<String>,
+    /// The listed games' live flows, with the tunnel (see [`SystemMode::game_destinations`]).
+    game_destinations: Option<GameDestinations>,
     _device: Arc<AsyncDevice>,
 }
 
@@ -157,6 +159,13 @@ impl SystemMode {
     /// next time, so that text says to restart LinkFuse.
     pub fn tunnel_refused(&self) -> Option<&str> {
         self.tunnel_refused.as_deref()
+    }
+
+    /// The listed games of the live flows and the addresses they talk to, from the splitter
+    /// (for measuring game routes). `None` without the tunnel. The splitter is held weakly:
+    /// after whole-system mode stops, it finds nothing.
+    pub fn game_destinations(&self) -> Option<GameDestinations> {
+        self.game_destinations.clone()
     }
 }
 
@@ -477,6 +486,7 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
         v6,
         _dns: dns,
         tasks,
+        game_destinations: path.as_ref().map(|p| datapath::game_destinations_of(&p.dispatch.splitter)),
         tunnel: path.map(|p| p.slot),
         tunnel_refused,
         _device: device,

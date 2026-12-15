@@ -8,6 +8,7 @@
 
 pub mod crash;
 pub mod format;
+mod game_routes;
 pub mod logfile;
 pub mod pairing;
 pub mod pairing_record;
@@ -339,6 +340,10 @@ impl Engine {
                         warning,
                         traffic,
                     };
+                    // Learns the faster route of each running "auto" game (with the tunnel only).
+                    if let Some(task) = game_routes::start(&table, &engine.tunnel, s.game_destinations()) {
+                        engine.tasks.push(("measuring game routes", task));
+                    }
                     engine.system_mode = Some(s);
                 }
                 Err(e) => {

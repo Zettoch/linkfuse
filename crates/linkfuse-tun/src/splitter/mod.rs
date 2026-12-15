@@ -130,6 +130,10 @@ pub const FORGOTTEN_TCP_TTL: Duration = Duration::from_secs(30 * 60);
 /// Most entries [`Splitter::game_destinations`] returns.
 pub const GAME_DESTINATIONS_MAX: usize = 256;
 
+/// [`Splitter::game_destinations`] of the running splitter, for the part that measures game
+/// routes (empty once whole-system mode has stopped).
+pub type GameDestinations = Arc<dyn Fn(Instant) -> Vec<(Arc<str>, Ipv4Addr)> + Send + Sync>;
+
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {

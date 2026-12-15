@@ -1,16 +1,22 @@
-//! Windows adapter listing via `GetAdaptersAddresses` (iphlpapi).
+//! Windows adapter listing via `GetAdaptersAddresses`, and one ping over a link via
+//! `IcmpSendEcho2Ex` (both iphlpapi).
 //!
 //! One of the six small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
-//! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads the linked list the OS wrote into our own,
-//! correctly sized and aligned buffer, and that buffer stays alive for the whole parse.
+//! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads what the OS wrote into our own,
+//! correctly sized and aligned buffer, and that buffer stays alive for the whole parse. The ping
+//! is synchronous (no event, no callback), and its ICMP handle is always closed.
 #![allow(unsafe_code)]
 
-use super::{Error, Interface, classify, dns_servers, parse_adapter_guid, sanitize_label};
+use super::{
+    Error, Interface, PING_PAYLOAD, PingReply, classify, dns_servers, parse_adapter_guid, reply_rtt, sanitize_label,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 use windows::core::{PSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, ICMP_ECHO_REPLY,
+    IP_ADAPTER_ADDRESSES_LH, IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
@@ -50,6 +56,71 @@ pub fn list() -> Result<Vec<Interface>, Error> {
         return Ok(unsafe { parse(ptr) });
     }
     Err(Error::Os(ERROR_BUFFER_OVERFLOW.0))
+}
+
+/// Room after the reply for an ICMP error's data: an IP header with options (at most 60 bytes)
+/// and the first 8 bytes of the packet it is about.
+const ICMP_ERROR_ROOM: usize = 60 + 8;
+
+/// The reply buffer's size in bytes, as `IcmpSendEcho2Ex` documents it: one `ICMP_ECHO_REPLY`,
+/// the request's data, 8 more bytes (an ICMP error message), and room for an ICMP error's data.
+const REPLY_BUFFER_BYTES: usize = size_of::<ICMP_ECHO_REPLY>() + PING_PAYLOAD.len() + 8 + ICMP_ERROR_ROOM;
+
+/// An ICMP handle from `IcmpCreateFile`, closed when dropped, so on every path.
+struct IcmpHandle(HANDLE);
+
+impl Drop for IcmpHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful `IcmpCreateFile` and is closed only here, once.
+        let _ = unsafe { IcmpCloseHandle(self.0) };
+    }
+}
+
+/// One echo request from `src` to `dst` (see `super::ping_from`), waiting at most `timeout_ms`.
+pub(super) fn ping(src: Ipv4Addr, dst: Ipv4Addr, timeout_ms: u32) -> Option<Duration> {
+    let payload_len = u16::try_from(PING_PAYLOAD.len()).ok()?;
+    // u64 elements give 8-byte alignment, which ICMP_ECHO_REPLY (it holds pointers) requires.
+    let mut buf: Vec<u64> = vec![0; REPLY_BUFFER_BYTES.div_ceil(8)];
+    let size = u32::try_from(buf.len() * 8).ok()?;
+    // IPAddr is the address in network byte order, as its bytes lie in memory.
+    let (from, to) = (u32::from_ne_bytes(src.octets()), u32::from_ne_bytes(dst.octets()));
+
+    // SAFETY: takes no pointers. A failure is an error, never an invalid handle.
+    let handle = IcmpHandle(unsafe { IcmpCreateFile() }.ok()?);
+    // SAFETY: without an event and an APC routine the call is synchronous: it returns only after
+    // the reply was written or the timeout passed. The request data is our constant of
+    // `payload_len` bytes; `buf` is writable, `size` bytes long, aligned, and outlives the call.
+    let replies = unsafe {
+        IcmpSendEcho2Ex(
+            handle.0,
+            None,
+            None,
+            None,
+            from,
+            to,
+            PING_PAYLOAD.as_ptr().cast(),
+            payload_len,
+            None,
+            buf.as_mut_ptr().cast(),
+            size,
+            timeout_ms,
+        )
+    };
+    drop(handle);
+    if replies == 0 {
+        return None;
+    }
+    // SAFETY: with at least one reply, the buffer starts with an ICMP_ECHO_REPLY that Windows
+    // wrote. The buffer is aligned and larger than one; the copy reads its fields, and the
+    // pointers in it are never followed.
+    let r = unsafe { buf.as_ptr().cast::<ICMP_ECHO_REPLY>().read() };
+    let reply = PingReply {
+        success: r.Status == IP_SUCCESS,
+        from: Ipv4Addr::from(r.Address.to_ne_bytes()),
+        rtt_ms: r.RoundTripTime,
+        data_len: r.DataSize,
+    };
+    reply_rtt(&reply, dst)
 }
 
 /// # Safety
@@ -209,5 +280,17 @@ unsafe fn sockaddr_to_ip(sa: &SOCKET_ADDRESS) -> Option<IpAddr> {
         Some(IpAddr::V6(Ipv6Addr::from(b)))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reply_buffer_is_sized_as_documented() {
+        // One reply, our data, 8 bytes for an ICMP error, and room for the error's data.
+        assert!(REPLY_BUFFER_BYTES >= size_of::<ICMP_ECHO_REPLY>() + PING_PAYLOAD.len() + 8 + 60 + 8);
+        assert!(u32::try_from(REPLY_BUFFER_BYTES.div_ceil(8) * 8).is_ok());
     }
 }

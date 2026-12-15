@@ -9,7 +9,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
-# Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list),
+# Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list,
+# and the ICMP ping that measures a game's direct route),
 # clock.rs (local date), desktop.rs (taskbar theme), hardening.rs (Redirection Guard, the
 # system folder), procinfo.rs (which program owns a local socket, for the tunnel's app list) and
 # secret.rs (DPAPI: the tunnel key, encrypted for the current Windows user).

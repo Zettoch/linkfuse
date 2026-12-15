@@ -3099,3 +3099,23 @@ async fn mode_off_resets_each_tunnel_connection_once_per_segment_and_then_skips_
     assert!(rig.resets().is_empty());
     assert_eq!(rig.sent().len(), 3, "nothing but the three SYNs went through the tunnel");
 }
+
+#[test]
+fn the_game_destinations_follow_the_splitter_and_never_keep_it_alive() {
+    let cs2 = GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto };
+    let games = GamesConfig { send_twice: false, apps: vec![cs2] };
+    let cfg = TunnelConfig { mode: TunnelMode::All, ..TunnelConfig::default() };
+    let r = TunnelRules::new(&cfg, &BondingConfig::default(), &games);
+    let s = Arc::new(Mutex::new(splitter(Arc::new(LiveRules::new(r)), Arc::new(AtomicBool::new(true)))));
+    let destinations = game_destinations_of(&s);
+    let now = Instant::now();
+    assert!(destinations(now).is_empty(), "no flows yet");
+    let game = Ipv4Addr::new(155, 133, 248, 10);
+    let pkt = udp_from(SocketAddrV4::new(APP_IP, 51_000), SocketAddrV4::new(game, 27015), &[1]);
+    let Verdict::NeedApp(key) = lock(&s).route(&pkt, now) else { panic!("a listed game needs its program") };
+    assert!(lock(&s).resolve_app(key, Some("cs2.exe"), now).is_some());
+    assert_eq!(destinations(now), vec![(Arc::from("cs2.exe"), game)]);
+    // Whole-system mode stopped: the splitter is gone, and the measuring finds nothing.
+    drop(s);
+    assert!(destinations(now).is_empty());
+}

@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use linkfuse_core::config::{BondingConfig, Config, GamesConfig, TunnelConfig, TunnelMode};
-use linkfuse_core::game_routes::{GameRoutes, SharedGameRoutes};
+use linkfuse_core::game_routes::{GameRoute, GameRoutes, SharedGameRoutes};
 use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
 use linkfuse_core::usage::Tracker;
 use linkfuse_core::LinkTable;
@@ -102,13 +102,14 @@ pub(crate) struct TunnelPart {
 /// The tunnel's 0.8 parts that live as long as whole-system mode: what each new client gets,
 /// and the routes learned for games.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the game route measurement (0.8 Task 9) records and saves them"))]
 pub(crate) struct Traffic {
     /// `tunnel.priority` for the next client (a running one keeps its own).
     pub(crate) priority: Arc<AtomicBool>,
-    /// The routes learned for games set to "auto", which the splitter reads.
+    /// The routes learned for games set to "auto": the splitter reads them, the measuring task
+    /// (`crate::game_routes`) records and saves them.
     pub(crate) game_routes: SharedGameRoutes,
     /// Where they are saved (`game-routes.toml`). `None`: not kept.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) game_routes_path: Option<PathBuf>,
 }
 
@@ -329,6 +330,15 @@ impl Engine {
         self.tunnel.refused.is_some()
     }
 
+    /// What was learned for the listed game `game` (its file name, any case) set to "auto":
+    /// the route and the last times measured. `None` when it was never measured (it goes direct;
+    /// the server can't measure, or the game hasn't run yet), and without the tunnel.
+    pub fn game_route(&self, game: &str) -> Option<GameRoute> {
+        let traffic = self.tunnel.traffic.as_ref()?;
+        let routes = traffic.game_routes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.get(game).cloned()
+    }
+
     /// Tunnel mode or list edits, applied to new connections at once (see the module notes).
     /// Also keeps `cfg` as the engine's tunnel config.
     pub async fn set_tunnel_rules(&mut self, cfg: &TunnelConfig) -> TunnelChange {
@@ -452,7 +462,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const SERVER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
@@ -668,6 +678,22 @@ mod tests {
         e.set_bonding_and_games(&BondingConfig::default(), &GamesConfig::default());
         assert!(!rules.get().treatment(None).bonded && !rules.get().has_games());
         assert!(!e.table().bonding_allowed("Ethernet 3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_window_can_tell_a_game_never_measured() {
+        use linkfuse_core::game_routes::Learned;
+        let dir = tmp_dir("measured");
+        let (e, _) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker()).await;
+        assert!(e.game_route("cs2.exe").is_none(), "never measured: it goes direct");
+        let routes = Arc::clone(&e.tunnel.traffic.as_ref().expect("traffic").game_routes);
+        routes.write().expect("lock").record("cs2.exe", Duration::from_millis(50), Duration::from_millis(20));
+        let learned = e.game_route("CS2.exe").expect("measured");
+        assert_eq!((learned.route, learned.via), (Learned::Server, Duration::from_millis(20)));
+        drop(e);
+        // Without the tunnel there is nothing to tell.
+        assert!(Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker()).game_route("cs2.exe").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

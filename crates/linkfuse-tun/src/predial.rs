@@ -773,7 +773,7 @@ mod tests {
     struct CountingTunnel(AtomicUsize);
 
     impl TunnelSend for CountingTunnel {
-        fn send(&self, _pkt: &[u8]) -> Result<(), TunnelDown> {
+        fn send(&self, _pkt: &[u8], _: linkfuse_core::Treatment) -> Result<(), TunnelDown> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -790,7 +790,8 @@ mod tests {
 
     /// A dispatcher in tunnel `mode` (the tunnel up) that uses `predial`.
     fn dispatch(mode: TunnelMode, predial: Arc<PreDial>) -> Ends {
-        let rules = Arc::new(LiveRules::new(TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() })));
+        let cfg = TunnelConfig { mode, ..TunnelConfig::default() };
+        let rules = Arc::new(LiveRules::new(TunnelRules::new(&cfg, &Default::default(), &Default::default())));
         let splitter = Splitter::new(
             Arc::clone(&rules),
             Box::new(|_| Vec::new()),

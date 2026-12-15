@@ -637,6 +637,7 @@ pub(super) fn tunnel_config(s: &Settings) -> TunnelConfig {
         server_key: s.tunnel_server_key.clone(),
         apps: s.tunnel_apps.clone(),
         domains: s.tunnel_domains.clone(),
+        priority: s.tunnel_priority,
     }
 }
 

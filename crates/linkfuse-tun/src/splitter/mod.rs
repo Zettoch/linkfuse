@@ -11,6 +11,12 @@
 //!    (a listed name wins). In All except with an app list, a flow whose program is unknown
 //!    goes direct: an app the user listed as direct must not slip into the tunnel.
 //!
+//! A listed game (`[games]`, 0.8) takes its own route instead of step 3: direct, through the
+//! server, or for "auto" the route learned for it ([`linkfuse_core::game_routes`]); with send
+//! twice on, always the server. Steps 1 and 2 still come first, and in mode Off games go direct
+//! too. Each tunnel flow also gets its [`Treatment`] (bonded, sent twice, a game), kept with its
+//! route: a flow's route and treatment never change once decided.
+//!
 //! Only packets from the adapter's own addresses can use the tunnel (the server accepts only
 //! those as the inner source); any other source goes direct.
 //!
@@ -33,11 +39,13 @@
 //! mode Off their end would go unseen.
 //!
 //! Finding a flow's program is slow (a blocking system call). It is asked only when it can
-//! change the route: mode Only listed or All except, an app list with entries, and no listed
-//! name already decided. The first packet then waits ([`Verdict::NeedApp`]); the caller looks
-//! the program up on another thread and passes the answer to [`Splitter::resolve_app`], which
-//! hands back the held packets with their route. The wait is bounded: a few packets per flow,
-//! a cap on waiting flows and bytes, and [`PENDING_WAIT`] at most ([`Splitter::expire_pending`]).
+//! change the route or the treatment: mode Only listed or All except, an app list with entries,
+//! and no listed name already decided; or bonding for listed programs, on a flow not already
+//! direct by the lists; or, in any mode but Off, a games list. The first packet then waits
+//! ([`Verdict::NeedApp`]); the caller looks the program up on another thread and passes the
+//! answer to [`Splitter::resolve_app`], which hands back the held packets with their route. The
+//! wait is bounded: a few packets per flow, a cap on waiting flows and bytes, and
+//! [`PENDING_WAIT`] at most ([`Splitter::expire_pending`]).
 //!
 //! The caller forwards [`ipv4_packet`] (the packet without trailing bytes) and calls
 //! [`Splitter::sweep`] every 5 to 10 seconds. IPv6 is not handled here.
@@ -46,16 +54,17 @@
 //! says so: a reply on a live tunnel flow, or an ICMP error about one. The server could send
 //! anything; this keeps it as closed as the home router keeps the internet.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use linkfuse_core::config::TunnelMode;
+use linkfuse_core::config::{GameRouteChoice, TunnelMode};
+use linkfuse_core::game_routes::{Learned, SharedGameRoutes};
 use linkfuse_core::procinfo::Proto;
-use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
+use linkfuse_core::tunnel_rules::{LiveRules, Treatment, TunnelRules};
 
 use crate::dns::{ADAPTER_DNS, is_doh_endpoint};
 use crate::flows::in_net;
@@ -117,6 +126,9 @@ pub const FRAGMENTS_MAX: usize = 1024;
 /// or an IMAP IDLE client's after up to about 29 minutes. As many are remembered as the flow
 /// table holds flows.
 pub const FORGOTTEN_TCP_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Most entries [`Splitter::game_destinations`] returns.
+pub const GAME_DESTINATIONS_MAX: usize = 256;
 
 /// Where a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,10 +351,63 @@ pub fn decide(
     if builtin_direct(dst, server, own_net) || !tunnel_up {
         return Route::Direct;
     }
-    if app.is_none() && rules.mode() == TunnelMode::AllExcept && rules.has_apps() {
+    if app.is_none() && rules.mode() == TunnelMode::AllExcept && rules.has_tunnel_apps() {
         return Route::Direct;
     }
     if rules.wants_tunnel_for(app, names) { Route::Tunnel } else { Route::Direct }
+}
+
+/// How a new flow goes: its route, its treatment in the tunnel, and the listed game it
+/// belongs to (if any; kept for measuring the game's routes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub route: Route,
+    /// The default (nothing special) for a direct flow.
+    pub treatment: Treatment,
+    pub game: Option<Arc<str>>,
+}
+
+impl Decision {
+    fn direct(game: Option<Arc<str>>) -> Self {
+        Self { route: Route::Direct, treatment: Treatment::default(), game }
+    }
+}
+
+/// [`decide`] with the listed games and the treatment: the built-in direct list, fail-open
+/// while the tunnel is not up and mode Off come first (all direct). Then a listed game takes
+/// its route: through the server with send twice on, or when set to "server", or set to
+/// "auto" and `learned` says so; else direct. Any other flow is decided by [`decide`]. A flow
+/// through the tunnel gets the rules' [`TunnelRules::treatment`] for `app`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_flow(
+    rules: &TunnelRules,
+    learned: impl Fn(&str) -> Learned,
+    dst: Ipv4Addr,
+    app: Option<&str>,
+    names: &[Arc<str>],
+    tunnel_up: bool,
+    server: Option<Ipv4Addr>,
+    own_net: (Ipv4Addr, u8),
+) -> Decision {
+    if builtin_direct(dst, server, own_net) || !tunnel_up || rules.mode() == TunnelMode::Off {
+        return Decision::direct(None);
+    }
+    if let Some((game, choice)) = app.and_then(|a| rules.listed_game(a)) {
+        let via_server = rules.send_twice()
+            || match choice {
+                GameRouteChoice::Server => true,
+                GameRouteChoice::Direct => false,
+                GameRouteChoice::Auto => learned(&game) == Learned::Server,
+            };
+        if !via_server {
+            return Decision::direct(Some(game));
+        }
+        return Decision { route: Route::Tunnel, treatment: rules.treatment(app), game: Some(game) };
+    }
+    match decide(rules, dst, app, names, tunnel_up, server, own_net) {
+        Route::Tunnel => Decision { route: Route::Tunnel, treatment: rules.treatment(app), game: None },
+        Route::Direct => Decision::direct(None),
+    }
 }
 
 /// Whether a new flow to `dst` must be refused because it goes to a public encrypted DNS
@@ -357,11 +422,29 @@ pub fn refuse_doh(rules: &TunnelRules, dst: impl Into<SocketAddr>, proto: u8) ->
         && is_doh_endpoint(dst.ip(), dst.port())
 }
 
-/// Whether finding the program could change a new flow's route (see the module docs).
+/// Whether finding the program could change a new flow's route or treatment (see the module
+/// docs).
 fn needs_app(rules: &TunnelRules, names: &[Arc<str>]) -> bool {
-    matches!(rules.mode(), TunnelMode::OnlyListed | TunnelMode::AllExcept)
-        && rules.has_apps()
-        && !rules.is_listed(None, names)
+    let mode = rules.mode();
+    if mode == TunnelMode::Off {
+        return false;
+    }
+    // A listed game takes its own route, whatever the lists say.
+    if rules.has_games() {
+        return true;
+    }
+    let listed = rules.is_listed(None, names);
+    let list_mode = matches!(mode, TunnelMode::OnlyListed | TunnelMode::AllExcept);
+    // Direct by the lists whatever the program: then it can't matter.
+    let surely_direct = match mode {
+        TunnelMode::OnlyListed => !listed && !rules.has_tunnel_apps(),
+        TunnelMode::AllExcept => listed,
+        _ => false,
+    };
+    if surely_direct {
+        return false;
+    }
+    rules.bonds_by_app() || (list_mode && rules.has_tunnel_apps() && !listed)
 }
 
 /// What the TCP flow table knows of a connection's end.
@@ -390,6 +473,10 @@ impl TcpEnd {
 #[derive(Debug)]
 struct Flow {
     route: Route,
+    /// How the tunnel treats it (the default for a direct flow).
+    treatment: Treatment,
+    /// The listed game it belongs to.
+    game: Option<Arc<str>>,
     last_seen: Instant,
     /// Its key in `FlowTable::lru`.
     seq: u64,
@@ -510,6 +597,11 @@ impl FlowTable {
     /// `None` when the flow is unknown or has expired (it is then forgotten), and for a new
     /// connection (SYN without ACK) on the ports of an ended one: the caller decides again.
     pub fn outbound(&mut self, key: FlowKey, flags: TcpFlags, now: Instant) -> Option<Route> {
+        self.outbound_treated(key, flags, now).map(|(route, _)| route)
+    }
+
+    /// [`FlowTable::outbound`] with the flow's treatment.
+    pub fn outbound_treated(&mut self, key: FlowKey, flags: TcpFlags, now: Instant) -> Option<(Route, Treatment)> {
         let udp_idle = self.udp_idle;
         let flow = self.flows.get_mut(&key)?;
         let reused = key.proto == TCP && flow.end.ended() && flags.syn && !flags.ack;
@@ -524,13 +616,21 @@ impl FlowTable {
             flow.end.rst_out |= flags.rst;
             flow.syn_only &= flags.opens();
         }
-        let route = flow.route;
+        let found = (flow.route, flow.treatment);
         seen(&mut self.lru, &mut self.next, key, flow, now);
-        Some(route)
+        Some(found)
     }
 
-    /// Stores the route of a new flow, from its first packet (with `flags`).
+    /// Stores the route of a new flow, from its first packet (with `flags`), with no special
+    /// treatment and no game.
     pub fn insert(&mut self, key: FlowKey, route: Route, flags: TcpFlags, now: Instant) {
+        let decision = Decision { route, treatment: Treatment::default(), game: None };
+        self.insert_decision(key, decision, flags, now);
+    }
+
+    /// Stores how a new flow goes, from its first packet (with `flags`).
+    pub fn insert_decision(&mut self, key: FlowKey, decision: Decision, flags: TcpFlags, now: Instant) {
+        let Decision { route, treatment, game } = decision;
         self.remove(&key);
         if self.flows.len() >= self.max {
             if self.last_sweep.is_none_or(|last| now.saturating_duration_since(last) >= SWEEP_EVERY) {
@@ -548,8 +648,23 @@ impl FlowTable {
         self.next += 1;
         let end = TcpEnd { fin_out: flags.fin, rst_out: flags.rst, ..TcpEnd::default() };
         let syn_only = key.proto == TCP && flags.opens();
-        self.flows.insert(key, Flow { route, last_seen: now, seq, sequenced: now, end, replied: false, syn_only });
+        let flow = Flow { route, treatment, game, last_seen: now, seq, sequenced: now, end, replied: false, syn_only };
+        self.flows.insert(key, flow);
         self.lru.insert(seq, key);
+    }
+
+    /// The listed games of the live flows, with each remote address they talk to: every
+    /// address once per game, sorted, at most [`GAME_DESTINATIONS_MAX`]. Changes nothing.
+    pub fn game_destinations(&self, now: Instant) -> Vec<(Arc<str>, Ipv4Addr)> {
+        let mut found = BTreeSet::new();
+        for (key, flow) in &self.flows {
+            if let Some(game) = &flow.game
+                && !flow.expired(key.proto, self.udp_idle, now)
+            {
+                found.insert((Arc::clone(game), *key.dst.ip()));
+            }
+        }
+        found.into_iter().take(GAME_DESTINATIONS_MAX).collect()
     }
 
     /// Notes a packet that the remote side sent back to the program (its addresses swapped):
@@ -760,8 +875,8 @@ fn fragment_table() -> FragmentTable {
 pub enum Verdict {
     /// Hand it to the TCP/IP stack (direct, or not a flow the splitter decides).
     Stack,
-    /// Send it through the tunnel.
-    Tunnel,
+    /// Send it through the tunnel, treated as its flow is.
+    Tunnel(Treatment),
     /// A question to the adapter's DNS server (UDP to [`ADAPTER_DNS`] port 53).
     Dns,
     /// Answer this TCP packet with a reset, and drop it: a connection to an encrypted DNS
@@ -783,6 +898,8 @@ pub enum Verdict {
 pub struct Released {
     pub key: FlowKey,
     pub route: Route,
+    /// How the tunnel treats them (the default when they go direct).
+    pub treatment: Treatment,
     pub packets: Vec<Vec<u8>>,
 }
 
@@ -830,6 +947,8 @@ pub struct Splitter {
     /// While the tunnel is down: since when (first seen), and whether its flows were forgotten
     /// after the grace.
     down: Option<Outage>,
+    /// The routes learned for games set to "auto".
+    game_routes: SharedGameRoutes,
 }
 
 /// The tunnel is down (see [`Splitter::watch_tunnel`]).
@@ -861,7 +980,21 @@ impl Splitter {
             fragments: fragment_table(),
             reply_fragments: fragment_table(),
             down: None,
+            game_routes: SharedGameRoutes::default(),
         }
+    }
+
+    /// Reads the routes learned for games set to "auto" from `routes` (without it, such a game
+    /// goes direct). Whoever measures them records them there; new flows see them at once.
+    pub fn with_game_routes(mut self, routes: SharedGameRoutes) -> Self {
+        self.game_routes = routes;
+        self
+    }
+
+    /// The listed games of the live flows, with each remote address they talk to (see
+    /// [`FlowTable::game_destinations`]).
+    pub fn game_destinations(&self, now: Instant) -> Vec<(Arc<str>, Ipv4Addr)> {
+        self.flows.game_destinations(now)
     }
 
     /// Whether the tunnel is up now. Notes when it was first seen down.
@@ -923,20 +1056,24 @@ impl Splitter {
         if self.pending.contains_key(&key) {
             return self.hold(key, pkt);
         }
-        if let Some(route) = self.flows.outbound(key, flags, now) {
-            return verdict(route);
+        if let Some((route, treatment)) = self.flows.outbound_treated(key, flags, now) {
+            return verdict(route, treatment);
         }
         self.new_flow(key, flags, pkt, now)
     }
 
-    /// The route for `key` by the current state: direct for a source outside the adapter's
-    /// own subnet, else [`decide`].
-    fn choose(&self, rules: &TunnelRules, key: FlowKey, app: Option<&str>, names: &[Arc<str>], up: bool) -> Route {
+    /// How `key` goes by the current state: direct for a source outside the adapter's own
+    /// subnet, else [`decide_flow`].
+    fn choose(&self, rules: &TunnelRules, key: FlowKey, app: Option<&str>, names: &[Arc<str>], up: bool) -> Decision {
         let SplitterConfig { server, own_net, .. } = self.config;
         if !in_net(*key.src.ip(), own_net.0, own_net.1) {
-            return Route::Direct;
+            return Decision::direct(None);
         }
-        decide(rules, *key.dst.ip(), app, names, up, server, own_net)
+        let learned = |game: &str| match self.game_routes.read() {
+            Ok(routes) => routes.route(game),
+            Err(poisoned) => poisoned.into_inner().route(game),
+        };
+        decide_flow(rules, learned, *key.dst.ip(), app, names, up, server, own_net)
     }
 
     fn new_flow(&mut self, key: FlowKey, flags: TcpFlags, pkt: &[u8], now: Instant) -> Verdict {
@@ -990,9 +1127,10 @@ impl Splitter {
             self.pending.insert(key, Pending { since: now, packets: vec![pkt.to_vec()], bytes: pkt.len() });
             return Verdict::NeedApp(key);
         }
-        let route = self.choose(&rules, key, None, &names, up);
-        self.flows.insert(key, route, flags, now);
-        verdict(route)
+        let decision = self.choose(&rules, key, None, &names, up);
+        let (route, treatment) = (decision.route, decision.treatment);
+        self.flows.insert_decision(key, decision, flags, now);
+        verdict(route, treatment)
     }
 
     /// Holds one more packet of a waiting flow, if it may.
@@ -1014,8 +1152,8 @@ impl Splitter {
         if self.pending.contains_key(&key) {
             return self.hold(key, pkt);
         }
-        match self.flows.outbound(key, TcpFlags::default(), now) {
-            Some(route) => verdict(route),
+        match self.flows.outbound_treated(key, TcpFlags::default(), now) {
+            Some((route, treatment)) => verdict(route, treatment),
             // A forgotten connection of the tunnel: a later fragment has no TCP header to answer
             // with a reset, so it is only dropped.
             None if self.flows.was_forgotten(key, now) => Verdict::Drop,
@@ -1033,24 +1171,25 @@ impl Splitter {
         let rules = self.rules.get();
         let up = self.tunnel_is_up(now);
         let names = if up { (self.names_of)(*key.dst.ip()) } else { Vec::new() };
-        let route = self.choose(&rules, key, app, &names, up);
-        let mut first = true;
+        let decision = self.choose(&rules, key, app, &names, up);
+        let (route, treatment) = (decision.route, decision.treatment);
+        let mut decision = Some(decision);
         for pkt in &pending.packets {
             if let Some((Parsed::Flow(k, flags), _, _)) = parse(pkt)
                 && k == key
             {
-                if first {
-                    self.flows.insert(key, route, flags, now);
-                    first = false;
-                } else {
-                    self.flows.outbound(key, flags, now);
+                match decision.take() {
+                    Some(d) => self.flows.insert_decision(key, d, flags, now),
+                    None => {
+                        self.flows.outbound(key, flags, now);
+                    }
                 }
             }
         }
-        if first {
-            self.flows.insert(key, route, TcpFlags::default(), now);
+        if let Some(d) = decision {
+            self.flows.insert_decision(key, d, TcpFlags::default(), now);
         }
-        Some(Released { key, route, packets: pending.packets })
+        Some(Released { key, route, treatment, packets: pending.packets })
     }
 
     /// Decides, without their program, the flows that waited [`PENDING_WAIT`] or longer, and
@@ -1216,9 +1355,9 @@ impl Splitter {
     }
 }
 
-fn verdict(route: Route) -> Verdict {
+fn verdict(route: Route, treatment: Treatment) -> Verdict {
     match route {
-        Route::Tunnel => Verdict::Tunnel,
+        Route::Tunnel => Verdict::Tunnel(treatment),
         Route::Direct => Verdict::Stack,
     }
 }

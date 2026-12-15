@@ -10,7 +10,10 @@
 //! While running, the tunnel can change without restarting whole-system mode:
 //!
 //! - [`Engine::set_tunnel_rules`]: mode and list edits. The live rules are swapped; a change
-//!   between Off and another mode also stops or starts the client.
+//!   between Off and another mode also stops or starts the client. `tunnel.priority` applies
+//!   from the next client (a running one keeps its own).
+//! - [`Engine::set_bonding_and_games`]: `[bonding]` and `[games]` edits. The live rules are
+//!   swapped, and the capped links that may carry bonded traffic change for the running client.
 //! - [`Engine::restart_tunnel`]: server or key edits. The record and the key are read again
 //!   and the client replaced (only the client: the adapter, routes and connections stay). A
 //!   client that already uses the same server and keys keeps running, unless it is unavailable.
@@ -29,14 +32,16 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use linkfuse_core::config::{TunnelConfig, TunnelMode};
+use linkfuse_core::config::{BondingConfig, Config, GamesConfig, TunnelConfig, TunnelMode};
+use linkfuse_core::game_routes::{GameRoutes, SharedGameRoutes};
 use linkfuse_core::tunnel_rules::{LiveRules, TunnelRules};
 use linkfuse_core::usage::Tracker;
-use linkfuse_tun::TunnelSetup;
-use linkfuse_tun::tunnel::{TunnelParams, TunnelSlot, TunnelState};
+use linkfuse_core::LinkTable;
+use linkfuse_tun::tunnel::{ClientOptions, TunnelParams, TunnelSlot, TunnelState};
+use linkfuse_tun::{TunnelSetup, default_client_options};
 use linkfuse_wire::keys::PublicKey;
 
 use crate::pairing_record::{self, PairingCheck, PairingStore};
@@ -90,6 +95,52 @@ pub(crate) struct TunnelPart {
     pub(crate) refused: Option<String>,
     /// Why the tunnel was asked for at start but isn't used (see [`start_warning`]).
     pub(crate) warning: Option<String>,
+    /// What the tunnel's traffic needs beyond the rules (0.8); with the slot.
+    pub(crate) traffic: Option<Traffic>,
+}
+
+/// The tunnel's 0.8 parts that live as long as whole-system mode: what each new client gets,
+/// and the routes learned for games.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the game route measurement (0.8 Task 9) records and saves them"))]
+pub(crate) struct Traffic {
+    /// `tunnel.priority` for the next client (a running one keeps its own).
+    pub(crate) priority: Arc<AtomicBool>,
+    /// The routes learned for games set to "auto", which the splitter reads.
+    pub(crate) game_routes: SharedGameRoutes,
+    /// Where they are saved (`game-routes.toml`). `None`: not kept.
+    pub(crate) game_routes_path: Option<PathBuf>,
+}
+
+/// The routes learned for games, from `path` (empty without one, or when it is missing or
+/// damaged).
+pub(crate) fn load_game_routes(path: Option<&Path>) -> SharedGameRoutes {
+    Arc::new(RwLock::new(path.map(GameRoutes::load).unwrap_or_default()))
+}
+
+/// Gives `setup` the full rules (`[tunnel]`, `[bonding]` and `[games]` of `config`), the
+/// options of each new client, and the learned game routes. A client's capped links that may
+/// carry bonded traffic are asked from `table` at each use, so a settings change (or a cap that
+/// followed a phone) reaches a running client. Its priority is fixed when it starts.
+pub(crate) fn with_traffic(
+    setup: &mut TunnelSetup,
+    config: &Config,
+    table: &Arc<LinkTable>,
+    game_routes: SharedGameRoutes,
+    game_routes_path: Option<PathBuf>,
+) -> Traffic {
+    setup.rules = Arc::new(LiveRules::new(rules_for(&config.tunnel, &config.bonding, &config.games)));
+    let priority = Arc::new(AtomicBool::new(config.tunnel.priority));
+    let (links, wanted) = (Arc::clone(table), Arc::clone(&priority));
+    setup.client_options = Arc::new(move || {
+        let links = Arc::clone(&links);
+        ClientOptions {
+            bonding_links: Arc::new(move |name: &str| links.bonding_allowed(name)),
+            priority: wanted.load(Ordering::Relaxed),
+        }
+    });
+    setup.game_routes = Arc::clone(&game_routes);
+    Traffic { priority, game_routes, game_routes_path }
 }
 
 /// Why a whole-system start runs without the tunnel it was asked for: `why` from [`prepare`]
@@ -162,9 +213,9 @@ impl RecordSource {
     }
 }
 
-/// `cfg` with the mode that applies (Off until paired).
-fn rules_for(cfg: &TunnelConfig) -> TunnelRules {
-    TunnelRules::new(&TunnelConfig { mode: cfg.effective_mode(), ..cfg.clone() })
+/// The rules of `cfg` with the mode that applies (Off until paired), with bonding and games.
+fn rules_for(cfg: &TunnelConfig, bonding: &BondingConfig, games: &GamesConfig) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig { mode: cfg.effective_mode(), ..cfg.clone() }, bonding, games)
 }
 
 /// How to reach the server: its address and key from `cfg` (when `record` holds the same),
@@ -234,8 +285,17 @@ pub(crate) fn prepare(
         Ok(params) => {
             let server = Some(params.server);
             let params = (cfg.effective_mode() != TunnelMode::Off).then_some(params);
-            let rules = Arc::new(LiveRules::new(rules_for(cfg)));
-            (Some(TunnelSetup { params, server, rules, day_bytes: Some(day_bytes) }), None)
+            // The `[tunnel]` rules alone; `with_traffic` adds bonding and games.
+            let rules = Arc::new(LiveRules::new(rules_for(cfg, &BondingConfig::default(), &GamesConfig::default())));
+            let setup = TunnelSetup {
+                params,
+                server,
+                rules,
+                day_bytes: Some(day_bytes),
+                client_options: default_client_options(),
+                game_routes: SharedGameRoutes::default(),
+            };
+            (Some(setup), None)
         }
         Err(why) => (None, Some(why)),
     }
@@ -303,11 +363,28 @@ impl Engine {
         }
     }
 
-    /// The slot, with the rules swapped to `cfg`; `None` without the tunnel.
+    /// Bonding and games edits (`[bonding]`, `[games]`), applied to new connections at once: a
+    /// running connection keeps its route and treatment. The capped links that may carry
+    /// bonded traffic change for the running client too. Without the tunnel they are only
+    /// kept, for the next start. Also keeps them as the engine's config.
+    pub fn set_bonding_and_games(&mut self, bonding: &BondingConfig, games: &GamesConfig) {
+        self.config.bonding = bonding.clone();
+        self.config.games = games.clone();
+        self.table.set_bonding_links(&bonding.capped_links);
+        if let Some(rules) = &self.tunnel.rules {
+            rules.replace(rules_for(&self.config.tunnel, bonding, games));
+        }
+    }
+
+    /// The slot, with the rules swapped to `cfg` (and the engine's bonding and games) and its
+    /// priority kept for the next client; `None` without the tunnel.
     fn live_slot(&self, cfg: &TunnelConfig) -> Option<Arc<TunnelSlot>> {
         let slot = self.tunnel.slot.clone()?;
         if let Some(rules) = &self.tunnel.rules {
-            rules.replace(rules_for(cfg));
+            rules.replace(rules_for(cfg, &self.config.bonding, &self.config.games));
+        }
+        if let Some(traffic) = &self.tunnel.traffic {
+            traffic.priority.store(cfg.priority, Ordering::Relaxed);
         }
         Some(slot)
     }
@@ -368,7 +445,7 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::pairing_record::{CHANGED_TEXT, MISSING_TEXT, MemoryStore, PairingRecord};
-    use linkfuse_core::config::{Config, TunnelMode};
+    use linkfuse_core::config::{BondingScope, Config, GameEntry, GameRouteChoice, TunnelMode};
     use linkfuse_core::clock::Date;
     use linkfuse_core::{LinkTable, clock, usage};
     use linkfuse_tun::tunnel::{SlotClient, StartClient, TunnelCounters, TunnelDown, TunnelSlot};
@@ -393,6 +470,7 @@ mod tests {
             server_key: Some(SERVER_KEY.into()),
             apps: Vec::new(),
             domains: domains.iter().map(|d| d.to_string()).collect(),
+            priority: true,
         }
     }
 
@@ -473,14 +551,132 @@ mod tests {
         let record = confirmed(cfg);
         let (setup, why) = prepare(cfg, true, &record, key_path.as_deref(), tracker.tunnel_counter());
         assert!(why.is_none(), "{why:?}");
-        let setup = setup.expect("a tunnel setup");
-        slot.set(setup.params).await;
+        let mut setup = setup.expect("a tunnel setup");
         let config = Config { tunnel: cfg.clone(), ..Config::default() };
-        let mut e = Engine::bare(Arc::new(LinkTable::new(config)), tracker);
+        let table = Arc::new(LinkTable::new(config.clone()));
+        let traffic = with_traffic(&mut setup, &config, &table, SharedGameRoutes::default(), None);
+        slot.set(setup.params).await;
+        let mut e = Engine::bare(table, tracker);
         e.system = true;
-        e.tunnel =
-            TunnelPart { rules: Some(setup.rules), slot: Some(slot), key_path, record, refused: None, warning: None };
+        e.tunnel = TunnelPart {
+            rules: Some(setup.rules),
+            slot: Some(slot),
+            key_path,
+            record,
+            refused: None,
+            warning: None,
+            traffic: Some(traffic),
+        };
         (e, fakes)
+    }
+
+    fn bonding_all(capped_links: &[&str]) -> BondingConfig {
+        BondingConfig {
+            enabled: true,
+            scope: BondingScope::All,
+            apps: Vec::new(),
+            capped_links: capped_links.iter().map(|n| n.to_string()).collect(),
+        }
+    }
+
+    fn one_game() -> GamesConfig {
+        GamesConfig { send_twice: true, apps: vec![GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Auto }] }
+    }
+
+    #[test]
+    fn the_setup_gets_bonding_games_priority_and_the_learned_routes() {
+        let dir = tmp_dir("traffic");
+        let cfg = paired(TunnelMode::All, &[]);
+        let (setup, _) = prepare(&cfg, true, &confirmed(&cfg), Some(&key_in(&dir)), Arc::default());
+        let mut setup = setup.expect("a setup");
+        let config = Config {
+            tunnel: TunnelConfig { priority: false, ..cfg.clone() },
+            bonding: bonding_all(&["Ethernet 3"]),
+            games: one_game(),
+            ..Config::default()
+        };
+        let table = Arc::new(LinkTable::new(config.clone()));
+        let routes = SharedGameRoutes::default();
+        let path = dir.join("game-routes.toml");
+        let traffic = with_traffic(&mut setup, &config, &table, Arc::clone(&routes), Some(path.clone()));
+
+        // The rules know bonding and the games.
+        let rules = setup.rules.get();
+        assert!(rules.treatment(Some("chrome.exe")).bonded);
+        assert_eq!(rules.game("CS2.exe"), Some(GameRouteChoice::Auto));
+        assert!(rules.send_twice());
+        // The splitter reads the same learned routes; Task 9 records and saves them there.
+        assert!(Arc::ptr_eq(&setup.game_routes, &routes));
+        assert!(Arc::ptr_eq(&traffic.game_routes, &routes));
+        assert_eq!(traffic.game_routes_path.as_deref(), Some(path.as_path()));
+
+        // Each client start asks for its options: priority from the settings, and the capped
+        // links that may carry bonded traffic, live from the link table.
+        let options = (setup.client_options)();
+        assert!(!options.priority);
+        assert!((options.bonding_links)("ETHERNET 3"), "any case");
+        assert!(!(options.bonding_links)("Wi-Fi"));
+        table.set_bonding_links(&["Wi-Fi".to_string()]);
+        assert!((options.bonding_links)("wi-fi"), "a settings change reaches a running client");
+        assert!(!(options.bonding_links)("Ethernet 3"));
+        traffic.priority.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!((setup.client_options)().priority, "the next client gets the new priority");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_or_missing_routes_file_starts_empty_and_a_saved_one_loads() {
+        let dir = tmp_dir("routes-load");
+        let path = dir.join("game-routes.toml");
+        assert!(load_game_routes(Some(&path)).read().expect("lock").is_empty(), "missing");
+        assert!(load_game_routes(None).read().expect("lock").is_empty(), "no path");
+        std::fs::write(&path, "not toml [").expect("write");
+        assert!(load_game_routes(Some(&path)).read().expect("lock").is_empty(), "damaged");
+        let mut learned = linkfuse_core::game_routes::GameRoutes::default();
+        learned.record("cs2.exe", std::time::Duration::from_millis(50), std::time::Duration::from_millis(20));
+        learned.save(&path).expect("save");
+        let loaded = load_game_routes(Some(&path));
+        assert_eq!(loaded.read().expect("lock").route("cs2.exe"), linkfuse_core::game_routes::Learned::Server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bonding_and_games_change_live_and_keep_with_tunnel_edits() {
+        let dir = tmp_dir("bonding-live");
+        let cfg = paired(TunnelMode::All, &[]);
+        let (mut e, fakes) = engine(&cfg, Some(key_in(&dir)), tracker()).await;
+        let rules = Arc::clone(e.tunnel.rules.as_ref().expect("rules"));
+        assert!(!rules.get().treatment(None).bonded, "off by default");
+
+        e.set_bonding_and_games(&bonding_all(&["Ethernet 3"]), &one_game());
+        assert!(rules.get().treatment(None).bonded, "new flows are bonded at once");
+        assert_eq!(rules.get().game("cs2.exe"), Some(GameRouteChoice::Auto));
+        assert!(e.table().bonding_allowed("ethernet 3"));
+        assert_eq!(e.config().bonding, bonding_all(&["Ethernet 3"]));
+        assert_eq!(e.config().games, one_game());
+
+        // A tunnel edit keeps them, and takes the new priority for the next client.
+        let quiet = TunnelConfig { priority: false, ..paired(TunnelMode::AllExcept, &["klikbca.com"]) };
+        assert_eq!(e.set_tunnel_rules(&quiet).await, TunnelChange::Applied);
+        assert!(rules.get().treatment(None).bonded);
+        assert!(rules.get().send_twice());
+        let traffic = e.tunnel.traffic.as_ref().expect("traffic");
+        assert!(!traffic.priority.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(fakes.started.load(Ordering::SeqCst), 1, "no new client for a rules edit");
+
+        // Off again.
+        e.set_bonding_and_games(&BondingConfig::default(), &GamesConfig::default());
+        assert!(!rules.get().treatment(None).bonded && !rules.get().has_games());
+        assert!(!e.table().bonding_allowed("Ethernet 3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bonding_and_games_without_the_tunnel_are_kept_for_the_next_start() {
+        let mut e = Engine::bare(Arc::new(LinkTable::new(Config::default())), tracker());
+        e.set_bonding_and_games(&bonding_all(&["Ethernet 3"]), &one_game());
+        assert_eq!(e.config().bonding, bonding_all(&["Ethernet 3"]));
+        assert!(e.table().bonding_allowed("Ethernet 3"));
     }
 
     fn tracker() -> usage::Tracker {
@@ -1020,7 +1216,7 @@ mod tests {
         assert!(!setup.rules.get().wants_tunnel(None, Some("b.com")));
         let mut unpaired = paired(TunnelMode::All, &[]);
         unpaired.server_key = None;
-        assert_eq!(rules_for(&unpaired).mode(), TunnelMode::Off);
+        assert_eq!(rules_for(&unpaired, &BondingConfig::default(), &GamesConfig::default()).mode(), TunnelMode::Off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

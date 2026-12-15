@@ -34,6 +34,11 @@ pub fn tunnel_key_path() -> Option<PathBuf> {
     appdata("tunnel-key.bin")
 }
 
+/// `%APPDATA%\LinkFuse\game-routes.toml`: the routes learned for games set to "auto".
+pub fn game_routes_path() -> Option<PathBuf> {
+    appdata("game-routes.toml")
+}
+
 /// `%LOCALAPPDATA%\LinkFuse\linkfuse.log`: the console app's log (`--log`), replaced on each
 /// start.
 pub fn log_path() -> Option<PathBuf> {

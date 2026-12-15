@@ -2,14 +2,15 @@
 //!
 //! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights`,
 //! `links.data_saver`, `links.exclude`, `notifications.enabled`, the entries of
-//! `[links.data_caps]`, and `tunnel.mode`, `tunnel.server`, `tunnel.server_key`, `tunnel.apps`
-//! and `tunnel.domains`. Comments, ordering and every other setting are kept (`toml_edit`). The
+//! `[links.data_caps]`, `tunnel.mode`, `tunnel.server`, `tunnel.server_key`, `tunnel.apps`,
+//! `tunnel.domains` and `tunnel.priority`, and the keys of `[bonding]` and `[games]` (0.8).
+//! Comments, ordering and every other setting are kept (`toml_edit`). The
 //! result must pass [`Config::from_toml`] before it is written; the file is written atomically
 //! (temp file + rename, without following links) and the previous version is kept as `.bak`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use linkfuse_core::Config;
-use linkfuse_core::config::{DataSaver, Ipv6Mode, TunnelMode};
+use linkfuse_core::config::{BondingConfig, DataSaver, GameEntry, GamesConfig, Ipv6Mode, TunnelMode};
 use linkfuse_core::safe_write;
 use linkfuse_core::tunnel_rules::SUGGESTED_DIRECT_DOMAINS;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,12 @@ pub struct Settings {
     pub tunnel_apps: Vec<String>,
     /// Domains the tunnel mode's list names (`tunnel.domains`), lower-case.
     pub tunnel_domains: Vec<String>,
+    /// Interactive packets go first in the tunnel (`tunnel.priority`).
+    pub tunnel_priority: bool,
+    /// `[bonding]`.
+    pub bonding: BondingConfig,
+    /// `[games]`.
+    pub games: GamesConfig,
 }
 
 impl Settings {
@@ -67,6 +74,9 @@ impl Settings {
             tunnel_server_key: cfg.tunnel.server_key.clone(),
             tunnel_apps: cfg.tunnel.apps.clone(),
             tunnel_domains: cfg.tunnel.domains.clone(),
+            tunnel_priority: cfg.tunnel.priority,
+            bonding: cfg.bonding.clone(),
+            games: cfg.games.clone(),
         }
     }
 
@@ -84,7 +94,8 @@ impl Settings {
     }
 
     /// Give the daily cap of adapter `from` to adapter `to` (a phone that Windows renamed).
-    /// Returns false, changing nothing, if `from` has no cap or `to` already has one.
+    /// Returns false, changing nothing, if `from` has no cap or `to` already has one. Its entry
+    /// in `bonding.capped_links`, if any, follows it (and goes if `to` is already listed).
     pub fn move_cap(&mut self, from: &str, to: &str) -> bool {
         let Some(key) = self.data_caps.keys().find(|k| k.eq_ignore_ascii_case(from)).cloned() else { return false };
         if self.data_caps.keys().any(|k| k.eq_ignore_ascii_case(to)) {
@@ -92,6 +103,14 @@ impl Settings {
         }
         let Some(mib) = self.data_caps.remove(&key) else { return false };
         self.data_caps.insert(to.to_string(), mib);
+        let links = &mut self.bonding.capped_links;
+        if let Some(i) = links.iter().position(|n| n.eq_ignore_ascii_case(from)) {
+            if links.iter().any(|n| n.eq_ignore_ascii_case(to)) {
+                links.remove(i);
+            } else {
+                links[i] = to.to_string();
+            }
+        }
         true
     }
 }
@@ -117,8 +136,9 @@ pub fn move_cap(path: &Path, from: &str, to: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Rename the key `from` in `[links.data_caps]` to `to`, keeping its comments and value. `None`
-/// if the file doesn't have it in that form (for example an inline table).
+/// Rename the key `from` in `[links.data_caps]` to `to`, keeping its comments and value, and its
+/// entry in `bonding.capped_links` (see [`Settings::move_cap`]). `None` if the file doesn't have
+/// them in that form (for example an inline table).
 fn rename_cap_key(original: &str, from: &str, to: &str) -> Option<String> {
     let mut doc: DocumentMut = original.parse().ok()?;
     let caps = doc.get_mut("links")?.get_mut("data_caps")?.as_table_mut()?;
@@ -126,6 +146,21 @@ fn rename_cap_key(original: &str, from: &str, to: &str) -> Option<String> {
     let decor = caps.key(&old)?.leaf_decor().clone();
     let item = caps.remove(&old)?;
     caps.insert_formatted(&toml_edit::Key::new(to).with_leaf_decor(decor), item);
+    let listed = doc.get_mut("bonding").and_then(|b| b.get_mut("capped_links")).and_then(Item::as_array_mut);
+    if let Some(links) = listed {
+        let is = |v: &Value, name: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
+        let at = links.iter().position(|v| is(v, from));
+        if let Some(i) = at {
+            let listed = links.iter().any(|v| is(v, to));
+            if listed {
+                links.remove(i);
+            } else if let Some(v) = links.get_mut(i) {
+                let decor = v.decor().clone();
+                *v = Value::from(to);
+                *v.decor_mut() = decor;
+            }
+        }
+    }
     Some(doc.to_string())
 }
 
@@ -299,6 +334,8 @@ fn apply_lf(original: &str, s: &Settings) -> Result<String> {
         }
     }
     apply_tunnel(root, s, current.as_ref())?;
+    apply_bonding(root, s, current.as_ref())?;
+    apply_games(root, s, current.as_ref())?;
 
     let text = doc.to_string();
     Config::from_toml(&text).context("the new settings are not valid")?;
@@ -348,16 +385,96 @@ fn apply_tunnel(root: &mut dyn TableLike, s: &Settings, current: Option<&Setting
         let comment = "# Domains, like \"klikbca.com\". \"*.go.id\" matches names below go.id, not go.id itself.";
         edits.push(("domains", list(&s.tunnel_domains), comment));
     }
-    if edits.is_empty() || (edits.iter().all(|(_, v, _)| v.is_none()) && root.get("tunnel").is_none()) {
+    if changed(&|c| c.tunnel_priority == s.tunnel_priority) {
+        let comment = "# Small and interactive packets (and listed games) go before bulk traffic in the tunnel.";
+        edits.push(("priority", Some(s.tunnel_priority.into()), comment));
+    }
+    apply_table(root, "tunnel", TUNNEL_COMMENT, edits)
+}
+
+/// The comment above a `[bonding]` table that [`apply`] creates.
+const BONDING_COMMENT: &str =
+    "\n# Bonding: one connection through the tunnel over several links at once. See linkfuse.example.toml.\n";
+/// The comment above a `[games]` table that [`apply`] creates.
+const GAMES_COMMENT: &str = "\n# Listed games: their own route, and first in the tunnel. See linkfuse.example.toml.\n";
+
+/// Write the `[bonding]` keys whose setting differs from `current` (all of them if `None`).
+fn apply_bonding(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings>) -> Result<()> {
+    let (b, old) = (&s.bonding, current.map(|c| &c.bonding));
+    let changed = |f: &dyn Fn(&BondingConfig) -> bool| old.is_none_or(|o| !f(o));
+    let mut edits: Vec<(&str, Option<Value>, &str)> = Vec::new();
+    if changed(&|o| o.enabled == b.enabled) {
+        let comment = "# Bonding (whole-system mode with the tunnel, needs a LinkFuse 0.8 server). Off by default.";
+        edits.push(("enabled", Some(b.enabled.into()), comment));
+    }
+    if changed(&|o| o.scope == b.scope) {
+        let comment = "# Which tunnelled connections are bonded: \"all\", or \"listed\" (only the programs in apps).";
+        edits.push(("scope", Some(b.scope.as_str().into()), comment));
+    }
+    if changed(&|o| o.apps == b.apps) {
+        edits.push(("apps", Some(Value::Array(tunnel_list(&b.apps))), "# Programs bonded with scope = \"listed\"."));
+    }
+    if changed(&|o| o.capped_links == b.capped_links) {
+        let comment = "# Connections with a daily cap that may carry bonded traffic and second copies, by name.";
+        edits.push(("capped_links", Some(Value::Array(tunnel_list(&b.capped_links))), comment));
+    }
+    apply_table(root, "bonding", BONDING_COMMENT, edits)
+}
+
+/// Write the `[games]` keys whose setting differs from `current` (all of them if `None`).
+fn apply_games(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings>) -> Result<()> {
+    let (g, old) = (&s.games, current.map(|c| &c.games));
+    let changed = |f: &dyn Fn(&GamesConfig) -> bool| old.is_none_or(|o| !f(o));
+    let mut edits: Vec<(&str, Option<Value>, &str)> = Vec::new();
+    if changed(&|o| o.apps == g.apps) {
+        let comment = "# Games by file name, each with its route: \"auto\", \"direct\" or \"server\".";
+        edits.push(("apps", Some(Value::Array(games_list(&g.apps))), comment));
+    }
+    if changed(&|o| o.send_twice == g.send_twice) {
+        let comment = "# Send every listed game's packets over two links at once (always through the server).";
+        edits.push(("send_twice", Some(g.send_twice.into()), comment));
+    }
+    apply_table(root, "games", GAMES_COMMENT, edits)
+}
+
+/// `games.apps` as a TOML array of inline tables, laid out like [`tunnel_list`].
+fn games_list(games: &[GameEntry]) -> Array {
+    let mut a = Array::new();
+    for g in games {
+        let mut t = toml_edit::InlineTable::new();
+        t.insert("name", g.name.as_str().into());
+        t.insert("route", g.route.as_str().into());
+        a.push(t);
+    }
+    if games.len() > ONE_LINE_LIST_MAX {
+        for v in a.iter_mut() {
+            v.decor_mut().set_prefix("\n    ");
+            v.decor_mut().set_suffix("");
+        }
+        a.set_trailing_comma(true);
+        a.set_trailing("\n");
+    }
+    a
+}
+
+/// Apply `edits` (key, new value or `None` to remove it, comment for a new key) to the table
+/// `name`, made with `table_comment` above it if missing. A new key gets its comment above it.
+fn apply_table(
+    root: &mut dyn TableLike,
+    name: &str,
+    table_comment: &str,
+    edits: Vec<(&str, Option<Value>, &str)>,
+) -> Result<()> {
+    if edits.is_empty() || (edits.iter().all(|(_, v, _)| v.is_none()) && root.get(name).is_none()) {
         return Ok(());
     }
-    if root.get("tunnel").is_none() {
+    if root.get(name).is_none() {
         let mut t = toml_edit::Table::new();
-        t.decor_mut().set_prefix(TUNNEL_COMMENT);
-        root.insert("tunnel", Item::Table(t));
+        t.decor_mut().set_prefix(table_comment);
+        root.insert(name, Item::Table(t));
     }
-    make_explicit(root, "tunnel");
-    let t = child_table(root, "tunnel")?;
+    make_explicit(root, name);
+    let t = child_table(root, name)?;
     for (key, v, comment) in edits {
         match v {
             None => {
@@ -436,6 +553,17 @@ fn merge_changes(file: &Settings, loaded: &Settings, s: &Settings) -> Settings {
         tunnel_server_key: file.tunnel_server_key.clone(),
         tunnel_apps: pick(&file.tunnel_apps, &loaded.tunnel_apps, &s.tunnel_apps),
         tunnel_domains: pick(&file.tunnel_domains, &loaded.tunnel_domains, &s.tunnel_domains),
+        tunnel_priority: pick(&file.tunnel_priority, &loaded.tunnel_priority, &s.tunnel_priority),
+        bonding: BondingConfig {
+            enabled: pick(&file.bonding.enabled, &loaded.bonding.enabled, &s.bonding.enabled),
+            scope: pick(&file.bonding.scope, &loaded.bonding.scope, &s.bonding.scope),
+            apps: pick(&file.bonding.apps, &loaded.bonding.apps, &s.bonding.apps),
+            capped_links: pick(&file.bonding.capped_links, &loaded.bonding.capped_links, &s.bonding.capped_links),
+        },
+        games: GamesConfig {
+            send_twice: pick(&file.games.send_twice, &loaded.games.send_twice, &s.games.send_twice),
+            apps: pick(&file.games.apps, &loaded.games.apps, &s.games.apps),
+        },
     }
 }
 
@@ -479,6 +607,7 @@ fn write(path: &Path, previous: Option<&str>, text: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::logfile::tests::skip_or_fail;
+    use linkfuse_core::config::{BondingScope, GameRouteChoice};
 
     const USER_FILE: &str = "# My LinkFuse settings\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n\n[proxy]\nsocks_listen = \"127.0.0.1:1080\" # keep\n";
 
@@ -506,6 +635,9 @@ mod tests {
             tunnel_server_key: None,
             tunnel_apps: Vec::new(),
             tunnel_domains: Vec::new(),
+            tunnel_priority: true,
+            bonding: BondingConfig::default(),
+            games: GamesConfig::default(),
         }
     }
 
@@ -1063,6 +1195,142 @@ mod tests {
         s.data_caps.insert("Ethernet 3".into(), 10);
         assert!(!s.move_cap("Ethernet 3", "ETHERNET 4"));
         assert_eq!(s.data_caps.get("Ethernet 4"), Some(&1024));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 0.7.1 file: no `[bonding]`, no `[games]`, no `tunnel.priority`.
+    const OLD_FILE: &str = "# mine\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n\n\
+        [tunnel]\n# my server\nmode = \"all_except\"\napps = [\"discord.exe\"] # chat\n";
+
+    fn game_entries(list: &[(&str, GameRouteChoice)]) -> Vec<GameEntry> {
+        list.iter().map(|(n, r)| GameEntry { name: n.to_string(), route: *r }).collect()
+    }
+
+    #[test]
+    fn settings_editor_keeps_comments_for_new_keys() {
+        for crlf in [false, true] {
+            let original = if crlf { OLD_FILE.replace('\n', "\r\n") } else { OLD_FILE.to_string() };
+            let same = Settings::from_config(&Config::from_toml(&original).expect("valid"));
+            assert!(same.tunnel_priority, "priority on by default");
+            assert_eq!((&same.bonding, &same.games), (&BondingConfig::default(), &GamesConfig::default()));
+            assert_eq!(apply(&original, &same).expect("apply"), original, "unchanged: byte for byte");
+
+            let mut s = same.clone();
+            s.tunnel_priority = false;
+            s.bonding = BondingConfig {
+                enabled: true,
+                scope: BondingScope::Listed,
+                apps: vec!["idman.exe".into()],
+                capped_links: vec!["Ethernet 3".into()],
+            };
+            s.games = GamesConfig {
+                send_twice: true,
+                apps: game_entries(&[("cs2.exe", GameRouteChoice::Auto), ("valorant.exe", GameRouteChoice::Server)]),
+            };
+            let out = apply(&original, &s).expect("apply");
+            assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s, "{out}");
+            let lf = out.replace("\r\n", "\n");
+            if crlf {
+                assert!(!out.replace("\r\n", "").contains('\n'), "only CRLF: {out:?}");
+            } else {
+                assert!(!out.contains('\r'), "{out:?}");
+            }
+            // The old comments stay.
+            assert!(lf.starts_with("# mine\n\n[links.data_caps]\n# phone\n\"Ethernet 3\" = 1024 # mobile\n"), "{lf}");
+            assert!(lf.contains("[tunnel]\n# my server\nmode = \"all_except\"\n"), "{lf}");
+            assert!(lf.contains("apps = [\"discord.exe\"] # chat\n"), "{lf}");
+            // The new keys and tables come with a short comment each.
+            for (key, comment) in [
+                ("priority = false", "# Small and interactive packets"),
+                ("enabled = true", "# Bonding"),
+                ("scope = \"listed\"", "# Which tunnelled connections are bonded"),
+                ("apps = [\"idman.exe\"]", "# Programs bonded"),
+                ("capped_links = [\"Ethernet 3\"]", "# Connections with a daily cap"),
+                ("send_twice = true", "# Send every listed game's packets"),
+            ] {
+                let at = lf.find(key).unwrap_or_else(|| panic!("{key} missing:\n{lf}"));
+                let before = &lf[..at];
+                let line_start = before.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
+                assert!(before[line_start..].starts_with(comment), "{key} has its comment:\n{lf}");
+            }
+            assert!(lf.contains("[bonding]") && lf.contains("[games]"), "{lf}");
+            assert!(
+                lf.contains("{ name = \"cs2.exe\", route = \"auto\" }")
+                    && lf.contains("{ name = \"valorant.exe\", route = \"server\" }"),
+                "{lf}"
+            );
+            // Applying the same settings again changes nothing.
+            assert_eq!(apply(&out, &s).expect("apply"), out);
+
+            // Changing one value keeps the comments that are now there.
+            let mut s2 = s.clone();
+            s2.bonding.scope = BondingScope::All;
+            s2.games.apps.push(GameEntry { name: "dota2.exe".into(), route: GameRouteChoice::Direct });
+            let out2 = apply(&out, &s2).expect("apply");
+            assert_eq!(Settings::from_config(&Config::from_toml(&out2).expect("valid")), s2);
+            let lf2 = out2.replace("\r\n", "\n");
+            assert!(lf2.contains("# Which tunnelled connections are bonded"), "{lf2}");
+            assert!(lf2.contains("scope = \"all\""), "{lf2}");
+            assert_eq!(lf2.matches("[bonding]").count(), 1);
+
+            // Bad entries are refused, not written.
+            let mut bad = s.clone();
+            bad.games.apps.push(GameEntry { name: "not a program".into(), route: GameRouteChoice::Auto });
+            assert!(apply(&original, &bad).is_err());
+            let mut bad = s.clone();
+            bad.bonding.capped_links.push(" padded".into());
+            assert!(apply(&original, &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn save_changes_keeps_bonding_and_games_changed_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-bonding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("linkfuse.toml");
+        std::fs::write(&path, OLD_FILE).expect("write");
+        let loaded = load(&path).expect("load").expect("some");
+        // Meanwhile the engine renamed a capped link (a phone moved) in the file.
+        let mut elsewhere = loaded.clone();
+        elsewhere.bonding.capped_links = vec!["Ethernet 4".into()];
+        save(&path, &elsewhere).expect("save");
+        // The form only turns send twice on.
+        let mut s = loaded.clone();
+        s.games.send_twice = true;
+        let cfg = save_changes(&path, &loaded, &s).expect("save");
+        assert!(cfg.games.send_twice);
+        assert_eq!(cfg.bonding.capped_links, ["Ethernet 4"], "the change made elsewhere stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_cap_takes_its_capped_link_entry_along() {
+        let file = "[links.data_caps]\n\"Ethernet 3\" = 1024\n\n\
+            [bonding]\n# phones\ncapped_links = [\"ethernet 3\", \"Wi-Fi\"] # ok\n";
+        let dir = std::env::temp_dir().join(format!("linkfuse-settings-move-bonding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("linkfuse.toml");
+        for crlf in [false, true] {
+            let original = if crlf { file.replace('\n', "\r\n") } else { file.to_string() };
+            std::fs::write(&path, &original).expect("write");
+            assert!(move_cap(&path, "Ethernet 3", "Ethernet 4").expect("move"));
+            let out = std::fs::read_to_string(&path).expect("read");
+            let want = file.replace("\"Ethernet 3\" = ", "\"Ethernet 4\" = ");
+            let want = want.replace("\"ethernet 3\"", "\"Ethernet 4\"");
+            let want = if crlf { want.replace('\n', "\r\n") } else { want };
+            assert_eq!(out, want, "only the names changed");
+        }
+        // The new name already listed: the old entry goes.
+        let mut s = Settings::from_config(&Config::from_toml(file).expect("valid"));
+        s.bonding.capped_links.push("Ethernet 4".into());
+        assert!(s.move_cap("Ethernet 3", "Ethernet 4"));
+        assert_eq!(s.bonding.capped_links, ["Wi-Fi", "Ethernet 4"]);
+        // An unlisted link's cap moves alone.
+        let mut s = Settings::from_config(&Config::from_toml(USER_FILE).expect("valid"));
+        assert!(s.move_cap("Ethernet 3", "Ethernet 4"));
+        assert!(s.bonding.capped_links.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

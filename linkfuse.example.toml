@@ -104,6 +104,41 @@ public_ip_interval_secs = 600
 # unavailable or is back.
 enabled = true
 
+[bonding]
+# Bonding (whole-system mode with the tunnel, needs a LinkFuse 0.8 server): one connection
+# through the tunnel uses several links at once, so a single download can be faster than any
+# one link. It applies only to connections that go through the tunnel ([tunnel] below).
+# Links without a daily cap join, each by its measured speed. A link with a daily cap (a
+# phone) joins only if it is listed in capped_links, takes only what the other links can't
+# carry, and stops when its cap is used up.
+enabled = false
+# Which tunnelled connections are bonded:
+#   "all"    all of them;
+#   "listed" only those of the programs in apps.
+scope = "all"
+# Programs by file name, like "idman.exe" (for scope = "listed"). Case doesn't matter. At most
+# 256.
+apps = []
+# Connections with a daily cap that may carry bonded traffic and games' second copies (see
+# [games]), by adapter name as shown by `linkfuse list`. Case doesn't matter. Off for every
+# capped link unless listed here. If a phone's cap follows it to a new name, its entry here
+# follows too.
+capped_links = []
+
+[games]
+# Listed games (whole-system mode with the tunnel on; with the tunnel off or unavailable they
+# go direct). Their packets go before other traffic in the tunnel. Each has a route:
+#   "auto"   the faster of direct and through the server, as measured while the game runs
+#            (direct until then; a new result applies to the game's next connections);
+#   "direct" always direct;
+#   "server" always through the server.
+# For example: apps = [{ name = "cs2.exe", route = "auto" }]. At most 64 games.
+apps = []
+# Send twice: every listed game's packets go over two links at once, and the first copy to
+# arrive is used. Always through the server, whatever the route says. A link with a daily cap
+# is used for it only if listed in [bonding] capped_links; the copies count toward its cap.
+send_twice = false
+
 [tunnel]
 # Encrypted tunnel to your own server (whole-system mode only). Tunnelled connections keep
 # working when the line they use drops, because the tunnel moves to another link. If the server
@@ -125,6 +160,9 @@ enabled = true
 # carries IPv4 only.
 # server = "203.0.113.7:443"
 # server_key = "..."
+# Priority: small and interactive packets (and listed games) go before bulk traffic in the
+# tunnel, so a big download doesn't slow down calls and games. Turn off only to troubleshoot.
+priority = true
 # Domain names, like "klikbca.com" (that name only), or "*.go.id" (every name below go.id, but
 # not go.id itself). Letters a-z, digits and '-'; write international names in their xn-- form.
 # Case doesn't matter. At most 256.

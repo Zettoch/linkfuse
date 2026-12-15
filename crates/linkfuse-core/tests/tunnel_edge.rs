@@ -1,6 +1,6 @@
 //! Edge cases of the `[tunnel]` config and the rule matching, through the public API only.
 
-use linkfuse_core::config::{TunnelConfig, TunnelMode, parse_tunnel_server};
+use linkfuse_core::config::{BondingConfig, GamesConfig, TunnelConfig, TunnelMode, parse_tunnel_server};
 use linkfuse_core::tunnel_rules::{normalize_app, normalize_domain};
 use linkfuse_core::{Config, LiveRules, TunnelRules};
 use std::sync::Arc;
@@ -8,12 +8,13 @@ use std::sync::Arc;
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 fn rules(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelRules {
-    TunnelRules::new(&TunnelConfig {
+    let cfg = TunnelConfig {
         mode,
         apps: apps.iter().map(|s| s.to_string()).collect(),
         domains: domains.iter().map(|s| s.to_string()).collect(),
         ..TunnelConfig::default()
-    })
+    };
+    TunnelRules::new(&cfg, &BondingConfig::default(), &GamesConfig::default())
 }
 
 fn label(n: usize) -> String {

@@ -43,7 +43,8 @@ use crate::predial::PreDial;
 use crate::splitter::{
     FlowKey, Released, Route, Splitter, TCP, TUNNEL_DOWN_GRACE, UDP, Verdict, ipv4_packet, is_readable, refuse_doh,
 };
-use crate::tunnel::{TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
+use crate::tunnel::{ClientOptions, TunnelClient, TunnelDown, TunnelParams, TunnelSlot, TunnelState};
+use linkfuse_core::game_routes::SharedGameRoutes;
 
 pub(crate) use self::dnsfront::{DNS_QUEUE, DNS_WORKERS, DnsFront, TunnelDns, dns_pool, link_dns};
 pub(crate) use self::lookup::{ANSWERS_QUEUE, LookupQueue, OwnerFn};
@@ -63,6 +64,18 @@ pub struct TunnelSetup {
     pub rules: Arc<LiveRules>,
     /// Also gets the tunnel's IP bytes, both ways (the engine's count of today's bytes).
     pub day_bytes: Option<Arc<AtomicU64>>,
+    /// The options of each client the slot starts, asked at every start (0.8).
+    pub client_options: ClientOptionsFn,
+    /// The routes learned for games set to "auto", read by the splitter for new flows (0.8).
+    pub game_routes: SharedGameRoutes,
+}
+
+/// Gives the options of a new tunnel client (see [`TunnelSetup::client_options`]).
+pub type ClientOptionsFn = Arc<dyn Fn() -> ClientOptions + Send + Sync>;
+
+/// 0.7.1's client options: no capped link carries bonded traffic, priority on.
+pub fn default_client_options() -> ClientOptionsFn {
+    Arc::new(ClientOptions::default)
 }
 
 impl std::fmt::Debug for TunnelSetup {
@@ -120,19 +133,18 @@ pub(crate) fn plan(sys: &SystemConfig, tunnel: Option<TunnelSetup>) -> Plan {
 
 /// Sends raw IPv4 packets into the tunnel (the real one is [`TunnelClient`]).
 pub(crate) trait TunnelSend: Send + Sync {
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown>;
+    fn send(&self, pkt: &[u8], treatment: Treatment) -> Result<(), TunnelDown>;
 }
 
 impl TunnelSend for TunnelClient {
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
-        // No treatment per flow yet: every packet goes as in 0.7.1.
-        TunnelClient::send(self, pkt, Treatment::default())
+    fn send(&self, pkt: &[u8], treatment: Treatment) -> Result<(), TunnelDown> {
+        TunnelClient::send(self, pkt, treatment)
     }
 }
 
 impl TunnelSend for TunnelSlot {
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
-        TunnelSlot::send(self, pkt, Treatment::default())
+    fn send(&self, pkt: &[u8], treatment: Treatment) -> Result<(), TunnelDown> {
+        TunnelSlot::send(self, pkt, treatment)
     }
 }
 
@@ -180,7 +192,7 @@ impl Dispatch {
         let verdict = lock(&self.splitter).route(pkt, now);
         match verdict {
             Verdict::Stack => return self.to_stack(pkt, now).await,
-            Verdict::Tunnel => return self.to_tunnel(pkt, now).await,
+            Verdict::Tunnel(treatment) => return self.to_tunnel(pkt, treatment, now).await,
             Verdict::Dns => {
                 // Full: dropped; Windows asks again.
                 let _ = self.dns.try_send(pkt.to_vec());
@@ -289,7 +301,7 @@ impl Dispatch {
     pub(crate) async fn release(&self, released: Released, now: Instant) -> bool {
         for pkt in &released.packets {
             let alive = match released.route {
-                Route::Tunnel => self.to_tunnel(pkt, now).await,
+                Route::Tunnel => self.to_tunnel(pkt, released.treatment, now).await,
                 Route::Direct => self.to_stack(pkt, now).await,
             };
             if !alive {
@@ -311,8 +323,8 @@ impl Dispatch {
     /// Into the tunnel. If it is down, the splitter says whether the flow waits for it (this
     /// packet is dropped), is decided again (this packet goes to the stack: fail-open), or is a
     /// TCP connection that ends (this packet gets a reset). See [`Splitter::tunnel_refused`].
-    async fn to_tunnel(&self, pkt: &[u8], now: Instant) -> bool {
-        let Err(TunnelDown) = self.tunnel.send(pkt) else { return true };
+    async fn to_tunnel(&self, pkt: &[u8], treatment: Treatment, now: Instant) -> bool {
+        let Err(TunnelDown) = self.tunnel.send(pkt, treatment) else { return true };
         let verdict = lock(&self.splitter).tunnel_refused(pkt, now);
         match verdict {
             Verdict::Stack => self.to_stack(pkt, now).await,

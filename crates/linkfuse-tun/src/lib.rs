@@ -34,7 +34,7 @@ mod system;
 #[cfg(test)]
 mod testlog;
 
-pub use datapath::{TUNNEL_MTU, TunnelSetup};
+pub use datapath::{ClientOptionsFn, TUNNEL_MTU, TunnelSetup, default_client_options};
 #[cfg(windows)]
 pub use system::{SystemMode, start};
 

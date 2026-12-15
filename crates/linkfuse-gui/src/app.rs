@@ -1870,6 +1870,7 @@ mod tests {
             server_key: Some(OTHER_KEY.into()),
             apps: Vec::new(),
             domains: Vec::new(),
+            priority: true,
         };
         let confirmed = tunnel_card::RecordState::Confirmed;
         let c = pairing_changed(&loaded, &file, true, &confirmed).expect("changed");

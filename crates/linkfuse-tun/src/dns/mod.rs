@@ -565,7 +565,7 @@ impl DnsService {
     /// rules list apps. If not, the caller need not look the asker up.
     pub fn uses_apps(&self) -> bool {
         let rules = self.rules.get();
-        rules.mode() != TunnelMode::Off && rules.has_apps()
+        rules.mode() != TunnelMode::Off && rules.has_tunnel_apps()
     }
 
     /// The reply to one DNS message sent to the adapter's DNS server by a program, carried by

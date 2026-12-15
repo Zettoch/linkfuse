@@ -1,12 +1,13 @@
-//! Which new flows go through the tunnel: the mode and the app and domain lists of `[tunnel]`.
+//! Which new flows go through the tunnel (the mode and the app and domain lists of `[tunnel]`),
+//! and how the tunnel treats them (`[bonding]` and `[games]`, 0.8).
 //!
 //! [`TunnelRules`] is one fixed rule set, asked once per new flow. [`LiveRules`] holds the
 //! current set and lets the engine swap in a new one when the mode or a list changes, so the
 //! change applies to new flows at once while running flows keep their decision.
 
-use crate::config::{TunnelConfig, TunnelMode};
+use crate::config::{BondingConfig, BondingScope, GameRouteChoice, GamesConfig, TunnelConfig, TunnelMode};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// Domains suggested as direct (not through the tunnel) when a server is first paired: major
@@ -89,7 +90,8 @@ pub fn normalize_app(name: &str) -> Result<String, String> {
     }
 }
 
-/// One fixed rule set: which new flows go through the tunnel.
+/// One fixed rule set: which new flows go through the tunnel, and how the tunnel treats them
+/// (bonding, listed games).
 ///
 /// The built-in always-direct traffic (private and LAN ranges, link-local, loopback, the
 /// adapter's own subnet, the tunnel server, LinkFuse's own sockets) is not handled here; the
@@ -103,12 +105,29 @@ pub struct TunnelRules {
     exact: HashSet<String>,
     /// The part after `*.` of each wildcard, lower-case.
     wildcards: HashSet<String>,
+    /// Which tunnel flows are bonded.
+    bonding: Bonding,
+    /// The listed games by file name (lower-case): the name as listed, and its route.
+    games: HashMap<String, (Arc<str>, GameRouteChoice)>,
+    /// Every listed game is sent twice (and so goes through the server).
+    send_twice: bool,
+}
+
+/// Which tunnel flows are bonded.
+#[derive(Debug, Clone, Default)]
+enum Bonding {
+    #[default]
+    Off,
+    All,
+    /// Only these programs (file names, lower-case).
+    Listed(HashSet<String>),
 }
 
 impl TunnelRules {
-    /// The rules of a `[tunnel]` section. Uses `cfg.mode` as it is; pass a config whose mode is
-    /// [`TunnelConfig::effective_mode`] if an unpaired tunnel must count as off.
-    pub fn new(cfg: &TunnelConfig) -> Self {
+    /// The rules of the `[tunnel]`, `[bonding]` and `[games]` sections. Uses `cfg.mode` as it
+    /// is; pass a config whose mode is [`TunnelConfig::effective_mode`] if an unpaired tunnel
+    /// must count as off.
+    pub fn new(cfg: &TunnelConfig, bonding: &BondingConfig, games: &GamesConfig) -> Self {
         let mut rules = Self { mode: cfg.mode, ..Self::default() };
         rules.apps = cfg.apps.iter().map(|a| a.to_lowercase()).collect();
         for d in &cfg.domains {
@@ -119,6 +138,17 @@ impl TunnelRules {
                 None => rules.exact.insert(d.to_string()),
             };
         }
+        rules.bonding = match (bonding.enabled, bonding.scope) {
+            (false, _) => Bonding::Off,
+            (true, BondingScope::All) => Bonding::All,
+            (true, BondingScope::Listed) => Bonding::Listed(bonding.apps.iter().map(|a| a.to_lowercase()).collect()),
+        };
+        for g in &games.apps {
+            let name = g.name.to_lowercase();
+            let listed: Arc<str> = Arc::from(name.as_str());
+            rules.games.entry(name).or_insert((listed, g.route));
+        }
+        rules.send_twice = games.send_twice;
         rules
     }
 
@@ -132,9 +162,62 @@ impl TunnelRules {
         !self.exact.is_empty() || !self.wildcards.is_empty()
     }
 
-    /// Whether the app list has any entry. Only then is it worth finding a flow's program.
+    /// Whether a flow's program can matter: the tunnel's app list has an entry, bonding is on
+    /// for listed programs and lists some, or games are listed. Only then is it worth finding
+    /// a flow's program.
     pub fn has_apps(&self) -> bool {
+        self.has_tunnel_apps() || self.bonds_by_app() || self.has_games()
+    }
+
+    /// Whether the tunnel's own app list (`tunnel.apps`) has any entry.
+    pub fn has_tunnel_apps(&self) -> bool {
         !self.apps.is_empty()
+    }
+
+    /// Whether bonding is on for listed programs only, and some are listed.
+    pub fn bonds_by_app(&self) -> bool {
+        matches!(&self.bonding, Bonding::Listed(apps) if !apps.is_empty())
+    }
+
+    /// Whether any game is listed.
+    pub fn has_games(&self) -> bool {
+        !self.games.is_empty()
+    }
+
+    /// Whether the listed games are sent twice (`games.send_twice`).
+    pub fn send_twice(&self) -> bool {
+        self.send_twice
+    }
+
+    /// How the tunnel treats a flow of `app` (its file name or full path; `None` if unknown)
+    /// that goes through it. A listed game is marked as one, and sent twice when send twice is
+    /// on; it is never bonded (its packets would wait to be put back in order). Any other flow
+    /// is bonded while bonding is on for all tunnel traffic, or for its program.
+    pub fn treatment(&self, app: Option<&str>) -> Treatment {
+        let key = app.map(app_key);
+        if key.as_deref().is_some_and(|k| self.games.contains_key(k)) {
+            return Treatment { bonded: false, twice: self.send_twice, game: true };
+        }
+        let bonded = match &self.bonding {
+            Bonding::Off => false,
+            Bonding::All => true,
+            Bonding::Listed(apps) => key.as_deref().is_some_and(|k| apps.contains(k)),
+        };
+        Treatment { bonded, ..Treatment::default() }
+    }
+
+    /// The route set for `app` (file name or full path) if it is a listed game.
+    pub fn game(&self, app: &str) -> Option<GameRouteChoice> {
+        self.listed_game(app).map(|(_, route)| route)
+    }
+
+    /// The listed game `app` (file name or full path) is, if any: its name as listed
+    /// (lower-case) and its route.
+    pub fn listed_game(&self, app: &str) -> Option<(Arc<str>, GameRouteChoice)> {
+        if self.games.is_empty() {
+            return None;
+        }
+        self.games.get(&*app_key(app)).map(|(name, route)| (Arc::clone(name), *route))
     }
 
     /// Whether a new flow goes through the tunnel. `app` is the program's file name or full path
@@ -169,8 +252,7 @@ impl TunnelRules {
         if self.apps.is_empty() {
             return false;
         }
-        let file = app.rsplit(['\\', '/']).next().unwrap_or(app);
-        self.apps.contains(&*lower(file, str::to_lowercase, |c: char| c.is_lowercase() || !c.is_alphabetic()))
+        self.apps.contains(&*app_key(app))
     }
 
     fn domain_listed(&self, domain: &str) -> bool {
@@ -185,6 +267,12 @@ impl TunnelRules {
         // Each suffix after a dot: for "a.b.go.id" that is "b.go.id", "go.id", "id".
         name.match_indices('.').any(|(i, _)| name.get(i + 1..).is_some_and(|s| self.wildcards.contains(s)))
     }
+}
+
+/// The form a program is matched in: its file name (without the folder), lower-case.
+fn app_key(app: &str) -> Cow<'_, str> {
+    let file = app.rsplit(['\\', '/']).next().unwrap_or(app);
+    lower(file, str::to_lowercase, |c: char| c.is_lowercase() || !c.is_alphabetic())
 }
 
 /// `s` lower-cased, without a copy when it already is.
@@ -229,15 +317,115 @@ impl LiveRules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{TunnelConfig, TunnelMode};
+    use crate::config::{GameEntry, TunnelConfig, TunnelMode};
+
+    /// The rules of a `[tunnel]` section alone (bonding off, no games).
+    fn tunnel_only(cfg: &TunnelConfig) -> TunnelRules {
+        TunnelRules::new(cfg, &BondingConfig::default(), &GamesConfig::default())
+    }
 
     fn rules(mode: TunnelMode) -> TunnelRules {
-        TunnelRules::new(&TunnelConfig {
+        tunnel_only(&TunnelConfig {
             mode,
             apps: vec!["discord.exe".into()],
             domains: vec!["klikbca.com".into(), "*.go.id".into()],
             ..TunnelConfig::default()
         })
+    }
+
+    fn with(mode: TunnelMode, bonding: BondingConfig, games: GamesConfig) -> TunnelRules {
+        TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() }, &bonding, &games)
+    }
+
+    fn bonding(enabled: bool, scope: BondingScope, apps: &[&str]) -> BondingConfig {
+        BondingConfig { enabled, scope, apps: apps.iter().map(|a| a.to_string()).collect(), capped_links: Vec::new() }
+    }
+
+    fn games(send_twice: bool, list: &[(&str, GameRouteChoice)]) -> GamesConfig {
+        let apps = list.iter().map(|(n, route)| GameEntry { name: n.to_string(), route: *route }).collect();
+        GamesConfig { send_twice, apps }
+    }
+
+    const BONDED: Treatment = Treatment { bonded: true, twice: false, game: false };
+    const PLAIN: Treatment = Treatment { bonded: false, twice: false, game: false };
+
+    #[test]
+    fn treatment_all_vs_listed() {
+        use BondingScope::*;
+        let apps = [None, Some("idm.exe"), Some("chrome.exe"), Some(r"C:\Program Files\IDM\IDMan.EXE")];
+        // Off: nothing is bonded, whatever the scope says.
+        for scope in [All, Listed] {
+            let r = with(TunnelMode::All, bonding(false, scope, &["idm.exe", "idman.exe"]), GamesConfig::default());
+            for app in apps {
+                assert_eq!(r.treatment(app), PLAIN, "{scope:?} {app:?}");
+            }
+        }
+        // All: every flow, also one whose program is unknown.
+        let r = with(TunnelMode::All, bonding(true, All, &["idm.exe"]), GamesConfig::default());
+        for app in apps {
+            assert_eq!(r.treatment(app), BONDED, "{app:?}");
+        }
+        // Listed: only the listed programs (by file name, any case, a full path is fine).
+        let r = with(TunnelMode::All, bonding(true, Listed, &["idm.exe", "IDMan.exe"]), GamesConfig::default());
+        let want = [PLAIN, BONDED, PLAIN, BONDED];
+        for (app, want) in apps.iter().zip(want) {
+            assert_eq!(r.treatment(*app), want, "{app:?}");
+        }
+    }
+
+    #[test]
+    fn games_get_their_own_treatment_and_route() {
+        use GameRouteChoice::*;
+        let list = [("cs2.exe", Auto), ("Valorant.exe", Server), ("dota2.exe", Direct)];
+        for send_twice in [false, true] {
+            for scope in [BondingScope::All, BondingScope::Listed] {
+                // Bonding on for everything, the games listed for bonding too: a game is never
+                // bonded (its packets would wait for reordering), only marked and maybe sent twice.
+                let b = bonding(true, scope, &["cs2.exe", "valorant.exe", "dota2.exe"]);
+                let r = with(TunnelMode::AllExcept, b, games(send_twice, &list));
+                for app in ["cs2.exe", r"D:\Games\VALORANT.exe", "/x/dota2.exe"] {
+                    let t = r.treatment(Some(app));
+                    assert_eq!(t, Treatment { bonded: false, twice: send_twice, game: true }, "{app}");
+                }
+                assert!(!r.treatment(Some("chrome.exe")).game);
+            }
+        }
+        let r = with(TunnelMode::All, BondingConfig::default(), games(false, &list));
+        assert_eq!(r.game("CS2.EXE"), Some(Auto));
+        assert_eq!(r.game(r"C:\Riot\valorant.exe"), Some(Server));
+        assert_eq!(r.game("dota2.exe"), Some(Direct));
+        assert_eq!(r.game("chrome.exe"), None);
+        assert_eq!(r.game("cs2.exe.bak"), None);
+        let (name, route) = r.listed_game(r"C:\Riot\Valorant.EXE").expect("listed");
+        assert_eq!((&*name, route), ("valorant.exe", Server), "the listed name, lower-case");
+        assert!(r.has_games() && !r.send_twice());
+        assert!(with(TunnelMode::All, BondingConfig::default(), games(true, &list)).send_twice());
+        assert!(!TunnelRules::default().has_games());
+    }
+
+    #[test]
+    fn has_apps_counts_bonding_by_program_and_games() {
+        use BondingScope::*;
+        let none = GamesConfig::default();
+        let only_tunnel_apps = |b: BondingConfig, g: GamesConfig| {
+            let r = with(TunnelMode::All, b, g);
+            (r.has_apps(), r.has_tunnel_apps())
+        };
+        assert_eq!(only_tunnel_apps(BondingConfig::default(), none.clone()), (false, false));
+        assert_eq!(only_tunnel_apps(bonding(true, Listed, &["idm.exe"]), none.clone()), (true, false));
+        assert_eq!(only_tunnel_apps(bonding(true, Listed, &[]), none.clone()), (false, false), "nothing listed");
+        let scope_all = bonding(true, All, &["idm.exe"]);
+        assert_eq!(only_tunnel_apps(scope_all, none.clone()), (false, false), "the scope is all");
+        assert_eq!(only_tunnel_apps(bonding(false, Listed, &["idm.exe"]), none.clone()), (false, false), "bonding off");
+        let g = games(false, &[("cs2.exe", GameRouteChoice::Auto)]);
+        assert_eq!(only_tunnel_apps(BondingConfig::default(), g), (true, false));
+        // The tunnel's own app list still counts for both.
+        let r = TunnelRules::new(
+            &TunnelConfig { mode: TunnelMode::AllExcept, apps: vec!["discord.exe".into()], ..TunnelConfig::default() },
+            &BondingConfig::default(),
+            &none,
+        );
+        assert!(r.has_apps() && r.has_tunnel_apps());
     }
 
     #[test]
@@ -319,7 +507,7 @@ mod tests {
     fn has_apps_counts_the_app_list() {
         assert!(rules(TunnelMode::AllExcept).has_apps());
         assert!(!TunnelRules::default().has_apps());
-        let domains_only = TunnelRules::new(&TunnelConfig {
+        let domains_only = tunnel_only(&TunnelConfig {
             mode: TunnelMode::AllExcept,
             domains: vec!["klikbca.com".into()],
             ..TunnelConfig::default()
@@ -330,7 +518,7 @@ mod tests {
     #[test]
     fn has_domains_counts_exact_and_wildcard_entries() {
         let only = |domains: &[&str]| {
-            TunnelRules::new(&TunnelConfig {
+            tunnel_only(&TunnelConfig {
                 mode: TunnelMode::AllExcept,
                 apps: vec!["discord.exe".into()],
                 domains: domains.iter().map(|d| d.to_string()).collect(),
@@ -368,7 +556,7 @@ mod tests {
     #[test]
     fn rules_built_from_a_hand_made_config_still_match() {
         // Config files are lower-cased on load; a config made in code may not be.
-        let r = TunnelRules::new(&TunnelConfig {
+        let r = tunnel_only(&TunnelConfig {
             mode: TunnelMode::OnlyListed,
             apps: vec!["Steam.exe".into()],
             domains: vec!["Example.COM.".into(), "*.Example.NET".into()],
@@ -410,7 +598,7 @@ mod tests {
 
     #[test]
     fn the_suggested_list_keeps_the_banks_direct_under_all_except() {
-        let r = TunnelRules::new(&TunnelConfig {
+        let r = tunnel_only(&TunnelConfig {
             mode: TunnelMode::AllExcept,
             domains: SUGGESTED_DIRECT_DOMAINS.iter().map(|d| d.to_string()).collect(),
             ..TunnelConfig::default()
@@ -463,7 +651,7 @@ mod tests {
     fn several_names_case_paths_and_dots_are_handled() {
         use TunnelMode::*;
         let r = |mode| {
-            TunnelRules::new(&TunnelConfig {
+            tunnel_only(&TunnelConfig {
                 mode,
                 apps: vec!["Game.EXE".into()],
                 domains: vec!["klikbca.com".into(), "*.klikbca.com".into()],
@@ -503,7 +691,7 @@ mod tests {
     #[test]
     fn empty_lists_never_match() {
         for mode in [TunnelMode::OnlyListed, TunnelMode::AllExcept] {
-            let r = TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() });
+            let r = tunnel_only(&TunnelConfig { mode, ..TunnelConfig::default() });
             assert!(!r.has_apps() && !r.has_domains());
             assert!(!r.is_listed(Some("a.exe"), &["a.example"]));
             assert_eq!(r.wants_tunnel_for(Some("a.exe"), &["a.example"]), mode == TunnelMode::AllExcept);

@@ -8,6 +8,7 @@ pub mod config;
 pub mod desktop;
 pub mod degraded;
 pub mod dial;
+pub mod game_routes;
 pub mod hardening;
 pub mod health;
 pub mod iface;

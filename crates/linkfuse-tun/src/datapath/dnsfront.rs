@@ -378,7 +378,9 @@ impl TunnelUpstream for TunnelDns {
             let from = SocketAddrV4::new(ADAPTER_DNS, guard.port);
             let pkt = udp_packet(from, SocketAddrV4::new(server, 53), query)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DNS question too big"))?;
-            self.tunnel.send(&pkt).map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+            // The resolver's own question belongs to no flow: no special treatment.
+            let treatment = linkfuse_core::Treatment::default();
+            self.tunnel.send(&pkt, treatment).map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
             let reply = tokio::time::timeout(timeout, answer).await;
             drop(guard);
             match reply {

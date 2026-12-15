@@ -195,8 +195,10 @@ async fn start_tunnel(
     // One channel for every client the slot runs, so the downstream task stays.
     let (down_tx, down_rx) = mpsc::channel(PIPE_DEPTH);
     let start_table = Arc::clone(table);
+    let options = Arc::clone(&setup.client_options);
     let start: StartClient = Box::new(move |params, counters| {
-        Box::new(TunnelClient::start_counted(params, Arc::clone(&start_table), down_tx.clone(), counters))
+        let table = Arc::clone(&start_table);
+        Box::new(TunnelClient::start_counted_with(params, table, down_tx.clone(), counters, options()))
     });
     let slot = Arc::new(TunnelSlot::new(start, Arc::new(TunnelCounters::new(setup.day_bytes))));
     let up = {
@@ -210,7 +212,8 @@ async fn start_tunnel(
         Box::new(move |ip| names.lookup(ip)),
         Box::new(up.clone()),
         SplitterConfig { server, own_net: (sys.address, sys.prefix_len), udp_idle: sys.udp_idle_timeout() },
-    );
+    )
+    .with_game_routes(Arc::clone(&setup.game_routes));
 
     let (answers_tx, answers_rx) = mpsc::channel(ANSWERS_QUEUE);
     let owner: OwnerFn = Arc::new(linkfuse_core::procinfo::owner_exe);
@@ -650,12 +653,17 @@ mod tests {
 
     /// A setup without a client (as with the mode Off at start), with these rules and server.
     fn setup_with(mode: TunnelMode, domains: &[&str], server: Option<SocketAddr>) -> TunnelSetup {
-        let rules = TunnelRules::new(&TunnelConfig {
-            mode,
-            domains: domains.iter().map(|d| d.to_string()).collect(),
-            ..TunnelConfig::default()
-        });
-        TunnelSetup { params: None, server, rules: Arc::new(LiveRules::new(rules)), day_bytes: None }
+        let domains = domains.iter().map(|d| d.to_string()).collect();
+        let cfg = TunnelConfig { mode, domains, ..TunnelConfig::default() };
+        let rules = TunnelRules::new(&cfg, &Default::default(), &Default::default());
+        TunnelSetup {
+            params: None,
+            server,
+            rules: Arc::new(LiveRules::new(rules)),
+            day_bytes: None,
+            client_options: crate::datapath::default_client_options(),
+            game_routes: Default::default(),
+        }
     }
 
     fn params(server: &str) -> TunnelParams {

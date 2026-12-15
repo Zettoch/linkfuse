@@ -418,6 +418,7 @@ mod tests {
             server_key: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
             apps: Vec::new(),
             domains: Vec::new(),
+            priority: true,
         }
     }
 

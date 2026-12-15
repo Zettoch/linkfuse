@@ -212,7 +212,7 @@ fn rules_for(mode: TunnelMode, domains: &[&str]) -> TunnelRules {
         mode,
         domains: domains.iter().map(|d| d.to_string()).collect(),
         ..TunnelConfig::default()
-    })
+    }, &Default::default(), &Default::default())
 }
 
 fn setup(mode: TunnelMode, domains: &[&str]) -> Setup {
@@ -1907,7 +1907,7 @@ fn rules_with_apps(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelR
         apps: apps.iter().map(|a| a.to_string()).collect(),
         domains: domains.iter().map(|d| d.to_string()).collect(),
         ..TunnelConfig::default()
-    })
+    }, &Default::default(), &Default::default())
 }
 
 #[tokio::test]

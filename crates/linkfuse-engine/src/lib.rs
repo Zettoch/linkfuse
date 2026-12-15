@@ -55,6 +55,9 @@ pub struct EngineOptions {
     /// Where the pairing record for `config_path` is read, each time the tunnel starts (see
     /// [`pairing_record`]). `None`: no tunnel.
     pub pairing: Option<Arc<dyn pairing_record::PairingStore>>,
+    /// `game-routes.toml`: the routes learned for games set to "auto", read when whole-system
+    /// mode starts with the tunnel. `None`: not kept (games go direct until measured).
+    pub game_routes_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EngineOptions {
@@ -66,6 +69,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("config_path", &self.config_path)
             .field("tunnel_key_path", &self.tunnel_key_path)
             .field("pairing", &self.pairing.as_ref().map(|_| "..."))
+            .field("game_routes_path", &self.game_routes_path)
             .finish()
     }
 }
@@ -82,6 +86,7 @@ impl EngineOptions {
             config_path: source.path.clone(),
             tunnel_key_path: paths::tunnel_key_path(),
             pairing: user_pairing_store(),
+            game_routes_path: paths::game_routes_path(),
         }
     }
 }
@@ -228,7 +233,9 @@ pub fn problem(err: &anyhow::Error) -> Problem {
 impl Engine {
     /// Start LinkFuse. Must be called inside a tokio runtime.
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
-        let EngineOptions { system, usage_path, history_path, config_path, tunnel_key_path, pairing } = opts;
+        let EngineOptions {
+            system, usage_path, history_path, config_path, tunnel_key_path, pairing, game_routes_path,
+        } = opts;
         config.validate()?;
         #[cfg(windows)]
         if system && another_instance_running() {
@@ -302,9 +309,15 @@ impl Engine {
         if let Some(why) = &why {
             tracing::warn!("the tunnel can't start: {why}. Running without the tunnel");
         }
+        let mut setup = setup;
+        // Bonding, games, priority and the learned game routes (a small file, read at once).
+        let traffic = setup.as_mut().map(|s| {
+            let routes = tunnel::load_game_routes(game_routes_path.as_deref());
+            tunnel::with_traffic(s, &config, &table, routes, game_routes_path)
+        });
         let rules = setup.as_ref().map(|s| Arc::clone(&s.rules));
         #[cfg(not(windows))]
-        drop((setup, rules, why));
+        drop((setup, rules, why, traffic));
         if system {
             #[cfg(windows)]
             match linkfuse_tun::start(Arc::clone(&table), setup).await {
@@ -313,12 +326,19 @@ impl Engine {
                     // edit doesn't restart for nothing). The key path and the record also
                     // without it: a live pairing checks both before asking for a restart.
                     let slot = s.tunnel();
-                    let rules = if slot.is_some() { rules } else { None };
+                    let (rules, traffic) = if slot.is_some() { (rules, traffic) } else { (None, None) };
                     let refused = s.tunnel_refused().map(str::to_string);
                     // Kept for the window and the tray, which show why.
                     let warning = tunnel::start_warning(why, refused.as_deref());
-                    engine.tunnel =
-                        tunnel::TunnelPart { rules, slot, key_path: tunnel_key_path, record, refused, warning };
+                    engine.tunnel = tunnel::TunnelPart {
+                        rules,
+                        slot,
+                        key_path: tunnel_key_path,
+                        record,
+                        refused,
+                        warning,
+                        traffic,
+                    };
                     engine.system_mode = Some(s);
                 }
                 Err(e) => {

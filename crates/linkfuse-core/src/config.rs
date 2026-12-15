@@ -32,13 +32,196 @@ pub struct Config {
     pub game: GameConfig,
     pub notifications: NotificationsConfig,
     pub tunnel: TunnelConfig,
+    pub bonding: BondingConfig,
+    pub games: GamesConfig,
 }
 
 /// The UDP port of the tunnel server when the pairing flow is given an address without one.
 pub const DEFAULT_TUNNEL_PORT: u16 = 443;
 
-/// Most entries in `tunnel.apps` and in `tunnel.domains` (each).
+/// Most entries in `tunnel.apps` and in `tunnel.domains` (each), and in `bonding.apps` and
+/// `bonding.capped_links` (each).
 pub const MAX_TUNNEL_ENTRIES: usize = 256;
+/// Most games in `games.apps`.
+pub const MAX_GAMES: usize = 64;
+/// Longest connection name in `bonding.capped_links` (Windows allows 256 characters).
+const MAX_LINK_NAME: usize = 256;
+
+/// Bonding (0.8): one flow through the tunnel spread over several links at once. Needs a 0.8
+/// server; whole-system mode only.
+///
+/// When read from a file, `apps` is checked like `tunnel.apps` (lower-cased, duplicates dropped),
+/// and `capped_links` keeps each name as written, without duplicates (in any case).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawBondingConfig")]
+pub struct BondingConfig {
+    /// Off by default.
+    pub enabled: bool,
+    /// Which tunnel flows are bonded.
+    pub scope: BondingScope,
+    /// The programs bonded when `scope` is `Listed` (file names, lower-case).
+    pub apps: Vec<String>,
+    /// Connections with a daily cap (a phone) that may carry bonded and sent-twice packets, by
+    /// adapter name (matched in any case). Without this a capped link never does.
+    pub capped_links: Vec<String>,
+}
+
+/// `[bonding]` as written in the file, before it is checked.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawBondingConfig {
+    enabled: bool,
+    scope: BondingScope,
+    apps: Vec<String>,
+    capped_links: Vec<String>,
+}
+
+impl TryFrom<RawBondingConfig> for BondingConfig {
+    type Error = String;
+    fn try_from(r: RawBondingConfig) -> Result<Self, String> {
+        BondingConfig { enabled: r.enabled, scope: r.scope, apps: r.apps, capped_links: r.capped_links }.normalized()
+    }
+}
+
+impl BondingConfig {
+    /// Checks every entry and returns the lists in their stored form (see [`BondingConfig`]).
+    pub fn normalized(self) -> Result<Self, String> {
+        let apps = normalize_list("bonding.apps", self.apps, crate::tunnel_rules::normalize_app)?;
+        let list = "bonding.capped_links";
+        if self.capped_links.len() > MAX_TUNNEL_ENTRIES {
+            return Err(format!(
+                "{list} may list at most {MAX_TUNNEL_ENTRIES} entries (it has {})",
+                self.capped_links.len()
+            ));
+        }
+        let mut capped_links: Vec<String> = Vec::with_capacity(self.capped_links.len());
+        for name in self.capped_links {
+            check_link_name(&name).map_err(|why| format!("{list}: {} {why}", shown_entry(&name)))?;
+            if !capped_links.iter().any(|n| crate::names::same(n, &name)) {
+                capped_links.push(name);
+            }
+        }
+        Ok(Self { apps, capped_links, ..self })
+    }
+}
+
+/// A connection (adapter) name as `bonding.capped_links` lists it: 1 to 256 characters, without
+/// control characters or spaces at either end. The error says why, without the name.
+fn check_link_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > MAX_LINK_NAME {
+        return Err(format!("must be a connection name of 1 to {MAX_LINK_NAME} characters"));
+    }
+    if name.chars().any(char::is_control) || name.trim() != name {
+        return Err("is not a valid connection name".into());
+    }
+    Ok(())
+}
+
+/// Which tunnel flows are bonded. In the file: `"all"` or `"listed"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BondingScope {
+    /// Every flow that goes through the tunnel.
+    #[default]
+    All,
+    /// Only the flows of the programs in `bonding.apps`.
+    Listed,
+}
+
+impl BondingScope {
+    /// The value as written in `linkfuse.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Listed => "listed",
+        }
+    }
+}
+
+/// Games (0.8): programs whose flows get a route of their own and go before bulk traffic in
+/// the tunnel. Whole-system mode with the tunnel on only; with the tunnel off or unavailable,
+/// games go direct.
+///
+/// When read from a file, each name is checked like `tunnel.apps` (lower-cased); a game listed
+/// twice keeps its first entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawGamesConfig")]
+pub struct GamesConfig {
+    /// Every listed game's packets go over two links at once, always through the server. Off by
+    /// default.
+    pub send_twice: bool,
+    /// At most [`MAX_GAMES`].
+    pub apps: Vec<GameEntry>,
+}
+
+/// `[games]` as written in the file, before it is checked.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawGamesConfig {
+    send_twice: bool,
+    apps: Vec<GameEntry>,
+}
+
+impl TryFrom<RawGamesConfig> for GamesConfig {
+    type Error = String;
+    fn try_from(r: RawGamesConfig) -> Result<Self, String> {
+        GamesConfig { send_twice: r.send_twice, apps: r.apps }.normalized()
+    }
+}
+
+impl GamesConfig {
+    /// Checks every entry and returns the list in its stored form (see [`GamesConfig`]).
+    pub fn normalized(self) -> Result<Self, String> {
+        let list = "games.apps";
+        if self.apps.len() > MAX_GAMES {
+            return Err(format!("{list} may list at most {MAX_GAMES} games (it has {})", self.apps.len()));
+        }
+        let mut apps: Vec<GameEntry> = Vec::with_capacity(self.apps.len());
+        for e in self.apps {
+            let name = crate::tunnel_rules::normalize_app(&e.name)
+                .map_err(|why| format!("{list}: {} {why}", shown_entry(&e.name)))?;
+            if !apps.iter().any(|a| a.name == name) {
+                apps.push(GameEntry { name, route: e.route });
+            }
+        }
+        Ok(Self { apps, ..self })
+    }
+}
+
+/// One listed game: `{ name = "cs2.exe", route = "auto" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameEntry {
+    /// The program's file name, lower-case.
+    pub name: String,
+    #[serde(default)]
+    pub route: GameRouteChoice,
+}
+
+/// Which way a listed game goes. In the file: `"auto"`, `"direct"` or `"server"`. Send twice
+/// always uses the server, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameRouteChoice {
+    /// The faster of the two, as measured (see `game_routes`); direct until measured.
+    #[default]
+    Auto,
+    /// Always direct.
+    Direct,
+    /// Always through the server.
+    Server,
+}
+
+impl GameRouteChoice {
+    /// The value as written in `linkfuse.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Server => "server",
+        }
+    }
+}
 
 /// The encrypted tunnel to your own server (whole-system mode only).
 ///
@@ -48,7 +231,7 @@ pub const MAX_TUNNEL_ENTRIES: usize = 256;
 ///
 /// When read from a file, the lists are checked, lower-cased, a trailing dot is removed from
 /// domains, and duplicates are dropped (the first one is kept, in order).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawTunnelConfig")]
 pub struct TunnelConfig {
     pub mode: TunnelMode,
@@ -61,6 +244,16 @@ pub struct TunnelConfig {
     /// Domain names (`klikbca.com`) and wildcards (`*.go.id`, which matches names below `go.id`
     /// but not `go.id` itself), lower-case.
     pub domains: Vec<String>,
+    /// Interactive packets (small ones, and a listed game's) go before bulk traffic in the
+    /// tunnel (0.8). On by default; off only for troubleshooting.
+    pub priority: bool,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        let (apps, domains) = (Vec::new(), Vec::new());
+        Self { mode: TunnelMode::Off, server: None, server_key: None, apps, domains, priority: true }
+    }
 }
 
 /// `[tunnel]` as written in the file, before it is checked.
@@ -72,20 +265,21 @@ struct RawTunnelConfig {
     server_key: Option<String>,
     apps: Vec<String>,
     domains: Vec<String>,
+    priority: bool,
 }
 
 impl Default for RawTunnelConfig {
     fn default() -> Self {
-        let TunnelConfig { mode, server, server_key, apps, domains } = TunnelConfig::default();
-        Self { mode, server, server_key, apps, domains }
+        let TunnelConfig { mode, server, server_key, apps, domains, priority } = TunnelConfig::default();
+        Self { mode, server, server_key, apps, domains, priority }
     }
 }
 
 impl TryFrom<RawTunnelConfig> for TunnelConfig {
     type Error = String;
     fn try_from(r: RawTunnelConfig) -> Result<Self, String> {
-        TunnelConfig { mode: r.mode, server: r.server, server_key: r.server_key, apps: r.apps, domains: r.domains }
-            .normalized()
+        let RawTunnelConfig { mode, server, server_key, apps, domains, priority } = r;
+        TunnelConfig { mode, server, server_key, apps, domains, priority }.normalized()
     }
 }
 
@@ -654,6 +848,8 @@ impl Config {
         }
         // Already checked when read from a file; this covers a config made in code.
         self.tunnel.clone().normalized().map_err(ConfigError::Invalid)?;
+        self.bonding.clone().normalized().map_err(ConfigError::Invalid)?;
+        self.games.clone().normalized().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 }
@@ -697,6 +893,149 @@ mod tests {
         let cfg = Config::from_toml(text).expect("example config must parse");
         assert_eq!(cfg.proxy.max_connections, 1024);
         assert_eq!(cfg.tunnel, TunnelConfig::default());
+        assert_eq!(cfg.bonding, BondingConfig::default());
+        assert_eq!(cfg.games, GamesConfig::default());
+        // The example writes each new key with its default.
+        let bonding = ["[bonding]", "enabled = false", "scope = \"all\"", "capped_links = []"];
+        let keys = bonding.into_iter().chain(["[games]", "send_twice = false"]);
+        for key in keys {
+            assert!(text.contains(key), "{key}");
+        }
+        assert!(text.contains("priority = true"));
+    }
+
+    #[test]
+    fn bonding_games_and_priority_defaults() {
+        let cfg = Config::default();
+        assert!(!cfg.bonding.enabled, "bonding is off by default");
+        assert_eq!(cfg.bonding.scope, BondingScope::All);
+        assert!(cfg.bonding.apps.is_empty() && cfg.bonding.capped_links.is_empty());
+        assert!(!cfg.games.send_twice, "send twice is off by default");
+        assert!(cfg.games.apps.is_empty());
+        assert!(cfg.tunnel.priority, "priority is on by default");
+        assert!(TunnelConfig::default().priority);
+    }
+
+    #[test]
+    fn bonding_games_and_priority_round_trip() {
+        let cfg = Config::from_toml(
+            "[bonding]\nenabled = true\nscope = \"listed\"\napps = [\"IDM.exe\", \"steam.exe\", \"idm.exe\"]\n\
+             capped_links = [\"Ethernet 3\", \"ETHERNET 3\", \"Wi-Fi 2\"]\n\
+             [games]\nsend_twice = true\n\
+             apps = [{ name = \"CS2.exe\", route = \"server\" }, { name = \"valorant.exe\" }, \
+                     { name = \"cs2.exe\", route = \"direct\" }, { name = \"dota2.exe\", route = \"direct\" }]\n\
+             [tunnel]\npriority = false",
+        )
+        .expect("valid");
+        assert_eq!(
+            cfg.bonding,
+            BondingConfig {
+                enabled: true,
+                scope: BondingScope::Listed,
+                apps: vec!["idm.exe".into(), "steam.exe".into()],
+                capped_links: vec!["Ethernet 3".into(), "Wi-Fi 2".into()],
+            },
+            "apps lower-cased, duplicates dropped (the first kept), link names kept as written"
+        );
+        assert!(cfg.games.send_twice);
+        assert_eq!(
+            cfg.games.apps,
+            [
+                GameEntry { name: "cs2.exe".into(), route: GameRouteChoice::Server },
+                GameEntry { name: "valorant.exe".into(), route: GameRouteChoice::Auto },
+                GameEntry { name: "dota2.exe".into(), route: GameRouteChoice::Direct },
+            ],
+            "the route defaults to auto; the first entry of a game wins"
+        );
+        assert!(!cfg.tunnel.priority);
+        for (text, scope) in [("all", BondingScope::All), ("listed", BondingScope::Listed)] {
+            let c = Config::from_toml(&format!("[bonding]\nscope = \"{text}\"")).expect(text);
+            assert_eq!((c.bonding.scope, scope.as_str()), (scope, text), "written as read");
+        }
+        for (text, route) in
+            [("auto", GameRouteChoice::Auto), ("direct", GameRouteChoice::Direct), ("server", GameRouteChoice::Server)]
+        {
+            let toml = format!("[games]\napps = [{{ name = \"a.exe\", route = \"{text}\" }}]");
+            let c = Config::from_toml(&toml).expect(text);
+            assert_eq!((c.games.apps[0].route, route.as_str()), (route, text), "written as read");
+        }
+    }
+
+    #[test]
+    fn bonding_and_games_limits_and_bad_entries() {
+        let many = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+        let apps = |n| many(n, &|i| format!("\"a{i}.exe\""));
+        let links = |n| many(n, &|i| format!("\"Ethernet {i}\""));
+        let games = |n| many(n, &|i| format!("{{ name = \"g{i}.exe\" }}"));
+        assert!(Config::from_toml(&format!("[bonding]\napps = [{}]", apps(256))).is_ok());
+        assert!(Config::from_toml(&format!("[bonding]\ncapped_links = [{}]", links(256))).is_ok());
+        assert!(Config::from_toml(&format!("[games]\napps = [{}]", games(64))).is_ok());
+        for (text, list, max) in [
+            (format!("[bonding]\napps = [{}]", apps(257)), "bonding.apps", "256"),
+            (format!("[bonding]\ncapped_links = [{}]", links(257)), "bonding.capped_links", "256"),
+            (format!("[games]\napps = [{}]", games(65)), "games.apps", "64"),
+        ] {
+            let err = Config::from_toml(&text).expect_err(list).to_string();
+            assert!(err.contains(list) && err.contains(max), "{err}");
+        }
+        // Bad entries are refused like the tunnel's lists: the list and the entry are named.
+        for (text, list, entry) in [
+            ("[bonding]\napps = [\"ok.exe\", \"discord\"]", "bonding.apps", "\"discord\""),
+            ("[bonding]\napps = [\"C:\\\\x\\\\idm.exe\"]", "bonding.apps", "idm.exe"),
+            ("[bonding]\ncapped_links = [\"\"]", "bonding.capped_links", "\"\""),
+            ("[bonding]\ncapped_links = [\" Ethernet 3\"]", "bonding.capped_links", "\" Ethernet 3\""),
+            ("[bonding]\ncapped_links = [\"Eth\\u0001\"]", "bonding.capped_links", "Eth"),
+            ("[games]\napps = [{ name = \"cs2\" }]", "games.apps", "\"cs2\""),
+            ("[games]\napps = [{ name = \"a/cs2.exe\" }]", "games.apps", "\"a/cs2.exe\""),
+        ] {
+            let err = Config::from_toml(text).expect_err(text).to_string();
+            assert!(err.contains(list) && err.contains(entry), "{text}: {err}");
+        }
+        let long_link = "x".repeat(257);
+        let toml = format!("[bonding]\ncapped_links = [\"{long_link}\"]");
+        let err = Config::from_toml(&toml).expect_err("long").to_string();
+        assert!(err.contains("bonding.capped_links") && err.len() < 400, "{err}");
+        // Bad values name the allowed ones; unknown keys are refused.
+        let err = Config::from_toml("[bonding]\nscope = \"some\"").expect_err("scope").to_string();
+        assert!(err.contains("all") && err.contains("listed"), "{err}");
+        let bad_route = "[games]\napps = [{ name = \"a.exe\", route = \"fast\" }]";
+        let err = Config::from_toml(bad_route).expect_err("route").to_string();
+        assert!(err.contains("auto") && err.contains("direct") && err.contains("server"), "{err}");
+        for bad in [
+            "[bonding]\nenable = true",
+            "[games]\nsend_twise = true",
+            "[games]\napps = [{ name = \"a.exe\", via = \"server\" }]",
+            "[games]\napps = [\"a.exe\"]",
+            "[tunnel]\npriority = \"yes\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
+        // A config made in code is checked too.
+        let bad = GameEntry { name: "x".into(), route: GameRouteChoice::Auto };
+        let cfg = Config { games: GamesConfig { apps: vec![bad], ..GamesConfig::default() }, ..Config::default() };
+        assert!(cfg.validate().is_err());
+    }
+
+    /// A `linkfuse.toml` as LinkFuse 0.7.1 wrote it (every 0.7.1 section, and the tunnel paired).
+    const CONFIG_0_7_1: &str = "# LinkFuse settings. Edited by the LinkFuse window; comments are kept.\r\n\r\n\
+        [proxy]\r\nsocks_listen = \"127.0.0.1:1080\"\r\nhttp_listen = \"127.0.0.1:8080\"\r\nmax_connections = 1024\r\n\
+        allow_private_dns_targets = false\r\nconnect_timeout_secs = 10\r\n\r\n\
+        [links]\r\nexclude = [\"vEthernet (WSL)\"]\r\nauto_weights = true\r\ndata_saver = \"backup\"\r\n\r\n\
+        [links.data_caps]\r\n\"Ethernet 3\" = 1024\r\n\r\n[system]\r\nipv6 = \"block\"\r\n\r\n\
+        [game]\r\nenabled = true\r\nbulk_udp_ports = [443]\r\n\r\n[notifications]\r\nenabled = true\r\n\r\n\
+        [tunnel]\r\napps = []\r\nmode = \"all_except\"\r\nserver = \"203.0.113.7:443\"\r\n\
+        server_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\r\ndomains = [\"klikbca.com\", \"*.go.id\"]\r\n";
+
+    #[test]
+    fn old_config_loads() {
+        let cfg = Config::from_toml(CONFIG_0_7_1).expect("a 0.7.1 file loads unchanged");
+        assert_eq!(cfg.tunnel.mode, TunnelMode::AllExcept);
+        assert!(cfg.tunnel.is_paired());
+        assert_eq!(cfg.links.data_cap_bytes("Ethernet 3"), Some(1024 * 1024 * 1024));
+        // The 0.8 settings are at their defaults: behaviour as in 0.7.1.
+        assert_eq!(cfg.bonding, BondingConfig::default());
+        assert_eq!(cfg.games, GamesConfig::default());
+        assert!(cfg.tunnel.priority);
     }
 
     #[test]

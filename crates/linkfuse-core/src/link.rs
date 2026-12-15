@@ -8,7 +8,8 @@ use crate::latency::{self, LatCandidate, Latency};
 use crate::policy::DestPolicy;
 use crate::rates::Saturation;
 use crate::scheduler::{self, Candidate};
-use std::collections::HashMap;
+use crate::names;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
@@ -513,6 +514,10 @@ pub struct LinkTable {
     caps: RwLock<HashMap<String, (String, u64)>>,
     /// Caps that followed a phone, not yet taken by `take_cap_moves`.
     cap_moves: RwLock<Vec<CapMove>>,
+    /// Connections with a cap that may carry bonded and sent-twice packets, by lowercase name.
+    /// Starts as the config's `bonding.capped_links`; follows a phone with its cap, and changes
+    /// with the settings (`set_bonding_links`).
+    bonding_links: RwLock<HashSet<String>>,
     /// Set while a cap's adapter is missing and a phone without a cap is connected, but which
     /// phone it is isn't clear (see `follow_phone`).
     cap_unclear: RwLock<Option<String>>,
@@ -550,6 +555,7 @@ impl LinkTable {
         for (name, mib) in &config.links.data_caps {
             caps.entry(name.to_lowercase()).or_insert_with(|| (name.clone(), *mib));
         }
+        let bonding_links = config.bonding.capped_links.iter().map(|n| names::key(n)).collect();
         Self {
             links: RwLock::new(Vec::new()),
             rr: AtomicUsize::new(0),
@@ -561,6 +567,7 @@ impl LinkTable {
             refresh_wanted: AtomicBool::new(false),
             caps: RwLock::new(caps),
             cap_moves: RwLock::new(Vec::new()),
+            bonding_links: RwLock::new(bonding_links),
             cap_unclear: RwLock::new(None),
             backup: RwLock::new(BackupTracker::default()),
             backup_events: RwLock::new(Vec::new()),
@@ -579,6 +586,19 @@ impl LinkTable {
     /// the config file and tell the user).
     pub fn take_cap_moves(&self) -> Vec<CapMove> {
         std::mem::take(&mut *wr(&self.cap_moves))
+    }
+
+    /// Whether the connection `name` (any case) may carry bonded and sent-twice packets although
+    /// it has a daily cap: it is in `bonding.capped_links` (under its name now, if its cap
+    /// followed a phone). Links without a cap don't need this.
+    pub fn bonding_allowed(&self, name: &str) -> bool {
+        let links = rd(&self.bonding_links);
+        !links.is_empty() && links.contains(&names::key(name))
+    }
+
+    /// Takes a new `bonding.capped_links` (a settings change while running).
+    pub fn set_bonding_links(&self, capped_links: &[String]) {
+        *wr(&self.bonding_links) = capped_links.iter().map(|n| names::key(n)).collect();
     }
 
     /// A message for the user when a cap's adapter is missing and a phone without a cap is
@@ -644,6 +664,13 @@ impl LinkTable {
             None => restored,
         };
         new.add_usage(carried);
+        // The permission to carry bonded traffic follows the cap.
+        {
+            let mut allowed = wr(&self.bonding_links);
+            if allowed.remove(&old_key) {
+                allowed.insert(names::key(&new.name));
+            }
+        }
         tracing::info!(
             from = %old_name, to = %new.name, mib_per_day = mib, carried_bytes = carried,
             "the phone has a new adapter name: its daily data cap and today's usage moved with it"
@@ -1629,6 +1656,37 @@ data_saver = \"when_full\"").expect("valid"));
         assert_eq!((first.data_cap(), first.used_today()), (Some(1024 * MIB), 150 * MIB));
         assert_eq!((second.data_cap(), second.used_today()), (None, 0));
         assert_eq!(t.take_cap_moves().len(), 2);
+    }
+
+    #[test]
+    fn follow_phone_renames_capped_links() {
+        let cfg = "[links.data_caps]\n\"Ethernet 3\" = 1024\n\"Ethernet 7\" = 50\n\
+            [bonding]\ncapped_links = [\"ETHERNET 3\"]";
+        let t = LinkTable::new(Config::from_toml(cfg).expect("valid"));
+        assert!(t.bonding_allowed("ethernet 3") && t.bonding_allowed("Ethernet 3"), "names in any case");
+        assert!(!t.bonding_allowed("Ethernet 4") && !t.bonding_allowed("Ethernet 7"));
+        // Plugged into another USB port: the permission follows the phone with its cap.
+        t.apply(vec![phone("Ethernet 4", "10.0.0.2"), phone("Ethernet 7", "10.0.0.3")]);
+        assert_eq!(t.take_cap_moves().len(), 1);
+        assert!(t.bonding_allowed("Ethernet 4"), "moved with the cap");
+        assert!(!t.bonding_allowed("Ethernet 3"), "not left behind under the old name");
+        // Back in the first port: it moves back.
+        t.apply(vec![phone("Ethernet 3", "10.0.0.2"), phone("Ethernet 7", "10.0.0.3")]);
+        assert!(t.bonding_allowed("Ethernet 3") && !t.bonding_allowed("Ethernet 4"));
+
+        // A phone whose cap moves but which wasn't allowed stays not allowed.
+        let t = LinkTable::new(Config::from_toml("[links.data_caps]\n\"Ethernet 3\" = 1024").expect("valid"));
+        t.apply(vec![phone("Ethernet 4", "10.0.0.2")]);
+        assert_eq!(t.take_cap_moves().len(), 1);
+        assert!(!t.bonding_allowed("Ethernet 4") && !t.bonding_allowed("Ethernet 3"));
+
+        // The list can change while running (a settings edit); a later move follows the new list.
+        t.set_bonding_links(&["ethernet 4".to_string()]);
+        assert!(t.bonding_allowed("Ethernet 4"));
+        t.apply(vec![phone("Ethernet 5", "10.0.0.2")]);
+        assert!(t.bonding_allowed("Ethernet 5") && !t.bonding_allowed("Ethernet 4"));
+        t.set_bonding_links(&[]);
+        assert!(!t.bonding_allowed("Ethernet 5"));
     }
 
     #[test]

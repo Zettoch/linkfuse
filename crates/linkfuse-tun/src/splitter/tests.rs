@@ -1,9 +1,12 @@
 use super::*;
 use etherparse::{PacketBuilder, PacketBuilderStep, TcpHeader};
-use linkfuse_core::config::{TunnelConfig, TunnelMode};
+use linkfuse_core::config::{
+    BondingConfig, BondingScope, GameEntry, GameRouteChoice, GamesConfig, TunnelConfig, TunnelMode,
+};
+use linkfuse_core::game_routes::GameRoutes;
 use proptest::prelude::*;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
 
 const APP_IP: [u8; 4] = [198, 18, 0, 1];
 const SITE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
@@ -12,13 +15,17 @@ const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
 const OWN_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 30);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 
+/// Through the tunnel, as in 0.7.1 (no bonding, not a game).
+const TUNNEL: Verdict = Verdict::Tunnel(Treatment { bonded: false, twice: false, game: false });
+
 fn rules(mode: TunnelMode, apps: &[&str], domains: &[&str]) -> TunnelRules {
-    TunnelRules::new(&TunnelConfig {
+    let cfg = TunnelConfig {
         mode,
         apps: apps.iter().map(|a| a.to_string()).collect(),
         domains: domains.iter().map(|d| d.to_string()).collect(),
         ..TunnelConfig::default()
-    })
+    };
+    TunnelRules::new(&cfg, &BondingConfig::default(), &GamesConfig::default())
 }
 
 fn tcp_with(
@@ -70,6 +77,8 @@ struct Rig {
     up: Arc<AtomicBool>,
     names: FakeNames,
     asked: Arc<Mutex<Vec<Ipv4Addr>>>,
+    /// The learned game routes the splitter reads.
+    routes: SharedGameRoutes,
 }
 
 impl Rig {
@@ -78,6 +87,7 @@ impl Rig {
         let up = Arc::new(AtomicBool::new(true));
         let names: FakeNames = Arc::default();
         let asked: Arc<Mutex<Vec<Ipv4Addr>>> = Arc::default();
+        let routes: SharedGameRoutes = Arc::new(RwLock::new(GameRoutes::default()));
         let (n, a, u) = (names.clone(), asked.clone(), up.clone());
         let splitter = Splitter::new(
             rules.clone(),
@@ -87,8 +97,9 @@ impl Rig {
             }),
             Box::new(move || u.load(Ordering::Relaxed)),
             SplitterConfig { server: Some(SERVER), own_net: OWN_NET, udp_idle: UDP_IDLE },
-        );
-        Rig { splitter, rules, up, names, asked }
+        )
+        .with_game_routes(Arc::clone(&routes));
+        Rig { splitter, rules, up, names, asked, routes }
     }
 
     fn name(&self, ip: Ipv4Addr, names: &[&str]) {
@@ -186,7 +197,7 @@ fn fail_open_sends_new_flows_direct() {
     assert_eq!(rig.route(&syn(40_000, SITE, 443), now), Verdict::Stack);
     rig.up.store(true, Ordering::Relaxed);
     assert_eq!(rig.route(&ack(40_000, SITE, 443), now), Verdict::Stack, "a flow keeps its route");
-    assert_eq!(rig.route(&syn(40_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(40_001, SITE, 443), now), TUNNEL);
 }
 
 #[test]
@@ -220,9 +231,9 @@ fn doh_is_refused_with_a_reset_or_dropped() {
     assert_eq!(rig.route(&udp(40_002, dns_google, 853), now), Verdict::Drop);
     assert!(rig.splitter.flows().is_empty());
     // Plain DNS to it is fine, and without domain rules nothing is refused.
-    assert_eq!(rig.route(&udp(40_003, dns_google, 53), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(40_003, dns_google, 53), now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::AllExcept, &[], &[]));
-    assert_eq!(rig.route(&syn(40_004, dns_google, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(40_004, dns_google, 443), now), TUNNEL);
 }
 
 #[test]
@@ -246,13 +257,13 @@ fn flows_keep_their_route_after_rules_change() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let now = Instant::now();
     rig.name(BANK, &["www.klikbca.com"]);
-    assert_eq!(rig.route(&syn(41_000, BANK, 443), now), Verdict::Tunnel);
-    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(41_000, BANK, 443), now), TUNNEL);
+    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
-    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), Verdict::Tunnel, "running flows keep their decision");
+    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), TUNNEL, "running flows keep their decision");
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), Verdict::Tunnel);
-    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(41_000, BANK, 443), now), TUNNEL);
+    assert_eq!(rig.route(&udp(41_001, SITE, 443), now), TUNNEL);
 }
 
 #[test]
@@ -260,10 +271,10 @@ fn new_flows_use_the_new_rules_immediately() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let now = Instant::now();
     rig.name(BANK, &["www.klikbca.com"]);
-    assert_eq!(rig.route(&syn(42_000, BANK, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(42_000, BANK, 443), now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
     assert_eq!(rig.route(&syn(42_001, BANK, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert_eq!(rig.route(&syn(42_003, SITE, 443), now), Verdict::Stack);
 }
@@ -277,7 +288,7 @@ fn a_listed_name_wins_for_a_shared_address() {
     assert_eq!(rig.route(&syn(43_000, BANK, 443), now), Verdict::Stack);
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.netflix.com"]));
     rig.name(SITE, &["other.example", "www.netflix.com"]);
-    assert_eq!(rig.route(&syn(43_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(43_001, SITE, 443), now), TUNNEL);
 }
 
 #[test]
@@ -340,28 +351,28 @@ fn closed_tcp_flows_expire_after_10_seconds() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let t0 = Instant::now();
     let open = syn(44_000, SITE, 443);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
     // FIN out only: still open (half close) for long.
-    assert_eq!(rig.route(&tcp_with(44_000, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(44_000, SITE, 443, |b| b.fin().ack(1)), t0), TUNNEL);
     let t1 = t0 + TCP_CLOSED_IDLE * 2;
-    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), Verdict::Tunnel, "half closed: kept");
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), TUNNEL, "half closed: kept");
     // FIN back too: closed; gone 10 s after the last packet.
     rig.splitter.note_reply(&reply_to(&open, |b| b.fin().ack(1)), t1);
-    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE - Duration::from_secs(1)), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE - Duration::from_secs(1)), TUNNEL);
     assert_eq!(rig.route(&ack(44_000, SITE, 443), t1 + TCP_CLOSED_IDLE * 2), Verdict::Stack, "forgotten, decided again");
 
     // An RST from the remote side only: forgotten after TCP_RESET_IDLE.
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     let open = syn(44_001, SITE, 443);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&open, |b| b.rst()), t0);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert_eq!(rig.route(&ack(44_001, SITE, 443), t0 + TCP_RESET_IDLE + Duration::from_secs(1)), Verdict::Stack);
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&syn(44_002, SITE, 443), t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&tcp_with(44_002, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(44_002, SITE, 443), t0), TUNNEL);
+    assert_eq!(rig.route(&tcp_with(44_002, SITE, 443, |b| b.rst()), t0), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert_eq!(rig.route(&ack(44_002, SITE, 443), t0 + TCP_CLOSED_IDLE * 2), Verdict::Stack);
     // A reply for an unknown flow changes nothing.
@@ -388,7 +399,7 @@ fn a_direct_tcp_flow_that_only_saw_syns_is_forgotten_30_s_after_the_last() {
     assert_eq!(rig.route(&ack(57_002, SITE, 443), t0), Verdict::Stack);
     // A tunnel flow without an answer yet: kept (the tunnel's answer may come late).
     rig.up.store(true, Ordering::Relaxed);
-    assert_eq!(rig.route(&syn(57_003, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(57_003, SITE, 443), t0), TUNNEL);
     assert_eq!(rig.splitter.flows().len(), 4);
 
     rig.splitter.sweep(after(TCP_UNANSWERED_IDLE - Duration::from_millis(1)));
@@ -398,7 +409,7 @@ fn a_direct_tcp_flow_that_only_saw_syns_is_forgotten_30_s_after_the_last() {
     rig.splitter.sweep(t0 + hour);
     assert_eq!(rig.splitter.flows().len(), 3);
     assert_eq!(rig.route(&ack(57_001, SITE, 443), t0 + hour), Verdict::Stack);
-    assert_eq!(rig.route(&ack(57_003, SITE, 443), t0 + hour), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(57_003, SITE, 443), t0 + hour), TUNNEL);
 }
 
 #[test]
@@ -406,15 +417,15 @@ fn a_new_syn_on_a_closed_flows_ports_is_decided_again() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let t0 = Instant::now();
     let open = syn(45_000, SITE, 443);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&tcp_with(45_000, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
+    assert_eq!(rig.route(&tcp_with(45_000, SITE, 443, |b| b.rst()), t0), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert_eq!(rig.route(&syn(45_000, SITE, 443), t0 + Duration::from_secs(1)), Verdict::Stack);
     // But a SYN of an open flow (a retry) keeps its route.
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(45_001, SITE, 443), t0), TUNNEL);
 }
 
 #[test]
@@ -422,8 +433,8 @@ fn forgetting_a_stopped_clients_flows_resets_their_connections_and_decides_udp_a
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
     let now = Instant::now();
     rig.name(BANK, &["www.klikbca.com"]);
-    assert_eq!(rig.route(&syn(46_000, SITE, 443), now), Verdict::Tunnel);
-    assert_eq!(rig.route(&udp(46_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(46_000, SITE, 443), now), TUNNEL);
+    assert_eq!(rig.route(&udp(46_001, SITE, 443), now), TUNNEL);
     assert_eq!(rig.route(&syn(46_002, BANK, 443), now), Verdict::Stack);
     // The tunnel client stops (mode Off, a new server).
     rig.up.store(false, Ordering::Relaxed);
@@ -436,7 +447,7 @@ fn forgetting_a_stopped_clients_flows_resets_their_connections_and_decides_udp_a
     // Back up: the old connection still gets a reset, new ones use the tunnel.
     rig.up.store(true, Ordering::Relaxed);
     assert_eq!(rig.route(&ack(46_000, SITE, 443), now), Verdict::RefuseTcp);
-    assert_eq!(rig.route(&syn(46_003, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(46_003, SITE, 443), now), TUNNEL);
     assert_eq!(rig.splitter.flows().len(), 3, "the reset connection is not stored");
 }
 
@@ -464,7 +475,7 @@ fn a_tcp_packet_without_a_flow_never_starts_a_tunnel_flow_mid_stream() {
         assert_eq!(rig.route(pkt, late), Verdict::Stack, "case {i}");
     }
     // After forget_flows_of_stopped_client, even with the tunnel back up at once: a reset, never the tunnel.
-    assert_eq!(rig.route(&syn(56_010, SITE, 443), late), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(56_010, SITE, 443), late), TUNNEL);
     rig.splitter.forget_flows_of_stopped_client(late);
     assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::RefuseTcp);
     assert_eq!(rig.route(&ack(56_010, SITE, 443), late), Verdict::RefuseTcp);
@@ -474,8 +485,8 @@ fn a_tcp_packet_without_a_flow_never_starts_a_tunnel_flow_mid_stream() {
     assert_eq!(rig.splitter.pending_len(), 0);
     // A bare SYN and a UDP first packet still decide freshly.
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&syn(56_030, SITE, 443), t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&udp(56_031, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(56_030, SITE, 443), t0), TUNNEL);
+    assert_eq!(rig.route(&udp(56_031, SITE, 443), t0), TUNNEL);
 }
 
 // ---- finding the app ----
@@ -496,7 +507,7 @@ fn the_app_is_asked_only_when_it_can_change_the_route() {
         rig.name(BANK, &["www.klikbca.com"]);
         rig.up.store(up, Ordering::Relaxed);
         let v = rig.route(&syn(47_000, dst, 443), now);
-        assert!(matches!(v, Verdict::Stack | Verdict::Tunnel), "case {i}: {v:?}");
+        assert!(matches!(v, Verdict::Stack | TUNNEL), "case {i}: {v:?}");
         assert_eq!(rig.splitter.pending_len(), 0, "case {i}");
     }
     // Otherwise the first packet waits for the app.
@@ -523,7 +534,7 @@ fn the_apps_answer_releases_the_held_packets_with_its_route() {
     assert_eq!(released.route, Route::Tunnel);
     assert_eq!(released.packets, vec![first.clone(), second]);
     assert_eq!(rig.splitter.pending_len(), 0);
-    assert_eq!(rig.route(&ack(48_000, SITE, 443), now), Verdict::Tunnel, "later packets follow");
+    assert_eq!(rig.route(&ack(48_000, SITE, 443), now), TUNNEL, "later packets follow");
     assert!(rig.splitter.resolve_app(key, None, now).is_none(), "answered once");
 
     // Another app: direct.
@@ -671,7 +682,7 @@ fn works_with_the_real_domain_table() {
     table.record(BANK, "evil.example", Duration::from_secs(60));
     let now = Instant::now();
     assert_eq!(splitter.route(&syn(54_000, BANK, 443), now), Verdict::Stack);
-    assert_eq!(splitter.route(&syn(54_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(splitter.route(&syn(54_001, SITE, 443), now), TUNNEL);
 }
 
 // ---- parsing ----
@@ -737,8 +748,8 @@ fn fragments_follow_their_flow() {
     // A later fragment has no ports: it is not a flow by itself.
     let rest = as_fragment(&whole[..28], 77, false, 185);
     assert!(FlowKey::from_ipv4(&rest).is_none());
-    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
-    assert_eq!(rig.route(&rest, now), Verdict::Tunnel, "follows the first fragment");
+    assert_eq!(rig.route(&first, now), TUNNEL);
+    assert_eq!(rig.route(&rest, now), TUNNEL, "follows the first fragment");
     // A fragment with another id, or of an unknown datagram, goes to the stack.
     assert_eq!(rig.route(&as_fragment(&whole[..28], 78, false, 185), now), Verdict::Stack);
     // Direct flows' fragments go to the stack too.
@@ -887,7 +898,7 @@ fn the_servers_address_is_direct_in_every_mode_even_with_a_listed_name() {
     let now = Instant::now();
     assert_eq!(rig.route(&syn(41_000, SERVER, 443), now), Verdict::Stack);
     assert_eq!(rig.route(&udp(41_001, SERVER, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&udp(41_002, Ipv4Addr::new(203, 0, 113, 8), 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(41_002, Ipv4Addr::new(203, 0, 113, 8), 443), now), TUNNEL);
 }
 
 #[test]
@@ -903,11 +914,11 @@ fn a_listed_name_wins_in_both_list_modes_for_several_names() {
         assert_eq!(rig.route(&syn(42_000, BANK, 443), now), Verdict::Stack, "{order:?}");
         let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.klikbca.com"]));
         rig.name(BANK, &order);
-        assert_eq!(rig.route(&syn(42_001, BANK, 443), now), Verdict::Tunnel, "{order:?}");
+        assert_eq!(rig.route(&syn(42_001, BANK, 443), now), TUNNEL, "{order:?}");
     }
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["*.klikbca.com"]));
     rig.name(SITE, &["a.example", "b.example"]);
-    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(42_002, SITE, 443), now), TUNNEL);
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &[], &["*.klikbca.com"]));
     rig.name(SITE, &["a.example", "b.example"]);
     assert_eq!(rig.route(&syn(42_003, SITE, 443), now), Verdict::Stack);
@@ -931,7 +942,7 @@ fn app_listed_and_name_listed_conflicts() {
 
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &["*.klikbca.com"]));
     rig.name(BANK, &["www.klikbca.com"]);
-    assert_eq!(rig.route(&syn(43_100, BANK, 443), now), Verdict::Tunnel, "listed name, no app lookup");
+    assert_eq!(rig.route(&syn(43_100, BANK, 443), now), TUNNEL, "listed name, no app lookup");
     let p = syn(43_101, SITE, 443);
     assert!(matches!(rig.route(&p, now), Verdict::NeedApp(_)));
     assert_eq!(rig.splitter.resolve_app(key_of(&p), Some("game.exe"), now).expect("pending").route, Route::Tunnel);
@@ -975,7 +986,7 @@ fn dns_verdicts_by_port_protocol_and_address() {
     assert_eq!(rig.route(&udp(45_004, Ipv4Addr::new(198, 18, 0, 3), 53), now), Verdict::Stack);
     rig.up.store(true, Ordering::Relaxed);
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&udp(45_005, ip("8.8.4.4"), 53), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(45_005, ip("8.8.4.4"), 53), now), TUNNEL);
 }
 
 #[test]
@@ -983,7 +994,7 @@ fn refused_doh_flows_are_not_stored_and_midstream_packets_are_refused_too() {
     let now = Instant::now();
     let doh = Ipv4Addr::new(8, 8, 8, 8);
     let mut rig = Rig::new(rules(TunnelMode::All, &["x.exe"], &[]));
-    assert_eq!(rig.route(&syn(46_000, doh, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(46_000, doh, 443), now), TUNNEL);
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["klikbca.com"]));
     assert_eq!(rig.route(&syn(46_001, doh, 443), now), Verdict::RefuseTcp);
     assert_eq!(rig.route(&ack(46_001, doh, 443), now), Verdict::RefuseTcp);
@@ -995,7 +1006,7 @@ fn refused_doh_flows_are_not_stored_and_midstream_packets_are_refused_too() {
     assert_eq!(rig.route(&syn(46_004, doh, 443), now), Verdict::Stack);
     rig.rules.replace(rules(TunnelMode::All, &[], &["klikbca.com"]));
     rig.up.store(true, Ordering::Relaxed);
-    assert_eq!(rig.route(&udp(46_005, doh, 53), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(46_005, doh, 53), now), TUNNEL);
 }
 
 #[test]
@@ -1003,22 +1014,22 @@ fn the_first_packet_decision_is_sticky_through_udp_and_tcp() {
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let (t, u) = (syn(47_000, SITE, 443), udp(47_001, SITE, 443));
-    assert_eq!(rig.route(&t, now), Verdict::Tunnel);
-    assert_eq!(rig.route(&u, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&t, now), TUNNEL);
+    assert_eq!(rig.route(&u, now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     rig.up.store(false, Ordering::Relaxed);
     rig.name(SITE, &["x.example"]);
     for later in [now + Duration::from_secs(5), now + Duration::from_secs(50)] {
-        assert_eq!(rig.route(&ack(47_000, SITE, 443), later), Verdict::Tunnel);
-        assert_eq!(rig.route(&u, later), Verdict::Tunnel);
-        assert_eq!(rig.route(&t, later), Verdict::Tunnel, "a SYN retry on an open flow keeps its route");
+        assert_eq!(rig.route(&ack(47_000, SITE, 443), later), TUNNEL);
+        assert_eq!(rig.route(&u, later), TUNNEL);
+        assert_eq!(rig.route(&t, later), TUNNEL, "a SYN retry on an open flow keeps its route");
     }
     let d = udp(47_002, SITE, 443);
     assert_eq!(rig.route(&d, now), Verdict::Stack);
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     rig.up.store(true, Ordering::Relaxed);
     assert_eq!(rig.route(&d, now), Verdict::Stack);
-    assert_eq!(rig.route(&udp(47_002, BANK, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(47_002, BANK, 443), now), TUNNEL);
 }
 
 #[test]
@@ -1026,7 +1037,7 @@ fn forgetting_a_stopped_clients_flows_decides_udp_again_and_keeps_direct_udp_flo
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let tun = udp(48_000, SITE, 443);
-    assert_eq!(rig.route(&tun, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&tun, now), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     let direct = udp(48_001, SITE, 443);
     assert_eq!(rig.route(&direct, now), Verdict::Stack);
@@ -1047,7 +1058,7 @@ fn a_direct_tcp_connection_from_before_mode_off_does_not_hold_its_ports_direct()
     let tun = syn(50_200, SITE, 443);
     assert_eq!(rig.route(&syn(50_100, BANK, 443), now), Verdict::Stack, "listed: direct");
     assert_eq!(rig.route(&syn(50_101, BANK, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&tun, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&tun, now), TUNNEL);
     assert_eq!(rig.route(&udp(50_102, BANK, 443), now), Verdict::Stack);
     // Mode Off: the client stops, and the slot's on_stop forgets the flows. Only the tunnel's
     // are counted; the direct TCP ones go too, the direct UDP one stays.
@@ -1058,7 +1069,7 @@ fn a_direct_tcp_connection_from_before_mode_off_does_not_hold_its_ports_direct()
     // While Off, TCP goes past the splitter: 50_100's end is never seen. Back to All: a new
     // connection on its ports is decided again (the tunnel), not held direct by a stale entry.
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&syn(50_100, BANK, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(50_100, BANK, 443), now), TUNNEL);
     // A connection that still runs (50_101) is stored again by its next packet, direct: it
     // doesn't move.
     assert_eq!(rig.route(&ack(50_101, BANK, 443), now), Verdict::Stack);
@@ -1078,10 +1089,10 @@ fn stopping_the_client_forgets_many_direct_tcp_flows_and_keeps_the_table_consist
         assert_eq!(rig.route(&syn(51_000 + p, BANK, 443), now), Verdict::Stack);
     }
     let answered = syn(52_000, SITE, 443);
-    assert_eq!(rig.route(&answered, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&answered, now), TUNNEL);
     rig.splitter.note_reply(&reply_to(&answered, |b| b.syn().ack(1)), now);
     for p in 1..5u16 {
-        assert_eq!(rig.route(&syn(52_000 + p, SITE, 443), now), Verdict::Tunnel);
+        assert_eq!(rig.route(&syn(52_000 + p, SITE, 443), now), TUNNEL);
     }
     for p in 0..3u16 {
         assert_eq!(rig.route(&udp(53_000 + p, BANK, 443), now), Verdict::Stack);
@@ -1099,7 +1110,7 @@ fn stopping_the_client_forgets_many_direct_tcp_flows_and_keeps_the_table_consist
     // The table still works: sweeping and adding after the forget (its order list is intact).
     rig.splitter.sweep(now + Duration::from_secs(60 * 60 * 24));
     assert_eq!(rig.splitter.flows().len(), 0, "all idle flows expire");
-    assert_eq!(rig.route(&syn(54_000, SITE, 443), now + Duration::from_secs(60 * 60 * 24)), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(54_000, SITE, 443), now + Duration::from_secs(60 * 60 * 24)), TUNNEL);
     assert_eq!(rig.splitter.flows().len(), 1);
 }
 
@@ -1115,7 +1126,7 @@ fn a_stale_direct_tuple_is_not_left_when_the_mode_goes_off_and_on_in_each_mode()
         assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 0);
         assert!(rig.splitter.flows().is_empty(), "{on:?}: the direct entry is gone");
         rig.rules.replace(rules(on, &[], &[]));
-        assert_eq!(rig.route(&syn(55_000, SITE, 443), now), Verdict::Tunnel, "{on:?}");
+        assert_eq!(rig.route(&syn(55_000, SITE, 443), now), TUNNEL, "{on:?}");
     }
 }
 
@@ -1127,7 +1138,7 @@ fn the_grace_timers_still_keep_direct_tcp_flows() {
     let mut rig = Rig::new(rules(TunnelMode::AllExcept, &[], &["bank.example"]));
     rig.name(BANK, &["bank.example"]);
     assert_eq!(rig.route(&syn(56_000, BANK, 443), t0), Verdict::Stack);
-    assert_eq!(rig.route(&syn(56_001, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(56_001, SITE, 443), t0), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.watch_tunnel(t0), None);
     assert_eq!(rig.splitter.watch_tunnel(t0 + TUNNEL_DOWN_GRACE), Some(1));
@@ -1377,14 +1388,14 @@ fn a_reused_port_after_rst_goes_through_the_decision_again() {
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let s = syn(52_500, SITE, 443);
-    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&s, now), TUNNEL);
     rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     assert_eq!(rig.route(&s, now + Duration::from_secs(1)), Verdict::Stack);
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&s, now), TUNNEL);
     rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
-    assert_eq!(rig.route(&ack(52_500, SITE, 443), now + Duration::from_secs(2)), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(52_500, SITE, 443), now + Duration::from_secs(2)), TUNNEL);
     let n = rig.splitter.flows().len();
     assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.rst()), now), Verdict::Stack);
     assert_eq!(rig.splitter.flows().len(), n);
@@ -1418,7 +1429,7 @@ fn non_syn_tcp_without_a_flow_never_reaches_the_tunnel_in_any_mode() {
 fn a_syn_with_extra_flags_still_decides() {
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&tcp_with(70, SITE, 443, |b| b.syn().psh()), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(70, SITE, 443, |b| b.syn().psh()), now), TUNNEL);
 }
 
 // ---- parser ----
@@ -1491,9 +1502,9 @@ fn a_packet_with_options_is_the_same_flow_as_one_without() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let with = raw_v4(8, TCP, None, &tcp_header(5000, 443, 0x02));
     let without = raw_v4(5, TCP, None, &tcp_header(5000, 443, 0x10));
-    assert_eq!(rig.route(&with, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&with, now), TUNNEL);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
-    assert_eq!(rig.route(&without, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&without, now), TUNNEL);
 }
 
 #[test]
@@ -1504,10 +1515,10 @@ fn fragment_edges() {
     let first = as_fragment(&whole, 9, true, 0);
     let rest = as_fragment(&whole[..28], 9, false, 100);
     assert_eq!(rig.route(&rest, now), Verdict::Stack, "no first fragment seen");
-    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
-    assert_eq!(rig.route(&rest, now + FRAGMENT_TTL - Duration::from_millis(1)), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, now), TUNNEL);
+    assert_eq!(rig.route(&rest, now + FRAGMENT_TTL - Duration::from_millis(1)), TUNNEL);
     assert_eq!(rig.route(&rest, now + FRAGMENT_TTL), Verdict::Stack, "forgotten after the TTL");
-    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, now), TUNNEL);
     let mut other = rest.clone();
     other[12] ^= 1;
     assert_eq!(rig.route(&other, now), Verdict::Stack, "other source");
@@ -1522,7 +1533,7 @@ fn fragment_edges() {
     assert_eq!(rig.splitter.fragments_len(), 0);
     // After the tunnel flows are forgotten and the tunnel is down, the tail goes to the stack.
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&first, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, now), TUNNEL);
     rig.splitter.forget_flows_of_stopped_client(now);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.route(&rest, now), Verdict::Stack);
@@ -1536,7 +1547,7 @@ fn a_fragmented_dns_question_is_not_sent_to_the_tunnel() {
     let first = as_fragment(&whole, 3, true, 0);
     let rest = as_fragment(&whole[..28], 3, false, 100);
     assert_eq!(rig.route(&first, now), Verdict::Dns);
-    assert_ne!(rig.route(&rest, now), Verdict::Tunnel);
+    assert_ne!(rig.route(&rest, now), TUNNEL);
 }
 
 #[test]
@@ -1547,7 +1558,7 @@ fn a_fragmented_refused_doh_datagram_does_not_leak_its_tail_to_the_tunnel() {
     let first = as_fragment(&whole, 4, true, 0);
     let rest = as_fragment(&whole[..28], 4, false, 100);
     assert_eq!(rig.route(&first, now), Verdict::Drop);
-    assert_ne!(rig.route(&rest, now), Verdict::Tunnel);
+    assert_ne!(rig.route(&rest, now), TUNNEL);
 }
 
 proptest! {
@@ -1608,8 +1619,8 @@ fn an_idle_tunnel_tcp_flow_survives_the_first_keepalive() {
     let t0 = Instant::now();
     let two_hours = Duration::from_secs(2 * 3600);
     for (port, idle) in [(58_100, two_hours), (58_101, two_hours + Duration::from_secs(1))] {
-        assert_eq!(rig.route(&syn(port, SITE, 443), t0), Verdict::Tunnel);
-        assert_eq!(rig.route(&ack(port, SITE, 443), t0 + idle), Verdict::Tunnel, "idle {idle:?}");
+        assert_eq!(rig.route(&syn(port, SITE, 443), t0), TUNNEL);
+        assert_eq!(rig.route(&ack(port, SITE, 443), t0 + idle), TUNNEL, "idle {idle:?}");
     }
 }
 
@@ -1679,9 +1690,9 @@ fn only_a_reset_from_the_program_closes_a_flow_in_10_seconds() {
     // Through the splitter.
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let s = syn(58_300, SITE, 443);
-    assert_eq!(rig.route(&s, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&s, now), TUNNEL);
     rig.splitter.note_reply(&reply_to(&s, |b| b.rst()), now);
-    assert_eq!(rig.route(&ack(58_300, SITE, 443), now + Duration::from_secs(30)), Verdict::Tunnel);
+    assert_eq!(rig.route(&ack(58_300, SITE, 443), now + Duration::from_secs(30)), TUNNEL);
 }
 
 #[test]
@@ -1722,7 +1733,7 @@ fn only_the_adapters_own_source_addresses_can_use_the_tunnel() {
     let mut u = Vec::new();
     PacketBuilder::ipv4([198, 18, 0, 9], SITE.octets(), 64).udp(5, 443).write(&mut u, &[1]).expect("build");
     assert_eq!(rig.route(&u, now), Verdict::Stack);
-    assert_eq!(rig.route(&syn(58_400, SITE, 443), now), Verdict::Tunnel, "198.18.0.1 is inside");
+    assert_eq!(rig.route(&syn(58_400, SITE, 443), now), TUNNEL, "198.18.0.1 is inside");
     // No app lookup for them either.
     let mut rig = Rig::new(rules(TunnelMode::OnlyListed, &["game.exe"], &[]));
     assert_eq!(rig.route(&p, now), Verdict::Stack);
@@ -1755,7 +1766,7 @@ fn a_new_server_goes_direct_and_the_old_one_follows_the_rules() {
     let now = Instant::now();
     // Mode Off at start: no server known yet.
     rig.splitter.set_server(None);
-    assert_eq!(rig.route(&syn(45_000, SERVER, 443), now), Verdict::Tunnel, "not known as the server");
+    assert_eq!(rig.route(&syn(45_000, SERVER, 443), now), TUNNEL, "not known as the server");
     // A client starts for SERVER.
     rig.splitter.set_server(Some(SERVER));
     assert_eq!(rig.splitter.server(), Some(SERVER));
@@ -1765,7 +1776,7 @@ fn a_new_server_goes_direct_and_the_old_one_follows_the_rules() {
     let moved = Ipv4Addr::new(198, 51, 100, 20);
     rig.splitter.set_server(Some(moved));
     assert_eq!(rig.route(&syn(45_003, moved, 8443), now), Verdict::Stack);
-    assert_eq!(rig.route(&syn(45_004, SERVER, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(45_004, SERVER, 443), now), TUNNEL);
     // Flows already decided keep their route.
     assert_eq!(rig.route(&ack(45_001, SERVER, 443), now), Verdict::Stack);
 }
@@ -1775,7 +1786,7 @@ fn only_live_tunnel_flows_have_replies() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let now = Instant::now();
     let out = udp(46_000, SITE, 443);
-    assert_eq!(rig.route(&out, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&out, now), TUNNEL);
     let mut back = Vec::new();
     PacketBuilder::ipv4(SITE.octets(), APP_IP, 64).udp(443, 46_000).write(&mut back, &[1]).expect("build");
     assert!(rig.splitter.is_tunnel_reply(&back, now));
@@ -1848,8 +1859,8 @@ fn udp_header(sport: u16, dport: u16, len: u16) -> Vec<u8> {
 /// 50001 -> SITE:443.
 fn rig_with_tunnel_flows(now: Instant) -> Rig {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
-    assert_eq!(rig.route(&udp(50_000, SITE, 443), now), Verdict::Tunnel);
-    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(50_000, SITE, 443), now), TUNNEL);
+    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), TUNNEL);
     rig
 }
 
@@ -1946,7 +1957,7 @@ fn a_reply_is_dropped_once_its_flow_expired_or_the_tunnel_flows_are_forgotten() 
     assert_eq!(rig.splitter.forget_flows_of_stopped_client(now), 1);
     assert!(!rig.splitter.is_tunnel_reply(&tcp_back, now));
     // And a new decision (the tunnel is up again) makes the reply valid again.
-    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(50_001, SITE, 443), now), TUNNEL);
     assert!(rig.splitter.is_tunnel_reply(&tcp_back, now));
 }
 
@@ -2048,7 +2059,7 @@ fn the_programs_own_fragments_and_the_tunnels_reply_fragments_are_separate() {
     let now = Instant::now();
     let mut rig = rig_with_tunnel_flows(now);
     let out = udp(50_000, SITE, 443);
-    assert_eq!(rig.route(&as_fragment(&out, 11, true, 0), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&as_fragment(&out, 11, true, 0), now), TUNNEL);
     assert_eq!(rig.splitter.fragments_len(), 1);
     let whole = raw_between(5, UDP, SITE, app_ip(), &[udp_header(443, 50_000, 40), vec![9; 32]].concat());
     assert!(!rig.splitter.is_tunnel_reply(&as_fragment(&whole[..28], 11, false, 6), now));
@@ -2171,9 +2182,9 @@ fn an_address_that_becomes_the_server_keeps_its_existing_flows() {
     let now = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let next = Ipv4Addr::new(198, 51, 100, 20);
-    assert_eq!(rig.route(&syn(52_000, next, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(52_000, next, 443), now), TUNNEL);
     rig.splitter.set_server(Some(next));
-    assert_eq!(rig.route(&ack(52_000, next, 443), now), Verdict::Tunnel, "an old flow keeps its route");
+    assert_eq!(rig.route(&ack(52_000, next, 443), now), TUNNEL, "an old flow keeps its route");
     assert_eq!(rig.route(&syn(52_001, next, 443), now), Verdict::Stack, "a new one goes direct");
 }
 
@@ -2185,14 +2196,14 @@ fn the_server_is_direct_after_the_mode_goes_from_off_to_all() {
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     assert_eq!(rig.route(&syn(53_001, SERVER, 443), now), Verdict::Stack, "the server never goes through the tunnel");
     assert_eq!(rig.route(&udp(53_002, SERVER, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&syn(53_003, SITE, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(53_003, SITE, 443), now), TUNNEL);
     // A server change, mode All -> Off -> All: the new one is direct, the old one follows the rules.
     let new_server = Ipv4Addr::new(198, 51, 100, 20);
     rig.rules.replace(rules(TunnelMode::Off, &[], &[]));
     rig.splitter.set_server(Some(new_server));
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     assert_eq!(rig.route(&syn(53_004, new_server, 443), now), Verdict::Stack);
-    assert_eq!(rig.route(&syn(53_005, SERVER, 443), now), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(53_005, SERVER, 443), now), TUNNEL);
 }
 
 // ---- the tunnel down for a while ----
@@ -2201,7 +2212,7 @@ fn the_server_is_direct_after_the_mode_goes_from_off_to_all() {
 fn rig_with_answered_tunnel_flow(now: Instant) -> (Rig, Vec<u8>) {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let open = syn(60_000, SITE, 443);
-    assert_eq!(rig.route(&open, now), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, now), TUNNEL);
     rig.splitter.note_reply(&reply_to(&open, |b| b.syn().ack(1)), now);
     (rig, ack(60_000, SITE, 443))
 }
@@ -2214,7 +2225,7 @@ fn a_tunnel_flow_waits_for_a_tunnel_that_comes_back_within_the_grace() {
     rig.up.store(false, Ordering::Relaxed);
     for secs in [0, 1, 10, 29] {
         let at = t0 + Duration::from_secs(secs);
-        assert_eq!(rig.route(&data, at), Verdict::Tunnel, "the route stays");
+        assert_eq!(rig.route(&data, at), TUNNEL, "the route stays");
         assert_eq!(rig.splitter.tunnel_refused(&data, at), Verdict::Drop, "{secs} s: dropped, kept");
         assert_eq!(rig.splitter.watch_tunnel(at), None, "{secs} s");
     }
@@ -2225,7 +2236,7 @@ fn a_tunnel_flow_waits_for_a_tunnel_that_comes_back_within_the_grace() {
     rig.up.store(true, Ordering::Relaxed);
     let up_at = t0 + Duration::from_millis(29_500);
     assert_eq!(rig.splitter.watch_tunnel(up_at), None);
-    assert_eq!(rig.route(&data, up_at), Verdict::Tunnel);
+    assert_eq!(rig.route(&data, up_at), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     let t1 = t0 + Duration::from_secs(100);
     assert_eq!(rig.splitter.tunnel_refused(&data, t1), Verdict::Drop);
@@ -2264,7 +2275,7 @@ fn the_grace_counts_from_when_the_tunnel_was_first_seen_down() {
 fn the_timers_forget_the_tunnel_flows_once_when_the_grace_is_over() {
     let t0 = Instant::now();
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
-    assert_eq!(rig.route(&udp(60_001, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&udp(60_001, SITE, 443), t0), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.route(&syn(60_002, SITE, 443), t0), Verdict::Stack, "new flows go direct at once");
     assert_eq!(rig.splitter.watch_tunnel(t0), None);
@@ -2278,7 +2289,7 @@ fn the_timers_forget_the_tunnel_flows_once_when_the_grace_is_over() {
     rig.up.store(true, Ordering::Relaxed);
     let t1 = t0 + Duration::from_secs(120);
     assert_eq!(rig.splitter.watch_tunnel(t1), None);
-    assert_eq!(rig.route(&syn(60_003, SITE, 443), t1), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(60_003, SITE, 443), t1), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.watch_tunnel(t1), None);
     assert_eq!(rig.splitter.watch_tunnel(t1 + TUNNEL_DOWN_GRACE), Some(1));
@@ -2291,8 +2302,8 @@ fn a_tunnel_flow_that_never_had_a_reply_is_decided_again_at_once() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let open = syn(60_010, SITE, 443);
     let quic = udp(60_011, SITE, 443);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&quic, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
+    assert_eq!(rig.route(&quic, t0), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.tunnel_refused(&open, t0), Verdict::Stack);
     assert_eq!(rig.splitter.tunnel_refused(&quic, t0), Verdict::Stack);
@@ -2303,10 +2314,10 @@ fn a_tunnel_flow_that_never_had_a_reply_is_decided_again_at_once() {
     // direct mid-way either: it gets a reset.
     let open = syn(60_012, SITE, 443);
     rig.up.store(true, Ordering::Relaxed);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     let data = ack(60_012, SITE, 443);
-    assert_eq!(rig.route(&data, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&data, t0), TUNNEL);
     assert_eq!(rig.splitter.tunnel_refused(&data, t0), Verdict::RefuseTcp);
     assert_eq!(rig.route(&data, t0), Verdict::RefuseTcp);
 }
@@ -2316,12 +2327,12 @@ fn a_udp_tunnel_flow_with_replies_waits_too() {
     let t0 = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let out = udp(60_020, SITE, 443);
-    assert_eq!(rig.route(&out, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&out, t0), TUNNEL);
     rig.splitter.note_reply(&raw_between(5, UDP, SITE, app_ip(), &udp_header(443, 60_020, 8)), t0);
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.tunnel_refused(&out, t0 + Duration::from_secs(5)), Verdict::Drop);
     rig.up.store(true, Ordering::Relaxed);
-    assert_eq!(rig.route(&out, t0 + Duration::from_secs(6)), Verdict::Tunnel);
+    assert_eq!(rig.route(&out, t0 + Duration::from_secs(6)), TUNNEL);
 }
 
 #[test]
@@ -2331,10 +2342,10 @@ fn a_later_fragment_of_a_waiting_tunnel_flow_is_dropped_too() {
     let whole = udp(60_030, SITE, 4500);
     let first = as_fragment(&whole, 9, true, 0);
     let rest = as_fragment(&whole[..28], 9, false, 6);
-    assert_eq!(rig.route(&first, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, t0), TUNNEL);
     rig.splitter.note_reply(&raw_between(5, UDP, SITE, app_ip(), &udp_header(4500, 60_030, 8)), t0);
     rig.up.store(false, Ordering::Relaxed);
-    assert_eq!(rig.route(&rest, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&rest, t0), TUNNEL);
     assert_eq!(rig.splitter.tunnel_refused(&rest, t0), Verdict::Drop);
     assert_eq!(rig.splitter.tunnel_refused(&rest, t0 + TUNNEL_DOWN_GRACE), Verdict::Stack);
     // A packet the splitter knows nothing about goes to the stack, as before.
@@ -2376,8 +2387,8 @@ fn a_new_syn_on_a_reset_connections_ports_is_a_new_flow() {
     // A SYN with the tunnel up goes through it.
     let (mut rig, data) = rig_with_answered_tunnel_flow(t0);
     rig.splitter.forget_flows_of_stopped_client(t0);
-    assert_eq!(rig.route(&syn(60_000, SITE, 443), t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&data, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(60_000, SITE, 443), t0), TUNNEL);
+    assert_eq!(rig.route(&data, t0), TUNNEL);
 }
 
 #[test]
@@ -2413,7 +2424,7 @@ fn a_later_fragment_of_a_forgotten_connection_is_dropped() {
     let whole = tcp_with(60_000, SITE, 443, |b| b.ack(1));
     let first = as_fragment(&whole, 11, true, 0);
     let rest = as_fragment(&whole[..28], 11, false, 3);
-    assert_eq!(rig.route(&first, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, t0), TUNNEL);
     rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.route(&rest, t0), Verdict::Drop, "no reset (no TCP header), not the stack");
     // Through the tunnel's refusal after the grace, too.
@@ -2421,7 +2432,7 @@ fn a_later_fragment_of_a_forgotten_connection_is_dropped() {
     rig.up.store(false, Ordering::Relaxed);
     assert_eq!(rig.splitter.watch_tunnel(t0), None);
     let late = t0 + TUNNEL_DOWN_GRACE;
-    assert_eq!(rig.route(&first, late), Verdict::Tunnel);
+    assert_eq!(rig.route(&first, late), TUNNEL);
     assert_eq!(rig.splitter.tunnel_refused(&rest, late), Verdict::Drop);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
     assert_eq!(rig.route(&rest, late), Verdict::Drop);
@@ -2433,17 +2444,17 @@ fn closed_or_reset_connections_are_not_remembered() {
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     // Closed both ways.
     let a = syn(60_040, SITE, 443);
-    assert_eq!(rig.route(&a, t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&tcp_with(60_040, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&a, t0), TUNNEL);
+    assert_eq!(rig.route(&tcp_with(60_040, SITE, 443, |b| b.fin().ack(1)), t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&a, |b| b.fin().ack(1)), t0);
     // Reset by the program, and by the remote side.
-    assert_eq!(rig.route(&syn(60_041, SITE, 443), t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&tcp_with(60_041, SITE, 443, |b| b.rst()), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(60_041, SITE, 443), t0), TUNNEL);
+    assert_eq!(rig.route(&tcp_with(60_041, SITE, 443, |b| b.rst()), t0), TUNNEL);
     let c = syn(60_042, SITE, 443);
-    assert_eq!(rig.route(&c, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&c, t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&c, |b| b.rst()), t0);
     // Still open.
-    assert_eq!(rig.route(&syn(60_043, SITE, 443), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&syn(60_043, SITE, 443), t0), TUNNEL);
     assert_eq!(rig.splitter.forget_flows_of_stopped_client(t0), 4);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
     assert_eq!(rig.route(&ack(60_040, SITE, 443), t0), Verdict::Stack);
@@ -2613,17 +2624,17 @@ fn a_connection_half_closed_by_one_side_is_still_remembered_and_a_closed_one_is_
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     // The program sent its FIN, the site hasn't: still open.
     let a = syn(64_100, SITE, 443);
-    assert_eq!(rig.route(&a, t0), Verdict::Tunnel);
-    assert_eq!(rig.route(&tcp_with(64_100, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&a, t0), TUNNEL);
+    assert_eq!(rig.route(&tcp_with(64_100, SITE, 443, |b| b.fin().ack(1)), t0), TUNNEL);
     // The site sent its FIN, the program hasn't: still open.
     let b = syn(64_101, SITE, 443);
-    assert_eq!(rig.route(&b, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&b, t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&b, |x| x.fin().ack(1)), t0);
     // Both ways closed (and a reset by the program is handled elsewhere).
     let c = syn(64_102, SITE, 443);
-    assert_eq!(rig.route(&c, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&c, t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&c, |x| x.fin().ack(1)), t0);
-    assert_eq!(rig.route(&tcp_with(64_102, SITE, 443, |b| b.fin().ack(1)), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(64_102, SITE, 443, |b| b.fin().ack(1)), t0), TUNNEL);
     assert_eq!(rig.splitter.forget_flows_of_stopped_client(t0), 3);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 2);
     assert_eq!(rig.route(&ack(64_100, SITE, 443), t0), Verdict::RefuseTcp);
@@ -2661,9 +2672,9 @@ fn a_syn_with_ack_does_not_end_the_record_but_an_ecn_syn_does() {
     assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.syn().ack(1)), t0), Verdict::RefuseTcp);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
     // A SYN with ECE and CWR (ECN setup) is a bare SYN: a new connection.
-    assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.syn().ece().cwr()), t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&tcp_with(60_000, SITE, 443, |b| b.syn().ece().cwr()), t0), TUNNEL);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 0);
-    assert_eq!(rig.route(&data, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&data, t0), TUNNEL);
 }
 
 #[test]
@@ -2676,8 +2687,8 @@ fn a_reconnected_connection_is_forgotten_and_reset_again_in_every_cycle() {
         assert_eq!(rig.route(&data, now), Verdict::RefuseTcp, "cycle {cycle}");
         // Reconnect while the tunnel is up: the new connection is a tunnel connection again.
         now += Duration::from_secs(5);
-        assert_eq!(rig.route(&syn(60_000, SITE, 443), now), Verdict::Tunnel, "cycle {cycle}");
-        assert_eq!(rig.route(&data, now), Verdict::Tunnel, "cycle {cycle}: no false reset");
+        assert_eq!(rig.route(&syn(60_000, SITE, 443), now), TUNNEL, "cycle {cycle}");
+        assert_eq!(rig.route(&data, now), TUNNEL, "cycle {cycle}: no false reset");
         assert_eq!(rig.splitter.forgotten_tcp_len(), 0, "cycle {cycle}");
     }
 }
@@ -2704,23 +2715,23 @@ fn a_record_of_other_connections_never_touches_live_tunnel_flows_direct_flows_or
     let t0 = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let gone = syn(64_200, SITE, 443);
-    assert_eq!(rig.route(&gone, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&gone, t0), TUNNEL);
     rig.up.store(false, Ordering::Relaxed);
     let direct = syn(64_201, SITE, 443);
     assert_eq!(rig.route(&direct, t0), Verdict::Stack, "new flow while down: direct");
     rig.up.store(true, Ordering::Relaxed);
     let live = syn(64_202, SITE, 443);
-    assert_eq!(rig.route(&live, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&live, t0), TUNNEL);
     let quic = udp(64_200, SITE, 443);
-    assert_eq!(rig.route(&quic, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&quic, t0), TUNNEL);
     // Forget only `gone` (and `live` with it: everything in the tunnel), then `live` reconnects.
     rig.splitter.forget_flows_of_stopped_client(t0);
-    assert_eq!(rig.route(&live, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&live, t0), TUNNEL);
     assert_eq!(rig.route(&ack(64_201, SITE, 443), t0), Verdict::Stack, "a direct flow's segment");
-    assert_eq!(rig.route(&ack(64_202, SITE, 443), t0), Verdict::Tunnel, "a live tunnel flow's segment");
+    assert_eq!(rig.route(&ack(64_202, SITE, 443), t0), TUNNEL, "a live tunnel flow's segment");
     assert_eq!(rig.route(&ack(64_200, SITE, 443), t0), Verdict::RefuseTcp, "only the forgotten one");
     // The UDP flow on the same ports is decided again: no reset, never recorded.
-    assert_eq!(rig.route(&quic, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&quic, t0), TUNNEL);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 1);
 }
 
@@ -2745,7 +2756,7 @@ fn a_remote_reset_forgotten_connection_is_not_remembered() {
     let t0 = Instant::now();
     let mut rig = Rig::new(rules(TunnelMode::All, &[], &[]));
     let open = syn(64_400, SITE, 443);
-    assert_eq!(rig.route(&open, t0), Verdict::Tunnel);
+    assert_eq!(rig.route(&open, t0), TUNNEL);
     rig.splitter.note_reply(&reply_to(&open, |b| b.rst()), t0);
     rig.splitter.forget_flows_of_stopped_client(t0);
     assert_eq!(rig.splitter.forgotten_tcp_len(), 0);
@@ -2781,14 +2792,14 @@ proptest! {
                     };
                     let up = rig.up.load(Ordering::Relaxed);
                     let mut v = rig.route(&pkt, now);
-                    if v == Verdict::Tunnel && !up {
+                    if v == TUNNEL && !up {
                         v = rig.splitter.tunnel_refused(&pkt, now);
                     }
                     let (_, flags) = FlowKey::from_ipv4(&pkt).expect("flow");
                     if kind == 0 {
                         prop_assert_ne!(v, Verdict::RefuseTcp, "a SYN is never reset");
                         match v {
-                            Verdict::Tunnel => tunnelled[p] = true,
+                            TUNNEL => tunnelled[p] = true,
                             Verdict::Stack => tunnelled[p] = false,
                             _ => {}
                         }
@@ -2796,7 +2807,7 @@ proptest! {
                         prop_assert_ne!(v, Verdict::RefuseTcp, "a reset is never reset");
                     } else if v == Verdict::RefuseTcp {
                         prop_assert!(tunnelled[p], "a reset for a connection that never was a tunnel connection");
-                    } else if v == Verdict::Tunnel {
+                    } else if v == TUNNEL {
                         prop_assert!(tunnelled[p], "a segment goes into the tunnel without a SYN that did");
                     }
                 }
@@ -2858,6 +2869,244 @@ fn in_mode_off_tcp_without_a_flow_is_never_stored() {
     rig.rules.replace(rules(TunnelMode::All, &[], &[]));
     let later = t0 + Duration::from_secs(60);
     for port in [60_000, 60_100, 60_101] {
-        assert_eq!(rig.route(&syn(port, SITE, 443), later), Verdict::Tunnel, "{port}");
+        assert_eq!(rig.route(&syn(port, SITE, 443), later), TUNNEL, "{port}");
     }
+}
+
+// ---- 0.8: bonding and listed games ----
+
+const GAME: Ipv4Addr = Ipv4Addr::new(155, 133, 248, 10);
+
+fn full(mode: TunnelMode, bonding: BondingConfig, games: GamesConfig) -> TunnelRules {
+    TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() }, &bonding, &games)
+}
+
+fn bonded(enabled: bool, scope: BondingScope, apps: &[&str]) -> BondingConfig {
+    BondingConfig { enabled, scope, apps: apps.iter().map(|a| a.to_string()).collect(), capped_links: Vec::new() }
+}
+
+fn games(send_twice: bool, list: &[(&str, GameRouteChoice)]) -> GamesConfig {
+    GamesConfig { send_twice, apps: list.iter().map(|(n, r)| GameEntry { name: n.to_string(), route: *r }).collect() }
+}
+
+/// A direct flow (no treatment), a plain tunnel flow, and a bonded one.
+const DIRECT: (Route, Treatment) = (Route::Direct, Treatment { bonded: false, twice: false, game: false });
+const PLAIN_TUNNEL: (Route, Treatment) = (Route::Tunnel, Treatment { bonded: false, twice: false, game: false });
+const BONDED_TUNNEL: (Route, Treatment) = (Route::Tunnel, Treatment { bonded: true, twice: false, game: false });
+
+fn treated(bonded: bool, twice: bool, game: bool) -> Treatment {
+    Treatment { bonded, twice, game }
+}
+
+/// A game's UDP flow: its first packet waits for the program, which is `app`. Returns the
+/// released route and treatment, and checks the held packet came back.
+fn start_as(rig: &mut Rig, pkt: &[u8], app: Option<&str>, now: Instant) -> (Route, Treatment) {
+    assert_eq!(rig.route(pkt, now), Verdict::NeedApp(key_of(pkt)), "{app:?}: the program is asked");
+    let released = rig.splitter.resolve_app(key_of(pkt), app, now).expect("pending");
+    assert_eq!(released.packets, vec![pkt.to_vec()]);
+    (released.route, released.treatment)
+}
+
+#[test]
+fn listed_game_follows_its_route() {
+    use GameRouteChoice::*;
+    let list = [("cs2.exe", Auto), ("valorant.exe", Server), ("dota2.exe", Direct), ("apex.exe", Auto)];
+    // Only listed with empty lists: other programs go direct, so the games' routes show.
+    let mut rig = Rig::new(full(TunnelMode::OnlyListed, BondingConfig::default(), games(false, &list)));
+    rig.routes.write().expect("lock").record("cs2.exe", Duration::from_millis(60), Duration::from_millis(30));
+    let now = Instant::now();
+    let game = treated(false, false, true);
+
+    let val = udp(50_001, GAME, 7000);
+    assert_eq!(start_as(&mut rig, &val, Some(r"C:\Riot Games\VALORANT\Valorant.exe"), now), (Route::Tunnel, game));
+    assert_eq!(rig.route(&val, now), Verdict::Tunnel(game), "later packets keep the treatment");
+    let dota = udp(50_002, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &dota, Some("dota2.exe"), now), DIRECT);
+    assert_eq!(rig.route(&dota, now), Verdict::Stack);
+    let cs2 = udp(50_003, GAME, 27016);
+    assert_eq!(start_as(&mut rig, &cs2, Some("cs2.exe"), now), (Route::Tunnel, game), "auto: learned the server");
+    let apex = udp(50_004, GAME, 37015);
+    assert_eq!(start_as(&mut rig, &apex, Some("apex.exe"), now), DIRECT, "auto: direct until measured");
+    let chrome = udp(50_005, SITE, 443);
+    assert_eq!(start_as(&mut rig, &chrome, Some("chrome.exe"), now), DIRECT);
+    // TCP of a game follows the same route (a SYN waits for the program like a UDP packet).
+    let login = syn(50_006, GAME, 443);
+    assert_eq!(start_as(&mut rig, &login, Some("valorant.exe"), now), (Route::Tunnel, game));
+
+    // A game's route wins over the mode's lists: "direct" also in mode All.
+    let mut rig = Rig::new(full(TunnelMode::All, BondingConfig::default(), games(false, &list)));
+    assert_eq!(start_as(&mut rig, &udp(50_010, GAME, 27015), Some("dota2.exe"), now), DIRECT);
+    assert_eq!(start_as(&mut rig, &udp(50_011, SITE, 443), Some("chrome.exe"), now), PLAIN_TUNNEL);
+    // A program the lookup can't find is no game: it follows the mode.
+    assert_eq!(start_as(&mut rig, &udp(50_012, SITE, 443), None, now), PLAIN_TUNNEL);
+    // Fragments of a game's datagram keep its treatment.
+    let whole = udp(50_013, GAME, 7000);
+    let first = as_fragment(&whole, 99, true, 0);
+    let rest = as_fragment(&whole[..28], 99, false, 185);
+    assert_eq!(rig.route(&first, now), Verdict::NeedApp(key_of(&whole)));
+    let released = rig.splitter.resolve_app(key_of(&whole), Some("valorant.exe"), now).expect("pending");
+    assert_eq!((released.route, released.treatment), (Route::Tunnel, game));
+    assert_eq!(rig.route(&rest, now), Verdict::Tunnel(game));
+}
+
+#[test]
+fn game_destinations_lists_live_game_flows() {
+    use GameRouteChoice::*;
+    let list = [("cs2.exe", Auto), ("valorant.exe", Server)];
+    let mut rig = Rig::new(full(TunnelMode::AllExcept, BondingConfig::default(), games(false, &list)));
+    let now = Instant::now();
+    let other = Ipv4Addr::new(155, 133, 248, 11);
+    start_as(&mut rig, &udp(51_001, GAME, 27015), Some("cs2.exe"), now);
+    start_as(&mut rig, &udp(51_002, GAME, 27016), Some("cs2.exe"), now); // same address: once
+    start_as(&mut rig, &udp(51_003, other, 27015), Some("cs2.exe"), now);
+    start_as(&mut rig, &udp(51_004, other, 7000), Some("valorant.exe"), now);
+    start_as(&mut rig, &udp(51_005, SITE, 443), Some("chrome.exe"), now);
+    let mut got = rig.splitter.game_destinations(now);
+    got.sort();
+    let want: Vec<(Arc<str>, Ipv4Addr)> =
+        vec![(Arc::from("cs2.exe"), GAME), (Arc::from("cs2.exe"), other), (Arc::from("valorant.exe"), other)];
+    assert_eq!(got, want, "direct and tunnelled game flows, each address once per game");
+    // Ended flows drop out.
+    assert!(rig.splitter.game_destinations(now + UDP_IDLE).is_empty());
+}
+
+#[test]
+fn send_twice_forces_the_tunnel() {
+    use GameRouteChoice::*;
+    let list = [("cs2.exe", Auto), ("dota2.exe", Direct), ("valorant.exe", Server)];
+    let twice = treated(false, true, true);
+    for mode in [TunnelMode::All, TunnelMode::OnlyListed, TunnelMode::AllExcept] {
+        let mut rig = Rig::new(full(mode, bonded(true, BondingScope::All, &[]), games(true, &list)));
+        let now = Instant::now();
+        for (port, app) in [(52_001, "dota2.exe"), (52_002, "cs2.exe"), (52_003, "valorant.exe")] {
+            let pkt = udp(port, GAME, 27015);
+            assert_eq!(start_as(&mut rig, &pkt, Some(app), now), (Route::Tunnel, twice), "{mode:?} {app}");
+            assert_eq!(rig.route(&pkt, now), Verdict::Tunnel(twice));
+        }
+        // Other programs: bonded when they go through the tunnel (bonding on for all of it).
+        let (route, t) = start_as(&mut rig, &udp(52_010, SITE, 443), Some("chrome.exe"), now);
+        let want = if mode == TunnelMode::OnlyListed { DIRECT } else { BONDED_TUNNEL };
+        assert_eq!((route, t), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn bonding_by_program_asks_for_the_program_only_where_it_matters() {
+    let now = Instant::now();
+    let idman = || bonded(true, BondingScope::Listed, &["idman.exe"]);
+    let mut rig = Rig::new(full(TunnelMode::All, idman(), GamesConfig::default()));
+    assert_eq!(start_as(&mut rig, &syn(53_001, SITE, 443), Some("IDMan.exe"), now), BONDED_TUNNEL);
+    assert_eq!(start_as(&mut rig, &syn(53_002, SITE, 443), Some("chrome.exe"), now), PLAIN_TUNNEL);
+    // All except: a listed name already sends the flow direct, so its program can't matter.
+    let mut rig = Rig::new(TunnelRules::new(
+        &TunnelConfig { mode: TunnelMode::AllExcept, domains: vec!["klikbca.com".into()], ..TunnelConfig::default() },
+        &bonded(true, BondingScope::Listed, &["idman.exe"]),
+        &GamesConfig::default(),
+    ));
+    rig.name(BANK, &["klikbca.com"]);
+    assert_eq!(rig.route(&syn(53_003, BANK, 443), now), Verdict::Stack);
+    assert_eq!(start_as(&mut rig, &syn(53_004, SITE, 443), Some("idman.exe"), now), BONDED_TUNNEL);
+    // Only listed without a listed name or app: direct anyway, nothing to ask.
+    let mut rig = Rig::new(full(TunnelMode::OnlyListed, idman(), GamesConfig::default()));
+    assert_eq!(rig.route(&syn(53_005, SITE, 443), now), Verdict::Stack);
+    // Bonding off, or for all tunnel traffic: the program doesn't matter, nothing waits.
+    for b in [bonded(false, BondingScope::Listed, &["idman.exe"]), bonded(true, BondingScope::All, &["idman.exe"])] {
+        let all = b.scope == BondingScope::All && b.enabled;
+        let mut rig = Rig::new(full(TunnelMode::All, b, GamesConfig::default()));
+        assert_eq!(rig.route(&syn(53_006, SITE, 443), now), Verdict::Tunnel(treated(all, false, false)));
+    }
+}
+
+#[test]
+fn unknown_program_stays_in_the_tunnel_when_only_games_are_listed() {
+    // In All except, an unknown program goes direct only when the tunnel's own app list has
+    // entries (a program kept direct must not slip in); a games list doesn't count for that.
+    let list = [("cs2.exe", GameRouteChoice::Auto)];
+    let mut rig = Rig::new(full(TunnelMode::AllExcept, BondingConfig::default(), games(false, &list)));
+    let now = Instant::now();
+    let pkt = udp(54_001, SITE, 443);
+    assert_eq!(rig.route(&pkt, now), Verdict::NeedApp(key_of(&pkt)));
+    let late = rig.splitter.expire_pending(now + PENDING_WAIT);
+    assert_eq!(late.len(), 1);
+    assert_eq!((late[0].route, late[0].treatment), PLAIN_TUNNEL);
+}
+
+#[test]
+fn game_goes_direct_when_tunnel_off_or_down() {
+    use GameRouteChoice::*;
+    let list = [("cs2.exe", Server), ("dota2.exe", Auto)];
+    let now = Instant::now();
+    // Mode Off: games go direct, even with send twice, and nobody asks for the program.
+    let mut rig = Rig::new(full(TunnelMode::Off, bonded(true, BondingScope::All, &[]), games(true, &list)));
+    rig.routes.write().expect("lock").record("dota2.exe", Duration::from_millis(80), Duration::from_millis(20));
+    for port in [55_001, 55_002] {
+        assert_eq!(rig.route(&udp(port, GAME, 27015), now), Verdict::Stack);
+    }
+
+    // The tunnel is down (unavailable, or it failed open): a new game flow goes direct at once.
+    for send_twice in [false, true] {
+        let mut rig = Rig::new(full(TunnelMode::All, BondingConfig::default(), games(send_twice, &list)));
+        rig.up.store(false, Ordering::Relaxed);
+        let first = udp(55_010, GAME, 27015);
+        assert_eq!(rig.route(&first, now), Verdict::Stack, "no wait for the program while down");
+        // A game flow that waited for its program while the tunnel went down: direct too.
+        rig.up.store(true, Ordering::Relaxed);
+        let waiting = udp(55_011, GAME, 27015);
+        assert_eq!(rig.route(&waiting, now), Verdict::NeedApp(key_of(&waiting)));
+        rig.up.store(false, Ordering::Relaxed);
+        let r = rig.splitter.resolve_app(key_of(&waiting), Some("cs2.exe"), now).expect("pending");
+        assert_eq!((r.route, r.treatment), DIRECT, "send_twice={send_twice}");
+        // The tunnel is back: the running flows stay direct; only new flows use the server.
+        rig.up.store(true, Ordering::Relaxed);
+        let later = now + Duration::from_secs(5);
+        assert_eq!(rig.route(&first, later), Verdict::Stack);
+        assert_eq!(rig.route(&waiting, later), Verdict::Stack);
+        let new = udp(55_012, GAME, 27015);
+        assert_eq!(start_as(&mut rig, &new, Some("cs2.exe"), later), (Route::Tunnel, treated(false, send_twice, true)));
+    }
+
+    // Sent twice, but the tunnel refuses the first packet (it fails open before any reply):
+    // the flow goes direct and stays direct when the tunnel is back.
+    let mut rig = Rig::new(full(TunnelMode::All, BondingConfig::default(), games(true, &list)));
+    let pkt = udp(55_020, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &pkt, Some("cs2.exe"), now), (Route::Tunnel, treated(false, true, true)));
+    rig.up.store(false, Ordering::Relaxed);
+    assert_eq!(rig.splitter.tunnel_refused(&pkt, now), Verdict::Stack, "fail-open");
+    assert_eq!(rig.route(&pkt, now), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    assert_eq!(rig.route(&pkt, now + Duration::from_secs(1)), Verdict::Stack, "never moves back mid-flow");
+    let new = udp(55_021, GAME, 27015);
+    let later = now + Duration::from_secs(1);
+    assert_eq!(start_as(&mut rig, &new, Some("cs2.exe"), later), (Route::Tunnel, treated(false, true, true)));
+}
+
+#[test]
+fn route_never_changes_mid_flow() {
+    use GameRouteChoice::*;
+    let list = [("cs2.exe", Auto)];
+    let mut rig = Rig::new(full(TunnelMode::All, BondingConfig::default(), games(false, &list)));
+    let now = Instant::now();
+    // Auto, never measured: direct.
+    let running = udp(56_001, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &running, Some("cs2.exe"), now), DIRECT);
+    // A measurement finds the server faster: the running flow stays direct, a new one uses it.
+    rig.routes.write().expect("lock").record("cs2.exe", Duration::from_millis(70), Duration::from_millis(30));
+    assert_eq!(rig.route(&running, now), Verdict::Stack);
+    let next = udp(56_002, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &next, Some("cs2.exe"), now), (Route::Tunnel, treated(false, false, true)));
+    // And back: the flow through the server stays there.
+    rig.routes.write().expect("lock").record("cs2.exe", Duration::from_millis(20), Duration::from_millis(30));
+    assert_eq!(rig.route(&next, now), Verdict::Tunnel(treated(false, false, true)));
+    assert_eq!(rig.route(&running, now), Verdict::Stack);
+    // A settings change (send twice on, bonding on) changes new flows only.
+    rig.rules.replace(full(TunnelMode::All, bonded(true, BondingScope::All, &[]), games(true, &list)));
+    assert_eq!(rig.route(&next, now), Verdict::Tunnel(treated(false, false, true)), "not sent twice mid-flow");
+    assert_eq!(rig.route(&running, now), Verdict::Stack, "not moved into the tunnel mid-flow");
+    let third = udp(56_003, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &third, Some("cs2.exe"), now), (Route::Tunnel, treated(false, true, true)));
+    let web = syn(56_004, SITE, 443);
+    assert_eq!(start_as(&mut rig, &web, Some("chrome.exe"), now), BONDED_TUNNEL);
+    // Bonding off again: the bonded connection stays bonded.
+    rig.rules.replace(full(TunnelMode::All, BondingConfig::default(), games(true, &list)));
+    assert_eq!(rig.route(&ack(56_004, SITE, 443), now), Verdict::Tunnel(treated(true, false, false)));
 }

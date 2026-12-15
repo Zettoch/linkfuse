@@ -100,7 +100,7 @@ use tracing::{debug, warn};
 
 use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
 use crate::flows::SharedFlows;
-use crate::measure::{Done, IN_FLIGHT, Measure, SharedPinger};
+use crate::measure::{self, Done, IN_FLIGHT, Measure, SharedPinger};
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -487,6 +487,10 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
                 // Set it again below, even for the same time.
                 wake_at = None;
             }
+            // A task that ended is taken out of the set at once, so a panic is logged then.
+            Some(ended) = measuring.join_next(), if !measuring.is_empty() => {
+                measure::ended_in_panic(ended);
+            }
             Some(done) = results.recv() => {
                 let to = server.on_measured(done);
                 // `on_measured` may have dropped an expired session: what it held goes out.
@@ -521,10 +525,11 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
 }
 
 /// Starts the measurements the server admitted, each as a task of its own in `tasks`, which
-/// sends its result to `done`. Finished tasks are taken out of the set first, so it holds at
-/// most `IN_FLIGHT`: a job is admitted only while fewer are in flight.
+/// sends its result to `done`. Finished tasks are taken out of the set first (`reap` logs a
+/// panicked one), so it holds at most `IN_FLIGHT`: a job is admitted only while fewer are in
+/// flight.
 fn start_measuring(server: &mut Server, tasks: &mut JoinSet<()>, done: &mpsc::Sender<Done>) {
-    while tasks.try_join_next().is_some() {}
+    measure::reap(tasks);
     for job in server.measure.take_jobs() {
         tasks.spawn(job.run(done.clone()));
     }

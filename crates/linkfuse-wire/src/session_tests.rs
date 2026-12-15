@@ -1969,3 +1969,13 @@ fn drop_expired_on_the_server_side_with_an_unconfirmed_rotation() {
     r.seal(Kind::Data, 0, b"x", &mut out).expect("seal");
     assert_eq!(Header::parse(&out).expect("header").0.session, cur_id);
 }
+
+#[test]
+fn fill_random_fills_from_the_random_source() {
+    let mut a = [0u8; 16];
+    let mut b = [0u8; 16];
+    assert!(fill_random(&mut a));
+    assert!(fill_random(&mut b));
+    assert_ne!(a, [0u8; 16]);
+    assert_ne!(a, b);
+}

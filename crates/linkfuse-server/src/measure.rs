@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use linkfuse_wire::is_never_tunnelled;
 use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinSet};
+use tracing::warn;
 
 /// At most this many measurements start in any one second.
 pub(crate) const PER_SECOND: usize = 4;
@@ -81,6 +83,8 @@ impl fmt::Debug for SharedPinger {
 #[derive(Debug, Clone, Default)]
 pub struct FakePinger {
     answers: Vec<(Ipv4Addr, Duration)>,
+    /// Pinging one of these panics, as a bug in a pinger would.
+    panics: Vec<Ipv4Addr>,
     delay: Duration,
     pings: Arc<AtomicUsize>,
 }
@@ -100,6 +104,12 @@ impl FakePinger {
         self
     }
 
+    /// Pinging `addr` panics, after `delay`.
+    pub fn panic_on(mut self, addr: Ipv4Addr) -> FakePinger {
+        self.panics.push(addr);
+        self
+    }
+
     /// How many pings started so far, by this pinger and its clones.
     pub fn pings(&self) -> usize {
         self.pings.load(Ordering::SeqCst)
@@ -110,6 +120,7 @@ impl Pinger for FakePinger {
     async fn ping(&self, addr: Ipv4Addr) -> Option<Duration> {
         self.pings.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
+        assert!(!self.panics.contains(&addr), "FakePinger panics on {addr}, as asked");
         self.answers
             .iter()
             .find(|(a, _)| *a == addr)
@@ -157,6 +168,30 @@ impl Job {
             rtt,
             _slot: self.slot,
         }
+    }
+}
+
+/// Takes the finished measuring tasks out of `tasks`, so the set holds only running ones. A
+/// task that panicked is logged; its place was given back as it unwound (`Slot`). Returns how
+/// many panicked.
+pub(crate) fn reap(tasks: &mut JoinSet<()>) -> usize {
+    let mut panicked = 0;
+    while let Some(ended) = tasks.try_join_next() {
+        if ended_in_panic(ended) {
+            panicked += 1;
+        }
+    }
+    panicked
+}
+
+/// How a measuring task ended: true, and logged, when it panicked.
+pub(crate) fn ended_in_panic(ended: Result<(), JoinError>) -> bool {
+    match ended {
+        Err(e) if e.is_panic() => {
+            warn!("a measurement panicked; it gets no answer");
+            true
+        }
+        _ => false,
     }
 }
 
@@ -276,13 +311,19 @@ pub use icmp::IcmpPinger;
 /// replies to its own echoes.
 #[cfg(target_os = "linux")]
 mod icmp {
-    use std::io;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-    use std::os::fd::OwnedFd;
+    use std::io::{self, IoSliceMut};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use nix::sys::socket::{AddressFamily, SockFlag, SockProtocol, SockType, socket};
+    use linkfuse_wire::session::fill_random;
+    use nix::sys::socket::{
+        AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn,
+        recvmsg, setsockopt, socket, sockopt,
+    };
+    use nix::sys::time::TimeSpec;
+    use tokio::io::Interest;
     use tokio::net::UdpSocket;
     use tokio::time::Instant;
     use tracing::{debug, warn};
@@ -295,8 +336,9 @@ mod icmp {
     const TIMEOUT: Duration = Duration::from_secs(1);
     const ECHO_REQUEST: u8 = 8;
     const ECHO_REPLY: u8 = 0;
-    /// The echo's data, checked in the reply.
-    const PAYLOAD: &[u8; 8] = b"linkfuse";
+    /// Bytes of data in an echo: random for each measurement, and checked in the replies.
+    const PAYLOAD_LEN: usize = 8;
+    type Payload = [u8; PAYLOAD_LEN];
 
     /// Pings with three echoes at once and takes the best time; waits at most 1 s.
     #[derive(Debug, Default)]
@@ -329,6 +371,10 @@ mod icmp {
 
     impl Pinger for IcmpPinger {
         async fn ping(&self, addr: Ipv4Addr) -> Option<Duration> {
+            let Some(payload) = new_payload() else {
+                debug!("no random data for a measurement");
+                return None;
+            };
             let sock = match open() {
                 Ok(sock) => sock,
                 Err(e) => {
@@ -336,7 +382,7 @@ mod icmp {
                     return None;
                 }
             };
-            match echoes(&sock, addr).await {
+            match echoes(&sock, addr, &payload).await {
                 Ok(best) => best,
                 Err(e) => {
                     debug!(error = %e, "a measurement failed");
@@ -346,9 +392,17 @@ mod icmp {
         }
     }
 
+    /// The data for one measurement's echoes. A late reply to an earlier measurement, or to
+    /// another program's echo, does not match it.
+    fn new_payload() -> Option<Payload> {
+        let mut payload = [0u8; PAYLOAD_LEN];
+        fill_random(&mut payload).then_some(payload)
+    }
+
     /// A ping socket (`SOCK_DGRAM`, ICMP): the kernel sets the echo's id and checksum, and gives
     /// it only the replies to its own id. Tokio's UDP socket carries it: it only sends and
-    /// receives datagrams with an IPv4 address, which a ping socket takes the same way.
+    /// receives datagrams with an IPv4 address, which a ping socket takes the same way. The
+    /// kernel notes when each reply came (`SO_TIMESTAMPNS`).
     fn open() -> io::Result<UdpSocket> {
         let fd: OwnedFd = socket(
             AddressFamily::Inet,
@@ -356,31 +410,64 @@ mod icmp {
             SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
             SockProtocol::Icmp,
         )?;
+        setsockopt(&fd, sockopt::ReceiveTimestampns, &true)?;
         UdpSocket::from_std(std::net::UdpSocket::from(fd))
+    }
+
+    /// When an echo went out: on the task's clock, and on the wall clock that the kernel's
+    /// receive times use.
+    #[derive(Debug, Clone, Copy)]
+    struct Sent {
+        at: Instant,
+        wall: SystemTime,
+    }
+
+    impl Sent {
+        fn now() -> Sent {
+            Sent {
+                at: Instant::now(),
+                wall: SystemTime::now(),
+            }
+        }
+    }
+
+    /// The round-trip time of an echo sent at `sent`, whose reply the kernel got at `kernel`
+    /// and this task saw at `seen`. The kernel's time leaves out how long the task waited to
+    /// run (the upload loop shares its thread). Without it, or when the wall clock stepped,
+    /// the task's own time counts: the kernel's time is never later than that.
+    fn rtt(sent: &Sent, kernel: Option<SystemTime>, seen: Instant) -> Duration {
+        let task = seen.saturating_duration_since(sent.at);
+        kernel
+            .and_then(|at| at.duration_since(sent.wall).ok())
+            .map_or(task, |k| k.min(task))
     }
 
     /// Sends `ECHOES` echoes to `addr` and waits for their replies, at most `TIMEOUT`. The best
     /// round-trip time, or `None` when no reply came.
-    async fn echoes(sock: &UdpSocket, addr: Ipv4Addr) -> io::Result<Option<Duration>> {
+    async fn echoes(
+        sock: &UdpSocket,
+        addr: Ipv4Addr,
+        payload: &Payload,
+    ) -> io::Result<Option<Duration>> {
         let to = SocketAddrV4::new(addr, 0);
         let deadline = Instant::now() + TIMEOUT;
-        let mut sent: [Option<Instant>; ECHOES] = [None; ECHOES];
+        let mut sent: [Option<Sent>; ECHOES] = [None; ECHOES];
         for (seq, at) in (1u16..).zip(sent.iter_mut()) {
-            *at = Some(Instant::now());
-            sock.send_to(&request(seq), to).await?;
+            *at = Some(send(sock, &request(seq, payload), to).await?);
         }
         let mut best: Option<Duration> = None;
         let mut buf = [0u8; 64];
         while sent.iter().any(Option::is_some) {
-            let Ok(received) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+            let Ok(received) = tokio::time::timeout_at(deadline, recv(sock, &mut buf)).await
             else {
                 break;
             };
-            let (n, from) = received?;
-            if from.ip() != IpAddr::V4(addr) {
+            let received = received?;
+            let seen = Instant::now();
+            if received.from != Some(addr) {
                 continue;
             }
-            let Some(seq) = reply_seq(buf.get(..n).unwrap_or_default()) else {
+            let Some(seq) = reply_seq(buf.get(..received.len).unwrap_or_default(), payload) else {
                 continue;
             };
             // Each echo counts once: a copy of a reply finds its place empty.
@@ -391,25 +478,82 @@ mod icmp {
             else {
                 continue;
             };
-            let rtt = at.elapsed();
+            let rtt = rtt(&at, received.at, seen);
             best = Some(best.map_or(rtt, |b| b.min(rtt)));
         }
         Ok(best)
     }
 
+    /// Sends one echo. The time is taken right before the send itself, after any wait for room.
+    async fn send(sock: &UdpSocket, packet: &[u8], to: SocketAddrV4) -> io::Result<Sent> {
+        loop {
+            sock.writable().await?;
+            let at = Sent::now();
+            match sock.try_send_to(packet, to.into()) {
+                Ok(_) => return Ok(at),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// A datagram received on the ping socket.
+    struct Received {
+        len: usize,
+        from: Option<Ipv4Addr>,
+        /// When the kernel got it, if it said.
+        at: Option<SystemTime>,
+    }
+
+    async fn recv(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
+        let fd = sock.as_raw_fd();
+        loop {
+            sock.readable().await?;
+            match sock.try_io(Interest::READABLE, || recv_now(fd, &mut *buf)) {
+                Ok(received) => return Ok(received),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// One `recvmsg` on the ping socket, with the kernel's receive time.
+    fn recv_now(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
+        let mut cmsgs = nix::cmsg_space!(TimeSpec);
+        let mut iov = [IoSliceMut::new(buf)];
+        let msg = recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsgs), MsgFlags::empty())?;
+        let mut at = None;
+        for cmsg in msg.cmsgs()? {
+            if let ControlMessageOwned::ScmTimestampns(ts) = cmsg {
+                at = wall_time(ts);
+            }
+        }
+        Ok(Received {
+            len: msg.bytes,
+            from: msg.address.map(|a| a.ip()),
+            at,
+        })
+    }
+
+    fn wall_time(ts: TimeSpec) -> Option<SystemTime> {
+        let secs = u64::try_from(ts.tv_sec()).ok()?;
+        let nanos = u32::try_from(ts.tv_nsec()).ok()?;
+        UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+    }
+
     /// An echo request with sequence number `seq`. The kernel sets the id and the checksum.
-    fn request(seq: u16) -> [u8; 8 + PAYLOAD.len()] {
-        let mut m = [0u8; 8 + PAYLOAD.len()];
+    fn request(seq: u16, payload: &Payload) -> [u8; 8 + PAYLOAD_LEN] {
+        let mut m = [0u8; 8 + PAYLOAD_LEN];
         m[0] = ECHO_REQUEST;
         m[6..8].copy_from_slice(&seq.to_be_bytes());
-        m[8..].copy_from_slice(PAYLOAD);
+        m[8..].copy_from_slice(payload);
         m
     }
 
-    /// The sequence number of an echo reply to one of our requests.
-    fn reply_seq(reply: &[u8]) -> Option<u16> {
+    /// The sequence number of an echo reply to one of this measurement's requests.
+    fn reply_seq(reply: &[u8], payload: &Payload) -> Option<u16> {
         let (header, data) = reply.split_first_chunk::<8>()?;
-        if header[0] != ECHO_REPLY || header[1] != 0 || data != PAYLOAD {
+        if header[0] != ECHO_REPLY || header[1] != 0 || data != payload {
             return None;
         }
         Some(u16::from_be_bytes([header[6], header[7]]))
@@ -421,21 +565,46 @@ mod icmp {
 
         #[test]
         fn a_reply_to_our_echo_gives_its_sequence_number() {
-            let mut reply = request(2);
+            let payload = *b"12345678";
+            let mut reply = request(2, &payload);
             reply[0] = ECHO_REPLY;
             // The kernel's id and checksum do not matter.
             reply[2..6].copy_from_slice(&[0xAB, 0xCD, 0x12, 0x34]);
-            assert_eq!(reply_seq(&reply), Some(2));
+            assert_eq!(reply_seq(&reply, &payload), Some(2));
             // A request, another code, other data, or a cut reply is not ours.
-            assert_eq!(reply_seq(&request(2)), None);
+            assert_eq!(reply_seq(&request(2, &payload), &payload), None);
             let mut other = reply;
             other[1] = 1;
-            assert_eq!(reply_seq(&other), None);
+            assert_eq!(reply_seq(&other, &payload), None);
             let mut other = reply;
             other[15] ^= 1;
-            assert_eq!(reply_seq(&other), None);
-            assert_eq!(reply_seq(&reply[..15]), None);
-            assert_eq!(reply_seq(&[]), None);
+            assert_eq!(reply_seq(&other, &payload), None);
+            assert_eq!(reply_seq(&reply[..15], &payload), None);
+            assert_eq!(reply_seq(&[], &payload), None);
+            // The reply to another measurement (a late one, or another pinger's) is not ours.
+            assert_eq!(reply_seq(&reply, b"87654321"), None);
+        }
+
+        #[test]
+        fn each_measurement_has_its_own_payload() {
+            let a = new_payload().expect("the random source works");
+            let b = new_payload().expect("the random source works");
+            assert_ne!(a, b);
+        }
+
+        #[test]
+        fn the_kernels_receive_time_counts() {
+            let sent = Sent::now();
+            let ms = Duration::from_millis;
+            // The task saw the reply only 30 ms after the send (it waited for the loop); the
+            // kernel got it after 5 ms.
+            let seen = sent.at + ms(30);
+            assert_eq!(rtt(&sent, Some(sent.wall + ms(5)), seen), ms(5));
+            // Without the kernel's time: the task's.
+            assert_eq!(rtt(&sent, None, seen), ms(30));
+            // A wall clock that stepped back or far forward: the task's time.
+            assert_eq!(rtt(&sent, Some(sent.wall - ms(1_000)), seen), ms(30));
+            assert_eq!(rtt(&sent, Some(sent.wall + ms(10_000)), seen), ms(30));
         }
 
         #[test]

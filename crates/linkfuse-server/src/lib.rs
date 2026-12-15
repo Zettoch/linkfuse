@@ -1,7 +1,9 @@
 //! LinkFuse tunnel server core. It answers the one allowed client over UDP and moves its
-//! packets to and from a packet device. Its only platform code is `measure::IcmpPinger` (Linux).
-//! The Linux daemon gives it a TUN device and that pinger; the tests give it an in-memory fake
-//! device (`testing`) and `measure::FakePinger`.
+//! packets to and from a packet device. Some parts are for Linux or Unix only: `batch` (batched
+//! UDP: recvmmsg, GRO, GSO; other systems send one datagram per call), `measure::IcmpPinger`
+//! (ping sockets), and the file owner and mode checks of `config` and `keyfile`. The Linux
+//! daemon gives it a TUN device and that pinger; the tests give it an in-memory fake device
+//! (`testing`) and `measure::FakePinger`.
 
 #![forbid(unsafe_code)]
 

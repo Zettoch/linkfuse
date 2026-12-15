@@ -50,10 +50,13 @@ Layer A, the install:
 - the sysctl files hold only keys local to the container, before and after the install;
 - `/proc/sys` is read-only except `net`, and `net.ipv4.ip_forward` starts at 0, as on a fresh
   VM; `net.ipv4.ping_group_range` starts at "1 0" (no group may use ping sockets);
-- after the install, the group `linkfuse` is in `net.ipv4.ping_group_range`;
+- after the install, `net.ipv4.ping_group_range` is exactly the group `linkfuse`, set by
+  `/etc/sysctl.d/10-linkfuse-ping.conf`;
 - `systemctl stop` removes `lf0`, the nftables table and the iptables rules;
 - a broken config, or one that others could change, gives exit 78 and no restart loop;
-- a second run of the script updates in place, and writes the same sysctl file;
+- a second run of the script updates in place, and keeps the sysctl files as they are;
+- a third run, with a ping range that allows some groups but not `linkfuse` ("0 0"), leaves
+  the range as it is, writes no ping file and says so;
 - after a restart of the container (a reboot), the service starts by itself, and
   systemd-sysctl sets `net.ipv4.ip_forward` and `net.ipv4.ping_group_range` again (Docker
   starts them at 0 and "1 0" at every start);

@@ -417,13 +417,19 @@ fn header_bytes(h: Header) -> [u8; HEADER_LEN] {
 }
 
 fn random_u32() -> Result<u32, HandshakeError> {
-    let mut rng = DefaultResolver
-        .resolve_rng()
-        .ok_or(HandshakeError::Crypto)?;
     let mut b = [0u8; 4];
-    rng.try_fill_bytes(&mut b)
-        .map_err(|_| HandshakeError::Crypto)?;
+    if !fill_random(&mut b) {
+        return Err(HandshakeError::Crypto);
+    }
     Ok(u32::from_le_bytes(b))
+}
+
+/// Fills `buf` from the system's random source, the one the handshakes use. False when that
+/// failed.
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    DefaultResolver
+        .resolve_rng()
+        .is_some_and(|mut rng| rng.try_fill_bytes(buf).is_ok())
 }
 
 /// Takes the two transport keys out of a finished handshake. The handshake state is dropped

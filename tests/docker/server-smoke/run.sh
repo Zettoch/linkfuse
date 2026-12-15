@@ -170,7 +170,7 @@ docker network create --subnet "${SUBNET}" --gateway "${GATEWAY}" \
 # reboot (A15b) only systemd-sysctl can have turned it on. A new network namespace would
 # otherwise copy the 1 of Docker's own. In the same way no group may use ping sockets at the
 # start (the kernel's default "1 0"; Docker would allow every group): only the install
-# script's 90-linkfuse.conf lets the server measure (B10).
+# script's 10-linkfuse-ping.conf lets the server measure (B10).
 docker run -d --name "${SERVER}" --hostname "${SERVER}" --privileged --cgroupns=private \
     --sysctl net.ipv4.ip_forward=0 --sysctl "net.ipv4.ping_group_range=1 0" \
     --tmpfs /run --tmpfs /run/lock \
@@ -291,9 +291,12 @@ echo "${got}" | tr "\n" ";"
 [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
 echo " ip_forward=1;"
 gid="$(getent group linkfuse | cut -d: -f3)"
-read -r lo hi <<<"$(sysctl -n net.ipv4.ping_group_range)"
-echo " ping_group_range=${lo} ${hi} (linkfuse is ${gid});"
-[ "${lo}" -le "${gid}" ] && [ "${gid}" -le "${hi}" ]
+r="$(sysctl -n net.ipv4.ping_group_range | tr "\t" " ")"
+echo " ping_group_range=${r} (linkfuse is ${gid});"
+[ "${r}" = "${gid} ${gid}" ]
+[ "$(cat /etc/sysctl.d/10-linkfuse-ping.conf)" = "net.ipv4.ping_group_range = ${gid} ${gid}" ]
+[ "$(stat -c "%U:%G %a" /etc/sysctl.d/10-linkfuse-ping.conf)" = "root:root 644" ]
+[ "$(cat /etc/sysctl.d/90-linkfuse.conf)" = "net.ipv4.ip_forward = 1" ]
 getent passwd linkfuse | cut -d: -f1,6,7
 [ "$(getent passwd linkfuse | cut -d: -f7)" = /usr/sbin/nologin ]
 [ "$(ls /etc/linkfuse | tr "\n" " ")" = "iptables.sh nftables.conf server.key server.toml " ]'
@@ -466,7 +469,8 @@ capture() { docker exec "${TARGET}" tcpdump -r /tmp/target.pcap -n "$@" 2>/dev/n
 good="$(capture "udp port 40002" | grep -c . || true)"
 leaks="$(capture "udp port 47004 or udp port 47005 or (icmp and icmp[4:2] = 0x4c47) or dst host 10.0.0.1 or dst host 192.168.1.1 or dst host 169.254.169.254 or dst host 172.16.0.1 or dst host 100.64.0.1")"
 if [ "${good}" -ge 1 ] && [ -z "${leaks}" ]; then
-    record B5 PASS "the target saw nothing of tests 4, 5 and 10" "capture has the good echo (${good} packets of port 40002) and 0 packets to ports 47004/47005 or to ${LEAK_ADDRS[*]}"
+    record B5 PASS "the target saw nothing of tests 4, 5 and 10" "capture has the good echo (${good} packets
+of port 40002) and 0 packets to ports 47004/47005 or to ${LEAK_ADDRS[*]}"
 else
     record B5 FAIL "the target saw nothing of tests 4, 5 and 10" "good echo packets: ${good}; leaked: ${leaks}"
 fi
@@ -557,7 +561,13 @@ chmod 0640 /etc/linkfuse/server.toml
 systemctl reset-failed linkfuse-server
 for want in ActiveState=failed ExecMainStatus=78 NRestarts=0; do echo " ${s} " | grep -q " ${want} " || exit 1; done'
 
-before="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml /etc/sysctl.d/90-linkfuse.conf | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
+# What a second run must keep as it is (the key, the config, the sysctl files), then the
+# binary's change time and inode, which it must replace.
+kept() {
+    sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml /etc/sysctl.d/90-linkfuse.conf \
+        /etc/sysctl.d/10-linkfuse-ping.conf | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server'
+}
+before="$(kept)"
 log "Running the install script a second time."
 start_timer
 set +e
@@ -567,23 +577,48 @@ code=$?
 set -e
 stop_timer "install 2"
 sleep 2
-after="$(sx 'sha256sum /etc/linkfuse/server.key /etc/linkfuse/server.toml /etc/sysctl.d/90-linkfuse.conf | cut -c1-16; stat -c %Z:%i /usr/local/bin/linkfuse-server')"
-same_files="$(diff <(printf '%s\n' "${before}" | head -n 3) <(printf '%s\n' "${after}" | head -n 3) >/dev/null && echo yes || echo no)"
-new_bin="$([ "$(printf '%s\n' "${before}" | tail -n 1)" != "$(printf '%s\n' "${after}" | tail -n 1)" ] && echo yes || echo no)"
+after="$(kept)"
+same_files="$(diff <(printf '%s\n' "${before}" | head -n 4) <(printf '%s\n' "${after}" | head -n 4) \
+    >/dev/null && echo yes || echo no)"
+new_bin="$([ "$(printf '%s\n' "${before}" | tail -n 1)" != "$(printf '%s\n' "${after}" | tail -n 1)" ] &&
+    echo yes || echo no)"
 active="$(sx 'systemctl is-active linkfuse-server' || true)"
 dups="$(sx 'iptables -S | grep -c "lf0\|dport 443"' || true)"
 if [ "${code}" = 0 ] && grep -q '^The server is running' "${OUT}/install-2.log" &&
     grep -q '^Updating Rust' "${OUT}/install-2.log" &&
     [ "${same_files}" = yes ] && [ "${new_bin}" = yes ] && [ "${active}" = active ] && [ "${dups}" = 3 ]; then
-    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running'; key, config and sysctl file unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
+    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running';
+key, config and sysctl files unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
 else
-    record A13 FAIL "second install run updates in place" "exit ${code}; key+config+sysctl same=${same_files}; binary replaced=${new_bin}; service=${active}; iptables rules=${dups}; $(tail -n 5 "${OUT}/install-2.log")"
+    record A13 FAIL "second install run updates in place" "exit ${code}; key+config+sysctl same=${same_files};
+binary replaced=${new_bin}; service=${active}; iptables rules=${dups}; $(tail -n 5 "${OUT}/install-2.log")"
 fi
 if grep -q '^Warning: the iptables FORWARD chain' "${OUT}/install-2.log"; then
     record A13b FAIL "no FORWARD warning when FORWARD ends in REJECT" "the script warned"
 else
     record A13b PASS "no FORWARD warning when FORWARD ends in REJECT" "no warning with the Oracle-like rules"
 fi
+
+# A ping range that allows some groups, but not linkfuse's: the script must leave it as it is
+# and say so. Its own file is put aside for the run and back afterwards, for the reboot (A15b).
+sx 'mv /etc/sysctl.d/10-linkfuse-ping.conf /root/10-linkfuse-ping.conf.saved
+sysctl -q -w net.ipv4.ping_group_range="0 0"'
+log "Running the install script a third time, with ping_group_range 0 0."
+start_timer
+set +e
+docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+    >"${OUT}/install-3.log" 2>&1
+code=$?
+set -e
+stop_timer "install 3"
+note="$(grep -c '^Note: net.ipv4.ping_group_range is 0 0, without the group' "${OUT}/install-3.log" || true)"
+expect A13c "a ping range without the group is left as it is" "code=${code}; note=${note}"'
+r="$(sysctl -n net.ipv4.ping_group_range | tr "\t" " ")"
+w="$([ -e /etc/sysctl.d/10-linkfuse-ping.conf ] && echo written || echo none)"
+echo "exit ${code}; ping_group_range ${r}; 10-linkfuse-ping.conf: ${w}; note lines: ${note}"
+mv /root/10-linkfuse-ping.conf.saved /etc/sysctl.d/10-linkfuse-ping.conf
+sysctl -q -p /etc/sysctl.d/10-linkfuse-ping.conf
+[ "${code}" = 0 ] && [ "${r}" = "0 0" ] && [ "${w}" = none ] && [ "${note}" = 1 ]'
 client_test B1 handshake
 
 log "Reboot: restart the server container."
@@ -605,14 +640,16 @@ nft list table ip linkfuse >/dev/null
 [ "$(iptables -S | grep -c "lf0\|dport 443")" = 3 ]
 echo "lf0, nft table and 3 iptables rules are back"'
 # Docker started the new network namespace with ip_forward=0 (A0c), so a 1 now comes from
-# systemd-sysctl and the install script's 90-linkfuse.conf.
+# systemd-sysctl and the install script's 90-linkfuse.conf; the ping range from its
+# 10-linkfuse-ping.conf.
 start_fwd="$(docker inspect -f '{{index .HostConfig.Sysctls "net.ipv4.ip_forward"}}' "${SERVER}")"
 expect A15b "systemd-sysctl turns on ip_forward and the ping range at boot" "start=${start_fwd}"'
 f="$(cat /proc/sys/net/ipv4/ip_forward)"
 a="$(systemctl is-active systemd-sysctl)"; r="$(systemctl show -p Result --value systemd-sysctl)"
 gid="$(getent group linkfuse | cut -d: -f3)"
 read -r lo hi <<<"$(sysctl -n net.ipv4.ping_group_range)"
-echo "ip_forward at start (docker): ${start}; after boot: ${f}; ping_group_range ${lo} ${hi} (linkfuse is ${gid}); systemd-sysctl ${a} (${r})"
+echo "ip_forward at start (docker): ${start}; after boot: ${f}"
+echo "ping_group_range ${lo} ${hi} (linkfuse is ${gid}); systemd-sysctl ${a} (${r})"
 [ "${start}" = 0 ] && [ "${f}" = 1 ] && [ "${a}" = active ] && [ "${r}" = success ] &&
     [ "${lo}" -le "${gid}" ] && [ "${gid}" -le "${hi}" ]'
 client_test B2 udp
@@ -631,7 +668,9 @@ set -e
 expect A14 "documented uninstall steps" "
 [ ${code} = 0 ] || { echo 'the commands failed (exit ${code})'; exit 1; }
 left=''
-for f in /etc/systemd/system/linkfuse-server.service /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf /etc/linkfuse /etc/systemd/system/multi-user.target.wants/linkfuse-server.service; do
+for f in /etc/systemd/system/linkfuse-server.service /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf \
+    /etc/sysctl.d/10-linkfuse-ping.conf /etc/linkfuse \
+    /etc/systemd/system/multi-user.target.wants/linkfuse-server.service; do
     [ -e \"\${f}\" ] && left=\"\${left} \${f}\"
 done
 id linkfuse >/dev/null 2>&1 && left=\"\${left} user-linkfuse\"

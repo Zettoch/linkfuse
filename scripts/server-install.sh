@@ -14,8 +14,8 @@
 # - turns on IPv4 forwarding, and writes the nftables rules (NAT, MSS clamp, what the tunnel
 #   may reach) and the iptables rules (Oracle's Ubuntu images block everything but SSH). The
 #   service loads both when it starts and removes them when it stops;
-# - lets the service's group use ping sockets (net.ipv4.ping_group_range), so the server can
-#   measure round-trip times for the PC;
+# - lets the service's group use ping sockets when no group may (net.ipv4.ping_group_range),
+#   so the server can measure round-trip times for the PC;
 # - installs and enables the systemd service, and starts it once the PC's key is set.
 #
 # Running it again updates the server in place: it rebuilds, reinstalls and restarts.
@@ -42,6 +42,7 @@ readonly NFT_RULES="${ETC_DIR}/nftables.conf"
 readonly IPT_SCRIPT="${ETC_DIR}/iptables.sh"
 readonly UNIT="/etc/systemd/system/linkfuse-server.service"
 readonly SYSCTL_FILE="/etc/sysctl.d/90-linkfuse.conf"
+readonly PING_SYSCTL_FILE="/etc/sysctl.d/10-linkfuse-ping.conf"
 readonly IP="/usr/sbin/ip"
 readonly NFT="/usr/sbin/nft"
 readonly IPTABLES="/usr/sbin/iptables"
@@ -219,10 +220,16 @@ if ! printf '%s\n' "${forward_rules}" | grep -Eq '^-P FORWARD DROP$' &&
     say "interfaces too. Consider: sudo iptables -P FORWARD DROP"
 fi
 
+printf 'net.ipv4.ip_forward = 1\n' >"${SYSCTL_FILE}"
+chmod 0644 -- "${SYSCTL_FILE}"
+sysctl -q -p "${SYSCTL_FILE}"
+
 # The server measures round-trip times for the PC (for game routes) with a ping socket. That
-# needs no extra rights, only the service's group in net.ipv4.ping_group_range. The range is
-# widened to take the group in, never narrowed: systemd's default already allows every group.
-# A second run reads the range the first one set, so it writes the same file again.
+# needs no extra rights, only the service's group in net.ipv4.ping_group_range. The script
+# never changes a range that allows some groups (systemd's default allows every group): only
+# an empty range (the kernel's default "1 0") is set, to exactly this group. Its file has a
+# low number, so systemd's default and an administrator's own file come after it and win.
+# A second run finds the group in the range and changes nothing.
 SERVICE_GID="$(getent group "${SERVICE_USER}" | cut -d: -f3 || true)"
 if ! [[ "${SERVICE_GID}" =~ ^[0-9]+$ ]]; then
     fail "could not find the group ${SERVICE_USER}."
@@ -234,22 +241,16 @@ if ! [[ "${ping_low}" =~ ^[0-9]+$ && "${ping_high}" =~ ^[0-9]+$ ]]; then
     fail "could not read net.ipv4.ping_group_range."
 fi
 if [ "${ping_low}" -gt "${ping_high}" ]; then
-    # An empty range (the kernel's default "1 0"): no group may use ping sockets yet.
-    ping_low="${SERVICE_GID}"
-    ping_high="${SERVICE_GID}"
-else
-    if [ "${SERVICE_GID}" -lt "${ping_low}" ]; then
-        ping_low="${SERVICE_GID}"
-    fi
-    if [ "${SERVICE_GID}" -gt "${ping_high}" ]; then
-        ping_high="${SERVICE_GID}"
-    fi
+    # Empty: no group may use ping sockets yet.
+    printf 'net.ipv4.ping_group_range = %s %s\n' "${SERVICE_GID}" "${SERVICE_GID}" \
+        >"${PING_SYSCTL_FILE}"
+    chmod 0644 -- "${PING_SYSCTL_FILE}"
+    sysctl -q -p "${PING_SYSCTL_FILE}"
+elif [ "${SERVICE_GID}" -lt "${ping_low}" ] || [ "${SERVICE_GID}" -gt "${ping_high}" ]; then
+    say "Note: net.ipv4.ping_group_range is ${ping_low} ${ping_high}, without the group"
+    say "${SERVICE_USER} (${SERVICE_GID}). The script leaves it as it is, so the server can't measure"
+    say "round-trip times for the PC. To turn that on, add the group to the range yourself."
 fi
-
-printf 'net.ipv4.ip_forward = 1\nnet.ipv4.ping_group_range = %s %s\n' \
-    "${ping_low}" "${ping_high}" >"${SYSCTL_FILE}"
-chmod 0644 -- "${SYSCTL_FILE}"
-sysctl -q -p "${SYSCTL_FILE}"
 
 # Loaded by the service before it starts (ExecStartPre) and removed when it stops.
 # - The tunnel may not reach local, private or special addresses: the cloud metadata service

@@ -4604,5 +4604,40 @@ mod features {
             assert_eq!(answer(&a, &mut s, ARRIVE).await, Some((0, result(1, Some(5_000)))));
             assert!(asked.elapsed() >= Duration::from_secs(2), "{:?}", asked.elapsed());
         }
+
+        /// A measuring task that panics is taken out of the set and counted (the loop logs it),
+        /// and its place is free again.
+        #[tokio::test]
+        async fn a_panicking_measurement_is_reaped_and_frees_its_place() {
+            let pinger = FakePinger::new(Duration::ZERO).panic_on(GAME);
+            let mut m = Measure::new(SharedPinger::new(pinger));
+            let now = Instant::now();
+            for id in 0..IN_FLIGHT {
+                let id = u16::try_from(id).expect("small");
+                assert_eq!(m.request(id, GAME, 0, 0, now), Ok(()));
+            }
+            let (done, _results) = mpsc::channel(IN_FLIGHT);
+            let mut tasks = JoinSet::new();
+            for job in m.take_jobs() {
+                tasks.spawn(job.run(done.clone()));
+            }
+            wait_until("the tasks end", || m.in_flight() == 0).await;
+            // A finished task stays in the set until it is joined.
+            let deadline = tokio::time::Instant::now() + ARRIVE;
+            let mut panicked = 0;
+            while panicked < IN_FLIGHT && tokio::time::Instant::now() < deadline {
+                panicked += crate::measure::reap(&mut tasks);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!((panicked, tasks.len(), m.in_flight()), (IN_FLIGHT, 0, 0));
+            // Tasks that end well are reaped too, and not counted.
+            tasks.spawn(async {});
+            let deadline = tokio::time::Instant::now() + ARRIVE;
+            while !tasks.is_empty() && tokio::time::Instant::now() < deadline {
+                panicked += crate::measure::reap(&mut tasks);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!((panicked, tasks.len()), (IN_FLIGHT, 0));
+        }
     }
 }

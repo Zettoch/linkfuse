@@ -18,7 +18,8 @@ What it does and does not do:
 - When the PC asks, it measures its own round-trip time to a game server with ping, so
   LinkFuse can pick the faster route for the game. It does this at most 4 times a second, and
   never to local, private or special addresses. Many game servers don't answer ping; then the
-  PC sends the game direct.
+  PC sends the game direct. The ping follows the machine's own routes, which may differ from
+  the tunnel's, as tunnel traffic only goes out of the internet interface.
 
 The server is tested live on Ubuntu 26.04 on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
@@ -96,10 +97,12 @@ The script also does this:
   the config `/etc/linkfuse/server.toml`;
 - turns on IPv4 forwarding (`/etc/sysctl.d/90-linkfuse.conf`). It warns when the iptables
   FORWARD chain does not stop other forwarded traffic;
-- lets the group `linkfuse` use ping sockets, in the same file
-  (`net.ipv4.ping_group_range`). The server pings with them, without any extra rights. The
-  script only widens the range to take the group in; on Ubuntu it already allows every group.
-  Without it, the server can't measure for the PC, and its log says so once;
+- lets the group `linkfuse` use ping sockets (`net.ipv4.ping_group_range`), but only when no
+  group may use them yet. Then it sets the range to that one group, in
+  `/etc/sysctl.d/10-linkfuse-ping.conf`. On Ubuntu every group may already use them, so it
+  writes nothing. A range that leaves the group out is kept as it is; the script says so, and
+  the server can't measure for the PC until you add the group yourself. The server's log says
+  so too, once;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;
@@ -198,11 +201,12 @@ sudo systemctl disable --now linkfuse-server
 sudo rm /etc/systemd/system/linkfuse-server.service
 sudo systemctl daemon-reload
 sudo rm /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf
+sudo rm -f /etc/sysctl.d/10-linkfuse-ping.conf
 ```
 
-The ping setting (`net.ipv4.ping_group_range`) goes back to the system's own at the next
-restart. Turn off IPv4 forwarding only if nothing else on the machine needs it (for example
-Docker or another VPN):
+The ping setting (`net.ipv4.ping_group_range`), if the script set it, goes back to the
+system's own at the next restart. Turn off IPv4 forwarding only if nothing else on the machine
+needs it (for example Docker or another VPN):
 
 ```bash
 sudo sysctl -w net.ipv4.ip_forward=0

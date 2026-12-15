@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use linkfuse_wire::frame::Flags;
@@ -45,10 +47,6 @@ struct FlowKey {
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the download side reads it in Task 5")
-    )]
     flags: Flags,
     last: Instant,
 }
@@ -67,6 +65,7 @@ pub(crate) struct FlowTable {
 }
 
 impl FlowTable {
+    #[cfg(test)]
     pub(crate) fn new() -> FlowTable {
         FlowTable::default()
     }
@@ -99,10 +98,6 @@ impl FlowTable {
 
     /// The flags for `download_packet`, an IPv4 packet to the client: those learned from its
     /// flow's uploads, or `Flags::NONE` for a flow that is unknown or idle too long.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the download side uses it in Task 5")
-    )]
     pub(crate) fn treatment(&self, download_packet: &[u8], now: Instant) -> Flags {
         let Some(key) = download_key(download_packet) else {
             return Flags::NONE;
@@ -141,6 +136,52 @@ impl FlowTable {
     }
 }
 
+/// The flow table of both loops: the upload loop learns, the download loop looks up. While no
+/// flow is marked, neither takes the lock for a packet without flags.
+#[derive(Debug, Default)]
+pub(crate) struct SharedFlows {
+    table: Mutex<FlowTable>,
+    /// True while the table holds a flow. Read without the lock: a change that the other loop
+    /// sees a packet late does no harm.
+    marked: AtomicBool,
+}
+
+impl SharedFlows {
+    fn lock(&self) -> MutexGuard<'_, FlowTable> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `FlowTable::learn`.
+    pub(crate) fn learn(&self, upload_packet: &[u8], flags: Flags, now: Instant) {
+        if flags.0 & LEARNED.0 == 0 && !self.marked.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut table = self.lock();
+        table.learn(upload_packet, flags, now);
+        self.marked
+            .store(!table.flows.is_empty(), Ordering::Relaxed);
+    }
+
+    /// `FlowTable::treatment`. No lock while no flow is marked.
+    pub(crate) fn treatment(&self, download_packet: &[u8], now: Instant) -> Flags {
+        if !self.marked.load(Ordering::Relaxed) {
+            return Flags::NONE;
+        }
+        self.lock().treatment(download_packet, now)
+    }
+
+    /// Forgets every flow: a new client state.
+    pub(crate) fn clear(&self) {
+        self.lock().clear();
+        self.marked.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
 /// The protocol, source, destination and their ports of a well-formed IPv4 packet.
 fn addresses(packet: &[u8]) -> Option<(u8, Endpoint, Endpoint)> {
     let (&first, _) = packet.split_first()?;
@@ -175,10 +216,6 @@ fn upload_key(packet: &[u8]) -> Option<FlowKey> {
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the download side uses it in Task 5")
-)]
 fn download_key(packet: &[u8]) -> Option<FlowKey> {
     let (proto, remote, client) = addresses(packet)?;
     Some(FlowKey {

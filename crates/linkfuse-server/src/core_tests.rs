@@ -2585,7 +2585,7 @@ fn no_packet_is_sealed_after_the_session_expired() {
 
     let published = server.send_side();
     let key = Arc::downgrade(published.current.as_ref().expect("a session"));
-    let mut down = Download::new(clock.clone());
+    let mut down = Download::new(clock.clone(), Arc::default());
     down.side = published;
     assert_eq!(down.seal(&to_client(1)), Some(a));
     let mut plain = Vec::new();
@@ -2908,7 +2908,8 @@ mod download_side {
         let net = FakeNet::new(64);
         let (runs, device) = runs_device();
         let socket = BatchSocket::send_only(FakeIo(net.clone()));
-        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, clock, rx)));
+        let link = DownloadLink::default();
+        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, clock, rx, link)));
 
         // The rekey is published while the second of three packets is sealed.
         *armed.lock().expect("lock") = Some((2, new.clone()));
@@ -3003,7 +3004,13 @@ mod download_side {
         // A device that never has a packet.
         let (_runs, device) = runs_device();
         let socket = BatchSocket::send_only(FakeIo(net.clone()));
-        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, t.clock(), rx)));
+        let _task = AbortOnDrop(tokio::spawn(download_loop(
+            socket,
+            device,
+            t.clock(),
+            rx,
+            DownloadLink::default(),
+        )));
         // Held by the session, the published state and the download side.
         wait_until("the download side took it", || key1.strong_count() == 3).await;
 
@@ -3019,6 +3026,57 @@ mod download_side {
         server.publish(&tx);
         wait_until("the expired send half is gone", || key2.upgrade().is_none()).await;
         assert!(net.sent().is_empty());
+    }
+
+    /// The socket is full while the device has a long run of bulk packets for the client (a
+    /// download), then a small one (an ACK, a game packet). The small one goes out in the next
+    /// send, before the bulk packets that wait: priority holds for a 0.7 PC too.
+    #[tokio::test]
+    async fn interactive_device_packets_overtake_a_full_bulk_queue() {
+        let now = Instant::now();
+        let (mut server, client, server_key) = bare_server(Arc::new(move || now));
+        let mut c = bare_handshake(&mut server, &client, &server_key, A, now);
+        keepalive(&mut server, &mut c, A);
+        let (_tx, rx) = watch::channel(server.send_side());
+        let net = FakeNet::new(64);
+        let (runs, device) = runs_device();
+        let socket = BatchSocket::send_only(FakeIo(net.clone()));
+        // The first send finds the socket full and waits until the test lets it go.
+        net.script([Some(io::ErrorKind::WouldBlock.into())]);
+        net.hold_writable();
+        let clock: Clock = Arc::new(move || now);
+        let link = DownloadLink::default();
+        let _task = AbortOnDrop(tokio::spawn(download_loop(socket, device, clock, rx, link)));
+        let bulk = |i: u16| {
+            let mut p = ipv4_to([203, 0, 113, 9], CLIENT_IP, 1400, 0);
+            p[1398..].copy_from_slice(&i.to_be_bytes());
+            p
+        };
+        for start in (0..200u16).step_by(8) {
+            runs.send((start..start + 8).map(bulk).collect())
+                .expect("run");
+        }
+        wait_until("the loop waits for the socket", || net.writable_waits() > 0).await;
+        runs.send(vec![to_client(7)]).expect("run");
+        // The reader takes them all while the loop waits.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        net.release_writable();
+        let sent = net.wait_sent(201, ARRIVE).await;
+        assert_eq!(sent.len(), 201);
+        let mut packets = Vec::new();
+        for (to, d) in &sent {
+            assert_eq!(*to, A);
+            let mut plain = Vec::new();
+            assert_eq!(c.open(d, &mut plain), Ok((Kind::Data, 0)));
+            packets.push(plain);
+        }
+        let small = packets
+            .iter()
+            .position(|p| *p == to_client(7))
+            .expect("the small packet");
+        assert!(small < BATCH, "the small packet went out as number {small} of 201");
+        let bulk_order: Vec<Vec<u8>> = packets.into_iter().filter(|p| p.len() == 1400).collect();
+        assert_eq!(bulk_order, (0..200u16).map(bulk).collect::<Vec<_>>());
     }
 
     /// A device whose writes wait until the test lets one through.
@@ -3762,5 +3820,341 @@ mod features {
             reports += 1;
         }
         assert!((3..=11).contains(&reports), "{reports} reports");
+    }
+
+    // ---- Downloads through the path scheduler (Task 5) ----
+
+    /// A device packet with these bytes, as the reader gives it.
+    fn device_packet(bytes: &[u8]) -> DevicePacket {
+        let mut buf = vec![0u8; MAX_DATAGRAM];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        DevicePacket {
+            buf,
+            len: bytes.len(),
+        }
+    }
+
+    /// A reply of `len` bytes to `udp(sport, dport, _)`, with `tag` as its last byte.
+    fn reply(sport: u16, dport: u16, len: usize, tag: u8) -> Vec<u8> {
+        let mut p = ipv4_to([203, 0, 113, 9], CLIENT_IP, len, tag);
+        p[20..22].copy_from_slice(&dport.to_be_bytes());
+        p[22..24].copy_from_slice(&sport.to_be_bytes());
+        p
+    }
+
+    /// Gives `packets` to the download side, then sends what may go now, round by round, as
+    /// the loop does. Returns each datagram and where it went.
+    fn pump(down: &mut Download, packets: &[Vec<u8>]) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut incoming: Vec<io::Result<DevicePacket>> =
+            packets.iter().map(|p| Ok(device_packet(p))).collect();
+        assert!(down.take(&mut incoming, drop).is_none());
+        let mut sent = Vec::new();
+        loop {
+            down.pick();
+            if down.chunk.is_empty() {
+                return sent;
+            }
+            down.seal_chunk(|to, d| sent.push((to, d.to_vec())));
+            down.finish_chunk(drop);
+        }
+    }
+
+    impl Bare {
+        /// Path 1 at `B`: a keepalive from there.
+        fn path_b(&mut self) {
+            let k = self.seal(Kind::Keepalive, 1, Flags::NONE, b"k1");
+            assert_eq!(self.feed(&k, B), (Action::Send(B), vec![]));
+        }
+
+        /// The client uploads on flow `sport` to `dport` with `flags`: its replies get them.
+        fn learn(&mut self, flags: Flags, sport: u16, dport: u16) {
+            let d = self.data(0, flags, &udp(sport, dport, 0));
+            self.feed(&d, A);
+            let reply = reply(sport, dport, 40, 0);
+            let learned = Flags(flags.0 & !Flags::COPY.0);
+            assert_eq!(self.treatment(&reply), learned);
+        }
+
+        /// The client's plan for downloads, sent on path 0 from `A`.
+        fn plan(&mut self, entries: Vec<PlanEntry>) {
+            let d = self.control(0, &Control::PathPlan(entries.clone()));
+            assert_eq!(self.feed(&d, A).0, Action::Nothing);
+            assert_eq!(self.server.plan, entries);
+        }
+
+        /// The download side of this server, with the state it publishes now.
+        fn download(&self) -> Download {
+            let mut down = Download::new(self.server.clock.clone(), self.server.flows.clone());
+            down.set_side(self.server.send_side());
+            down
+        }
+
+        /// Opens a download as the client: the header and the packet.
+        fn open_download(&mut self, d: &[u8]) -> Result<(Opened, Vec<u8>), SessionError> {
+            let mut plain = Vec::new();
+            let opened = self.client.open_flagged(d, &mut plain, true)?;
+            Ok((opened, plain))
+        }
+    }
+
+    /// How many datagrams went to `to`.
+    fn sent_to(sent: &[(SocketAddr, Vec<u8>)], to: SocketAddr) -> usize {
+        sent.iter().filter(|(addr, _)| *addr == to).count()
+    }
+
+    /// A bonded flow's download goes over both paths of the plan, by their rates (equal at the
+    /// start). Each datagram is flagged `BONDED` and names the path it goes on, and the
+    /// counters keep the device's order, so the PC can put them back in order.
+    #[test]
+    fn bonded_downloads_spread_over_plan_paths() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello(A, 0);
+        b.learn(Flags::BONDED, 5000, 443);
+        b.plan(vec![
+            plan_entry(0, 500, false, false),
+            plan_entry(1, 500, false, false),
+        ]);
+        let mut down = b.download();
+        let mut sent = Vec::new();
+        // One 1,400-byte packet per ms (11.2 Mbit/s); each path starts at 10 Mbit/s.
+        for t in 0..300u64 {
+            b.at(t);
+            let tag = u8::try_from(t % 256).expect("tag");
+            sent.extend(pump(&mut down, &[reply(5000, 443, 1400, tag)]));
+        }
+        b.at(400);
+        sent.extend(pump(&mut down, &[]));
+        assert_eq!(sent.len(), 300);
+        let (on_a, on_b) = (sent_to(&sent, A), sent_to(&sent, B));
+        assert!((100..=200).contains(&on_a), "{on_a} on A, {on_b} on B");
+        let mut order = Vec::new();
+        for (to, d) in &sent {
+            let (opened, plain) = b.open_download(d).expect("it opens");
+            assert_eq!(opened.flags, Flags::BONDED);
+            assert_eq!(opened.path, if *to == A { 0 } else { 1 });
+            order.push((opened.counter, plain[plain.len() - 1]));
+        }
+        order.sort_unstable();
+        let tags: Vec<u8> = order.iter().map(|&(_, tag)| tag).collect();
+        let want: Vec<u8> = (0..300u64).map(|t| (t % 256) as u8).collect();
+        assert_eq!(tags, want, "the counters follow the device's order");
+    }
+
+    /// The PC's download reports reach the download side and set each path's rate. The loss
+    /// is the server's own count (R5): it knows every datagram it sent on a path, the answers
+    /// of the upload side too.
+    #[test]
+    fn download_reports_feed_the_path_rates() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.path_b();
+        b.hello(A, 0);
+        b.learn(Flags::BONDED, 5000, 443);
+        b.plan(vec![
+            plan_entry(0, 500, false, false),
+            plan_entry(1, 500, false, false),
+        ]);
+        let mut down = b.download();
+        let mut sent = Vec::new();
+        for t in 0..100u64 {
+            if t == 50 {
+                // A keepalive's answer on path 0, from the upload side.
+                b.at(t);
+                let k = b.seal(Kind::Keepalive, 0, Flags::NONE, b"k");
+                assert_eq!(b.feed(&k, A), (Action::Send(A), vec![]));
+                sent.push((A, b.server.out.clone()));
+            }
+            b.at(t);
+            sent.extend(pump(&mut down, &[reply(5000, 443, 1400, 0)]));
+        }
+        // Path 0 lost one datagram; path 1 lost none. What the PC got, per path.
+        let lost = sent
+            .iter()
+            .position(|(to, d)| {
+                *to == A && Header::parse_flagged(d).is_ok_and(|(h, _)| h.kind == Kind::Data)
+            })
+            .expect("a download on A");
+        let entry = |path: u8, to: SocketAddr| {
+            let got: Vec<&Vec<u8>> = sent
+                .iter()
+                .enumerate()
+                .filter(|&(i, (addr, _))| *addr == to && i != lost)
+                .map(|(_, (_, d))| d)
+                .collect();
+            ReportEntry {
+                path,
+                bytes: got.iter().map(|d| d.len() as u64).sum(),
+                packets: u32::try_from(got.len()).expect("count"),
+                highest: got.iter().map(|d| counter_of(d)).max().expect("some"),
+                owd_rise_us: 0,
+            }
+        };
+        let report = Control::PathReport(vec![entry(0, A), entry(1, B)]);
+        b.at(100);
+        let d = b.control(0, &report);
+        assert_eq!(b.feed(&d, A).0, Action::Nothing);
+        let rx = link.feedback.as_mut().expect("the channel");
+        while let Ok(note) = rx.try_recv() {
+            down.on_feedback(note);
+        }
+        // Path 1 was busy and lost nothing: its rate rises by 10 %. Path 0 lost one in about
+        // fifty, more than 1 %: it is full, and its rate does not rise.
+        let rate =
+            |down: &mut Download, path| down.sched.rate_mut(path).expect("a path").rate_bps();
+        assert_eq!(rate(&mut down, 1), 11_000_000);
+        assert!(rate(&mut down, 0) < 10_000_000, "{}", rate(&mut down, 0));
+    }
+
+    /// A capped path (the phone) in the plan takes only overflow: with light traffic, and with
+    /// short bursts, nothing goes on it.
+    #[test]
+    fn overflow_path_gets_nothing_under_light_load() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello(A, 0);
+        b.learn(Flags::BONDED, 5000, 443);
+        b.plan(vec![
+            plan_entry(0, 1000, false, false),
+            plan_entry(1, 0, true, false),
+        ]);
+        let mut down = b.download();
+        let mut sent = Vec::new();
+        // 5.6 Mbit/s, and a burst of 30 packets every 200 ms, against 10 Mbit/s.
+        for t in 0..2_000u64 {
+            b.at(t);
+            let mut packets = Vec::new();
+            if t % 2 == 0 {
+                packets.push(reply(5000, 443, 1400, 0));
+            }
+            if t % 200 == 0 {
+                packets.extend((0..30).map(|_| reply(5000, 443, 1400, 1)));
+            }
+            sent.extend(pump(&mut down, &packets));
+        }
+        assert!(sent.len() > 1_000, "{} sent", sent.len());
+        assert_eq!(sent_to(&sent, B), 0, "the phone carried downloads");
+    }
+
+    /// A send-twice flow (a listed game): each reply is sealed once, with `TWICE | COPY`, and
+    /// the same datagram goes on both paths that may carry copies. The PC opens the first; the
+    /// second is a replay. Other flows go once, on the path to send on, without flags.
+    #[test]
+    fn twice_flows_are_sent_on_two_paths() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello(A, 0);
+        let game = Flags::TWICE.union(Flags::COPY).union(Flags::INTERACTIVE);
+        b.learn(game, 6000, 3074);
+        b.plan(vec![
+            plan_entry(0, 1000, false, true),
+            plan_entry(1, 0, true, true),
+        ]);
+        let mut down = b.download();
+        let sent = pump(&mut down, &[reply(6000, 3074, 60, 1)]);
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[0].0, sent[1].0), (A, B));
+        assert_eq!(sent[0].1, sent[1].1, "one datagram, sent twice");
+        let (opened, plain) = b.open_download(&sent[0].1).expect("it opens");
+        assert_eq!(opened.flags, game);
+        assert_eq!((opened.kind, opened.path), (Kind::Data, 0));
+        assert_eq!(plain, reply(6000, 3074, 60, 1));
+        assert_eq!(
+            b.open_download(&sent[1].1).map(|_| ()),
+            Err(SessionError::Replayed)
+        );
+        // Another flow: once, on path 0, no flags.
+        let sent = pump(&mut down, &[reply(7000, 443, 60, 2)]);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, A);
+        assert_eq!(
+            b.open_download(&sent[0].1).expect("it opens").0.flags,
+            Flags::NONE
+        );
+
+        // A rekey the client uses at once, with no Hello in the new session yet (R1'): the
+        // game's replies go once, without flags.
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        let d = b.data(0, Flags::NONE, &ipv4(9));
+        assert_eq!(b.feed(&d, A).0, Action::Device);
+        down.set_side(b.server.send_side());
+        let sent = pump(&mut down, &[reply(6000, 3074, 60, 3)]);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, A);
+        assert!(Header::parse(&sent[0].1).is_ok(), "a 0.7 header: no flags");
+    }
+
+    /// The phone's cap runs out during a bonded download (Review Focus 3): the PC's next plan
+    /// leaves the phone out, and from then on nothing goes on it, also of what was queued.
+    #[test]
+    fn plan_without_the_phone_stops_sending_on_it() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello(A, 0);
+        b.learn(Flags::BONDED, 5000, 443);
+        b.plan(vec![
+            plan_entry(0, 1000, false, false),
+            plan_entry(1, 0, true, false),
+        ]);
+        let mut down = b.download();
+        let load = || -> Vec<Vec<u8>> { (0..3).map(|_| reply(5000, 443, 1400, 0)).collect() };
+        // 33.6 Mbit/s against 10: the line is behind for long, so the phone takes overflow.
+        let mut before = Vec::new();
+        for t in 0..500u64 {
+            b.at(t);
+            before.extend(pump(&mut down, &load()));
+        }
+        assert!(sent_to(&before, B) > 0, "the phone took no overflow");
+        b.at(500);
+        b.plan(vec![plan_entry(0, 1000, false, false)]);
+        down.set_side(b.server.send_side());
+        let mut after = Vec::new();
+        for t in 500..1_000u64 {
+            b.at(t);
+            after.extend(pump(&mut down, &load()));
+        }
+        assert!(after.len() > 300, "{} sent", after.len());
+        assert_eq!(sent_to(&after, B), 0, "the phone still carried downloads");
+    }
+
+    /// Without the client's Hello (a 0.7 PC) every download goes as in 0.7: on the path to send
+    /// on, in the device's order, no flags, nothing through the scheduler. With Hello but one
+    /// path and no flagged flow, nothing is paced either.
+    #[test]
+    fn single_path_is_unchanged_without_hello() {
+        let mut b = Bare::new();
+        b.at(10);
+        let mut down = b.download();
+        let packets: Vec<Vec<u8>> = (0..300u16)
+            .map(|i| {
+                let len = 200 + usize::from(i % 7) * 150;
+                let mut p = ipv4_to([203, 0, 113, 9], CLIENT_IP, len, 0);
+                p[len - 2..].copy_from_slice(&i.to_be_bytes());
+                p
+            })
+            .collect();
+        let check = |b: &mut Bare, sent: Vec<(SocketAddr, Vec<u8>)>| {
+            assert_eq!(sent.len(), packets.len());
+            let mut last = None;
+            for ((to, d), p) in sent.iter().zip(&packets) {
+                assert_eq!(*to, A);
+                let (h, _) = Header::parse(d).expect("0.7's header: no flags");
+                assert_eq!((h.kind, h.path), (Kind::Data, 0));
+                assert!(last.is_none_or(|c| h.counter > c));
+                last = Some(h.counter);
+                assert_eq!(&b.open_download(d).expect("it opens").1, p);
+            }
+        };
+        let sent = pump(&mut down, &packets);
+        check(&mut b, sent);
+        assert_eq!(down.scheduled, 0);
+        assert!(down.spares.is_empty(), "nothing went through the scheduler");
+        // With Hello, one path, no flagged flow: all at once, the clock standing still.
+        b.hello(A, 0);
+        down.set_side(b.server.send_side());
+        let sent = pump(&mut down, &packets);
+        check(&mut b, sent);
+        assert_eq!(down.scheduled, 0);
     }
 }

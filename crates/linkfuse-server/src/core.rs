@@ -57,6 +57,19 @@
 //! - While bonded or copied uploads came in the last second, a `PathReport` about uploads goes
 //!   out every 100 ms on the path to send on.
 //! - The flags of uploads teach the flow table (`flows`) how to treat the replies.
+//!
+//! Downloads (0.8): the download loop takes everything the device reader has, then sends it in
+//! rounds of up to `BATCH` datagrams. Small packets (`scheduler::classify`) go first in each
+//! round, so an ACK or a game packet never waits behind a queue of bulk packets; this holds for
+//! a 0.7 PC too, and costs no copy. In a session the client said Hello in, each packet gets its
+//! flow's flags (`SharedFlows::treatment`). A packet of a bonded or send-twice flow, and every
+//! packet after it while any wait there, goes through the path scheduler (`Scheduler`), which
+//! paces bonded packets over the paths of the client's plan (in plan order: `overflow` makes a
+//! path capped, `copies` marks it for copies). A send-twice packet is sealed once, with
+//! `TWICE | COPY`, and the same datagram goes on both paths. The client's download reports
+//! set each path's rate; the loss on a path is counted here (`SentLog`), from every datagram
+//! sent on it, the upload loop's answers too (`Feedback`). A new plan applies to the next
+//! packet that leaves the scheduler: a path the plan dropped gets nothing more.
 
 use std::collections::VecDeque;
 use std::io;
@@ -68,7 +81,10 @@ use std::time::{Duration, Instant};
 use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
-use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer};
+use linkfuse_wire::multipath::scheduler::{
+    BULK_QUEUE, Class, INTERACTIVE_QUEUE, PathView, Send as Route, classify,
+};
+use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer, Scheduler, SentLog};
 use linkfuse_wire::session::{
     HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Opened, Responder, Rotating, Sealer,
     Session, SessionError, TAG_LEN,
@@ -80,7 +96,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
-use crate::flows::FlowTable;
+use crate::flows::SharedFlows;
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -125,6 +141,14 @@ const SEEN_COPIES: usize = 64;
 /// holds, so a full buffer needs no new allocation once it has been full before. At most
 /// `MAX_HELD` buffers of `MAX_DATAGRAM` bytes, about 1.5 MB.
 const SPARES: usize = MAX_HELD;
+
+/// The most messages from the upload loop that wait for the download loop (`Feedback`). More
+/// are dropped: a report or a count is missed, nothing else.
+const FEEDBACK: usize = 256;
+
+/// The most empty buffers the download side keeps for packets that go into the scheduler: as
+/// many as its queues hold, about 1.9 MB.
+const SCHEDULER_SPARES: usize = INTERACTIVE_QUEUE + BULK_QUEUE;
 
 /// A packet device: the Linux TUN in the daemon, or `testing::FakeDevice`.
 ///
@@ -274,15 +298,17 @@ pub(crate) fn run_threads_with_clock<D: PacketDevice + 'static>(
     let (publish, published) = watch::channel(SendSide::default());
     let (stopped, download_stopped) = oneshot::channel::<io::Error>();
     let download_dev = dev.clone();
-    let download_clock = clock.clone();
+    let mut server = Server::new(cfg, clock.clone());
+    let link = server.link();
     let thread = std::thread::Builder::new()
         .name("download".to_string())
         .spawn(move || {
             let result = download.block_on(download_loop(
                 download_socket,
                 download_dev,
-                download_clock,
+                clock,
                 published,
+                link,
             ));
             // Ok only when the upload loop has stopped first; it has its own error then.
             if let Err(e) = result {
@@ -296,10 +322,9 @@ pub(crate) fn run_threads_with_clock<D: PacketDevice + 'static>(
                 .unwrap_or_else(|_| io::Error::other("the download thread stopped"))
         };
         upload_loop(
-            cfg,
+            server,
             BatchSocket::new(socket),
             dev,
-            clock,
             publish,
             download_stopped,
         )
@@ -353,11 +378,14 @@ pub(crate) async fn run_on<I: DatagramIo, J: DatagramIo + 'static, D: PacketDevi
     clock: Clock,
 ) -> io::Result<()> {
     let (publish, published) = watch::channel(SendSide::default());
+    let mut server = Server::new(cfg, clock.clone());
+    let link = server.link();
     let mut download = AbortOnDrop(tokio::spawn(download_loop(
         download,
         dev.clone(),
-        clock.clone(),
+        clock,
         published,
+        link,
     )));
     let download_stopped = async move {
         match (&mut download.0).await {
@@ -366,7 +394,7 @@ pub(crate) async fn run_on<I: DatagramIo, J: DatagramIo + 'static, D: PacketDevi
             Err(e) => io::Error::other(e),
         }
     };
-    upload_loop(cfg, upload, dev, clock, publish, download_stopped).await
+    upload_loop(server, upload, dev, publish, download_stopped).await
 }
 
 /// The upload loop. Each wake handles a batch of up to `BATCH` datagrams from the socket. Each
@@ -375,10 +403,9 @@ pub(crate) async fn run_on<I: DatagramIo, J: DatagramIo + 'static, D: PacketDevi
 /// the writer task, so a slow device write never holds up the socket. Returns when the socket
 /// or the device writer fails, or with the error that stopped the download loop.
 async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
-    cfg: ServerConfig,
+    mut server: Server,
     mut socket: BatchSocket<I>,
     dev: Arc<D>,
-    clock: Clock,
     publish: watch::Sender<SendSide>,
     download_stopped: impl Future<Output = io::Error>,
 ) -> io::Result<()> {
@@ -386,7 +413,6 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     // futures (socket receive, timer, the download loop's end).
     let mut writer = DeviceWriter::spawn(dev);
     let mut catch_up = CatchUp::default();
-    let mut server = Server::new(cfg, clock);
     let mut datagrams = Vec::with_capacity(BATCH);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -467,79 +493,125 @@ async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     }
 }
 
-/// The download loop. Each wake handles a batch of up to `BATCH` packets from the device: the
-/// published state is read once, then each packet is checked and sealed on its own, in order,
-/// and the batch goes out in one flush. Returns `Ok` when the upload loop has stopped, and an
-/// error when the device or its reader fails.
+/// The download loop. It takes every packet the device reader has (in its queues, see
+/// `Download`), then sends in rounds: each round is up to `BATCH` datagrams, sealed on their own,
+/// in order, and sent in one flush. Packets that came during a round are taken before the next
+/// one, so a small packet goes out in the next round, ahead of the bulk packets still waiting.
+/// Returns `Ok` when the upload loop has stopped, and an error when the device or its reader
+/// fails.
 ///
-/// Right before the flush the published state is read again. When the upload loop has changed
-/// the send half or the return path in the meantime, the batch is sealed again with the new
-/// one (its packets are still in the reader's buffers). Otherwise packets sealed under the old
-/// session could reach the client after a reply under the new one, and the client, which drops
-/// the old session then, would lose them. A change after that check can still overtake a
-/// batch, but only during the flush itself.
+/// The published state is read before each round, and again right before its flush. When the
+/// upload loop has changed the send half or the return path in the meantime, the round is
+/// sealed again with the new one (its packets are still held). Otherwise packets sealed under
+/// the old session could reach the client after a reply under the new one, and the client,
+/// which drops the old session then, would lose them. A change after that check can still
+/// overtake a round, but only during the flush itself.
 async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
     mut socket: BatchSocket<I>,
     dev: Arc<D>,
     clock: Clock,
     mut published: watch::Receiver<SendSide>,
+    link: DownloadLink,
 ) -> io::Result<()> {
     // The device is read in a task of its own, so the loop below only waits on cancel-safe
-    // futures (channel receive, the published state).
+    // futures (channel receives, the published state, the timer).
     let mut reader = DeviceReader::spawn(dev);
-    let mut down = Download::new(clock);
-    let mut packets = Vec::with_capacity(BATCH);
+    let mut down = Download::new(clock.clone(), link.flows);
+    down.set_side(published.borrow_and_update().clone());
+    let mut feedback = link.feedback;
+    let mut incoming = Vec::with_capacity(DEVICE_BUFFERS);
+    // The timer for paced packets (`Download::next_wake`), and the time it is set for. Unset,
+    // it never wakes the loop: without bonding it is never set.
+    let mut wake = std::pin::pin!(tokio::time::sleep(TICK));
+    let mut wake_at: Option<Instant> = None;
+    // True after a round that had nothing to send: wait for news before the next one.
+    let mut idle = true;
     loop {
-        tokio::select! {
-            // Packets first: the published state is read with each batch anyway, and the wait
-            // for a change is only set up when no packets are there.
-            biased;
-            n = reader.packets.recv_many(&mut packets, BATCH) => {
-                if n == 0 {
-                    return Err(io::Error::other("the device reader stopped"));
-                }
-                match published.has_changed() {
-                    Ok(true) => down.side = published.borrow_and_update().clone(),
-                    Ok(false) => {}
-                    Err(_) => return Ok(()),
-                }
-                down.seal_batch(&packets, &mut socket);
-                match published.has_changed() {
-                    Ok(true) => {
-                        let side = published.borrow_and_update().clone();
-                        let again = down.side.seals_differently(&side);
-                        down.side = side;
-                        if again {
-                            debug!("the send side changed during a batch; sealing it again");
-                            socket.discard_queued();
-                            down.seal_batch(&packets, &mut socket);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(_) => return Ok(()),
-                }
-                let mut failed = None;
-                for packet in packets.drain(..) {
-                    match packet {
-                        Ok(packet) => reader.give_back(packet.buf),
-                        Err(e) => failed = Some(e),
+        if idle || !down.ready() {
+            tokio::select! {
+                // Packets first: the published state is read with each round anyway, and the
+                // wait for a change is only set up when no packets are there.
+                biased;
+                n = reader.packets.recv_many(&mut incoming, DEVICE_BUFFERS) => {
+                    if n == 0 {
+                        return Err(io::Error::other("the device reader stopped"));
                     }
                 }
-                socket.flush().await;
-                if let Some(e) = failed {
-                    return Err(e);
+                // A change while no packets come: take it now, so a send key that the upload
+                // loop has dropped is not kept here.
+                changed = published.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    down.set_side(published.borrow_and_update().clone());
                 }
-            }
-            // A change while no packets come: take it now, so a send key that the upload loop
-            // has dropped is not kept here.
-            changed = published.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                down.side = published.borrow_and_update().clone();
+                note = next_feedback(&mut feedback) => down.on_feedback(note),
+                () = &mut wake, if wake_at.is_some() => wake_at = None,
             }
         }
+        // What came meanwhile, without waiting.
+        while incoming.len() < DEVICE_BUFFERS
+            && let Ok(packet) = reader.packets.try_recv()
+        {
+            incoming.push(packet);
+        }
+        match published.has_changed() {
+            Ok(true) => down.set_side(published.borrow_and_update().clone()),
+            Ok(false) => {}
+            Err(_) => return Ok(()),
+        }
+        if let Some(rx) = feedback.as_mut() {
+            while let Ok(note) = rx.try_recv() {
+                down.on_feedback(note);
+            }
+        }
+        let failed = down.take(&mut incoming, |buf| reader.give_back(buf));
+        down.pick();
+        idle = down.chunk.is_empty();
+        if !idle {
+            down.seal_chunk(|to, datagram| socket.queue(to, datagram));
+            match published.has_changed() {
+                Ok(true) => {
+                    let side = published.borrow_and_update().clone();
+                    let again = down.side.seals_differently(&side);
+                    down.set_side(side);
+                    if again {
+                        debug!("the send side changed during a round; sealing it again");
+                        socket.discard_queued();
+                        down.seal_chunk(|to, datagram| socket.queue(to, datagram));
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => return Ok(()),
+            }
+            down.finish_chunk(|buf| reader.give_back(buf));
+            socket.flush().await;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let next = down.next_wake();
+        if next != wake_at {
+            if let Some(at) = next {
+                let now = clock();
+                let deadline = tokio::time::Instant::now() + at.saturating_duration_since(now);
+                wake.as_mut().reset(deadline);
+            }
+            wake_at = next;
+        }
     }
+}
+
+/// The next message from the upload loop. Never ends once the upload loop has dropped its side
+/// (then the loop ends by the published state), nor without a channel.
+async fn next_feedback(feedback: &mut Option<mpsc::Receiver<Feedback>>) -> Feedback {
+    if let Some(rx) = feedback.as_mut()
+        && let Some(note) = rx.recv().await
+    {
+        return note;
+    }
+    *feedback = None;
+    std::future::pending().await
 }
 
 // The bound behind `writer_catch_up`: a queue under `BATCH`, the writer's own batch, and one
@@ -951,7 +1023,9 @@ struct Server {
     /// The reorder buffer and the path counts of the client's uploads.
     uploads: Uploads,
     /// How the replies of the client's flows are treated, learned from its uploads.
-    flows: FlowTable,
+    flows: Arc<SharedFlows>,
+    /// Where the download loop hears of reports and of datagrams sent here (`link`).
+    feedback: Option<mpsc::Sender<Feedback>>,
     /// Packets for the device that the reorder buffer released, in order. The loop writes them
     /// before `plain`.
     released: Vec<Vec<u8>>,
@@ -983,7 +1057,8 @@ impl Server {
             hello_sessions: [None; 2],
             plan: Vec::new(),
             uploads: Uploads::new(),
-            flows: FlowTable::new(),
+            flows: Arc::default(),
+            feedback: None,
             released: Vec::new(),
             spares: Vec::new(),
             control: Vec::new(),
@@ -1203,6 +1278,7 @@ impl Server {
                     &self.plain,
                     &mut self.out,
                 ) {
+                    self.sent_on(arrived);
                     Action::Send(from)
                 } else {
                     Action::Nothing
@@ -1221,7 +1297,7 @@ impl Server {
             Kind::Control => {
                 self.note(opened.counter, now);
                 match control {
-                    Some(control) => self.on_control(control, opened.path, from, now),
+                    Some(control) => self.on_control(control, &opened, arrived, from, now),
                     None => Action::Nothing,
                 }
             }
@@ -1280,8 +1356,16 @@ impl Server {
         }
     }
 
-    /// A control message from a client that said Hello (or this one is the Hello).
-    fn on_control(&mut self, control: Control, path: u8, from: SocketAddr, now: Instant) -> Action {
+    /// A control message from a client that said Hello (or this one is the Hello), in `opened`,
+    /// from `from`: the address of path `arrived`.
+    fn on_control(
+        &mut self,
+        control: Control,
+        opened: &Opened,
+        arrived: Option<u8>,
+        from: SocketAddr,
+        now: Instant,
+    ) -> Action {
         match control {
             Control::Hello { .. } => {
                 self.control.clear();
@@ -1293,10 +1377,11 @@ impl Server {
                     &mut self.sessions,
                     now,
                     Kind::Control,
-                    path,
+                    opened.path,
                     &self.control,
                     &mut self.out,
                 ) {
+                    self.sent_on(arrived);
                     Action::Send(from)
                 } else {
                     Action::Nothing
@@ -1314,10 +1399,16 @@ impl Server {
                 }
                 Action::Nothing
             }
-            // Download reports and measuring come in later steps.
-            Control::PathReport(_)
-            | Control::MeasureRequest { .. }
-            | Control::MeasureResult { .. } => Action::Nothing,
+            Control::PathReport(entries) => {
+                // The download loop counts the loss and sets the rates.
+                self.tell(Feedback::Report {
+                    session: opened.session,
+                    entries,
+                });
+                Action::Nothing
+            }
+            // Measuring comes in a later step.
+            Control::MeasureRequest { .. } | Control::MeasureResult { .. } => Action::Nothing,
         }
     }
 
@@ -1388,15 +1479,54 @@ impl Server {
         }
         self.control.clear();
         Control::PathReport(self.uploads.take_report()).encode(&mut self.control);
-        seal(
+        let sealed = seal(
             &mut self.sessions,
             now,
             Kind::Control,
             path,
             &self.control,
             &mut self.out,
-        )
-        .then_some(to)
+        );
+        if sealed {
+            self.sent_on(Some(path));
+        }
+        sealed.then_some(to)
+    }
+
+    /// The download loop's end of the links between the loops: the flow table, and a new
+    /// channel for `Feedback`.
+    fn link(&mut self) -> DownloadLink {
+        let (tx, rx) = mpsc::channel(FEEDBACK);
+        self.feedback = Some(tx);
+        DownloadLink {
+            flows: self.flows.clone(),
+            feedback: Some(rx),
+        }
+    }
+
+    /// Tells the download loop, without waiting. When its queue is full, the message is lost.
+    fn tell(&self, note: Feedback) {
+        if let Some(tx) = self.feedback.as_ref()
+            && tx.try_send(note).is_err()
+        {
+            debug!("a message for the download loop was dropped");
+        }
+    }
+
+    /// `out` was just sealed, to go on `path` (the path whose address it goes to). The client
+    /// counts it in its download report about that path, so the download loop counts it as
+    /// sent there. Only for a client that said Hello: there are no reports otherwise.
+    fn sent_on(&self, path: Option<u8>) {
+        if self.features.is_none() {
+            return;
+        }
+        if let (Some(path), Ok((header, _))) = (path, Header::parse_flagged(&self.out)) {
+            self.tell(Feedback::Sent {
+                session: header.session,
+                path,
+                counter: header.counter,
+            });
+        }
     }
 
     /// True when a `Hello` came in `session`.
@@ -1737,10 +1867,6 @@ impl SendSide {
 
     /// The features a download may use now: the client's, when a `Hello` came in the session
     /// that seals. `None`: no flags and no control messages.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the download side uses it in Task 5")
-    )]
     fn features_now(&self) -> Option<Features> {
         let hello = if self.previous.is_some() {
             self.hello_previous
@@ -1767,57 +1893,433 @@ impl SendSide {
     }
 }
 
-/// The download loop's state: the published `SendSide` and the datagram to send.
+/// What the upload loop tells the download loop besides `SendSide`, in order.
+#[derive(Debug)]
+enum Feedback {
+    /// The upload loop sent a datagram with `counter`, sealed in `session`, on `path` (the
+    /// answer to a keepalive or a Hello, an upload report). The client counts it in its
+    /// download reports, so it counts as sent here too.
+    Sent {
+        session: u32,
+        path: u8,
+        counter: u64,
+    },
+    /// The client's report about the downloads on each path, from a datagram of `session`.
+    Report {
+        session: u32,
+        entries: Vec<ReportEntry>,
+    },
+}
+
+/// The download loop's end of the links between the loops (`Server::link`). The default has
+/// an empty flow table and no channel: for tests of the download loop alone.
+#[derive(Debug, Default)]
+struct DownloadLink {
+    flows: Arc<SharedFlows>,
+    feedback: Option<mpsc::Receiver<Feedback>>,
+}
+
+/// A packet that goes out in the current round.
+enum Item {
+    /// From the device, on the return path.
+    Device(DevicePacket, Flags),
+    /// From the scheduler, on the path or paths it chose.
+    Scheduled(Vec<u8>, Flags, Route),
+}
+
+/// The download loop's state: the published `SendSide`, the packets that wait, the path
+/// scheduler and the datagram to send.
+///
+/// Packets wait in two ways:
+/// - In the device's own buffers, in two queues: interactive first, then bulk. No copy. Every
+///   packet goes this way without the client's Hello in the sealing session, and with it while
+///   no packet of a bonded or send-twice flow waits. Nothing is paced.
+/// - In the scheduler, copied (the buffers are kept for the next copies). A packet of a bonded
+///   or send-twice flow goes this way, and so does every packet after it while any wait there,
+///   so a flow's packets keep their order.
+///
+/// The device queues hold at most `DEVICE_BUFFERS` packets (the reader has no more buffers);
+/// the scheduler's queues are bounded too, and drop what does not fit, as a full link does.
 struct Download {
     side: SendSide,
     clock: Clock,
     /// The datagram to send.
     out: Vec<u8>,
+    flows: Arc<SharedFlows>,
+    /// Interactive packets from the device (`scheduler::classify`).
+    urgent: VecDeque<(DevicePacket, Flags)>,
+    /// The other packets from the device.
+    bulk: VecDeque<(DevicePacket, Flags)>,
+    sched: Scheduler,
+    /// How many packets wait in the scheduler.
+    scheduled: usize,
+    /// True when the scheduler has the paths of a plan.
+    planned: bool,
+    /// The plan's paths as the scheduler sees them, kept for its room.
+    views: Vec<PathView>,
+    /// Empty buffers for packets that go into the scheduler. At most `SCHEDULER_SPARES`.
+    spares: Vec<Vec<u8>>,
+    /// The counters sent on each path, for the loss in the client's reports.
+    log: SentLog,
+    /// The packets of the current round.
+    chunk: Vec<Item>,
+    /// The session, path and counter of each datagram of the round: logged once it goes out.
+    sending: Vec<(u32, u8, u64)>,
+    /// The session the last round was sealed in.
+    session: Option<u32>,
 }
 
 impl Download {
-    fn new(clock: Clock) -> Download {
+    fn new(clock: Clock, flows: Arc<SharedFlows>) -> Download {
         Download {
             side: SendSide::default(),
             clock,
             out: Vec::with_capacity(MAX_DATAGRAM),
+            flows,
+            urgent: VecDeque::with_capacity(DEVICE_BUFFERS),
+            bulk: VecDeque::with_capacity(DEVICE_BUFFERS),
+            sched: Scheduler::new(true),
+            scheduled: 0,
+            planned: false,
+            views: Vec::new(),
+            spares: Vec::new(),
+            log: SentLog::new(),
+            chunk: Vec::with_capacity(BATCH),
+            sending: Vec::with_capacity(BATCH),
+            session: None,
         }
     }
 
-    /// Seals a packet from the device into `out`. Returns where to send it. The checks and
-    /// their order are those of the single loop before: the packet, the session's age, the
-    /// return path, then the session.
+    /// Takes a newly published state. The scheduler gets the plan's paths at once, so a path
+    /// the plan left out gets nothing more. Without a session or a path to send on, what waits
+    /// in the scheduler is dropped: it is for a client state that is gone.
+    fn set_side(&mut self, side: SendSide) {
+        self.side = side;
+        if (self.side.sealer().is_none() || self.side.to.is_none())
+            && (self.planned || self.scheduled > 0)
+        {
+            debug!(
+                dropped = self.scheduled,
+                "no session or path: the download scheduler starts over"
+            );
+            self.sched = Scheduler::new(true);
+            self.scheduled = 0;
+            self.planned = false;
+        }
+        self.update_paths();
+    }
+
+    /// Gives the scheduler the path to send on and the plan's paths, in plan order (the
+    /// server has no round-trip times: `srtt` is `None`, and the order ranks them). A 0.7
+    /// client never gets here.
+    fn update_paths(&mut self) {
+        let features = self.side.features_now();
+        if features.is_none() && !self.planned && self.scheduled == 0 {
+            return;
+        }
+        self.views.clear();
+        if features.is_some() {
+            for entry in &self.side.plan {
+                self.views.push(PathView {
+                    path: entry.path,
+                    alive: self.side.paths.iter().any(|&(p, _)| p == entry.path),
+                    srtt: None,
+                    capped: entry.overflow,
+                    extra_ok: true,
+                    copies: entry.copies,
+                });
+            }
+        }
+        self.planned = !self.views.is_empty();
+        let now = (self.clock)();
+        let active = self.side.to.map(|(path, _)| path);
+        self.sched.set_paths(active, &self.views, now);
+    }
+
+    /// The flags for a download of `packet`: its flow's, as far as the client's `features`
+    /// allow.
+    fn flags_for(&self, features: Features, packet: &[u8], now: Instant) -> Flags {
+        let mut flags = self.flows.treatment(packet, now);
+        if !features.contains(Features::BONDING) {
+            flags = Flags(flags.0 & !Flags::BONDED.0);
+        }
+        if !features.contains(Features::TWICE) {
+            flags = Flags(flags.0 & !Flags::TWICE.0);
+        }
+        flags
+    }
+
+    /// Takes the packets read from the device, in order, each into its queue. A packet for
+    /// the scheduler is copied: its buffer goes back at once (`give_back`), as does that of a
+    /// packet that is dropped. Returns the read error if one came: nothing comes after it.
+    fn take(
+        &mut self,
+        packets: &mut Vec<io::Result<DevicePacket>>,
+        mut give_back: impl FnMut(Vec<u8>),
+    ) -> Option<io::Error> {
+        let features = self.side.features_now();
+        // Read once: a 0.7 client never needs the time here.
+        let now = (features.is_some() || self.scheduled > 0).then(|| (self.clock)());
+        let mut failed = None;
+        for packet in packets.drain(..) {
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            let bytes = packet.bytes();
+            if bytes.len() > MAX_INNER || !is_ipv4(bytes) {
+                debug!(
+                    len = bytes.len(),
+                    "dropped a device packet: too long or not IPv4"
+                );
+                give_back(packet.buf);
+                continue;
+            }
+            let flags = match (features, now) {
+                (Some(features), Some(now)) => self.flags_for(features, bytes, now),
+                _ => Flags::NONE,
+            };
+            let paced = flags.0 & (Flags::BONDED.0 | Flags::TWICE.0) != 0;
+            // While packets wait in the scheduler, the next ones wait there too (even without
+            // a Hello now): a flow keeps its order.
+            let Some(now) = now.filter(|_| paced || self.scheduled > 0) else {
+                self.queue(packet, flags);
+                continue;
+            };
+            let mut copy = self
+                .spares
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(MAX_DATAGRAM));
+            copy.clear();
+            copy.extend_from_slice(bytes);
+            give_back(packet.buf);
+            if self.sched.enqueue(copy, flags, now) {
+                self.scheduled += 1;
+            } else {
+                debug!("dropped a device packet: the scheduler's queue is full");
+            }
+        }
+        failed
+    }
+
+    /// Queues a device packet in its own buffer: interactive ones apart, to go first.
+    fn queue(&mut self, packet: DevicePacket, flags: Flags) {
+        if classify(packet.bytes(), flags) == Class::Interactive {
+            self.urgent.push_back((packet, flags));
+        } else {
+            self.bulk.push_back((packet, flags));
+        }
+    }
+
+    /// True when a packet may go now.
+    fn ready(&self) -> bool {
+        if !self.urgent.is_empty() || !self.bulk.is_empty() {
+            return true;
+        }
+        self.scheduled > 0
+            && self
+                .sched
+                .next_ready()
+                .is_some_and(|at| at <= (self.clock)())
+    }
+
+    /// When a paced packet may go. `None`: nothing waits for pacing.
+    fn next_wake(&self) -> Option<Instant> {
+        if self.scheduled == 0 {
+            return None;
+        }
+        self.sched.next_ready()
+    }
+
+    /// Chooses what goes out in this round, at most `BATCH` datagrams: the device's interactive
+    /// packets, then its other packets, then what the scheduler lets go now. The device's
+    /// packets came before any in the scheduler (see `Download`), so each flow keeps its order.
+    fn pick(&mut self) {
+        let mut datagrams = self.chunk.len();
+        while datagrams < BATCH {
+            let Some((packet, flags)) = self.urgent.pop_front().or_else(|| self.bulk.pop_front())
+            else {
+                break;
+            };
+            self.chunk.push(Item::Device(packet, flags));
+            datagrams += 1;
+        }
+        if self.scheduled == 0 {
+            return;
+        }
+        let now = (self.clock)();
+        // Room for a packet that goes twice.
+        while datagrams + 2 <= BATCH {
+            let Some((packet, flags, route)) = self.sched.dequeue(now) else {
+                break;
+            };
+            self.scheduled -= 1;
+            datagrams += match route {
+                Route::One(_) => 1,
+                Route::Twice(..) => 2,
+            };
+            self.chunk.push(Item::Scheduled(packet, flags, route));
+        }
+    }
+
+    /// Seals the round's packets in order and hands each datagram to `send`, with where it
+    /// goes. A send-twice packet is sealed once, with `COPY`, and the same datagram goes to
+    /// both paths. Sealed again (after the send side changed), the packets get new counters.
+    fn seal_chunk(&mut self, mut send: impl FnMut(SocketAddr, &[u8])) {
+        self.sending.clear();
+        let chunk = std::mem::take(&mut self.chunk);
+        for item in &chunk {
+            let (packet, flags, route) = match item {
+                Item::Device(packet, flags) => (packet.bytes(), *flags, None),
+                Item::Scheduled(packet, flags, route) => (&packet[..], *flags, Some(*route)),
+            };
+            match route {
+                None | Some(Route::One(_)) => {
+                    let path = route.map(|r| match r {
+                        Route::One(path) | Route::Twice(path, _) => path,
+                    });
+                    if let Some((path, to)) = self.seal_on(path, flags, packet) {
+                        send(to, &self.out);
+                        self.sent_on(path);
+                    }
+                }
+                Some(Route::Twice(first, second)) => {
+                    let copy = flags.union(Flags::COPY);
+                    if let Some((first, to)) = self.seal_on(Some(first), copy, packet) {
+                        send(to, &self.out);
+                        self.sent_on(first);
+                        // Without a Hello in the sealing session (a rekey since it was queued)
+                        // it goes once: a copy needs the flags the client then gets none of.
+                        if self.side.features_now().is_some()
+                            && let Some(other) = self.address(second)
+                        {
+                            send(other, &self.out);
+                            self.sent_on(second);
+                        }
+                    }
+                }
+            }
+        }
+        self.chunk = chunk;
+    }
+
+    /// After the round went out: its datagrams count as sent, and the buffers go back (the
+    /// device's to the reader with `give_back`, the scheduler's to the spares).
+    fn finish_chunk(&mut self, mut give_back: impl FnMut(Vec<u8>)) {
+        for &(session, path, counter) in &self.sending {
+            self.log.on_sent(session, path, counter);
+            self.session = Some(session);
+        }
+        self.sending.clear();
+        for item in self.chunk.drain(..) {
+            match item {
+                Item::Device(packet, _) => give_back(packet.buf),
+                Item::Scheduled(packet, ..) => {
+                    if self.spares.len() < SCHEDULER_SPARES {
+                        self.spares.push(packet);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A message from the upload loop. A report sets the rates of the paths it is about: the
+    /// loss is what was sent on the path up to its highest counter, minus what arrived.
+    fn on_feedback(&mut self, note: Feedback) {
+        match note {
+            Feedback::Sent {
+                session,
+                path,
+                counter,
+            } => {
+                // Only for the session the downloads go in: another one would start the count
+                // over.
+                if self.session == Some(session) {
+                    self.log.on_sent(session, path, counter);
+                }
+            }
+            Feedback::Report { session, entries } => {
+                let now = (self.clock)();
+                for entry in &entries {
+                    let Some(interval) = self.log.on_report(session, entry) else {
+                        continue;
+                    };
+                    if let Some(rate) = self.sched.rate_mut(entry.path) {
+                        rate.on_report(&interval, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The address of `path`: the return path's, or one an authenticated datagram set.
+    fn address(&self, path: u8) -> Option<SocketAddr> {
+        match self.side.to {
+            Some((p, to)) if p == path => Some(to),
+            _ => self
+                .side
+                .paths
+                .iter()
+                .find(|&&(p, _)| p == path)
+                .map(|&(_, addr)| addr),
+        }
+    }
+
+    /// Notes the datagram in `out`, sent on `path`, for the round's log. Only in a session
+    /// the client said Hello in: no reports come otherwise.
+    fn sent_on(&mut self, path: u8) {
+        if self.side.features_now().is_none() {
+            return;
+        }
+        if let Ok((header, _)) = Header::parse_flagged(&self.out) {
+            self.sending.push((header.session, path, header.counter));
+        }
+    }
+
+    /// Seals a packet from the device into `out`, without flags, for the return path. Returns
+    /// where to send it.
+    #[cfg(test)]
     fn seal(&mut self, packet: &[u8]) -> Option<SocketAddr> {
+        self.seal_on(None, Flags::NONE, packet).map(|(_, to)| to)
+    }
+
+    /// Seals a packet into `out` for `path` (the return path when `None`), with `flags` if the
+    /// client said Hello in the sealing session, else without. Returns the path and where to
+    /// send it. The checks and their order are those of the single loop before: the packet,
+    /// the session's age, the path, then the session.
+    fn seal_on(
+        &mut self,
+        path: Option<u8>,
+        flags: Flags,
+        packet: &[u8],
+    ) -> Option<(u8, SocketAddr)> {
         let now = (self.clock)();
         if packet.len() > MAX_INNER || !is_ipv4(packet) {
-            debug!(len = packet.len(), "dropped a device packet: too long or not IPv4");
+            debug!(
+                len = packet.len(),
+                "dropped a device packet: too long or not IPv4"
+            );
             return None;
         }
         self.side.release_expired(now);
-        let (path, to) = self.side.to?;
+        let (path, to) = match path {
+            None => self.side.to?,
+            Some(path) => (path, self.address(path)?),
+        };
+        let flags = if self.side.features_now().is_some() {
+            flags
+        } else {
+            Flags::NONE
+        };
         let sealer = self.side.sealer()?;
-        if let Err(e) = sealer.seal(Kind::Data, path, packet, &mut self.out) {
+        if let Err(e) = sealer.seal_flagged(Kind::Data, path, flags, packet, &mut self.out) {
             debug!(error = %e, "could not seal a packet");
             return None;
         }
-        Some(to)
-    }
-
-    /// Seals the packets of one batch, in order, and queues them on `socket`. Stops at a read
-    /// error: the reader sends nothing after one.
-    fn seal_batch<I: DatagramIo>(
-        &mut self,
-        packets: &[io::Result<DevicePacket>],
-        socket: &mut BatchSocket<I>,
-    ) {
-        for packet in packets {
-            let Ok(packet) = packet else {
-                break;
-            };
-            if let Some(to) = self.seal(packet.bytes()) {
-                socket.queue(to, &self.out);
-            }
-        }
+        Some((path, to))
     }
 }
 

@@ -31,4 +31,4 @@ pub use dial::{Dialed, Target};
 pub use iface::{Interface, LinkKind};
 pub use link::{CapMove, Link, LinkSnapshot, LinkTable};
 pub use policy::DestPolicy;
-pub use tunnel_rules::{LiveRules, TunnelRules};
+pub use tunnel_rules::{LiveRules, Treatment, TunnelRules};

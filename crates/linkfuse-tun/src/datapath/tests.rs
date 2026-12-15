@@ -3,6 +3,7 @@ use super::lookup::*;
 use super::*;
 use crate::dns::wire::{self, FLAG_QR, FLAG_TC, rcode};
 use crate::dns::{DirectUpstream, DnsService, DomainTable, LinkDns, TunnelUpstream, UpstreamFuture};
+use crate::tunnel::Features;
 use crate::splitter::{FORGOTTEN_TCP_TTL, FlowKey, PENDING_WAIT, SplitterConfig, TCP_CLOSED_IDLE, TUNNEL_DOWN_GRACE};
 use etherparse::{NetSlice, PacketBuilder, PacketBuilderStep, SlicedPacket, TcpHeader, TransportSlice};
 use linkfuse_core::config::{SystemConfig, TunnelConfig, TunnelMode};
@@ -493,11 +494,16 @@ async fn a_new_connection_while_the_tunnel_is_down_goes_direct_at_once() {
     assert_eq!(rig.tunnel.sent(), vec![open]);
 }
 
+/// The tunnel up on `path`, without the 0.8 features.
+fn up_on(path: &str, rtt_ms: u32) -> TunnelState {
+    TunnelState::Up { path: path.into(), rtt_ms, features: Features(0), bonding: Vec::new() }
+}
+
 /// A tunnel client that is always up and records what it is sent.
 struct UpClient(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl crate::tunnel::SlotClient for UpClient {
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
+    fn send(&self, pkt: &[u8], _: Treatment) -> Result<(), TunnelDown> {
         self.0.lock().expect("lock").push(pkt.to_vec());
         Ok(())
     }
@@ -505,7 +511,7 @@ impl crate::tunnel::SlotClient for UpClient {
         true
     }
     fn state(&self) -> TunnelState {
-        TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 }
+        up_on("Ethernet", 5)
     }
     fn is_running(&self) -> bool {
         true
@@ -1135,7 +1141,7 @@ fn an_unavailable_tunnel_is_logged_once_and_its_flows_wait() {
     let s = Mutex::new(splitter(Arc::new(LiveRules::new(rules(TunnelMode::All, &[], &[]))), up.clone()));
     let t0 = Instant::now();
     let mut watch = StateWatch::default();
-    let tunnel_up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 20 };
+    let tunnel_up = up_on("Ethernet", 20);
     assert_eq!(watch.on_state(&TunnelState::Connecting), None);
     assert_eq!(watch.on_state(&tunnel_up), Some(Change::Up("Ethernet".into())));
     assert_eq!(watch.on_state(&tunnel_up), None, "logged once");
@@ -1153,14 +1159,14 @@ fn an_unavailable_tunnel_is_logged_once_and_its_flows_wait() {
     assert_eq!(lock(&s).flows().len(), 2);
 
     // Back up on another path, then down again: logged again.
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&up_on("Phone", 80)), Some(Change::Up("Phone".into())));
     assert_eq!(watch.on_state(&down), Some(Change::Unavailable));
 
     // The client was replaced (no client for a moment): the new one's first state is logged,
     // even on the same path as before.
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&up_on("Phone", 80)), Some(Change::Up("Phone".into())));
     watch.forget();
-    assert_eq!(watch.on_state(&TunnelState::Up { path: "Phone".into(), rtt_ms: 80 }), Some(Change::Up("Phone".into())));
+    assert_eq!(watch.on_state(&up_on("Phone", 80)), Some(Change::Up("Phone".into())));
 }
 
 // ---- downstream ----
@@ -2486,7 +2492,7 @@ fn the_state_watch_logs_each_change_once() {
         let s = Mutex::new(splitter(rules1, Arc::new(AtomicBool::new(true))));
         let t0 = Instant::now();
         let mut watch = StateWatch::default();
-        let up = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 };
+        let up = up_on("Ethernet", 5);
         let down = TunnelState::Unavailable { since: t0 };
         // Unavailable straight away (never up): logged once.
         lock(&s).route(&syn(43_000, SITE, 443), t0);
@@ -2496,7 +2502,7 @@ fn the_state_watch_logs_each_change_once() {
         assert_eq!(watch.on_state(&down), None);
         // Up logs once; the same path again is silent; Connecting then Up on the same path too.
         assert_eq!(watch.on_state(&up), Some(Change::Up("Ethernet".into())));
-        let slower = TunnelState::Up { path: "Ethernet".into(), rtt_ms: 90 };
+        let slower = up_on("Ethernet", 90);
         assert_eq!(watch.on_state(&slower), None, "rtt alone is not a change");
         assert_eq!(watch.on_state(&TunnelState::Connecting), None);
         assert_eq!(watch.on_state(&up), None);
@@ -2739,7 +2745,7 @@ async fn replies_pass_while_the_tunnel_flows_wait_and_stop_once_the_grace_is_ove
     assert_eq!(through_downstream(s.clone(), std::slice::from_ref(&reply)).await, vec![reply.clone()]);
     let mut watch = StateWatch::default();
     let mut timers = Housekeeping::new(now);
-    watch.on_state(&TunnelState::Up { path: "Ethernet".into(), rtt_ms: 5 });
+    watch.on_state(&up_on("Ethernet", 5));
     up.store(false, Ordering::Relaxed);
     assert_eq!(watch.on_state(&TunnelState::Unavailable { since: now }), Some(Change::Unavailable));
     timers.tick(&s, now);

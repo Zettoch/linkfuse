@@ -437,7 +437,7 @@ mod tests {
     struct Fake(Arc<Fakes>);
 
     impl SlotClient for Fake {
-        fn send(&self, _: &[u8]) -> Result<(), TunnelDown> {
+        fn send(&self, _: &[u8], _: linkfuse_core::Treatment) -> Result<(), TunnelDown> {
             Ok(())
         }
         fn is_up(&self) -> bool {
@@ -445,7 +445,7 @@ mod tests {
         }
         fn state(&self) -> TunnelState {
             if self.is_up() {
-                TunnelState::Up { path: "home".into(), rtt_ms: 21 }
+                TunnelState::Up { path: "home".into(), rtt_ms: 21, features: Default::default(), bonding: Vec::new() }
             } else {
                 TunnelState::Unavailable { since: Instant::now() }
             }
@@ -760,7 +760,8 @@ mod tests {
         slot.counters().add_up(1_000);
         slot.counters().add_down(5_000);
         let t = e.status().tunnel.expect("a tunnel");
-        assert_eq!(t.state, Some(TunnelState::Up { path: "home".into(), rtt_ms: 21 }));
+        let up = TunnelState::Up { path: "home".into(), rtt_ms: 21, features: Default::default(), bonding: Vec::new() };
+        assert_eq!(t.state, Some(up));
         assert_eq!(t.server, "203.0.113.9:443".parse().expect("addr"));
         assert_eq!((t.bytes_up, t.bytes_down, t.month_bytes), (1_000, 5_000, 6_000));
         fakes.down.store(true, Ordering::SeqCst);

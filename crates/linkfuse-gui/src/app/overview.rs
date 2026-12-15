@@ -112,8 +112,8 @@ fn headline(v: &View) -> (&'static str, String) {
 /// runs (the mode is Off).
 fn tunnel_text(state: Option<&TunnelState>) -> String {
     match state {
-        Some(TunnelState::Up { path, rtt_ms: 0 }) => format!("Tunnel: via {path}"),
-        Some(TunnelState::Up { path, rtt_ms }) => format!("Tunnel: via {path}, {rtt_ms} ms"),
+        Some(TunnelState::Up { path, rtt_ms: 0, .. }) => format!("Tunnel: via {path}"),
+        Some(TunnelState::Up { path, rtt_ms, .. }) => format!("Tunnel: via {path}, {rtt_ms} ms"),
         Some(TunnelState::Connecting) => "Tunnel: connecting…".into(),
         Some(TunnelState::Unavailable { .. }) => "Tunnel unavailable: using your connections directly".into(),
         None => "Tunnel: off".into(),
@@ -506,6 +506,11 @@ mod tests {
     use super::*;
     use linkfuse_core::LinkKind;
 
+    /// The tunnel up on `path`, without the 0.8 features.
+    fn up_on(path: impl Into<String>, rtt_ms: u32) -> TunnelState {
+        TunnelState::Up { path: path.into(), rtt_ms, features: Default::default(), bonding: Vec::new() }
+    }
+
     fn snap(present: bool, up: bool, capped: bool, rtt: Option<u32>) -> LinkSnapshot {
         LinkSnapshot {
             id: 0,
@@ -567,7 +572,7 @@ mod tests {
 
     #[test]
     fn tunnel_status_text_per_state() {
-        let up = |path: &str, rtt_ms| TunnelState::Up { path: path.into(), rtt_ms };
+        let up = |path: &str, rtt_ms| up_on(path, rtt_ms);
         assert_eq!(tunnel_text(Some(&up("Ethernet 2", 21))), "Tunnel: via Ethernet 2, 21 ms");
         assert_eq!(tunnel_text(Some(&up("Ethernet 3", 0))), "Tunnel: via Ethernet 3", "no round trip measured yet");
         assert_eq!(tunnel_text(Some(&TunnelState::Connecting)), "Tunnel: connecting…");
@@ -672,7 +677,7 @@ mod tests {
 
     #[test]
     fn tunnel_texts_in_odd_cases() {
-        let up = |path: &str, rtt_ms| TunnelState::Up { path: path.into(), rtt_ms };
+        let up = |path: &str, rtt_ms| up_on(path, rtt_ms);
         assert_eq!(tunnel_text(Some(&up("Wi-Fi", 1))), "Tunnel: via Wi-Fi, 1 ms");
         assert_eq!(tunnel_text(Some(&up("Wi-Fi", u32::MAX))), format!("Tunnel: via Wi-Fi, {} ms", u32::MAX));
         // An adapter name goes in as it is (no markup, no truncation, no panic).
@@ -692,7 +697,7 @@ mod tests {
 
     #[test]
     fn tunnel_pill_words_and_colours() {
-        let up = TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 3 };
+        let up = up_on("Ethernet 2", 3);
         let down = TunnelState::Unavailable { since: Instant::now() };
         assert_eq!(tunnel_pill(Some(&up)), ("Up", GREEN, false));
         assert_eq!(tunnel_pill(Some(&TunnelState::Connecting)), ("Connecting", AMBER, true));
@@ -746,7 +751,7 @@ mod tests {
         assert_eq!(shown_state(None, false), None);
         assert_eq!(tunnel_text(shown_state(None, false).as_ref()), "Tunnel: off");
         // A running client is shown as it is.
-        let up = TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 21 };
+        let up = up_on("Ethernet 2", 21);
         for wanted in [true, false] {
             assert_eq!(shown_state(Some(&up), wanted), Some(up.clone()));
             assert_eq!(shown_state(Some(&TunnelState::Connecting), wanted), Some(TunnelState::Connecting));
@@ -825,8 +830,8 @@ mod tests {
         for state in [
             None,
             Some(TunnelState::Connecting),
-            Some(TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 0 }),
-            Some(TunnelState::Up { path: "x".repeat(500), rtt_ms: 7 }),
+            Some(up_on("Ethernet 2", 0)),
+            Some(up_on("x".repeat(500), 7)),
             Some(TunnelState::Unavailable { since: Instant::now() }),
         ] {
             v.tunnel = Some(status(state));

@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use linkfuse_core::{Config, Link, LinkKind, LinkTable, link::LinkAddrs};
+use linkfuse_core::{Config, Link, LinkKind, LinkTable, Treatment, link::LinkAddrs};
 use linkfuse_server::testing::{FakeDeviceHandle, fake_device};
 use linkfuse_server::{DEFAULT_CLIENT_INNER, ServerConfig};
-use linkfuse_wire::frame::{Header, Kind};
+use linkfuse_wire::control::{Control, Features, PlanEntry};
+use linkfuse_wire::frame::{Flags, Header, Kind};
 use linkfuse_wire::keys::StaticKeypair;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -65,6 +66,10 @@ struct ShimState {
     refused: Mutex<HashSet<Ipv4Addr>>,
     /// Handshake responses on these links reach the client this much later.
     slow_responses: Mutex<HashMap<Ipv4Addr, Duration>>,
+    /// Datagrams of these kinds that the client sends are lost (a 0.7 server drops `Control`).
+    lost_kinds: Mutex<HashSet<u8>>,
+    /// Every datagram that reached the client: its link, kind and flags.
+    arrived: Mutex<Vec<(Ipv4Addr, u8, u8)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +79,8 @@ struct Sent {
     kind: u8,
     session: u32,
     len: usize,
+    flags: u8,
+    counter: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +191,22 @@ impl ShimNet {
         self.state.slow_responses.lock().expect("lock").insert(ip, by);
     }
 
+    /// Datagrams of `kind` that the client sends are lost from now on.
+    fn lose_kind(&self, kind: Kind) {
+        self.state.lost_kinds.lock().expect("lock").insert(kind as u8);
+    }
+
+    /// The flags of each datagram of `kind` that reached the client on `ip`.
+    fn arrived(&self, ip: Ipv4Addr, kind: Kind) -> Vec<u8> {
+        let arrived = self.state.arrived.lock().expect("lock");
+        arrived.iter().filter(|a| a.0 == ip && a.1 == kind as u8).map(|a| a.2).collect()
+    }
+
+    /// The datagrams of `kind` the client sent on `ip`.
+    fn sent_of(&self, ip: Ipv4Addr, kind: Kind) -> Vec<Sent> {
+        self.log().into_iter().filter(|s| s.ip == ip && s.kind == kind as u8).collect()
+    }
+
     /// Every socket open now fails from now on, the way sockets do after the PC slept.
     fn break_all(&self) {
         let next = self.state.serial.load(Ordering::SeqCst);
@@ -214,6 +237,13 @@ impl ShimSocket {
 
     fn is_dropped(&self) -> bool {
         self.state.dropped.lock().expect("lock").contains(&self.local)
+    }
+
+    /// Counts a datagram that reached the client.
+    fn note_arrival(&self, d: &[u8]) {
+        *self.state.received.lock().expect("lock").entry(self.local).or_default() += d.len() as u64;
+        let (kind, flags) = (d.get(1).copied().unwrap_or(0), d.get(3).copied().unwrap_or(0));
+        self.state.arrived.lock().expect("lock").push((self.local, kind, flags));
     }
 }
 
@@ -255,8 +285,10 @@ impl PathSocket for ShimSocket {
         if self.state.refused.lock().expect("lock").contains(&self.local) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        let lose = kind == Kind::PathActive as u8
-            && self
+        let lose_kind = self.state.lost_kinds.lock().expect("lock").contains(&kind);
+        let lose = lose_kind
+            || kind == Kind::PathActive as u8
+                && self
                 .state
                 .lose_path_actives
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -280,13 +312,16 @@ impl PathSocket for ShimSocket {
             .expect("lock")
             .entry((self.local, kind))
             .or_default() += 1;
-        let session = Header::parse(datagram).map_or(0, |(h, _)| h.session);
+        let header = Header::parse_flagged(datagram).ok().map(|(h, _)| h);
+        let session = header.map_or(0, |h| h.session);
         self.state.log.lock().expect("lock").push(Sent {
             at: Instant::now(),
             ip: self.local,
             kind,
             session,
             len: datagram.len(),
+            flags: datagram.get(3).copied().unwrap_or(0),
+            counter: header.map_or(0, |h| h.counter),
         });
         if kind == Kind::HandshakeInit as u8 && self.state.forge_resp.load(Ordering::SeqCst) {
             // Wrong answers with the right session id (it is in clear in the init). They
@@ -336,8 +371,7 @@ impl PathSocket for ShimSocket {
             if let Some(by) = slow {
                 tokio::time::sleep(by).await;
             }
-            let mut got = self.state.received.lock().expect("lock");
-            *got.entry(self.local).or_default() += n as u64;
+            self.note_arrival(&buf[..n]);
             return Ok(n);
         }
     }
@@ -358,8 +392,7 @@ impl PathSocket for ShimSocket {
                 return Err(broken_pipe());
             }
             if !self.is_dropped() {
-                let mut got = self.state.received.lock().expect("lock");
-                *got.entry(self.local).or_default() += n as u64;
+                self.note_arrival(&buf[..n]);
                 return Ok(n);
             }
         }
@@ -421,7 +454,10 @@ async fn start_server(addr: SocketAddr, key: &StaticKeypair, client: &StaticKeyp
         keypair: copy_key(key),
         client: client.public,
         client_inner: DEFAULT_CLIENT_INNER,
-        pinger: None,
+        // Answers a measurement of `PUBLIC` at once (0.8). It never touches the network.
+        pinger: Some(linkfuse_server::measure::SharedPinger::new(
+            linkfuse_server::measure::FakePinger::new(Duration::ZERO).answer(PUBLIC, MEASURED),
+        )),
     };
     let task = tokio::spawn(linkfuse_server::run(cfg, socket, device));
     (Server { task, dev }, addr)
@@ -480,6 +516,12 @@ impl Rig {
     /// `phone_cap`: whether the phone link has a daily cap (a capped standby path gets
     /// keep-alives every 5 s, an uncapped one every second).
     async fn build(phone_cap: bool) -> Rig {
+        Rig::build_with(phone_cap, ClientOptions::default(), false).await
+    }
+
+    /// `old_server`: the server never sees the client's control messages, as a 0.7 server
+    /// drops them unread.
+    async fn build_with(phone_cap: bool, options: ClientOptions, old_server: bool) -> Rig {
         let frozen = freeze();
         let server_key = StaticKeypair::generate();
         let client_key = StaticKeypair::generate();
@@ -501,12 +543,22 @@ impl Rig {
         phone.set_data_cap(phone_cap.then_some(1 << 30));
         let (to_adapter, adapter) = mpsc::channel(1024);
         let net = ShimNet::new();
+        if old_server {
+            net.lose_kind(Kind::Control);
+        }
         let params = TunnelParams {
             server: addr,
             server_key: server_key.public,
             keypair: copy_key(&client_key),
         };
-        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter, Arc::default());
+        let client = TunnelClient::start_with_options(
+            net.clone(),
+            params,
+            table.clone(),
+            to_adapter,
+            Arc::default(),
+            options,
+        );
         Rig {
             client: Some(client),
             server,
@@ -535,6 +587,19 @@ impl Rig {
             TunnelState::Up { path, .. } => Some(path),
             _ => None,
         }
+    }
+
+    /// The features the server offered; `None` while not up.
+    fn features(&self) -> Option<Features> {
+        match self.state() {
+            TunnelState::Up { features, .. } => Some(features),
+            _ => None,
+        }
+    }
+
+    /// The path plans the client sent so far.
+    fn plans(&self) -> Vec<Vec<PlanEntry>> {
+        self.client().shared.sent_plans.lock().expect("lock").clone()
     }
 
     /// Moves the clock by `d`, then lets the datagrams of that moment arrive.
@@ -596,7 +661,7 @@ impl Rig {
         let (mut up, mut down) = (false, false);
         while start.elapsed() < max {
             if !up {
-                let _ = self.client().send(&up_packet(seq));
+                let _ = self.client().send(&up_packet(seq), Treatment::default());
             }
             if !down {
                 self.server.dev.inject(&down_packet(seq)).await.expect("inject");
@@ -641,7 +706,7 @@ async fn packets_flow_through_the_tunnel() {
     r.wait_up_on("home", 2 * SEC).await;
 
     for seq in 0..5 {
-        r.client().send(&up_packet(seq)).expect("tunnel up");
+        r.client().send(&up_packet(seq), Treatment::default()).expect("tunnel up");
     }
     for seq in 100..105 {
         r.server.dev.inject(&down_packet(seq)).await.expect("inject");
@@ -668,11 +733,11 @@ fn the_up_flag_follows_every_state_change() {
     // `send` reads only this flag, not the whole state.
     let s = Shared::new();
     assert!(!s.is_up(), "connecting");
-    s.set(TunnelState::Up { path: "home".into(), rtt_ms: 1 });
+    s.set(TunnelState::Up { path: "home".into(), rtt_ms: 1, features: Features(0), bonding: Vec::new() });
     assert!(s.is_up());
     s.set(TunnelState::Unavailable { since: std::time::Instant::now() });
     assert!(!s.is_up());
-    s.set(TunnelState::Up { path: "phone".into(), rtt_ms: 9 });
+    s.set(TunnelState::Up { path: "phone".into(), rtt_ms: 9, features: Features(0), bonding: Vec::new() });
     assert!(s.is_up());
     s.set(TunnelState::Connecting);
     assert!(!s.is_up());
@@ -682,13 +747,13 @@ fn the_up_flag_follows_every_state_change() {
 async fn too_long_and_unavailable_sends() {
     let mut r = Rig::new().await;
     // Not up yet: the caller must send directly.
-    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    assert_eq!(r.client().send(&up_packet(1), Treatment::default()), Err(TunnelDown));
     r.wait_up_on("home", 2 * SEC).await;
     // A packet longer than the tunnel carries is dropped, the next one goes through.
     let mut long = up_packet(2);
     long.resize(MAX_INNER_FOR_TEST + 1, 0);
-    assert_eq!(r.client().send(&long), Ok(()));
-    r.client().send(&up_packet(3)).expect("up");
+    assert_eq!(r.client().send(&long, Treatment::default()), Ok(()));
+    r.client().send(&up_packet(3), Treatment::default()).expect("up");
     r.run_for(SEC / 2, Duration::from_millis(10)).await;
     let up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
     assert_eq!(up, vec![3]);
@@ -713,7 +778,7 @@ async fn active_path_death_switches_in_under_2s() {
             r.net.drop_link(HOME, true);
         }
         if start.elapsed().as_millis().is_multiple_of(20) {
-            r.client().send(&up_packet(seq)).expect("still up");
+            r.client().send(&up_packet(seq), Treatment::default()).expect("still up");
             seq += 1;
         }
         r.step(Duration::from_millis(10)).await;
@@ -763,7 +828,7 @@ async fn unavailable_after_5s_then_recovers() {
         .await
         .expect("unavailable");
     assert!(took <= 5 * SEC + Duration::from_millis(100), "after {took:?}");
-    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    assert_eq!(r.client().send(&up_packet(1), Treatment::default()), Err(TunnelDown));
     // It stays unavailable while nothing answers, and keeps trying.
     r.run_for(10 * SEC, Duration::from_millis(50)).await;
     assert!(matches!(r.state(), TunnelState::Unavailable { .. }));
@@ -916,7 +981,7 @@ async fn garbage_with_the_right_session_id_does_not_keep_the_tunnel_alive() {
     let at = unavailable.expect("garbage must not keep the tunnel up");
     assert!(at <= 5 * SEC + Duration::from_millis(100), "unavailable after {at:?}");
     assert!(matches!(r.state(), TunnelState::Unavailable { .. }), "{:?}", r.state());
-    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    assert_eq!(r.client().send(&up_packet(1), Treatment::default()), Err(TunnelDown));
 }
 
 /// The keep-alives go over real loopback sockets while the clock is paused, so on a slow
@@ -983,7 +1048,7 @@ async fn data_use_is_added_to_the_link_that_carried_the_datagrams() {
 
     async fn traffic(r: &mut Rig, from: u32) {
         for seq in from..from + 20 {
-            r.client().send(&up_packet(seq)).expect("up");
+            r.client().send(&up_packet(seq), Treatment::default()).expect("up");
             r.server.dev.inject(&down_packet(seq)).await.expect("inject");
             r.step(Duration::from_millis(50)).await;
         }
@@ -1040,7 +1105,7 @@ async fn send_while_unavailable_fails_at_once_and_queues_nothing() {
     let virtual_before = Instant::now();
     let real = std::time::Instant::now();
     for seq in 1000..11_000 {
-        assert_eq!(r.client().send(&up_packet(seq)), Err(TunnelDown));
+        assert_eq!(r.client().send(&up_packet(seq), Treatment::default()), Err(TunnelDown));
     }
     assert!(real.elapsed() < Duration::from_secs(2), "send must not wait");
     assert_eq!(Instant::now(), virtual_before, "send must not wait on the clock");
@@ -1062,10 +1127,10 @@ async fn send_while_connecting_to_a_dead_server_is_refused() {
     r.net.drop_link(HOME, true);
     r.net.drop_link(PHONE, true);
     assert_eq!(r.state(), TunnelState::Connecting);
-    assert_eq!(r.client().send(&up_packet(1)), Err(TunnelDown));
+    assert_eq!(r.client().send(&up_packet(1), Treatment::default()), Err(TunnelDown));
     r.run_for(SEC + SEC / 2, Duration::from_millis(50)).await;
     assert_eq!(r.state(), TunnelState::Connecting, "the first round is still running");
-    assert_eq!(r.client().send(&up_packet(2)), Err(TunnelDown));
+    assert_eq!(r.client().send(&up_packet(2), Treatment::default()), Err(TunnelDown));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1223,7 +1288,7 @@ async fn rekey_at_120s_loses_no_packet_and_leaves_no_gap_in_a_continuous_stream(
     let mut down: Vec<(u32, Duration)> = Vec::new();
     let mut sent = 0u32;
     while start.elapsed() < 135 * SEC {
-        r.client().send(&up_packet(sent)).expect("up throughout");
+        r.client().send(&up_packet(sent), Treatment::default()).expect("up throughout");
         r.server.dev.inject(&down_packet(sent)).await.expect("inject");
         sent += 1;
         r.step(Duration::from_millis(20)).await;
@@ -1440,7 +1505,7 @@ async fn bytes_are_counted_both_ways() {
     r.wait_up_on("home", 2 * SEC).await;
     assert_eq!((counters.up(), counters.down()), (0, 0), "keep-alives and handshakes are not IP bytes");
     for seq in 0..3 {
-        r.client().send(&up_packet(seq)).expect("up");
+        r.client().send(&up_packet(seq), Treatment::default()).expect("up");
     }
     for seq in 10..12 {
         r.server.dev.inject(&down_packet(seq)).await.expect("inject");
@@ -1509,7 +1574,7 @@ struct FloodState {
 }
 
 /// When (the read number), into which queue, and what.
-type Burst = (u64, mpsc::Sender<Vec<u8>>, Vec<Vec<u8>>);
+type Burst = (u64, mpsc::Sender<client::Up>, Vec<Vec<u8>>);
 
 #[derive(Clone)]
 struct FloodNet(Arc<FloodState>);
@@ -1550,7 +1615,7 @@ impl FloodNet {
     }
 
     /// Queues `packets` into `up` (the client's queue) once `after` more datagrams were read.
-    fn burst_after(&self, after: u64, up: mpsc::Sender<Vec<u8>>, packets: Vec<Vec<u8>>) {
+    fn burst_after(&self, after: u64, up: mpsc::Sender<client::Up>, packets: Vec<Vec<u8>>) {
         let at = self.0.reads.load(Ordering::SeqCst) + after;
         *self.0.burst.lock().expect("lock") = Some((at, up, packets));
     }
@@ -1587,6 +1652,17 @@ impl FloodNet {
         s.ready.notify_one();
     }
 
+    /// Seals `control` as the server would and makes it ready at once.
+    fn push_control(&self, control: &Control) {
+        let mut payload = Vec::new();
+        control.encode(&mut payload);
+        let mut out = Vec::new();
+        let mut session = self.0.session.lock().expect("lock");
+        session.as_mut().expect("a session").seal(Kind::Control, 0, &payload, &mut out).expect("seal");
+        drop(session);
+        self.push_raw(vec![out]);
+    }
+
     /// Datagrams not read yet.
     fn waiting(&self) -> usize {
         self.0.queue.lock().expect("lock").len()
@@ -1604,7 +1680,7 @@ impl FloodState {
         if let Some((_, up, packets)) = due {
             self.burst_opened.store(self.counters.down() / DOWN_LEN, Ordering::SeqCst);
             for p in packets {
-                up.try_send(p).expect("room in the upload queue");
+                up.try_send(client::Up::packet(p)).expect("room in the upload queue");
             }
         }
         Some(d)
@@ -1748,7 +1824,7 @@ async fn upload_moves_while_a_download_floods_the_client() {
     pushed += 3000;
     r.net.push_data(3000);
     for seq in 1000..6000 {
-        r.client.send(&up_packet(seq)).expect("up");
+        r.client.send(&up_packet(seq), Treatment::default()).expect("up");
     }
     let last = 1000 + UP_QUEUE as u32 - 1;
     assert!(r.yield_until(|r| r.left(last).is_some()).await, "the queued uploads never left");
@@ -1930,4 +2006,355 @@ async fn a_rekey_that_succeeds_resets_the_wait() {
     };
     let (home, phone) = (first(HOME).expect("a try on home"), first(PHONE).expect("a try on the phone"));
     assert!(near(phone - home, SEC, Duration::from_millis(60)), "{:?}", phone - home);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 0.8: negotiation, bonding, send twice, plans, reports, reorder.
+// ---------------------------------------------------------------------------------------------
+
+/// What the server's fake pinger answers for `PUBLIC`.
+const MEASURED: Duration = Duration::from_millis(23);
+
+const BONDED: Treatment = Treatment { bonded: true, twice: false, game: false };
+const TWICE: Treatment = Treatment { bonded: false, twice: true, game: false };
+
+/// A UDP packet of `len` bytes (at least 32) from `src` to `dst`, carrying `seq` after the UDP
+/// header.
+fn udp(src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), seq: u32, len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len.max(32)];
+    p[0] = 0x45;
+    let total = u16::try_from(p.len()).expect("fits");
+    p[2..4].copy_from_slice(&total.to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.0.octets());
+    p[16..20].copy_from_slice(&dst.0.octets());
+    p[20..22].copy_from_slice(&src.1.to_be_bytes());
+    p[22..24].copy_from_slice(&dst.1.to_be_bytes());
+    p[24..26].copy_from_slice(&(total - 20).to_be_bytes());
+    p[28..32].copy_from_slice(&seq.to_be_bytes());
+    p
+}
+
+fn udp_seq(p: &[u8]) -> u32 {
+    let b: [u8; 4] = p.get(28..32).and_then(|b| b.try_into().ok()).expect("a test packet");
+    u32::from_be_bytes(b)
+}
+
+/// A packet of the test flow, up (from the client) or down (to it).
+fn flow_up(seq: u32, len: usize) -> Vec<u8> {
+    udp((CLIENT_INNER, 4000), (PUBLIC, 5000), seq, len)
+}
+
+fn flow_down(seq: u32, len: usize) -> Vec<u8> {
+    udp((PUBLIC, 5000), (CLIENT_INNER, 4000), seq, len)
+}
+
+/// Options with `name` listed for bonding (a capped link that may carry bonded packets).
+fn listing(name: &'static str) -> ClientOptions {
+    ClientOptions { bonding_links: Arc::new(move |n: &str| n == name), ..ClientOptions::default() }
+}
+
+impl Rig {
+    /// Up on home with the 0.8 features, and every path has its round-trip time.
+    async fn ready(&mut self) {
+        self.wait_up_on("home", 2 * SEC).await;
+        self.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+        self.run_for(2 * SEC, Duration::from_millis(50)).await;
+    }
+
+    /// Sends `per_step` bonded packets of `len` bytes each 10 ms for `time`.
+    async fn bonded_load(&mut self, time: Duration, per_step: u32, len: usize) {
+        let start = Instant::now();
+        let mut seq = 0;
+        while start.elapsed() < time {
+            for _ in 0..per_step {
+                let _ = self.client().send(&flow_up(seq, len), BONDED);
+                seq += 1;
+            }
+            self.step(Duration::from_millis(10)).await;
+            self.device_packets().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_0_7_server_leaves_features_off_without_delay() {
+    let mut r = Rig::build_with(true, ClientOptions::default(), true).await;
+    let took = r.wait_up_on("home", 3 * SEC).await;
+    assert!(took < SEC / 2, "up after {took:?}: no wait for the Hello");
+    assert_eq!(r.net.handshakes(), 1);
+    assert_eq!(r.features(), Some(Features(0)));
+    r.run_for(8 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), 5, "five tries of Hello, 1 s apart, then none");
+    assert_eq!(r.net.sent(PHONE, Kind::Control), 0, "only on the active path");
+    assert_eq!(r.features(), Some(Features(0)), "the window's notice: the server lacks them");
+
+    // Every treatment goes flag-less, as in 0.7.1, and arrives.
+    r.device_packets().await;
+    let all = Treatment { bonded: true, twice: true, game: true };
+    for seq in 0..10 {
+        r.client().send(&up_packet(seq), all).expect("up");
+    }
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    let up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
+    assert_eq!(up, (0..10).collect::<Vec<_>>());
+    assert!(r.net.log().iter().all(|s| s.flags == 0), "a datagram with flags went to a 0.7 server");
+    assert_eq!(r.net.sent(PHONE, Kind::Data), 0);
+    assert!(r.client().measure(PUBLIC).is_none());
+    assert!(r.both_ways(99, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hello_answer_turns_features_on() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    let took = r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    assert!(took < SEC / 2, "features after {took:?}");
+    r.run_for(5 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), 1, "one Hello, answered at once");
+    let hello = r.net.sent_of(HOME, Kind::Control)[0];
+    assert_eq!(hello.len, 16 + 2 + 16, "a sealed Hello");
+
+    // A rekey: a Hello in the new session too; the features stay on throughout.
+    let handshakes = r.net.handshakes();
+    let start = Instant::now();
+    while start.elapsed() < 120 * SEC {
+        r.step(Duration::from_millis(50)).await;
+        assert_eq!(r.features(), Some(Features::ALL_08), "{:?}", r.state());
+    }
+    assert_eq!(r.net.handshakes(), handshakes + 1, "one rekey");
+    let hellos = r.net.sent_of(HOME, Kind::Control);
+    assert_eq!(hellos.len(), 2, "one Hello per session");
+    assert_ne!(hellos[0].session, hellos[1].session);
+    assert!(r.both_ways(1, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bonded_uploads_use_both_links() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.device_packets().await;
+    for seq in 0..200u32 {
+        r.client().send(&flow_up(seq, 64), BONDED).expect("up");
+        if seq % 10 == 9 {
+            r.step(Duration::from_millis(10)).await;
+        }
+    }
+    let mut got = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < SEC {
+        r.step(Duration::from_millis(10)).await;
+        got.extend(r.device_packets().await.iter().map(|p| udp_seq(p)));
+    }
+    assert_eq!(got, (0..200).collect::<Vec<_>>(), "every packet once, in order");
+    let bonded = |ip| r.net.sent_of(ip, Kind::Data).iter().filter(|s| s.flags == Flags::BONDED.0).count();
+    let (home, phone) = (bonded(HOME), bonded(PHONE));
+    assert_eq!(home + phone, 200);
+    assert!(home >= 50 && phone >= 50, "home {home}, phone {phone}");
+    let plan = r.plans().last().cloned().expect("a plan went out");
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert_eq!(plan.iter().map(|e| u32::from(e.share)).sum::<u32>(), 1000, "{plan:?}");
+    assert!(plan.iter().all(|e| !e.overflow), "{plan:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_link_not_listed_never_carries_bonded_packets() {
+    // Far more than home's pace: the uploads wait, and overflow would start.
+    let mut r = Rig::new().await;
+    r.ready().await;
+    r.bonded_load(2 * SEC, 40, 1400).await;
+    assert_eq!(r.net.sent(PHONE, Kind::Data), 0, "the phone carried bonded packets");
+    assert!(r.net.sent(HOME, Kind::Data) > 100);
+    let plans = r.plans();
+    assert!(!plans.is_empty());
+    assert!(plans.iter().all(|p| p.len() == 1 && !p[0].overflow), "{plans:?}");
+
+    // Listed, the same load spills over to the phone: the test above proves something.
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(2 * SEC, 40, 1400).await;
+    assert!(r.net.sent(PHONE, Kind::Data) > 0, "a listed phone takes the overflow");
+    let plan = r.plans().last().cloned().expect("a plan");
+    assert!(plan.iter().any(|e| e.overflow && e.share == 0), "{plan:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cap_used_up_drops_the_phone_from_the_plan_within_a_second() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    // Light bonded traffic: the plan names the phone (for overflow), though it carries none.
+    r.bonded_load(SEC, 1, 200).await;
+    let plan = r.plans().last().cloned().expect("a plan");
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert!(plan.iter().any(|e| e.overflow), "{plan:?}");
+
+    r.phone.set_data_cap(Some(1));
+    let start = Instant::now();
+    let mut seq = 1_000_000;
+    let took = loop {
+        let _ = r.client().send(&flow_up(seq, 200), BONDED);
+        seq += 1;
+        r.step(Duration::from_millis(10)).await;
+        let last = r.plans().last().cloned().expect("a plan");
+        if last.len() == 1 && !last[0].overflow {
+            break start.elapsed();
+        }
+        assert!(start.elapsed() < 2 * SEC, "the phone is still in the plan: {last:?}");
+    };
+    assert!(took < SEC, "the plan dropped the phone after {took:?}");
+    let phone = r.net.sent(PHONE, Kind::Data);
+    r.bonded_load(SEC, 40, 1400).await;
+    assert_eq!(r.net.sent(PHONE, Kind::Data), phone, "a phone whose cap is used up carries nothing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn twice_sends_one_datagram_on_two_links() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.device_packets().await;
+    for seq in 0..20 {
+        r.client().send(&up_packet(seq), TWICE).expect("up");
+        r.step(Duration::from_millis(10)).await;
+    }
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    let copies = |ip| -> Vec<(u64, usize, u32)> {
+        let flags = Flags::TWICE.union(Flags::COPY).0;
+        let sent = r.net.sent_of(ip, Kind::Data);
+        sent.iter().filter(|s| s.flags == flags).map(|s| (s.counter, s.len, s.session)).collect()
+    };
+    let (home, phone) = (copies(HOME), copies(PHONE));
+    assert_eq!(home.len(), 20, "{home:?}");
+    assert_eq!(home, phone, "the same datagram (counter, size, session) on both links");
+    let mut up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
+    up.sort_unstable();
+    assert_eq!(up, (0..20).collect::<Vec<_>>(), "each packet delivered once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dying_path_flushes_the_reorder() {
+    // Review Focus 1: a bonded download over both links; the phone dies in the middle.
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.adapter_packets();
+    let start = Instant::now();
+    let mut next = 0u32;
+    let mut got: Vec<(u32, Duration)> = Vec::new();
+    let mut injected_at: Vec<Duration> = Vec::new();
+    let mut dead_at = None;
+    while start.elapsed() < 5 * SEC {
+        if dead_at.is_none() && start.elapsed() >= 2 * SEC {
+            r.net.drop_link(PHONE, true);
+            dead_at = Some(start.elapsed());
+        }
+        // Bonded uploads teach the server the flow, so its replies come bonded.
+        let _ = r.client().send(&flow_up(next, 64), BONDED);
+        for _ in 0..4 {
+            r.server.dev.inject(&flow_down(next, 64)).await.expect("inject");
+            injected_at.push(start.elapsed());
+            next += 1;
+        }
+        r.step(Duration::from_millis(10)).await;
+        r.device_packets().await;
+        got.extend(r.adapter_packets().iter().map(|p| (udp_seq(p), start.elapsed())));
+    }
+    let bonded = |ip| r.net.arrived(ip, Kind::Data).iter().filter(|&&f| f & Flags::BONDED.0 != 0).count();
+    assert!(bonded(HOME) > 20 && bonded(PHONE) > 20, "home {} phone {}", bonded(HOME), bonded(PHONE));
+    let seqs: Vec<u32> = got.iter().map(|g| g.0).collect();
+    assert!(seqs.is_sorted(), "delivered in order");
+    let gap = got.windows(2).map(|w| w[1].1 - w[0].1).max().expect("arrivals");
+    assert!(gap < SEC / 2, "the download stopped for {gap:?}");
+    // Once the plan has dropped the dead phone, nothing is lost.
+    let dead_at = dead_at.expect("dead");
+    let after: Vec<u32> = (0..next).filter(|&s| injected_at[s as usize] > dead_at + 3 * SEC / 2).collect();
+    assert!(after.len() > 100);
+    let missing: Vec<u32> = after.iter().copied().filter(|s| !seqs.contains(s)).collect();
+    assert!(missing.is_empty(), "lost after the phone left the plan: {missing:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_tunnel_sends_no_reports_or_plans() {
+    let mut r = Rig::build(false).await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(30 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), 1, "the Hello only");
+    assert_eq!(r.net.sent(PHONE, Kind::Control), 0);
+    // Plain traffic changes nothing.
+    assert!(r.both_ways(1, SEC).await);
+    r.run_for(5 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control) + r.net.sent(PHONE, Kind::Control), 1);
+    assert!(r.plans().is_empty());
+    assert_eq!(r.net.arrived(HOME, Kind::Control).len(), 1, "the Hello's answer only");
+
+    // Bonded traffic brings plans and reports; a second after it ends, they stop.
+    r.bonded_load(SEC, 2, 100).await;
+    assert!(!r.plans().is_empty());
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let control = r.net.sent(HOME, Kind::Control) + r.net.sent(PHONE, Kind::Control);
+    let phone_keepalives = r.net.sent(PHONE, Kind::Keepalive);
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control) + r.net.sent(PHONE, Kind::Control), control);
+    let phone = r.net.sent(PHONE, Kind::Keepalive) - phone_keepalives;
+    assert!(phone <= 11, "{phone} keep-alives on the standby phone in 10 s: one a second again");
+    match r.state() {
+        TunnelState::Up { bonding, .. } => assert!(bonding.is_empty(), "{bonding:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn measure_without_the_feature_is_none() {
+    let mut r = Rig::build_with(true, ClientOptions::default(), true).await;
+    r.wait_up_on("home", 2 * SEC).await;
+    assert!(r.client().measure(PUBLIC).is_none(), "while the Hello waits");
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+    assert!(r.client().measure(PUBLIC).is_none(), "a 0.7 server");
+
+    // A 0.8 server measures.
+    let mut r = Rig::new().await;
+    r.ready().await;
+    assert!(r.client().measure(Ipv4Addr::new(10, 0, 0, 1)).is_none(), "never a private address");
+    let mut rx = r.client().measure(PUBLIC).expect("the server measures");
+    let mut answer = None;
+    r.wait_until(3 * SEC, |_| {
+        if let Ok(a) = rx.try_recv() {
+            answer = Some(a);
+        }
+        answer.is_some()
+    })
+    .await
+    .expect("an answer");
+    assert_eq!(answer, Some(Some(MEASURED)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_message_before_the_hello_answer_is_dropped_unopened() {
+    let log = crate::testlog::record();
+    let r = FloodRig::up().await;
+    // This server never answers the Hello.
+    let features = |r: &FloodRig| match r.client.state() {
+        TunnelState::Up { features, .. } => features,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(features(&r), Features(0));
+    r.net.push_control(&Control::PathReport(vec![linkfuse_wire::control::ReportEntry {
+        path: 0,
+        bytes: 1,
+        packets: 1,
+        highest: 0,
+        owd_rise_us: 0,
+    }]));
+    // As long as a Hello: opened (it may be the answer), then dropped.
+    r.net.push_control(&Control::PathPlan(Vec::new()));
+    let dropped = || log.matching(tracing::Level::DEBUG, "the server has not answered Hello");
+    assert!(r.yield_until(|_| dropped().len() == 2).await, "{:?}", dropped());
+    assert!(dropped()[0].contains("unopened"), "{:?}", dropped());
+    assert_eq!(features(&r), Features(0), "nothing changed");
+    // The data that follows still opens.
+    let opened = r.net.opened();
+    r.net.push_data(3);
+    assert!(r.yield_until(|r| r.net.opened() == opened + 3).await);
+    // The answer turns the features on.
+    r.net.push_control(&Control::Hello { features: Features::ALL_08 });
+    assert!(r.yield_until(|r| features(r) == Features::ALL_08).await, "{:?}", r.client.state());
 }

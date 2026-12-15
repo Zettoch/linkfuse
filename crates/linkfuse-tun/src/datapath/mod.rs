@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use linkfuse_core::config::{SystemConfig, TunnelMode};
+use linkfuse_core::Treatment;
 use linkfuse_core::tunnel_rules::LiveRules;
 use tokio::sync::mpsc;
 
@@ -124,13 +125,14 @@ pub(crate) trait TunnelSend: Send + Sync {
 
 impl TunnelSend for TunnelClient {
     fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
-        TunnelClient::send(self, pkt)
+        // No treatment per flow yet: every packet goes as in 0.7.1.
+        TunnelClient::send(self, pkt, Treatment::default())
     }
 }
 
 impl TunnelSend for TunnelSlot {
     fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
-        TunnelSlot::send(self, pkt)
+        TunnelSlot::send(self, pkt, Treatment::default())
     }
 }
 

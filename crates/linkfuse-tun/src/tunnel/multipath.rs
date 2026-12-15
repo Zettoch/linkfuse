@@ -1,0 +1,516 @@
+//! The PC's side of multipath (0.8), without I/O: what the client task keeps to put bonded
+//! downloads back in order, to report what each path received, to time each path's queue and
+//! to show how much each link carries. The client task (`client.rs`) does the sending.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use linkfuse_wire::MAX_PATHS;
+use linkfuse_wire::control::{PlanEntry, ReportEntry};
+use linkfuse_wire::frame::HEADER_LEN;
+use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer};
+use linkfuse_wire::session::TAG_LEN;
+
+/// The base of a path's queue time: its lowest round-trip time over this long.
+pub(crate) const RTT_BASE: Duration = Duration::from_secs(10);
+
+/// The most round-trip samples kept per path. At one per 100 ms, 10 s is 100.
+const MAX_SAMPLES: usize = 256;
+
+/// The most copies remembered, to count their second copies.
+const SEEN_COPIES: usize = 64;
+
+/// A plan whose shares moved less than this (per mille) is the same plan: it is not sent again
+/// before its 5 s repeat. The server paces by its own rates; the shares are for information.
+const SHARE_STEP: u16 = 20;
+
+/// The window over which the links' shares are measured.
+const SHARE_WINDOW: Duration = Duration::from_secs(1);
+
+/// A path's keep-alive round-trip times, to tell how much its queue grew: the lowest sample
+/// of an interval minus the lowest of the last 10 s (the one-way delay rise of path reports;
+/// the round trip holds both ways).
+#[derive(Debug, Default)]
+pub(crate) struct RttSamples {
+    samples: VecDeque<(Instant, Duration)>,
+}
+
+impl RttSamples {
+    pub(crate) fn add(&mut self, rtt: Duration, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > RTT_BASE)
+        {
+            self.samples.pop_front();
+        }
+        if self.samples.len() >= MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, rtt));
+    }
+
+    /// The rise in microseconds: the lowest sample taken at or after `since`, minus the lowest
+    /// sample of the last 10 s. 0 without a sample since then.
+    pub(crate) fn rise_us(&self, since: Instant, now: Instant) -> u32 {
+        let recent = self.samples.iter().filter(|&&(at, _)| at >= since).map(|&(_, rtt)| rtt).min();
+        let base = self
+            .samples
+            .iter()
+            .filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE)
+            .map(|&(_, rtt)| rtt)
+            .min();
+        match (recent, base) {
+            (Some(recent), Some(base)) => {
+                u32::try_from(recent.saturating_sub(base).as_micros()).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// What one path received in this session.
+#[derive(Debug)]
+struct PathCount {
+    path: u8,
+    /// Bytes since the last report.
+    bytes: u64,
+    /// Datagrams so far; wraps.
+    packets: u32,
+    /// The highest counter so far.
+    highest: u64,
+}
+
+/// A delivered copy: its counter, what identifies its bytes, and the paths it was counted on.
+#[derive(Debug)]
+struct SeenCopy {
+    counter: u64,
+    /// The header and the tag. A datagram with these and the same length is the same copy for
+    /// counting: anyone who could make one could also just send the copy again.
+    id: [u8; HEADER_LEN + TAG_LEN],
+    len: usize,
+    counted: [Option<u8>; 2],
+}
+
+impl SeenCopy {
+    fn id_of(datagram: &[u8]) -> Option<[u8; HEADER_LEN + TAG_LEN]> {
+        let head = datagram.get(..HEADER_LEN)?;
+        let tag = datagram.get(datagram.len().checked_sub(TAG_LEN)?..)?;
+        let mut id = [0u8; HEADER_LEN + TAG_LEN];
+        id[..HEADER_LEN].copy_from_slice(head);
+        id[HEADER_LEN..].copy_from_slice(tag);
+        Some(id)
+    }
+}
+
+/// What each path received from the server in the current session, for the download reports
+/// (`ReportEntry`). Every authenticated datagram counts, of any kind; a copy counts on the
+/// path it arrived on, the second one too.
+#[derive(Debug, Default)]
+pub(crate) struct DownCounts {
+    session: Option<u32>,
+    /// At most `MAX_PATHS`, in the order first seen.
+    counts: Vec<PathCount>,
+    /// At most `SEEN_COPIES`, oldest first.
+    copies: VecDeque<SeenCopy>,
+}
+
+impl DownCounts {
+    /// The session counted now.
+    pub(crate) fn session(&self) -> Option<u32> {
+        self.session
+    }
+
+    fn enter(&mut self, session: u32) {
+        if self.session != Some(session) {
+            self.session = Some(session);
+            self.counts.clear();
+            self.copies.clear();
+        }
+    }
+
+    /// Counts a datagram of `len` bytes with `counter`, of `session`, received on `path`.
+    pub(crate) fn count(&mut self, session: u32, path: u8, len: usize, counter: u64) {
+        self.enter(session);
+        let i = match self.counts.iter().position(|c| c.path == path) {
+            Some(i) => i,
+            None => {
+                if self.counts.len() >= MAX_PATHS {
+                    // A report holds at most MAX_PATHS: forget the path used least recently.
+                    let oldest = self.counts.iter().enumerate().min_by_key(|(_, c)| c.highest).map(|(i, _)| i);
+                    if let Some(oldest) = oldest {
+                        self.counts.remove(oldest);
+                    }
+                }
+                self.counts.push(PathCount { path, bytes: 0, packets: 0, highest: 0 });
+                self.counts.len() - 1
+            }
+        };
+        let c = &mut self.counts[i];
+        c.bytes = c.bytes.saturating_add(len as u64);
+        c.packets = c.packets.wrapping_add(1);
+        c.highest = c.highest.max(counter);
+    }
+
+    /// Remembers a delivered copy (already counted on `path`), so its second copy is counted.
+    pub(crate) fn remember_copy(&mut self, counter: u64, datagram: &[u8], path: u8) {
+        let Some(id) = SeenCopy::id_of(datagram) else {
+            return;
+        };
+        if self.copies.len() >= SEEN_COPIES {
+            self.copies.pop_front();
+        }
+        self.copies.push_back(SeenCopy { counter, id, len: datagram.len(), counted: [Some(path), None] });
+    }
+
+    /// A datagram the replay window refused: when it is the second copy of a delivered copy of
+    /// `session`, it counts on `path`, the path it came on. Once per path.
+    pub(crate) fn count_second_copy(&mut self, session: u32, counter: u64, datagram: &[u8], path: u8) {
+        if self.session != Some(session) {
+            return;
+        }
+        let Some(id) = SeenCopy::id_of(datagram) else {
+            return;
+        };
+        let Some(seen) = self.copies.iter_mut().find(|c| c.counter == counter) else {
+            return;
+        };
+        if seen.id != id || seen.len != datagram.len() || seen.counted.contains(&Some(path)) {
+            return;
+        }
+        let Some(free) = seen.counted.iter_mut().find(|p| p.is_none()) else {
+            return;
+        };
+        *free = Some(path);
+        self.count(session, path, datagram.len(), counter);
+    }
+
+    /// The report about every counted path, with `rise(path)` as its delay rise. The byte
+    /// counts start again at 0.
+    pub(crate) fn take_report(&mut self, rise: impl Fn(u8) -> u32) -> Vec<ReportEntry> {
+        self.counts
+            .iter_mut()
+            .map(|c| ReportEntry {
+                path: c.path,
+                bytes: std::mem::take(&mut c.bytes),
+                packets: c.packets,
+                highest: c.highest,
+                owd_rise_us: rise(c.path),
+            })
+            .collect()
+    }
+}
+
+/// The reorder buffer for bonded downloads, one session at a time. A datagram of another
+/// session releases everything held first, then the buffer starts over for it (its counters
+/// start again at 0). After the first datagram of a session the gaps below it are given up, so
+/// nothing waits for counters from before.
+#[derive(Debug)]
+pub(crate) struct DownReorder {
+    buf: ReorderBuffer,
+    session: Option<u32>,
+    fresh: bool,
+}
+
+impl Default for DownReorder {
+    fn default() -> DownReorder {
+        DownReorder { buf: ReorderBuffer::new(MAX_HOLD, MAX_HELD), session: None, fresh: false }
+    }
+}
+
+impl DownReorder {
+    fn enter(&mut self, session: u32, out: &mut Vec<Vec<u8>>) {
+        if self.session != Some(session) {
+            self.buf.flush(out);
+            self.buf.reset();
+            self.session = Some(session);
+            self.fresh = true;
+        }
+    }
+
+    fn settle(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.fresh {
+            self.fresh = false;
+            self.buf.flush(out);
+        }
+    }
+
+    /// A data packet of `session`: in `out` it goes, with what it frees, unless it is bonded
+    /// and waits for a lower counter.
+    pub(crate) fn push(
+        &mut self,
+        session: u32,
+        counter: u64,
+        bonded: bool,
+        packet: Vec<u8>,
+        now: Instant,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        self.enter(session, out);
+        self.buf.push(counter, bonded, packet, now, out);
+        self.settle(out);
+    }
+
+    /// A counter of `session` that carried no data packet: it fills its gap.
+    pub(crate) fn note(&mut self, session: u32, counter: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.enter(session, out);
+        self.buf.note(counter, now, out);
+        self.settle(out);
+    }
+
+    /// The held packets whose hold ran out.
+    pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.buf.poll(now, out);
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.buf.next_deadline()
+    }
+
+    pub(crate) fn set_hold(&mut self, hold: Duration) {
+        self.buf.set_hold(hold);
+    }
+
+    /// A path died: what waited for its packets goes out at once.
+    pub(crate) fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.buf.flush(out);
+    }
+
+    /// No session any more: everything held goes out, and the buffer starts over.
+    pub(crate) fn stop(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.buf.flush(out);
+        self.buf.reset();
+        self.session = None;
+        self.fresh = false;
+    }
+}
+
+/// How much each path carried over the last second, from snapshots of its byte count (sent
+/// and received). For the window: a capped link that takes overflow shows its real share.
+#[derive(Debug, Default)]
+pub(crate) struct ShareMeter {
+    /// Oldest first. The oldest one is at least `SHARE_WINDOW` old once there are enough.
+    snaps: VecDeque<(Instant, Vec<(u8, u64)>)>,
+}
+
+impl ShareMeter {
+    /// Notes each path's byte count so far.
+    pub(crate) fn record(&mut self, now: Instant, carried: Vec<(u8, u64)>) {
+        // Keep one snapshot at least a window old as the base.
+        while self
+            .snaps
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= SHARE_WINDOW)
+        {
+            self.snaps.pop_front();
+        }
+        self.snaps.push_back((now, carried));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.snaps.clear();
+    }
+
+    /// Each path that carried bytes in the window, with its share per mille, in path order of
+    /// the newest snapshot. Empty with fewer than two snapshots.
+    pub(crate) fn shares(&self) -> Vec<(u8, u16)> {
+        let (Some((_, first)), Some((_, last))) = (self.snaps.front(), self.snaps.back()) else {
+            return Vec::new();
+        };
+        if self.snaps.len() < 2 {
+            return Vec::new();
+        }
+        let deltas: Vec<(u8, u64)> = last
+            .iter()
+            .map(|&(path, n)| {
+                let before = first.iter().find(|&&(p, _)| p == path).map_or(0, |&(_, b)| b);
+                (path, n.saturating_sub(before))
+            })
+            .filter(|&(_, d)| d > 0)
+            .collect();
+        let total: u128 = deltas.iter().map(|&(_, d)| u128::from(d)).sum();
+        if total == 0 {
+            return Vec::new();
+        }
+        // At most 1000 each, so it fits.
+        let mut shares: Vec<(u8, u16)> =
+            deltas.iter().map(|&(path, d)| (path, (u128::from(d) * 1000 / total) as u16)).collect();
+        let sum: u16 = shares.iter().map(|&(_, s)| s).sum();
+        if let Some(largest) = shares.iter_mut().max_by_key(|&&mut (_, s)| s) {
+            largest.1 += 1000u16.saturating_sub(sum);
+        }
+        shares
+    }
+}
+
+/// Whether `new` differs from the plan sent last in a way the server must hear at once: other
+/// paths, other overflow or copies marks, or a share that moved by `SHARE_STEP` or more.
+pub(crate) fn plan_differs(old: &[PlanEntry], new: &[PlanEntry]) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(a, b)| {
+            a.path != b.path
+                || a.overflow != b.overflow
+                || a.copies != b.copies
+                || a.share.abs_diff(b.share) >= SHARE_STEP
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn rise_is_the_lowest_recent_sample_over_the_10_s_base() {
+        let mut s = RttSamples::default();
+        let t0 = Instant::now();
+        assert_eq!(s.rise_us(t0, t0), 0, "no samples");
+        s.add(20 * MS, t0);
+        s.add(25 * MS, t0 + 100 * MS);
+        s.add(32 * MS, t0 + 200 * MS);
+        s.add(30 * MS, t0 + 300 * MS);
+        // Since 200 ms: lowest 30, base 20.
+        assert_eq!(s.rise_us(t0 + 150 * MS, t0 + 300 * MS), 10_000);
+        assert_eq!(s.rise_us(t0 + 400 * MS, t0 + 400 * MS), 0, "no sample in the interval");
+        // 10 s later the 20 ms sample has left the base.
+        s.add(31 * MS, t0 + 10_250 * MS);
+        assert_eq!(s.rise_us(t0 + 10_200 * MS, t0 + 10_250 * MS), 1_000);
+    }
+
+    #[test]
+    fn rtt_samples_are_bounded() {
+        let mut s = RttSamples::default();
+        let t0 = Instant::now();
+        for i in 0..1000u32 {
+            s.add(MS * (i % 7 + 1), t0 + MS * i);
+        }
+        assert!(s.samples.len() <= MAX_SAMPLES);
+    }
+
+    #[test]
+    fn down_counts_report_per_path_and_restart_with_a_session() {
+        let mut c = DownCounts::default();
+        c.count(7, 0, 100, 1);
+        c.count(7, 1, 50, 2);
+        c.count(7, 0, 100, 3);
+        let r = c.take_report(|p| u32::from(p) * 5);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].path, r[0].bytes, r[0].packets, r[0].highest, r[0].owd_rise_us), (0, 200, 2, 3, 0));
+        assert_eq!((r[1].path, r[1].bytes, r[1].packets, r[1].highest, r[1].owd_rise_us), (1, 50, 1, 2, 5));
+        // Bytes per interval, packets and the highest counter for the session.
+        c.count(7, 0, 10, 4);
+        let r = c.take_report(|_| 0);
+        assert_eq!((r[0].bytes, r[0].packets, r[0].highest), (10, 3, 4));
+        assert_eq!((r[1].bytes, r[1].packets), (0, 1));
+        // A new session starts over.
+        c.count(8, 1, 10, 0);
+        assert_eq!(c.session(), Some(8));
+        let r = c.take_report(|_| 0);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].path, r[0].packets), (1, 1));
+    }
+
+    #[test]
+    fn down_counts_keep_at_most_max_paths() {
+        let mut c = DownCounts::default();
+        for path in 0..20u8 {
+            c.count(1, path, 1, u64::from(path));
+        }
+        let r = c.take_report(|_| 0);
+        assert_eq!(r.len(), MAX_PATHS);
+        assert!(r.iter().any(|e| e.path == 19), "the newest path is kept");
+    }
+
+    fn datagram(counter: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| counter.wrapping_add(i as u8)).collect()
+    }
+
+    #[test]
+    fn a_second_copy_counts_once_on_its_own_path() {
+        let mut c = DownCounts::default();
+        let d = datagram(9, 60);
+        c.count(1, 0, d.len(), 9);
+        c.remember_copy(9, &d, 0);
+        c.count_second_copy(1, 9, &d, 0);
+        c.count_second_copy(1, 9, &d, 1);
+        c.count_second_copy(1, 9, &d, 1);
+        let mut other = d.clone();
+        other[3] ^= 1;
+        c.count_second_copy(1, 9, &other, 2);
+        c.count_second_copy(2, 9, &d, 3);
+        let r = c.take_report(|_| 0);
+        let packets: Vec<(u8, u32)> = r.iter().map(|e| (e.path, e.packets)).collect();
+        assert_eq!(packets, vec![(0, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn reorder_releases_held_packets_when_a_path_dies() {
+        let mut r = DownReorder::default();
+        r.set_hold(MAX_HOLD);
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        r.push(5, 0, true, vec![0], t0, &mut out);
+        assert_eq!(out, vec![vec![0]]);
+        out.clear();
+        // Counter 1 went on the path that dies; 2 and 3 wait for it.
+        r.push(5, 2, true, vec![2], t0, &mut out);
+        r.push(5, 3, true, vec![3], t0, &mut out);
+        assert!(out.is_empty(), "held");
+        assert_eq!(r.next_deadline(), Some(t0 + MAX_HOLD));
+        r.flush(&mut out);
+        assert_eq!(out, vec![vec![2], vec![3]], "at once, in order");
+        assert_eq!(r.next_deadline(), None);
+        // A late packet goes out at once.
+        out.clear();
+        r.push(5, 1, true, vec![1], t0, &mut out);
+        assert_eq!(out, vec![vec![1]]);
+    }
+
+    #[test]
+    fn reorder_starts_over_for_a_new_session_without_losing_what_it_held() {
+        let mut r = DownReorder::default();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        r.push(1, 0, true, vec![0], t0, &mut out);
+        r.push(1, 2, true, vec![2], t0, &mut out);
+        assert_eq!(out, vec![vec![0]]);
+        // The new session's counters start at 0 again; its first packet is not held.
+        r.push(2, 4, true, vec![10], t0, &mut out);
+        assert_eq!(out, vec![vec![0], vec![2], vec![10]]);
+        r.note(2, 5, t0, &mut out);
+        r.push(2, 7, true, vec![11], t0, &mut out);
+        assert_eq!(out.len(), 3, "7 waits for 6");
+        r.stop(&mut out);
+        assert_eq!(out.last(), Some(&vec![11]));
+    }
+
+    #[test]
+    fn shares_follow_the_bytes_of_the_last_second() {
+        let mut m = ShareMeter::default();
+        let t0 = Instant::now();
+        assert!(m.shares().is_empty());
+        m.record(t0, vec![(0, 1000), (1, 5000)]);
+        assert!(m.shares().is_empty(), "one snapshot");
+        m.record(t0 + 500 * MS, vec![(0, 4000), (1, 6000)]);
+        assert_eq!(m.shares(), vec![(0, 750), (1, 250)]);
+        // A second on, the first snapshot is no longer the base.
+        m.record(t0 + 1500 * MS, vec![(0, 4000), (1, 7000)]);
+        assert_eq!(m.shares(), vec![(1, 1000)]);
+        m.clear();
+        assert!(m.shares().is_empty());
+    }
+
+    #[test]
+    fn plans_differ_by_paths_marks_or_a_real_share_change() {
+        let e = |path, share, overflow, copies| PlanEntry { path, share, overflow, copies };
+        let a = [e(0, 500, false, true), e(1, 500, false, true)];
+        assert!(!plan_differs(&a, &a));
+        assert!(!plan_differs(&a, &[e(0, 510, false, true), e(1, 490, false, true)]));
+        assert!(plan_differs(&a, &[e(0, 520, false, true), e(1, 480, false, true)]));
+        assert!(plan_differs(&a, &[e(0, 1000, false, true)]));
+        assert!(plan_differs(&a, &[e(0, 500, true, true), e(1, 500, false, true)]));
+        assert!(plan_differs(&a, &[e(0, 500, false, false), e(1, 500, false, true)]));
+        assert!(plan_differs(&a, &[e(2, 500, false, true), e(1, 500, false, true)]));
+    }
+}

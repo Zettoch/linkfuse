@@ -4,24 +4,33 @@
 //! Each pass of the loop seals what waits to go into the tunnel first (up to a batch), then
 //! opens one batch from the readers. So an upload waits behind one batch of a download at most,
 //! and a heavy upload can't hold back a download either.
+//!
+//! 0.8: the 0.8 features are only used once the server answered `Hello`. Until then every
+//! datagram is sealed and opened exactly as in 0.7.1: no flags, no control messages but the
+//! `Hello`, no path scheduler and no reorder buffer.
 
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use linkfuse_core::{Link, LinkTable};
-use linkfuse_wire::frame::{Header, Kind, MAX_DATAGRAM};
-use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating};
-use tokio::sync::mpsc;
+use linkfuse_core::{Link, LinkTable, Treatment};
+use linkfuse_wire::control::{Control, Features, PlanEntry};
+use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
+use linkfuse_wire::multipath::scheduler::{PathView, Send as Route};
+use linkfuse_wire::multipath::{Scheduler, SentLog};
+use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, SessionError, TAG_LEN};
+use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use super::multipath::{DownCounts, DownReorder, RttSamples, ShareMeter, plan_differs};
 use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
-    BACKOFF_FIRST, BACKOFF_MAX, Net, PathSocket, Shared, TunnelParams, TunnelState,
-    UNAVAILABLE_AFTER, handshake_wait, is_transient,
+    BACKOFF_FIRST, BACKOFF_MAX, ClientOptions, Net, PathSocket, Shared, TunnelParams,
+    TunnelState, UNAVAILABLE_AFTER, handshake_wait, is_transient,
 };
 
 /// Batches from the reader tasks that wait for the client task. With `RECV_BATCH`, at most
@@ -52,6 +61,59 @@ const PATH_ACTIVE_SLOW: Duration = Duration::from_secs(1);
 
 /// The wait before a failed path socket is opened again.
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
+
+/// An unanswered `Hello` is sent again this often, at most `HELLO_TRIES` times in all.
+const HELLO_EVERY: Duration = Duration::from_secs(1);
+const HELLO_TRIES: u8 = 5;
+
+/// The size of a sealed `Hello`. Before the server answered one, only a control message of
+/// this size is opened (it may be the answer); others are dropped unopened, as 0.7 did.
+const HELLO_LEN: usize = HEADER_LEN + 2 + TAG_LEN;
+
+/// Bonded or copied traffic counts as flowing for this long after its last packet, either way.
+/// Plans, reports and the bonding keep-alives only go out while it flows.
+const FLOW_WINDOW: Duration = Duration::from_secs(1);
+
+/// While bonded or copied traffic flows: how often the paths are looked at again, the plan is
+/// checked and a download report goes out.
+const MULTIPATH_TICK: Duration = Duration::from_millis(100);
+
+/// The plan is sent again this often while traffic flows, also when it did not change.
+const PLAN_REPEAT: Duration = Duration::from_secs(5);
+
+/// The PC's own queue time of an upload path: its round-trip samples over this long.
+const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
+
+/// A bonded download waits for a lower counter the paths' round-trip spread plus this.
+const HOLD_MARGIN: Duration = Duration::from_millis(10);
+
+/// A measurement with no answer by then gets `None`.
+const MEASURE_WAIT: Duration = Duration::from_secs(3);
+
+/// At most this many measurements wait for their answer.
+const MAX_MEASURES: usize = 4;
+
+/// What the handle sends to the client task.
+pub(crate) enum Up {
+    /// One IP packet for the tunnel.
+    Packet { data: Vec<u8>, t: Treatment },
+    /// Ask the server to measure its round-trip time to `addr`.
+    Measure {
+        addr: Ipv4Addr,
+        reply: oneshot::Sender<Option<Duration>>,
+    },
+}
+
+impl Up {
+    /// A packet with 0.7.1's treatment.
+    #[cfg(test)]
+    pub(crate) fn packet(data: Vec<u8>) -> Up {
+        Up::Packet {
+            data,
+            t: Treatment::default(),
+        }
+    }
+}
 
 /// What a reader task hands to the client task.
 enum Inbound {
@@ -97,6 +159,10 @@ struct Path<S> {
     /// Handshake attempts on this path that got no answer, since the last one that did. It
     /// sets how long the next attempt waits (`handshake_wait`).
     handshakes_failed: u32,
+    /// Its keep-alive round-trip times, for the queue time in path reports (0.8).
+    rtts: RttSamples,
+    /// Bytes sent and received on it, for the shares the window shows (0.8).
+    carried: u64,
 }
 
 impl<S> Path<S> {
@@ -109,6 +175,19 @@ impl<S> Path<S> {
 struct Handshake {
     init: Initiator,
     link: usize,
+    deadline: Instant,
+}
+
+/// The `Hello` of the current session, while the server has not answered it.
+struct HelloTry {
+    sent: u8,
+    next: Instant,
+}
+
+/// A measurement that waits for the server's answer.
+struct Measure {
+    id: u16,
+    reply: oneshot::Sender<Option<Duration>>,
     deadline: Instant,
 }
 
@@ -144,6 +223,39 @@ struct Client<N: Net> {
     epoch: Instant,
     out: Vec<u8>,
     plain: Vec<u8>,
+    /// An encoded control message, while it is sealed.
+    control: Vec<u8>,
+
+    // 0.8.
+    options: ClientOptions,
+    /// What the server answered to the first answered `Hello` since the last full handshake.
+    /// `None` before: then everything works as in 0.7.1.
+    features: Option<Features>,
+    hello: Option<HelloTry>,
+    scheduler: Scheduler,
+    /// Packets in the scheduler's queues.
+    queued: usize,
+    /// The counters sent on each path, to work out loss from the server's upload reports.
+    sent_log: SentLog,
+    /// What each path received, for the download reports.
+    down: DownCounts,
+    reorder: DownReorder,
+    /// Packets the reorder buffer let out, on their way to the adapter.
+    delivered: Vec<Vec<u8>>,
+    shares: ShareMeter,
+    /// Bonded or copied traffic flows until then.
+    flowing_until: Option<Instant>,
+    next_tick: Instant,
+    /// When the last download report went out (its queue times start there).
+    last_report: Instant,
+    /// The plan sent last, and when.
+    plan: Option<Vec<PlanEntry>>,
+    plan_sent: Instant,
+    /// The paths of the bonding set, and the two paths for copies.
+    bonding_ids: Vec<u8>,
+    copies: Vec<u8>,
+    measures: Vec<Measure>,
+    next_measure: u16,
 }
 
 pub(crate) async fn run<N: Net>(
@@ -151,8 +263,9 @@ pub(crate) async fn run<N: Net>(
     params: TunnelParams,
     table: Arc<LinkTable>,
     to_adapter: mpsc::Sender<Vec<u8>>,
-    mut up: mpsc::Receiver<Vec<u8>>,
+    mut up: mpsc::Receiver<Up>,
     shared: Arc<Shared>,
+    options: ClientOptions,
 ) {
     let (in_tx, mut in_rx) = mpsc::channel(INBOUND_QUEUE);
     let now = Instant::now();
@@ -180,6 +293,26 @@ pub(crate) async fn run<N: Net>(
         epoch: now,
         out: Vec::with_capacity(MAX_DATAGRAM),
         plain: Vec::with_capacity(MAX_DATAGRAM),
+        control: Vec::new(),
+        scheduler: Scheduler::new(options.priority),
+        options,
+        features: None,
+        hello: None,
+        queued: 0,
+        sent_log: SentLog::new(),
+        down: DownCounts::default(),
+        reorder: DownReorder::default(),
+        delivered: Vec::new(),
+        shares: ShareMeter::default(),
+        flowing_until: None,
+        next_tick: now,
+        last_report: now,
+        plan: None,
+        plan_sent: now,
+        bonding_ids: Vec::new(),
+        copies: Vec::new(),
+        measures: Vec::new(),
+        next_measure: 0,
     };
     let mut ups = Vec::with_capacity(RECV_BATCH);
     loop {
@@ -189,8 +322,8 @@ pub(crate) async fn run<N: Net>(
         let wake = c.next_wake(now);
         match next_pass(&mut in_rx, &mut up, &mut ups, wake).await {
             Pass::Work(msg) => {
-                for packet in ups.drain(..) {
-                    c.on_up(&packet);
+                for item in ups.drain(..) {
+                    c.on_up(item);
                 }
                 if let Some(msg) = msg {
                     c.on_inbound(msg);
@@ -219,10 +352,10 @@ enum Pass<I> {
 /// `RECV_BATCH`, goes into `ups`. Then one message from the readers (one batch), if one waits.
 /// So an upload (a TCP ACK of a download among them) waits behind one batch of the download at
 /// most, and a download behind one batch of uploads. The timers run at every pass.
-async fn next_pass<I>(
+async fn next_pass<I, U>(
     inbound: &mut mpsc::Receiver<I>,
-    up: &mut mpsc::Receiver<Vec<u8>>,
-    ups: &mut Vec<Vec<u8>>,
+    up: &mut mpsc::Receiver<U>,
+    ups: &mut Vec<U>,
     wake: Instant,
 ) -> Pass<I> {
     // `try_recv` doesn't count against tokio's task budget, so a pass that only uses it never
@@ -312,6 +445,15 @@ impl<N: Net> Client<N> {
         self.paths.iter().find(|p| p.link.id == link)
     }
 
+    /// The index of the path with header id `id`.
+    fn index_of_id(&self, id: u8) -> Option<usize> {
+        self.paths.iter().position(|p| p.id == id)
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        self.active.and_then(|a| self.path_index(a))
+    }
+
     // -----------------------------------------------------------------------------------------
     // Timers.
     // -----------------------------------------------------------------------------------------
@@ -327,7 +469,7 @@ impl<N: Net> Client<N> {
             && sessions.drop_expired(now.into_std())
         {
             info!("the tunnel session expired");
-            self.sessions = None;
+            self.lose_session();
             self.set_unavailable(now);
         }
 
@@ -343,12 +485,14 @@ impl<N: Net> Client<N> {
         }
 
         let mut changed = false;
+        let mut died = false;
         for p in &mut self.paths {
             let dead = p.health.is_dead(now);
             if dead != p.was_dead {
                 p.was_dead = dead;
                 changed = true;
                 if dead {
+                    died = true;
                     info!(link = %p.link.name, "the tunnel path stopped answering");
                     self.table.report_problem(&p.link);
                 } else {
@@ -356,21 +500,30 @@ impl<N: Net> Client<N> {
                 }
             }
         }
+        if died {
+            self.path_lost();
+        }
         if changed || now >= self.next_choose {
             self.next_choose = now + CHOOSE_EVERY;
             self.choose_active(now);
+            self.update_paths(now);
         }
 
         if self.unconfirmed_path_active()
             && now >= self.next_path_active
-            && let Some(i) = self.active.and_then(|a| self.path_index(a))
+            && let Some(i) = self.active_index()
         {
             self.send_path_active(i, now);
         }
 
+        if self.hello.as_ref().is_some_and(|h| now >= h.next) {
+            self.send_hello(now);
+        }
+        self.on_multipath_timers(now);
+
         if self.sessions.is_some() {
             for i in 0..self.paths.len() {
-                let role = self.role(i);
+                let role = self.role(i, now);
                 if self.paths[i].sock.is_some() && self.paths[i].health.keepalive_due(role, now) {
                     self.send_keepalive(i, now);
                 }
@@ -389,6 +542,33 @@ impl<N: Net> Client<N> {
         if self.handshake.is_none() && now >= self.next_round && self.wants_handshake(now) {
             self.tried.clear();
             self.next_attempt(now);
+        }
+    }
+
+    /// The 0.8 timers: the multipath tick, the end of a flow, held downloads, paced uploads
+    /// and measurements that got no answer.
+    fn on_multipath_timers(&mut self, now: Instant) {
+        if self.features.is_none() {
+            return;
+        }
+        if self.flowing(now) {
+            if now >= self.next_tick {
+                self.multipath_tick(now);
+            }
+        } else if self.flowing_until.take().is_some() {
+            // The flow ended: the window shows no shares, and the paths go back to their roles.
+            self.shares.clear();
+            self.set_up();
+        }
+        self.reorder.poll(now.into_std(), &mut self.delivered);
+        self.deliver();
+        if self.queued > 0 {
+            self.drain_scheduler(now);
+        }
+        while let Some(at) = self.measures.iter().position(|m| now >= m.deadline) {
+            let m = self.measures.swap_remove(at);
+            debug!("no answer to a measurement in time");
+            let _ = m.reply.send(None);
         }
     }
 
@@ -416,7 +596,7 @@ impl<N: Net> Client<N> {
             match &p.sock {
                 Some(_) => {
                     if self.sessions.is_some()
-                        && let Some(t) = p.health.next_keepalive(self.role(i))
+                        && let Some(t) = p.health.next_keepalive(self.role(i, now))
                     {
                         at(t);
                     }
@@ -437,13 +617,37 @@ impl<N: Net> Client<N> {
         if self.unconfirmed_path_active() {
             at(self.next_path_active);
         }
+        if let Some(h) = &self.hello {
+            at(h.next);
+        }
+        if self.features.is_some() {
+            if let Some(until) = self.flowing_until {
+                at(until);
+                if until > now {
+                    at(self.next_tick);
+                }
+            }
+            if let Some(t) = self.reorder.next_deadline() {
+                at(Instant::from_std(t));
+            }
+            if self.queued > 0
+                && let Some(t) = self.scheduler.next_ready()
+            {
+                at(Instant::from_std(t));
+            }
+            for m in &self.measures {
+                at(m.deadline);
+            }
+        }
         // Never spin: anything due now was handled above.
         wake.max(now + Duration::from_millis(1))
     }
 
-    fn role(&self, i: usize) -> Role {
+    fn role(&self, i: usize, now: Instant) -> Role {
         let p = &self.paths[i];
-        if Some(p.link.id) == self.active {
+        if self.flowing(now) && (self.bonding_ids.contains(&p.id) || self.copies.contains(&p.id)) {
+            Role::Bonding
+        } else if Some(p.link.id) == self.active {
             Role::Active
         } else {
             Role::Standby {
@@ -477,6 +681,7 @@ impl<N: Net> Client<N> {
                 self.active = None;
             }
             self.next_choose = now;
+            self.path_lost();
         }
         for link in links {
             let Some(local) = link.addrs().v4.filter(|_| link.is_present()) else {
@@ -500,6 +705,8 @@ impl<N: Net> Client<N> {
                 reopen_at: now,
                 was_dead: false,
                 handshakes_failed: 0,
+                rtts: RttSamples::default(),
+                carried: 0,
             });
             self.next_choose = now;
         }
@@ -548,6 +755,7 @@ impl<N: Net> Client<N> {
         p._reader = None;
         p.reopen_at = now + REOPEN_AFTER;
         self.next_choose = now;
+        self.path_lost();
     }
 
     /// Sends `self.out` on path `i`. A datagram lost to a full buffer counts like one lost on
@@ -561,6 +769,13 @@ impl<N: Net> Client<N> {
                 let p = &mut self.paths[i];
                 p.link.add_up(self.out.len() as u64);
                 p.health.on_send(now);
+                p.carried = p.carried.saturating_add(self.out.len() as u64);
+                if self.features.is_some()
+                    && let Ok((h, _)) = Header::parse_flagged(&self.out)
+                    && !matches!(h.kind, Kind::HandshakeInit | Kind::HandshakeResp)
+                {
+                    self.sent_log.on_sent(h.session, p.id, h.counter);
+                }
                 Sent::Yes
             }
             Err(e) if is_transient(&e) => {
@@ -611,6 +826,7 @@ impl<N: Net> Client<N> {
         info!(link = %self.paths[i].link.name, "the tunnel now uses this path");
         self.need_path_active(now);
         self.send_path_active(i, now);
+        self.update_paths(now);
         if self.shared.is_up() {
             self.set_up();
         }
@@ -660,16 +876,38 @@ impl<N: Net> Client<N> {
 
     /// Seals into `self.out`. False without a session.
     fn seal(&mut self, kind: Kind, path: u8, payload: &[u8]) -> bool {
+        self.seal_flagged(kind, path, Flags::NONE, payload)
+    }
+
+    /// Seals into `self.out` with header flags. Without flags the bytes are 0.7.1's. False
+    /// without a session.
+    fn seal_flagged(&mut self, kind: Kind, path: u8, flags: Flags, payload: &[u8]) -> bool {
         let Some(sessions) = self.sessions.as_mut() else {
             return false;
         };
-        match sessions.seal(kind, path, payload, &mut self.out) {
+        let sealed = if flags == Flags::NONE {
+            sessions.seal(kind, path, payload, &mut self.out)
+        } else {
+            sessions.sealer().seal_flagged(kind, path, flags, payload, &mut self.out)
+        };
+        match sealed {
             Ok(()) => true,
             Err(e) => {
                 debug!(error = %e, "could not seal a tunnel datagram");
                 false
             }
         }
+    }
+
+    /// Seals `control` and sends it on path `i`. True when it left the socket.
+    fn send_control(&mut self, i: usize, control: &Control, now: Instant) -> bool {
+        let mut payload = std::mem::take(&mut self.control);
+        payload.clear();
+        control.encode(&mut payload);
+        let id = self.paths[i].id;
+        let sent = self.seal(Kind::Control, id, &payload) && self.send_out(i, now) == Sent::Yes;
+        self.control = payload;
+        sent
     }
 
     // -----------------------------------------------------------------------------------------
@@ -760,7 +998,14 @@ impl<N: Net> Client<N> {
         self.handshake = None;
         match self.sessions.as_mut() {
             Some(sessions) => sessions.rotate(session),
-            None => self.sessions = Some(Rotating::new(session)),
+            None => {
+                // A new client state on the server: it may be another version now, so the
+                // features are asked again. Until it answers, 0.7.1's behaviour.
+                self.reset_multipath();
+                self.features = None;
+                self.shared.set_features(Features::default());
+                self.sessions = Some(Rotating::new(session));
+            }
         }
         self.paths[i].health.on_valid();
         self.paths[i].handshakes_failed = 0;
@@ -772,11 +1017,62 @@ impl<N: Net> Client<N> {
         let keep = self.active.filter(|&a| self.path(a).is_some_and(|p| p.usable(now)));
         self.active = Some(keep.unwrap_or(link));
         // A new client state on the server forgets all paths, so name the active one at once.
-        if let Some(a) = self.active.and_then(|a| self.path_index(a)) {
+        if let Some(a) = self.active_index() {
             self.need_path_active(now);
             self.send_path_active(a, now);
         }
+        // Every new session gets a Hello: the server sends flags only in a session it has one
+        // in. Features already found stay, also if this one is not answered.
+        self.hello = Some(HelloTry { sent: 0, next: now });
+        self.send_hello(now);
+        self.update_paths(now);
         self.set_up();
+    }
+
+    /// Sends the `Hello` of this session on the active path, or gives up after
+    /// `HELLO_TRIES` sends.
+    fn send_hello(&mut self, now: Instant) {
+        let Some(h) = self.hello.as_mut() else {
+            return;
+        };
+        if h.sent >= HELLO_TRIES {
+            self.hello = None;
+            if self.features.is_none() {
+                info!("the tunnel server does not answer Hello: no bonding, send twice or measuring");
+            }
+            return;
+        }
+        h.sent += 1;
+        h.next = now + HELLO_EVERY;
+        if let Some(i) = self.active_index() {
+            self.send_control(i, &Control::Hello { features: Features::ALL_08 }, now);
+        }
+    }
+
+    /// No session any more: everything of the 0.8 state that belongs to it goes.
+    fn lose_session(&mut self) {
+        self.sessions = None;
+        self.hello = None;
+        self.reset_multipath();
+    }
+
+    /// Forgets the multipath state. Held downloads go out; queued uploads are dropped, like on
+    /// a link that went down; waiting measurements get `None`.
+    fn reset_multipath(&mut self) {
+        self.reorder.stop(&mut self.delivered);
+        self.deliver();
+        self.scheduler = Scheduler::new(self.options.priority);
+        self.queued = 0;
+        self.sent_log = SentLog::new();
+        self.down = DownCounts::default();
+        self.shares.clear();
+        self.flowing_until = None;
+        self.plan = None;
+        self.bonding_ids.clear();
+        self.copies.clear();
+        for m in self.measures.drain(..) {
+            let _ = m.reply.send(None);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -808,6 +1104,7 @@ impl<N: Net> Client<N> {
                 if no_session > 0 {
                     debug!(count = no_session, "dropped tunnel datagrams: no session");
                 }
+                self.deliver();
             }
         }
     }
@@ -815,17 +1112,28 @@ impl<N: Net> Client<N> {
     /// Handles one datagram. `false`: it was dropped because there is no session (the caller
     /// logs those once per batch).
     fn on_datagram(&mut self, i: usize, data: &[u8], now: Instant) -> bool {
-        self.paths[i].link.add_down(data.len() as u64);
-        match Header::parse(data) {
+        let p = &mut self.paths[i];
+        p.link.add_down(data.len() as u64);
+        p.carried = p.carried.saturating_add(data.len() as u64);
+        // Flags only once the server answered Hello: before, a datagram with flags is refused
+        // as 0.7.1 refused it.
+        let flags_ok = self.features.is_some();
+        let parsed = if flags_ok {
+            Header::parse_flagged(data)
+        } else {
+            Header::parse(data)
+        };
+        match parsed {
             Ok((h, _)) if h.kind == Kind::HandshakeResp => {
                 self.on_handshake_resp(i, data, now);
             }
             Ok((h, _)) if h.kind == Kind::HandshakeInit => {
                 debug!("dropped a handshake init: the client never answers one");
             }
-            // Not used yet: dropped unopened, as 0.7 dropped the unknown kind.
-            Ok((h, _)) if h.kind == Kind::Control => {
-                debug!("dropped a control message: not supported yet");
+            // Before the answer to Hello, as 0.7 dropped the unknown kind: unopened, unless it
+            // may be the answer itself.
+            Ok((h, _)) if h.kind == Kind::Control && !flags_ok && data.len() != HELLO_LEN => {
+                debug!("dropped a control message unopened: the server has not answered Hello");
             }
             Ok(_) => return self.on_transport(i, data, now),
             Err(e) => debug!(error = %e, "dropped a tunnel datagram"),
@@ -840,65 +1148,462 @@ impl<N: Net> Client<N> {
         };
         if sessions.drop_expired(now.into_std()) {
             info!("the tunnel session expired");
-            self.sessions = None;
+            self.lose_session();
             self.set_unavailable(now);
             return true;
         }
-        let kind = match sessions.open(datagram, &mut self.plain) {
-            Ok((kind, _)) => kind,
+        let flags_ok = self.features.is_some();
+        let opened = match sessions.open_flagged(datagram, &mut self.plain, flags_ok) {
+            Ok(opened) => opened,
+            Err(SessionError::Replayed) if flags_ok => {
+                // The second copy of a send-twice datagram comes here too: it counts on the
+                // path it came on.
+                if let Ok((h, _)) = Header::parse_flagged(datagram)
+                    && h.flags.contains(Flags::COPY)
+                {
+                    let id = self.paths[i].id;
+                    self.down.count_second_copy(h.session, h.counter, datagram, id);
+                }
+                debug!("dropped a tunnel datagram: a replay or the second copy");
+                return true;
+            }
             Err(e) => {
                 debug!(error = %e, "dropped a tunnel datagram");
                 return true;
             }
         };
+        let sending = sessions.sending().id();
+        let id = self.paths[i].id;
         self.paths[i].health.on_valid();
         self.last_valid = Some(now);
-        match kind {
+        let spread = opened.flags.contains(Flags::BONDED)
+            || opened.flags.contains(Flags::COPY)
+            || opened.flags.contains(Flags::TWICE);
+        if flags_ok && opened.session == sending {
+            self.down.count(opened.session, id, datagram.len(), opened.counter);
+            if opened.flags.contains(Flags::COPY) {
+                self.down.remember_copy(opened.counter, datagram, id);
+            }
+        }
+        match opened.kind {
             Kind::Data => {
                 self.paths[i].health.on_traffic(now);
                 // Data on the active path confirms the server uses it. Data on another path
-                // means it does not (a `PathActive` was lost): tell it again.
-                if Some(self.paths[i].link.id) == self.active {
+                // means it does not (a `PathActive` was lost): tell it again. Bonded data and
+                // copies come on other paths by design.
+                if spread {
+                    self.note_flowing(now);
+                } else if Some(self.paths[i].link.id) == self.active {
                     self.path_confirmed = true;
                 } else if self.path_confirmed {
                     self.need_path_active(now);
                 }
                 // Counted here: these bytes crossed the wire, even if the queue below drops them.
                 self.shared.bytes.add_down(self.plain.len() as u64);
-                // A full or closed adapter queue drops the packet, like a full link.
-                if self.to_adapter.try_send(self.plain.clone()).is_err() {
+                if flags_ok {
+                    let bonded = opened.flags.contains(Flags::BONDED);
+                    let packet = self.plain.clone();
+                    let at = now.into_std();
+                    self.reorder.push(opened.session, opened.counter, bonded, packet, at, &mut self.delivered);
+                } else if self.to_adapter.try_send(self.plain.clone()).is_err() {
+                    // A full or closed adapter queue drops the packet, like a full link.
                     debug!("dropped a packet from the tunnel: the adapter queue is full");
                 }
             }
             Kind::Keepalive => {
+                self.note_counter(opened.session, opened.counter, now);
                 if let Ok(stamp) = <[u8; 8]>::try_from(&self.plain[..]) {
                     let sent = self.epoch + Duration::from_nanos(u64::from_be_bytes(stamp));
                     if sent <= now {
                         self.paths[i].health.on_rtt(now - sent);
+                        self.paths[i].rtts.add(now - sent, now.into_std());
                     }
                 }
             }
-            Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp | Kind::Control => {}
+            Kind::Control => {
+                self.note_counter(opened.session, opened.counter, now);
+                self.on_control(opened.session, now);
+            }
+            Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp => {
+                self.note_counter(opened.session, opened.counter, now);
+            }
         }
         let up = self.shared.is_up();
-        if !up || (kind == Kind::Keepalive && Some(self.paths[i].link.id) == self.active) {
+        if !up || (opened.kind == Kind::Keepalive && Some(self.paths[i].link.id) == self.active) {
             self.set_up();
         }
         true
     }
 
-    fn on_up(&mut self, packet: &[u8]) {
+    /// A counter that carried no data packet fills its gap in the reorder buffer.
+    fn note_counter(&mut self, session: u32, counter: u64, now: Instant) {
+        if self.features.is_some() {
+            self.reorder.note(session, counter, now.into_std(), &mut self.delivered);
+        }
+    }
+
+    /// Hands what the reorder buffer let out to the adapter.
+    fn deliver(&mut self) {
+        for packet in self.delivered.drain(..) {
+            // A full or closed adapter queue drops the packet, like a full link.
+            if self.to_adapter.try_send(packet).is_err() {
+                debug!("dropped a packet from the tunnel: the adapter queue is full");
+            }
+        }
+    }
+
+    /// The control message in `self.plain`, of `session`.
+    fn on_control(&mut self, session: u32, now: Instant) {
+        let control = match Control::decode(&self.plain) {
+            Ok(control) => control,
+            Err(e) => {
+                debug!(error = %e, "dropped a control message");
+                return;
+            }
+        };
+        match control {
+            Control::Hello { features } => self.on_hello(features, now),
+            _ if self.features.is_none() => {
+                debug!("dropped a control message: the server has not answered Hello");
+            }
+            Control::PathReport(entries) => {
+                let at = now.into_std();
+                let since = at.checked_sub(UP_RISE_WINDOW).unwrap_or(at);
+                for e in entries {
+                    let Some(mut interval) = self.sent_log.on_report(session, &e) else {
+                        continue;
+                    };
+                    // The server cannot time the queue; our keep-alives can.
+                    let own = self
+                        .index_of_id(e.path)
+                        .map_or(0, |i| self.paths[i].rtts.rise_us(since, at));
+                    interval.owd_rise_us = interval.owd_rise_us.max(own);
+                    if let Some(rate) = self.scheduler.rate_mut(e.path) {
+                        rate.on_report(&interval, at);
+                    }
+                }
+            }
+            Control::MeasureResult { id, rtt_us } => {
+                match self.measures.iter().position(|m| m.id == id) {
+                    Some(at) => {
+                        let m = self.measures.swap_remove(at);
+                        let _ = m.reply.send(rtt_us.map(|us| Duration::from_micros(u64::from(us))));
+                    }
+                    None => debug!("ignored a measure result: nothing waits for it"),
+                }
+            }
+            Control::PathPlan(_) | Control::MeasureRequest { .. } => {
+                debug!("ignored a control message that only the PC sends");
+            }
+        }
+    }
+
+    /// The server's `Hello`: the first answer since the last full handshake sets the features.
+    fn on_hello(&mut self, features: Features, now: Instant) {
+        self.hello = None;
+        if self.features.is_some() {
+            return;
+        }
+        let features = features.intersection(Features::ALL_08);
+        info!(features = features.0, "the tunnel server answered Hello");
+        self.features = Some(features);
+        self.shared.set_features(features);
+        self.update_paths(now);
+        self.set_up();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Uploads.
+    // -----------------------------------------------------------------------------------------
+
+    fn on_up(&mut self, item: Up) {
+        match item {
+            Up::Packet { data, t } => self.on_packet(data, t),
+            Up::Measure { addr, reply } => self.on_measure(addr, reply),
+        }
+    }
+
+    /// The header flags for a packet treated as `t`: none without the server's features.
+    fn flags_for(&self, t: Treatment) -> Flags {
+        let Some(features) = self.features else {
+            return Flags::NONE;
+        };
+        let mut flags = Flags::NONE;
+        if t.twice && features.contains(Features::TWICE) {
+            flags = flags.union(Flags::TWICE);
+        }
+        if t.bonded && features.contains(Features::BONDING) {
+            flags = flags.union(Flags::BONDED);
+        }
+        if t.game && self.options.priority {
+            flags = flags.union(Flags::INTERACTIVE);
+        }
+        flags
+    }
+
+    fn on_packet(&mut self, packet: Vec<u8>, t: Treatment) {
         let now = Instant::now();
         if packet.len() > MAX_INNER {
             debug!(len = packet.len(), "dropped a packet: too long for the tunnel");
             return;
         }
-        let Some(i) = self.active.and_then(|a| self.path_index(a)) else {
+        let Some(i) = self.active_index() else {
             return;
         };
+        let flags = self.flags_for(t);
+        let spread = flags.contains(Flags::BONDED) || flags.contains(Flags::TWICE);
+        if spread {
+            self.note_flowing(now);
+        }
+        // While packets wait in the scheduler, the others queue behind them too, so a flow
+        // keeps its order.
+        if spread || self.queued > 0 {
+            if self.scheduler.enqueue(packet, flags, now.into_std()) {
+                self.queued += 1;
+            } else {
+                debug!("dropped a packet: the tunnel's queue is full");
+            }
+            self.drain_scheduler(now);
+            return;
+        }
         let id = self.paths[i].id;
-        if self.seal(Kind::Data, id, packet) && self.send_out(i, now) == Sent::Yes {
+        if self.seal_flagged(Kind::Data, id, flags, &packet) && self.send_out(i, now) == Sent::Yes {
             self.shared.bytes.add_up(packet.len() as u64);
+        }
+    }
+
+    /// Sends what the scheduler lets go now.
+    fn drain_scheduler(&mut self, now: Instant) {
+        while self.queued > 0 {
+            let Some((packet, flags, route)) = self.scheduler.dequeue(now.into_std()) else {
+                break;
+            };
+            self.queued -= 1;
+            let targets: Vec<usize> = match route {
+                Route::One(a) => self.index_of_id(a).into_iter().collect(),
+                Route::Twice(a, b) => [a, b].into_iter().filter_map(|id| self.index_of_id(id)).collect(),
+            };
+            let Some(&first) = targets.first() else {
+                continue;
+            };
+            // A copy is sealed once: the same datagram goes on both paths.
+            let flags = if targets.len() > 1 { flags.union(Flags::COPY) } else { flags };
+            let id = self.paths[first].id;
+            if !self.seal_flagged(Kind::Data, id, flags, &packet) {
+                continue;
+            }
+            let mut sent = false;
+            for i in targets {
+                sent |= self.send_out(i, now) == Sent::Yes;
+            }
+            if sent {
+                self.shared.bytes.add_up(packet.len() as u64);
+            }
+        }
+    }
+
+    fn on_measure(&mut self, addr: Ipv4Addr, reply: oneshot::Sender<Option<Duration>>) {
+        let now = Instant::now();
+        let offered = self.features.is_some_and(|f| f.contains(Features::MEASURE));
+        let room = self.measures.len() < MAX_MEASURES;
+        let Some(i) = self.active_index().filter(|_| offered && room && !is_never_tunnelled(addr)) else {
+            let _ = reply.send(None);
+            return;
+        };
+        let id = self.next_measure;
+        self.next_measure = self.next_measure.wrapping_add(1);
+        if self.send_control(i, &Control::MeasureRequest { id, addr }, now) {
+            self.measures.push(Measure {
+                id,
+                reply,
+                deadline: now + MEASURE_WAIT,
+            });
+        } else {
+            let _ = reply.send(None);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Multipath (0.8).
+    // -----------------------------------------------------------------------------------------
+
+    fn flowing(&self, now: Instant) -> bool {
+        self.flowing_until.is_some_and(|t| now < t)
+    }
+
+    /// Bonded or copied traffic went or came now. When it starts, the paths, the plan and the
+    /// shares are looked at at once.
+    fn note_flowing(&mut self, now: Instant) {
+        let was = self.flowing(now);
+        self.flowing_until = Some(now + FLOW_WINDOW);
+        if !was {
+            // The first report covers the flow only: the bytes from before are left out.
+            let _ = self.down.take_report(|_| 0);
+            self.last_report = now;
+            self.multipath_tick(now);
+        }
+    }
+
+    fn multipath_tick(&mut self, now: Instant) {
+        self.next_tick = now + MULTIPATH_TICK;
+        if self.features.is_none() {
+            return;
+        }
+        self.update_paths(now);
+        self.send_plan(now);
+        self.send_report(now);
+        let carried = self.paths.iter().map(|p| (p.id, p.carried)).collect();
+        self.shares.record(now.into_std(), carried);
+        self.set_up();
+    }
+
+    /// May path `p` carry bonded or copied packets: healthy, not degraded, and if it has a cap
+    /// then listed by the user and under its cap.
+    fn extra_ok(&self, p: &Path<N::Socket>) -> bool {
+        let link = &p.link;
+        let cap_ok = link.data_cap().is_none() || ((self.options.bonding_links)(&link.name) && !link.is_capped());
+        link.is_healthy() && !link.is_degraded() && cap_ok
+    }
+
+    /// Tells the scheduler what each path looks like now. Copies go on the two paths with the
+    /// lowest round-trip times that may carry them. The reorder hold follows the bonding set.
+    fn update_paths(&mut self, now: Instant) {
+        if self.features.is_none() {
+            return;
+        }
+        let mut views: Vec<PathView> = self
+            .paths
+            .iter()
+            .take(MAX_PATHS)
+            .map(|p| PathView {
+                path: p.id,
+                alive: p.usable(now),
+                srtt: p.health.srtt(),
+                capped: p.link.data_cap().is_some(),
+                extra_ok: self.extra_ok(p),
+                copies: false,
+            })
+            .collect();
+        let mut ranked: Vec<(Duration, u8)> = views
+            .iter()
+            .filter(|v| v.alive && v.extra_ok)
+            .filter_map(|v| Some((v.srtt?, v.path)))
+            .collect();
+        ranked.sort_unstable();
+        self.copies = match ranked[..] {
+            [(_, a), (_, b), ..] => vec![a, b],
+            _ => Vec::new(),
+        };
+        for v in &mut views {
+            v.copies = self.copies.contains(&v.path);
+        }
+        let active = self.active.and_then(|a| self.path(a)).map(|p| p.id);
+        self.scheduler.set_paths(active, &views, now.into_std());
+        self.bonding_ids = self.scheduler.bonding_set().iter().map(|&(id, _)| id).collect();
+        let srtts = views
+            .iter()
+            .filter(|v| self.bonding_ids.contains(&v.path))
+            .filter_map(|v| v.srtt);
+        let (low, high) = srtts.fold((None, None), |(lo, hi): (Option<Duration>, Option<Duration>), s| {
+            (Some(lo.map_or(s, |l| l.min(s))), Some(hi.map_or(s, |h| h.max(s))))
+        });
+        let spread = match (low, high) {
+            (Some(low), Some(high)) => high.saturating_sub(low),
+            _ => Duration::ZERO,
+        };
+        self.reorder.set_hold(spread + HOLD_MARGIN);
+    }
+
+    /// A path died, broke or went: what waited for its downloads goes out at once.
+    fn path_lost(&mut self) {
+        if self.features.is_some() {
+            self.reorder.flush(&mut self.delivered);
+            self.deliver();
+        }
+    }
+
+    /// The plan for the server's downloads: the bonding set, and the paths for copies. A capped
+    /// path takes only overflow. A copy path outside the bonding set is marked overflow too,
+    /// so the server does not bond on it.
+    fn plan_now(&self) -> Vec<PlanEntry> {
+        let capped = |id: u8| {
+            self.index_of_id(id)
+                .is_some_and(|i| self.paths[i].link.data_cap().is_some())
+        };
+        let mut entries: Vec<PlanEntry> = self
+            .scheduler
+            .bonding_set()
+            .into_iter()
+            .map(|(path, share)| PlanEntry {
+                path,
+                share,
+                overflow: capped(path),
+                copies: self.copies.contains(&path),
+            })
+            .collect();
+        for &path in &self.copies {
+            if !entries.iter().any(|e| e.path == path) {
+                entries.push(PlanEntry {
+                    path,
+                    share: 0,
+                    overflow: true,
+                    copies: true,
+                });
+            }
+        }
+        entries
+    }
+
+    /// Sends the plan when it changed, and every 5 s while traffic flows.
+    fn send_plan(&mut self, now: Instant) {
+        let entries = self.plan_now();
+        let changed = match &self.plan {
+            Some(old) => plan_differs(old, &entries),
+            None => !entries.is_empty(),
+        };
+        let due = self.plan.is_some() && now >= self.plan_sent + PLAN_REPEAT;
+        if !changed && !due {
+            return;
+        }
+        let Some(i) = self.active_index() else {
+            return;
+        };
+        if self.send_control(i, &Control::PathPlan(entries.clone()), now) {
+            #[cfg(test)]
+            self.shared
+                .sent_plans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entries.clone());
+            self.plan = Some(entries);
+            self.plan_sent = now;
+        }
+    }
+
+    /// Sends what each path received since the last report, in the session that seals now.
+    fn send_report(&mut self, now: Instant) {
+        let Some(sending) = self.sessions.as_ref().map(|s| s.sending().id()) else {
+            return;
+        };
+        let since = self.last_report.into_std();
+        self.last_report = now;
+        if self.down.session() != Some(sending) {
+            return;
+        }
+        let at = now.into_std();
+        let paths = &self.paths;
+        let rise = |id: u8| {
+            paths
+                .iter()
+                .find(|p| p.id == id)
+                .map_or(0, |p| p.rtts.rise_us(since, at))
+        };
+        let entries = self.down.take_report(rise);
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(i) = self.active_index() {
+            self.send_control(i, &Control::PathReport(entries), now);
         }
     }
 
@@ -917,9 +1622,23 @@ impl<N: Net> Client<N> {
             .health
             .srtt()
             .map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+        let bonding = if self.flowing_until.is_some() {
+            self.shares
+                .shares()
+                .into_iter()
+                .filter_map(|(id, share)| {
+                    let p = self.paths.iter().find(|p| p.id == id)?;
+                    Some((p.link.name.clone(), share))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let state = TunnelState::Up {
             path: p.link.name.clone(),
             rtt_ms,
+            features: self.features.unwrap_or_default(),
+            bonding,
         };
         let before = self.shared.get();
         if before != state {

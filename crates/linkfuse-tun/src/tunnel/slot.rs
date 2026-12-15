@@ -11,13 +11,15 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
+use linkfuse_core::Treatment;
 use linkfuse_wire::keys::PublicKey;
+use tokio::sync::oneshot;
 
 use super::{TunnelClient, TunnelDown, TunnelParams, TunnelState};
 
@@ -71,7 +73,11 @@ impl TunnelCounters {
 /// fakes.
 pub trait SlotClient: Send + Sync {
     /// See [`TunnelClient::send`].
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown>;
+    fn send(&self, pkt: &[u8], t: Treatment) -> Result<(), TunnelDown>;
+    /// See [`TunnelClient::measure`]. A client that cannot measure says `None`.
+    fn measure(&self, _addr: Ipv4Addr) -> Option<oneshot::Receiver<Option<Duration>>> {
+        None
+    }
     fn is_up(&self) -> bool;
     fn state(&self) -> TunnelState;
     /// Whether its task still runs (only a bug ends it early).
@@ -81,8 +87,11 @@ pub trait SlotClient: Send + Sync {
 }
 
 impl SlotClient for TunnelClient {
-    fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
-        TunnelClient::send(self, pkt)
+    fn send(&self, pkt: &[u8], t: Treatment) -> Result<(), TunnelDown> {
+        TunnelClient::send(self, pkt, t)
+    }
+    fn measure(&self, addr: Ipv4Addr) -> Option<oneshot::Receiver<Option<Duration>>> {
+        TunnelClient::measure(self, addr)
     }
     fn is_up(&self) -> bool {
         TunnelClient::is_up(self)
@@ -234,11 +243,17 @@ impl TunnelSlot {
     }
 
     /// Into the tunnel; `Err` while the slot is empty or the tunnel is down.
-    pub fn send(&self, pkt: &[u8]) -> Result<(), TunnelDown> {
+    pub fn send(&self, pkt: &[u8], t: Treatment) -> Result<(), TunnelDown> {
         match self.read().as_ref() {
-            Some(c) => c.client.send(pkt),
+            Some(c) => c.client.send(pkt, t),
             None => Err(TunnelDown),
         }
+    }
+
+    /// Asks the server to measure its round-trip time to `addr`; see
+    /// [`TunnelClient::measure`]. `None` while the slot is empty.
+    pub fn measure(&self, addr: Ipv4Addr) -> Option<oneshot::Receiver<Option<Duration>>> {
+        self.read().as_ref().and_then(|c| c.client.measure(addr))
     }
 
     pub fn counters(&self) -> &Arc<TunnelCounters> {
@@ -249,6 +264,7 @@ impl TunnelSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tunnel::Features;
     use linkfuse_wire::keys::{PublicKey, StaticKeypair};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -281,14 +297,18 @@ mod tests {
     }
 
     impl SlotClient for Fake {
-        fn send(&self, _: &[u8]) -> Result<(), TunnelDown> {
+        fn send(&self, _: &[u8], _: Treatment) -> Result<(), TunnelDown> {
             if self.up { Ok(()) } else { Err(TunnelDown) }
         }
         fn is_up(&self) -> bool {
             self.up
         }
         fn state(&self) -> TunnelState {
-            if self.up { TunnelState::Up { path: "home".into(), rtt_ms: 20 } } else { TunnelState::Connecting }
+            if self.up {
+                TunnelState::Up { path: "home".into(), rtt_ms: 20, features: Features(0), bonding: Vec::new() }
+            } else {
+                TunnelState::Connecting
+            }
         }
         fn is_running(&self) -> bool {
             !self.ended.load(Ordering::SeqCst)
@@ -336,12 +356,12 @@ mod tests {
         let s = slot(&log, true, Duration::from_millis(10));
         // Empty at first: down, nothing to send through.
         assert!(!s.has_client() && !s.is_up() && s.status().is_none());
-        assert_eq!(s.send(&[0x45]), Err(TunnelDown));
+        assert_eq!(s.send(&[0x45], Treatment::default()), Err(TunnelDown));
 
         s.set(Some(params(443))).await;
         assert_eq!(log.started.load(Ordering::SeqCst), 1);
         assert!(s.is_up());
-        assert_eq!(s.send(&[0x45]), Ok(()));
+        assert_eq!(s.send(&[0x45], Treatment::default()), Ok(()));
         let (state, server) = s.status().expect("a client");
         assert!(matches!(state, TunnelState::Up { .. }));
         assert_eq!(server.port(), 443);
@@ -351,7 +371,7 @@ mod tests {
         assert_eq!(log.stopped.load(Ordering::SeqCst), 1);
         assert_eq!(log.forgotten.load(Ordering::SeqCst), 1);
         assert!(!s.has_client() && !s.is_up() && s.state().is_none());
-        assert_eq!(s.send(&[0x45]), Err(TunnelDown), "new flows go direct");
+        assert_eq!(s.send(&[0x45], Treatment::default()), Err(TunnelDown), "new flows go direct");
         s.set(None).await;
         assert_eq!(log.forgotten.load(Ordering::SeqCst), 1, "nothing to stop");
 
@@ -546,7 +566,7 @@ mod tests {
     }
 
     impl SlotClient for Strict {
-        fn send(&self, _: &[u8]) -> Result<(), TunnelDown> {
+        fn send(&self, _: &[u8], _: Treatment) -> Result<(), TunnelDown> {
             if self.ended.load(Ordering::SeqCst) {
                 self.late_sends.fetch_add(1, Ordering::SeqCst);
             }
@@ -587,7 +607,7 @@ mod tests {
                 let (s, stop, ok, down) = (Arc::clone(&s), Arc::clone(&stop), Arc::clone(&ok), Arc::clone(&down));
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
-                        match s.send(&[0x45]) {
+                        match s.send(&[0x45], Treatment::default()) {
                             Ok(()) => ok.fetch_add(1, Ordering::Relaxed),
                             Err(TunnelDown) => down.fetch_add(1, Ordering::Relaxed),
                         };
@@ -606,9 +626,9 @@ mod tests {
         for i in 0..300u16 {
             s.set(if i % 3 == 2 { None } else { Some(params(i)) }).await;
             if i % 3 == 2 {
-                assert_eq!(s.send(&[1]), Err(TunnelDown), "empty right after set(None) returns");
+                assert_eq!(s.send(&[1], Treatment::default()), Err(TunnelDown), "empty right after set(None) returns");
             } else {
-                assert_eq!(s.send(&[1]), Ok(()), "the new client right after set returns");
+                assert_eq!(s.send(&[1], Treatment::default()), Ok(()), "the new client right after set returns");
             }
         }
         stop.store(true, Ordering::SeqCst);
@@ -682,6 +702,6 @@ mod tests {
             assert!(matches!(down_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "open while empty");
         }
         s.set(Some(params(1))).await;
-        assert!(s.send(&[0x45]).is_err(), "a client that is not up refuses packets");
+        assert!(s.send(&[0x45], Treatment::default()).is_err(), "a client that is not up refuses packets");
     }
 }

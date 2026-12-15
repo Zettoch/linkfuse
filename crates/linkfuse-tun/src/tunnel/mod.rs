@@ -31,8 +31,28 @@
 //!
 //! In whole-system mode the client lives in a [`TunnelSlot`], so it can be stopped and started
 //! again without restarting whole-system mode.
+//!
+//! With a 0.8 server the client also says `Hello` after each new session, on the active path,
+//! and repeats it every second up to 5 times until the server answers. The answer turns on the
+//! features both sides have: bonding, send twice and measuring. A 0.7 server never answers:
+//! then the tunnel works as in 0.7.1, without flags or control messages, and without waiting.
+//! The features found stay through rekeys, also when the Hello of a rekey gets no answer.
+//!
+//! Each upload carries a `Treatment` from the caller. A bonded packet goes through the shared
+//! path scheduler, spread over the links of the bonding set at their measured rates. A packet
+//! sent twice is sealed once and goes as the same datagram on the two best paths. A listed
+//! game's packets go before bulk traffic. A link with a daily cap carries bonded or copied
+//! packets only when the user listed it, only as overflow, and never once its cap is used up.
+//! While bonded or copied traffic flows, the client sends the server its path plan (on change
+//! and every 5 s) and a path report every 100 ms, and times every path of the bonding set
+//! every 100 ms. An idle tunnel sends none of these.
+//!
+//! Bonded downloads go through a reorder buffer: a packet that came early waits at most the
+//! paths' round-trip spread plus 10 ms (never over 100 ms) for the ones before it. When a path
+//! dies, what waited for it goes out at once.
 
 mod client;
+mod multipath;
 mod paths;
 mod slot;
 
@@ -44,15 +64,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use linkfuse_core::LinkTable;
+use linkfuse_core::{LinkTable, Treatment};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub use self::paths::{
-    DEAD_AFTER, KEEPALIVE_ACTIVE, KEEPALIVE_STANDBY, KEEPALIVE_STANDBY_CAPPED,
+    DEAD_AFTER, KEEPALIVE_ACTIVE, KEEPALIVE_BONDING, KEEPALIVE_STANDBY, KEEPALIVE_STANDBY_CAPPED,
 };
 pub use self::slot::{STOP_WAIT, SlotClient, StartClient, TunnelCounters, TunnelSlot};
+pub use linkfuse_wire::control::Features;
 
 /// No valid packet on any path for this long: the tunnel is unavailable.
 pub const UNAVAILABLE_AFTER: Duration = Duration::from_secs(5);
@@ -96,8 +117,16 @@ impl fmt::Debug for TunnelParams {
 pub enum TunnelState {
     /// Started; the first handshake has not finished or failed yet.
     Connecting,
-    /// Packets can go through. `path`: the name of the link that carries them.
-    Up { path: String, rtt_ms: u32 },
+    /// Packets can go through. `path`: the name of the link that carries them. `features`:
+    /// what the server answered to `Hello` (none for a 0.7 server, or while it has not
+    /// answered). `bonding`: each link that carried bonded or copied traffic over the last
+    /// second, with its measured share in per mille; empty while none flows.
+    Up {
+        path: String,
+        rtt_ms: u32,
+        features: Features,
+        bonding: Vec<(String, u16)>,
+    },
     /// The server cannot be reached. New flows must go directly.
     Unavailable { since: Instant },
 }
@@ -120,6 +149,11 @@ pub(crate) struct Shared {
     ended: OnceLock<Instant>,
     /// The IP bytes carried.
     pub(crate) bytes: Arc<TunnelCounters>,
+    /// The features the server answered with, read by `measure` without the lock.
+    features: std::sync::atomic::AtomicU8,
+    /// The path plans sent, for the tests.
+    #[cfg(test)]
+    pub(crate) sent_plans: Mutex<Vec<Vec<linkfuse_wire::control::PlanEntry>>>,
 }
 
 impl Shared {
@@ -135,7 +169,18 @@ impl Shared {
             wakes: AtomicU64::new(0),
             ended: OnceLock::new(),
             bytes,
+            features: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            sent_plans: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn set_features(&self, features: Features) {
+        self.features.store(features.0, Ordering::Release);
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        Features(self.features.load(Ordering::Acquire))
     }
 
     pub(crate) fn note_wake(&self) {
@@ -163,10 +208,41 @@ impl Shared {
     }
 }
 
+/// Which links may carry bonded or copied packets (0.8): a link with a daily cap only when this
+/// says yes for its name.
+pub type BondingLinks = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// How the client treats uploads (0.8). The default is 0.7.1's behaviour: no capped link
+/// listed, priority on.
+#[derive(Clone)]
+pub struct ClientOptions {
+    /// Whether a capped link may carry bonded or copied packets (as overflow), by its name.
+    pub bonding_links: BondingLinks,
+    /// Interactive packets (small ones, and a listed game's) go before bulk traffic.
+    pub priority: bool,
+}
+
+impl Default for ClientOptions {
+    fn default() -> ClientOptions {
+        ClientOptions {
+            bonding_links: Arc::new(|_: &str| false),
+            priority: true,
+        }
+    }
+}
+
+impl fmt::Debug for ClientOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientOptions")
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The running tunnel client. Dropping it (or `stop`) ends it and closes its sockets.
 #[derive(Debug)]
 pub struct TunnelClient {
-    up: mpsc::Sender<Vec<u8>>,
+    up: mpsc::Sender<client::Up>,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
 }
@@ -189,15 +265,38 @@ impl TunnelClient {
         to_adapter: mpsc::Sender<Vec<u8>>,
         counters: Arc<TunnelCounters>,
     ) -> TunnelClient {
-        TunnelClient::start_with(UdpNet, params, table, to_adapter, counters)
+        TunnelClient::start_counted_with(params, table, to_adapter, counters, ClientOptions::default())
     }
 
+    /// [`TunnelClient::start_counted`] with the 0.8 options.
+    pub fn start_counted_with(
+        params: TunnelParams,
+        table: Arc<LinkTable>,
+        to_adapter: mpsc::Sender<Vec<u8>>,
+        counters: Arc<TunnelCounters>,
+        options: ClientOptions,
+    ) -> TunnelClient {
+        TunnelClient::start_with_options(UdpNet, params, table, to_adapter, counters, options)
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_with<N: Net>(
         net: N,
         params: TunnelParams,
         table: Arc<LinkTable>,
         to_adapter: mpsc::Sender<Vec<u8>>,
         counters: Arc<TunnelCounters>,
+    ) -> TunnelClient {
+        TunnelClient::start_with_options(net, params, table, to_adapter, counters, ClientOptions::default())
+    }
+
+    pub(crate) fn start_with_options<N: Net>(
+        net: N,
+        params: TunnelParams,
+        table: Arc<LinkTable>,
+        to_adapter: mpsc::Sender<Vec<u8>>,
+        counters: Arc<TunnelCounters>,
+        options: ClientOptions,
     ) -> TunnelClient {
         let (up_tx, up_rx) = mpsc::channel(UP_QUEUE);
         let shared = Arc::new(Shared::with_counters(counters));
@@ -208,6 +307,7 @@ impl TunnelClient {
             to_adapter,
             up_rx,
             shared.clone(),
+            options,
         ));
         TunnelClient {
             up: up_tx,
@@ -216,17 +316,34 @@ impl TunnelClient {
         }
     }
 
-    /// Queues one raw IPv4 packet for the tunnel. Never waits. `Err` while the tunnel is not
-    /// up: the caller then sends the flow directly. A packet that does not fit the queue or
-    /// the tunnel is dropped.
-    pub fn send(&self, ip_packet: &[u8]) -> Result<(), TunnelDown> {
+    /// Queues one raw IPv4 packet for the tunnel, treated as `t` says. Never waits. `Err`
+    /// while the tunnel is not up: the caller then sends the flow directly. A packet that does
+    /// not fit the queue or the tunnel is dropped. Without the server's features, every packet
+    /// goes as in 0.7.1, whatever `t` says.
+    pub fn send(&self, ip_packet: &[u8], t: Treatment) -> Result<(), TunnelDown> {
         if !self.shared.is_up() {
             return Err(TunnelDown);
         }
-        match self.up.try_send(ip_packet.to_vec()) {
+        match self.up.try_send(client::Up::Packet { data: ip_packet.to_vec(), t }) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(TunnelDown),
         }
+    }
+
+    /// Asks the server to measure its round-trip time to `addr` (a game server). The answer is
+    /// `None` when no answer came in time. `None` at once (no receiver) when the server lacks
+    /// the feature, the tunnel is not up, `addr` is one the tunnel never carries, or the queue
+    /// is full.
+    pub fn measure(&self, addr: Ipv4Addr) -> Option<oneshot::Receiver<Option<Duration>>> {
+        if !self.shared.is_up()
+            || !self.shared.features().contains(Features::MEASURE)
+            || linkfuse_wire::is_never_tunnelled(addr)
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.up.try_send(client::Up::Measure { addr, reply: tx }).ok()?;
+        Some(rx)
     }
 
     /// The tunnel's state now.

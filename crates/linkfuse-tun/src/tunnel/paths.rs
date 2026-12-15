@@ -14,6 +14,10 @@ pub const KEEPALIVE_STANDBY_CAPPED: Duration = Duration::from_secs(5);
 /// Keep-alive interval on a standby path whose link has no cap.
 pub const KEEPALIVE_STANDBY: Duration = Duration::from_secs(1);
 
+/// Keep-alive interval on a path of the bonding set while bonded or copied traffic flows (0.8).
+/// Their answers time the path's queue (the one-way delay rise in path reports).
+pub const KEEPALIVE_BONDING: Duration = Duration::from_millis(100);
+
 /// A path is dead once this long passed since the first unanswered datagram sent on it.
 pub const DEAD_AFTER: Duration = Duration::from_secs(1);
 
@@ -22,6 +26,9 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(1);
 pub(crate) enum Role {
     Active,
     Standby { capped: bool },
+    /// In the bonding set while bonded or copied traffic flows: timed every 100 ms, also
+    /// while traffic arrives on it.
+    Bonding,
 }
 
 impl Role {
@@ -30,6 +37,7 @@ impl Role {
             Role::Active => KEEPALIVE_ACTIVE,
             Role::Standby { capped: true } => KEEPALIVE_STANDBY_CAPPED,
             Role::Standby { capped: false } => KEEPALIVE_STANDBY,
+            Role::Bonding => KEEPALIVE_BONDING,
         }
     }
 }
@@ -108,7 +116,7 @@ impl Health {
                 let idle = self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE);
                 by_interval.max(idle)
             }
-            Role::Standby { .. } => by_interval,
+            Role::Standby { .. } | Role::Bonding => by_interval,
         }
     }
 
@@ -191,6 +199,17 @@ mod tests {
         h.note_keepalive(t0);
         assert!(!h.is_dead(t0 + 10 * DEAD_AFTER), "nothing was sent");
         assert!(!h.keepalive_due(Role::Active, t0 + 249 * MS), "the next one is still timed");
+    }
+
+    #[test]
+    fn a_bonding_path_is_timed_every_100_ms_even_while_traffic_arrives() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.note_keepalive(t0);
+        h.on_traffic(t0 + 50 * MS);
+        assert!(!h.keepalive_due(Role::Bonding, t0 + 99 * MS));
+        assert!(h.keepalive_due(Role::Bonding, t0 + 100 * MS));
+        assert!(!h.keepalive_due(Role::Active, t0 + 250 * MS), "the active path waits for idle");
     }
 
     #[test]

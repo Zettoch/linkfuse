@@ -341,6 +341,11 @@ mod tests {
     use super::*;
     use linkfuse_core::LinkKind;
 
+    /// The tunnel up on `path`, without the 0.8 features.
+    fn up_on(path: impl Into<String>, rtt_ms: u32) -> TunnelState {
+        TunnelState::Up { path: path.into(), rtt_ms, features: Default::default(), bonding: Vec::new() }
+    }
+
     fn snap(present: bool, up: bool, capped: bool) -> LinkSnapshot {
         LinkSnapshot {
             id: 0,
@@ -455,7 +460,7 @@ mod tests {
     #[test]
     fn unavailable_toast_once_per_episode() {
         let t0 = Instant::now();
-        let up = TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 21 };
+        let up = up_on("Ethernet 2", 21);
         let down = TunnelState::Unavailable { since: t0 };
         let mut w = TunnelWatch::default();
         // The first Connecting at start, then up: nothing to say.
@@ -629,7 +634,7 @@ mod tests {
     // ---- tester additions (Task 15): the tunnel episode tracker ----
 
     fn tunnel_up() -> TunnelState {
-        TunnelState::Up { path: "Ethernet 2".into(), rtt_ms: 21 }
+        up_on("Ethernet 2", 21)
     }
 
     fn tunnel_down(t0: Instant) -> TunnelState {

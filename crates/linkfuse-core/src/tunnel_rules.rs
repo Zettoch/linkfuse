@@ -192,6 +192,17 @@ fn lower<'a>(s: &'a str, to_lower: fn(&str) -> String, is_lower: impl Fn(char) -
     if s.chars().all(is_lower) { Cow::Borrowed(s) } else { Cow::Owned(to_lower(s)) }
 }
 
+/// How the tunnel treats the packets of one flow (0.8). The default is 0.7.1's: none of these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Treatment {
+    /// Spread over several links (bonding).
+    pub bonded: bool,
+    /// Sent twice, on two links.
+    pub twice: bool,
+    /// A listed game: its packets go before bulk traffic.
+    pub game: bool,
+}
+
 /// The current rule set, shared by every new flow and swapped as a whole when the settings
 /// change. A flow that already holds a set (from [`LiveRules::get`]) keeps it.
 #[derive(Debug, Default)]
@@ -227,6 +238,12 @@ mod tests {
             domains: vec!["klikbca.com".into(), "*.go.id".into()],
             ..TunnelConfig::default()
         })
+    }
+
+    #[test]
+    fn tunnel_rules_default_treatment_is_0_7_1s() {
+        let t = Treatment::default();
+        assert_eq!(t, Treatment { bonded: false, twice: false, game: false });
     }
 
     #[test]

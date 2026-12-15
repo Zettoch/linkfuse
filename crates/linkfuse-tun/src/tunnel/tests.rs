@@ -68,6 +68,10 @@ struct ShimState {
     slow_responses: Mutex<HashMap<Ipv4Addr, Duration>>,
     /// Datagrams of these kinds that the client sends are lost (a 0.7 server drops `Control`).
     lost_kinds: Mutex<HashSet<u8>>,
+    /// The sockets of these links fail from now on.
+    failed_links: Mutex<HashSet<Ipv4Addr>>,
+    /// What the client sends on these links leaves this much later.
+    delays: Mutex<HashMap<Ipv4Addr, Duration>>,
     /// Every datagram that reached the client: its link, kind and flags.
     arrived: Mutex<Vec<(Ipv4Addr, u8, u8)>>,
 }
@@ -207,6 +211,19 @@ impl ShimNet {
         self.log().into_iter().filter(|s| s.ip == ip && s.kind == kind as u8).collect()
     }
 
+    /// The sockets of `ip` fail from now on: a waiting receive returns an error at once.
+    fn fail_link(&self, ip: Ipv4Addr) {
+        self.state.failed_links.lock().expect("lock").insert(ip);
+        // Wakes every waiting receive, so it looks again.
+        self.broken.send_modify(|_| {});
+    }
+
+    /// What the client sends on `ip` leaves `by` later from now on: the link's round trip
+    /// grows by `by`.
+    fn delay(&self, ip: Ipv4Addr, by: Duration) {
+        self.state.delays.lock().expect("lock").insert(ip, by);
+    }
+
     /// Every socket open now fails from now on, the way sockets do after the PC slept.
     fn break_all(&self) {
         let next = self.state.serial.load(Ordering::SeqCst);
@@ -215,7 +232,7 @@ impl ShimNet {
 }
 
 struct ShimSocket {
-    inner: UdpSocket,
+    inner: Arc<UdpSocket>,
     local: Ipv4Addr,
     serial: u64,
     state: Arc<ShimState>,
@@ -232,7 +249,7 @@ impl Drop for ShimSocket {
 
 impl ShimSocket {
     fn is_broken(&self) -> bool {
-        *self.broken.borrow() > self.serial
+        *self.broken.borrow() > self.serial || self.state.failed_links.lock().expect("lock").contains(&self.local)
     }
 
     fn is_dropped(&self) -> bool {
@@ -265,7 +282,7 @@ impl Net for ShimNet {
             .expect("lock")
             .insert(local, forged_tx.clone());
         Ok(ShimSocket {
-            inner,
+            inner: Arc::new(inner),
             local,
             serial: self.state.serial.fetch_add(1, Ordering::SeqCst),
             state: self.state.clone(),
@@ -297,7 +314,18 @@ impl PathSocket for ShimSocket {
         let result = if self.is_dropped() || lose {
             Ok(())
         } else {
-            PathSocket::try_send(&self.inner, datagram)
+            match self.state.delays.lock().expect("lock").get(&self.local).copied() {
+                // Late, as on a slower line: the round trip of this link grows by `delay`.
+                Some(delay) => {
+                    let (sock, d) = (Arc::clone(&self.inner), datagram.to_vec());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = PathSocket::try_send(&*sock, &d);
+                    });
+                    Ok(())
+                }
+                None => PathSocket::try_send(&*self.inner, datagram),
+            }
         };
         if let Err(e) = &result {
             if e.kind() == io::ErrorKind::WouldBlock {
@@ -340,6 +368,8 @@ impl PathSocket for ShimSocket {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut broken = self.broken.clone();
         let serial = self.serial;
+        let (state, local) = (self.state.clone(), self.local);
+        let failed = |s: &ShimState, ip| s.failed_links.lock().expect("lock").contains(&ip);
         loop {
             let mut forged = self.forged_rx.lock().await;
             // The arms only decide; the late delivery below waits outside the `select!`.
@@ -362,7 +392,7 @@ impl PathSocket for ShimSocket {
                     }
                     n
                 }
-                _ = broken.wait_for(|&b| b > serial) => return Err(broken_pipe()),
+                _ = broken.wait_for(|&b| b > serial || failed(&state, local)) => return Err(broken_pipe()),
             };
             drop(forged);
             let slow = (buf.get(1) == Some(&(Kind::HandshakeResp as u8)))
@@ -387,7 +417,7 @@ impl PathSocket for ShimSocket {
             return Ok(d.len());
         }
         loop {
-            let n = PathSocket::try_recv(&self.inner, buf)?;
+            let n = PathSocket::try_recv(&*self.inner, buf)?;
             if self.is_broken() {
                 return Err(broken_pipe());
             }
@@ -2272,6 +2302,152 @@ async fn a_dying_path_flushes_the_reorder() {
     assert!(missing.is_empty(), "lost after the phone left the plan: {missing:?}");
 }
 
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_failure_flushes_the_reorder_at_once() {
+    // As above, but the phone's socket fails: the held packets come out without the clock
+    // moving (no hold runs out, no keepalive times out).
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.adapter_packets();
+    let mut seq = 0u32;
+    // The server learns the bonded flow, and downloads go over both links.
+    for _ in 0..50 {
+        let _ = r.client().send(&flow_up(seq, 64), BONDED);
+        for _ in 0..4 {
+            r.server.dev.inject(&flow_down(seq, 64)).await.expect("inject");
+            seq += 1;
+        }
+        r.step(Duration::from_millis(10)).await;
+        r.device_packets().await;
+    }
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    assert_eq!(r.adapter_packets().len(), seq as usize, "all delivered before the test");
+    let bonded = |r: &Rig, ip| r.net.arrived(ip, Kind::Data).iter().filter(|&&f| f & Flags::BONDED.0 != 0).count();
+    assert!(bonded(&r, PHONE) > 10, "the phone carried no bonded downloads");
+
+    // From now on the clock stands still. What comes on the phone is lost: home's datagrams
+    // after a lost one wait in the reorder.
+    let at = Instant::now();
+    r.net.drop_link(PHONE, true);
+    let home_before = bonded(&r, HOME);
+    let first = seq;
+    for _ in 0..40 {
+        r.server.dev.inject(&flow_down(seq, 64)).await.expect("inject");
+        seq += 1;
+    }
+    let mut got = Vec::new();
+    for _ in 0..20 {
+        settle().await;
+        got.extend(r.adapter_packets().iter().map(|p| udp_seq(p)));
+    }
+    let on_home = bonded(&r, HOME) - home_before;
+    assert!(on_home > 0 && on_home < 40, "{on_home} of 40 on home");
+    assert!(got.len() < on_home, "nothing is held: {} of {on_home} delivered", got.len());
+
+    // The phone's socket fails: the path is lost, and what it held comes out.
+    r.net.fail_link(PHONE);
+    for _ in 0..20 {
+        settle().await;
+        got.extend(r.adapter_packets().iter().map(|p| udp_seq(p)));
+    }
+    assert_eq!(Instant::now(), at, "the clock moved");
+    assert_eq!(got.len(), on_home, "held packets still wait: {got:?}");
+    assert!(got.is_sorted() && got.iter().all(|&s| (first..seq).contains(&s)), "{got:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_copy_path_gets_copies_but_no_bonded_downloads() {
+    // Home 20 ms, the phone 80 ms: the phone is outside the bonding set (more than 2 x 20 +
+    // 20 ms) but one of the two paths for copies. The plan names it with share 0 and no
+    // overflow (copies only), so the server never sends it bonded downloads.
+    let mut r = Rig::build(false).await;
+    r.net.delay(HOME, Duration::from_millis(20));
+    r.net.delay(PHONE, Duration::from_millis(80));
+    r.ready().await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let game_up = |seq| udp((CLIENT_INNER, 4001), (PUBLIC, 5001), seq, 60);
+    let game_down = |seq| udp((PUBLIC, 5001), (CLIENT_INNER, 4001), seq, 60);
+    let mut seq = 0u32;
+    let start = Instant::now();
+    while start.elapsed() < 3 * SEC {
+        let _ = r.client().send(&flow_up(seq, 64), BONDED);
+        let _ = r.client().send(&game_up(seq), TWICE);
+        // 40 x 1,400 bytes each 10 ms: far more than a path's starting rate, so an overflow
+        // path would take some.
+        for _ in 0..40 {
+            r.server.dev.inject(&flow_down(seq, 1400)).await.expect("inject");
+        }
+        r.server.dev.inject(&game_down(seq)).await.expect("inject");
+        seq += 1;
+        r.step(Duration::from_millis(10)).await;
+        r.device_packets().await;
+        r.adapter_packets();
+    }
+    let plan = r.plans().last().cloned().expect("a plan");
+    let phone_id = plan.iter().find(|e| e.share == 0).map(|e| e.path).expect("the phone in the plan");
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert!(plan.iter().any(|e| e.path == phone_id && !e.overflow && e.copies), "{plan:?}");
+    let count = |ip, want: Flags| r.net.arrived(ip, Kind::Data).iter().filter(|&&f| f & want.0 != 0).count();
+    assert!(count(HOME, Flags::BONDED) > 1_000, "home took {} bonded", count(HOME, Flags::BONDED));
+    assert_eq!(count(PHONE, Flags::BONDED), 0, "bonded downloads on the slow copy path");
+    let copies = |ip| count(ip, Flags::TWICE);
+    assert!(copies(HOME) > 200 && copies(PHONE) > 200, "home {} phone {}", copies(HOME), copies(PHONE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_back_as_0_7_after_no_path_answers_turns_features_off() {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+    // The server restarts as 0.7: no path answers, and the new handshake is a full one.
+    r.restart_server().await;
+    r.net.lose_kind(Kind::Control);
+    r.wait_until(30 * SEC, |r| r.features() == Some(Features(0))).await.expect("features off");
+    // The Hello tries end; from then on no datagram has flags.
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.features(), Some(Features(0)));
+    let from = Instant::now();
+    r.device_packets().await;
+    for seq in 0..20 {
+        let _ = r.client().send(&flow_up(seq, 64), BONDED);
+        let _ = r.client().send(&up_packet(seq), TWICE);
+        r.step(Duration::from_millis(10)).await;
+    }
+    r.run_for(SEC, Duration::from_millis(10)).await;
+    assert_eq!(r.device_packets().await.len(), 40);
+    let late = r.net.log().into_iter().filter(|s| s.at >= from).collect::<Vec<_>>();
+    assert!(!late.is_empty() && late.iter().all(|s| s.flags == 0), "a datagram with flags to a 0.7 server");
+    assert!(r.both_ways(99, SEC).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_plan_is_sent_on_the_next_two_ticks_too() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(SEC, 1, 200).await;
+    assert!(r.plans().last().expect("a plan").iter().any(|e| e.overflow));
+    let before = r.plans().len();
+    r.phone.set_data_cap(Some(1));
+    let start = Instant::now();
+    let mut sent = Vec::new();
+    let mut seq = 1_000_000;
+    while start.elapsed() < SEC {
+        let _ = r.client().send(&flow_up(seq, 200), BONDED);
+        seq += 1;
+        r.step(Duration::from_millis(10)).await;
+        let plans = r.plans();
+        for plan in &plans[before + sent.len()..] {
+            sent.push((start.elapsed(), plan.clone()));
+        }
+    }
+    assert_eq!(sent.len(), 3, "the change and two repeats: {sent:?}");
+    assert!(sent.iter().all(|(_, p)| p == &sent[0].1 && p.len() == 1 && !p[0].overflow), "{sent:?}");
+    for w in sent.windows(2) {
+        let gap = w[1].0 - w[0].0;
+        assert!(near(gap, Duration::from_millis(100), Duration::from_millis(15)), "{sent:?}");
+    }
+}
 #[tokio::test(start_paused = true)]
 async fn idle_tunnel_sends_no_reports_or_plans() {
     let mut r = Rig::build(false).await;

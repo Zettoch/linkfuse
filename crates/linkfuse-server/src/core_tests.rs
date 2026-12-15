@@ -4213,6 +4213,41 @@ mod features {
         assert_eq!(sent_to(&after, B), 0, "the phone still carried downloads");
     }
 
+    /// A plan entry with share 0 and no overflow is for copies only (R6): the PC left the path
+    /// out of its bonding set (too slow) but chose it for copies. Under a load that makes an
+    /// overflow path take traffic, no bonded download goes on it; a send-twice flow's second
+    /// copy still does.
+    #[test]
+    fn a_copies_only_entry_gets_copies_but_no_bonded_downloads() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello(A, 0);
+        b.learn(Flags::BONDED, 5000, 443);
+        let game = Flags::TWICE.union(Flags::COPY).union(Flags::INTERACTIVE);
+        b.learn(game, 6000, 3074);
+        b.plan(vec![
+            plan_entry(0, 1000, false, true),
+            plan_entry(1, 0, false, true),
+        ]);
+        let mut down = b.download();
+        // The same 33.6 Mbit/s against 10 as above, where an overflow path takes traffic.
+        let load = || -> Vec<Vec<u8>> { (0..3).map(|_| reply(5000, 443, 1400, 0)).collect() };
+        let mut bulk = Vec::new();
+        for t in 0..500u64 {
+            b.at(t);
+            bulk.extend(pump(&mut down, &load()));
+        }
+        assert!(bulk.len() > 300, "{} sent", bulk.len());
+        assert_eq!(sent_to(&bulk, B), 0, "a bonded download went on the copies-only path");
+        // The game's reply: one datagram on both paths.
+        b.at(600);
+        let sent = pump(&mut down, &[reply(6000, 3074, 60, 1)]);
+        let copies: Vec<&(SocketAddr, Vec<u8>)> = sent.iter().filter(|(_, d)| d.len() < 200).collect();
+        assert_eq!(copies.len(), 2, "{} sent", sent.len());
+        assert_eq!((copies[0].0, copies[1].0), (A, B));
+        assert_eq!(copies[0].1, copies[1].1, "one datagram, sent twice");
+    }
+
     /// Without the client's Hello (a 0.7 PC) every download goes as in 0.7: on the path to send
     /// on, in the device's order, no flags, nothing through the scheduler. With Hello but one
     /// path and no flagged flow, nothing is paced either.

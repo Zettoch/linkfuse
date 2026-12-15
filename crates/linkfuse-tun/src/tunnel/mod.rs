@@ -36,7 +36,9 @@
 //! and repeats it every second up to 5 times until the server answers. The answer turns on the
 //! features both sides have: bonding, send twice and measuring. A 0.7 server never answers:
 //! then the tunnel works as in 0.7.1, without flags or control messages, and without waiting.
-//! The features found stay through rekeys, also when the Hello of a rekey gets no answer.
+//! The features found stay through rekeys, also when the Hello of a rekey gets no answer. A
+//! handshake made because no path answers is a new start (the server may have restarted as
+//! 0.7): the features are asked again.
 //!
 //! Each upload carries a `Treatment` from the caller. A bonded packet goes through the shared
 //! path scheduler, spread over the links of the bonding set at their measured rates. A packet

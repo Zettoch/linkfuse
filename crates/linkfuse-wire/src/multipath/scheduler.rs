@@ -104,8 +104,9 @@ pub fn classify(packet: &[u8], flags: Flags) -> Class {
 ///
 /// The PC knows each path's round-trip time. The server does not: it passes the PC's plan in
 /// plan order, with `srtt: None` on every path, `capped` from the entry's `overflow` and
-/// `copies` from its `copies`. When no path has an srtt, every alive `extra_ok` path is
-/// bondable, and paths rank by their `set_paths` order instead of by srtt.
+/// `copies` from its `copies`, and `copies_only` for an entry with share 0 that is not an
+/// overflow path. When no path has an srtt, every alive `extra_ok` path that is not
+/// `copies_only` is bondable, and paths rank by their `set_paths` order instead of by srtt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathView {
     pub path: u8,
@@ -121,6 +122,9 @@ pub struct PathView {
     /// The path is chosen for copies. When any alive `extra_ok` path is marked, copies go only
     /// on marked paths.
     pub copies: bool,
+    /// The path carries copies only: it is never bondable and never takes overflow. It can
+    /// still be one of the two paths of send-twice copies.
+    pub copies_only: bool,
 }
 
 /// Where one packet goes.
@@ -304,10 +308,12 @@ impl Scheduler {
         let no_rtts = self.paths.iter().all(|s| s.view.srtt.is_none());
         let usable =
             |s: &PathState| s.view.alive && s.view.extra_ok && (no_rtts || s.view.srtt.is_some());
+        // A copies-only path is never bondable, so it does not set the leave-out limit either.
+        let bonds = |s: &PathState| usable(s) && !s.view.copies_only;
         let best = self
             .paths
             .iter()
-            .filter(|s| usable(s))
+            .filter(|s| bonds(s))
             .filter_map(|s| s.view.srtt)
             .min();
         // The leave-out rule. Without srtts there is nothing to leave out by.
@@ -320,7 +326,7 @@ impl Scheduler {
             .paths
             .iter()
             .enumerate()
-            .filter(|(_, s)| usable(s) && near(s));
+            .filter(|(_, s)| bonds(s) && near(s));
         self.bondable = bondable.map(|(i, _)| i).collect();
 
         // Copies: the marked paths if any are marked, else all usable ones; the best two by
@@ -769,6 +775,7 @@ mod tests {
             capped: false,
             extra_ok: true,
             copies: false,
+            copies_only: false,
         }
     }
 
@@ -1642,6 +1649,77 @@ mod tests {
     }
 
     #[test]
+    fn a_copies_only_path_never_bonds_but_takes_copies() {
+        let t0 = Instant::now();
+        let only = |p, srtt_ms| PathView {
+            copies: true,
+            copies_only: true,
+            ..view(p, srtt_ms)
+        };
+        let marked = |p, srtt_ms| PathView {
+            copies: true,
+            ..view(p, srtt_ms)
+        };
+        // The PC: home 20 ms, the phone 80 ms outside the bonding set but chosen for copies.
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[marked(1, 20), only(2, 80)], t0);
+        assert_eq!(s.bonding_set(), vec![(1, 1000)]);
+        // The server: no round-trip times; the copies-only entry is not bondable either.
+        let server_only = PathView {
+            copies_only: true,
+            ..server_view(2, false, true)
+        };
+        let mut srv = Scheduler::new(true);
+        srv.set_paths(Some(1), &[server_view(1, false, true), server_only, server_view(3, false, false)], t0);
+        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
+        // Copies go on both, before any load.
+        for sched in [&mut s, &mut srv] {
+            assert!(sched.enqueue(packet(200, 0), Flags::TWICE, t0));
+            let sent: Vec<Send> = drain(sched, t0).into_iter().map(|(_, _, send)| send).collect();
+            assert_eq!(sent, vec![Send::Twice(1, 2)]);
+        }
+        // Not an overflow path, even capped and under sustained load: two uncapped paths are
+        // paced and behind, and a capped bondable path would take overflow. This one never does.
+        let capped_only = PathView {
+            capped: true,
+            ..server_only
+        };
+        let paths = [server_view(1, false, true), capped_only, server_view(3, false, false)];
+        srv.set_paths(Some(1), &paths, t0);
+        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
+        let mut now = t0;
+        let mut used = Vec::new();
+        for round in 0..2000u32 {
+            for _ in 0..20 {
+                srv.enqueue(packet(1400, round as u8), Flags::BONDED, now);
+            }
+            for (_, _, send) in drain(&mut srv, now) {
+                if !used.contains(&send) {
+                    used.push(send);
+                }
+            }
+            now += MS;
+        }
+        assert!(!used.contains(&Send::One(2)), "a bonded packet on a copies-only path: {used:?}");
+        assert!(used.contains(&Send::One(1)) && used.contains(&Send::One(3)), "{used:?}");
+        // The same load with path 2 an ordinary capped path does overflow onto it: the check
+        // above proves something.
+        let mut srv = Scheduler::new(true);
+        let paths = [server_view(1, false, true), server_view(2, true, true), server_view(3, false, false)];
+        srv.set_paths(Some(1), &paths, t0);
+        let mut now = t0;
+        let mut overflow = false;
+        for round in 0..2000u32 {
+            for _ in 0..20 {
+                srv.enqueue(packet(1400, round as u8), Flags::BONDED, now);
+            }
+            overflow |= drain(&mut srv, now).iter().any(|&(_, _, send)| send == Send::One(2));
+            now += MS;
+        }
+        assert!(overflow, "an ordinary capped path took no overflow");
+    }
+
+    #[test]
     fn paths_keep_their_rate_across_set_paths() {
         let t0 = Instant::now();
         let mut s = Scheduler::new(true);
@@ -1660,7 +1738,8 @@ mod tests {
     proptest::proptest! {
         /// Paths 2 and 3 may or may not carry extra traffic; path 1 is active and always may.
         /// Waiting until `next_ready` again and again lets every packet out, once, each queue
-        /// in order, and a bonded or copied packet never on a path that may not carry it.
+        /// in order, and a bonded or copied packet never on a path that may not carry it (nor a
+        /// bonded packet on a copies-only path).
         #[test]
         fn every_packet_goes_out_once_and_only_where_allowed(
             packets in proptest::collection::vec((40usize..1500, 0u8..16), 1..300),
@@ -1669,6 +1748,7 @@ mod tests {
             extra_ok in proptest::collection::vec(proptest::prelude::any::<bool>(), 2),
             capped in proptest::collection::vec(proptest::prelude::any::<bool>(), 3),
             copies in proptest::collection::vec(proptest::prelude::any::<bool>(), 3),
+            copies_only in proptest::collection::vec(proptest::prelude::any::<bool>(), 2),
             // As on the server: no path has a round-trip time.
             no_rtts in proptest::prelude::any::<bool>(),
             priority in proptest::prelude::any::<bool>(),
@@ -1682,6 +1762,8 @@ mod tests {
                     capped: capped[i],
                     extra_ok: i == 0 || extra_ok[i - 1],
                     copies: copies[i],
+                    // Path 1 is the active path: never copies-only.
+                    copies_only: i > 0 && copies_only[i - 1],
                     srtt: if no_rtts { None } else { Some(Duration::from_millis(srtts[i])) },
                     ..view(i as u8 + 1, 0)
                 })
@@ -1729,6 +1811,9 @@ mod tests {
                         for path in used {
                             let v = views[usize::from(path) - 1];
                             proptest::prop_assert!(!extra || v.extra_ok, "{:?} on {}", flags, path);
+                            // A copies-only path takes copies, never a bonded packet alone.
+                            let bonded_alone = flags.contains(Flags::BONDED) && !flags.contains(Flags::TWICE);
+                            proptest::prop_assert!(!bonded_alone || !v.copies_only, "bonded on {}", path);
                             if !extra {
                                 proptest::prop_assert_eq!(path, 1);
                             }

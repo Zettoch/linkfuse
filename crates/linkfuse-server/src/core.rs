@@ -2136,6 +2136,8 @@ impl Download {
                     capped: entry.overflow,
                     extra_ok: hello,
                     copies: hello && entry.copies,
+                    // Share 0 and no overflow: the PC wants copies there, never bonded packets.
+                    copies_only: entry.share == 0 && !entry.overflow,
                 });
             }
         }

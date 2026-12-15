@@ -51,7 +51,8 @@ impl Features {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanEntry {
     pub path: u8,
-    /// The path's share of the bonded download, per mille.
+    /// The path's share of the bonded download, per mille. Share 0 without `overflow` means
+    /// copies only: the path never carries a bonded packet.
     pub share: u16,
     /// The path may take traffic the other paths cannot carry.
     pub overflow: bool,

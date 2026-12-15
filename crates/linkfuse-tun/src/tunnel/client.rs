@@ -81,6 +81,10 @@ const MULTIPATH_TICK: Duration = Duration::from_millis(100);
 /// The plan is sent again this often while traffic flows, also when it did not change.
 const PLAN_REPEAT: Duration = Duration::from_secs(5);
 
+/// A changed plan is sent again on this many more ticks, so one lost datagram delays it by a
+/// tick only.
+const PLAN_AGAIN: u8 = 2;
+
 /// The PC's own queue time of an upload path: its round-trip samples over this long.
 const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
 
@@ -203,6 +207,9 @@ struct Client<N: Net> {
     handshake: Option<Handshake>,
     /// The links tried in the current handshake round.
     tried: Vec<usize>,
+    /// The current handshake round is a full handshake: there was no session, or no path
+    /// answered (the server may have restarted, maybe as another version).
+    full_round: bool,
     /// The link of the active path.
     active: Option<usize>,
     /// Data from the server arrived on the active path since the last `PathActive` was needed
@@ -251,6 +258,8 @@ struct Client<N: Net> {
     /// The plan sent last, and when.
     plan: Option<Vec<PlanEntry>>,
     plan_sent: Instant,
+    /// A changed plan is sent again on this many more ticks.
+    plan_again: u8,
     /// The paths of the bonding set, and the two paths for copies.
     bonding_ids: Vec<u8>,
     copies: Vec<u8>,
@@ -280,6 +289,7 @@ pub(crate) async fn run<N: Net>(
         sessions: None,
         handshake: None,
         tried: Vec::new(),
+        full_round: false,
         active: None,
         path_confirmed: true,
         path_active_since: now,
@@ -309,6 +319,7 @@ pub(crate) async fn run<N: Net>(
         last_report: now,
         plan: None,
         plan_sent: now,
+        plan_again: 0,
         bonding_ids: Vec::new(),
         copies: Vec::new(),
         measures: Vec::new(),
@@ -541,6 +552,7 @@ impl<N: Net> Client<N> {
 
         if self.handshake.is_none() && now >= self.next_round && self.wants_handshake(now) {
             self.tried.clear();
+            self.full_round = self.sessions.is_none() || !self.paths.iter().any(|p| p.usable(now));
             self.next_attempt(now);
         }
     }
@@ -996,16 +1008,18 @@ impl<N: Net> Client<N> {
             }
         };
         self.handshake = None;
+        let full = self.full_round || self.sessions.is_none();
         match self.sessions.as_mut() {
             Some(sessions) => sessions.rotate(session),
-            None => {
-                // A new client state on the server: it may be another version now, so the
-                // features are asked again. Until it answers, 0.7.1's behaviour.
-                self.reset_multipath();
-                self.features = None;
-                self.shared.set_features(Features::default());
-                self.sessions = Some(Rotating::new(session));
-            }
+            None => self.sessions = Some(Rotating::new(session)),
+        }
+        if full {
+            // A new client state on the server (no session, or no path answered: it may have
+            // restarted as another version), so the features are asked again. Until it
+            // answers, 0.7.1's behaviour.
+            self.reset_multipath();
+            self.features = None;
+            self.shared.set_features(Features::default());
         }
         self.paths[i].health.on_valid();
         self.paths[i].handshakes_failed = 0;
@@ -1068,6 +1082,7 @@ impl<N: Net> Client<N> {
         self.shares.clear();
         self.flowing_until = None;
         self.plan = None;
+        self.plan_again = 0;
         self.bonding_ids.clear();
         self.copies.clear();
         for m in self.measures.drain(..) {
@@ -1482,6 +1497,8 @@ impl<N: Net> Client<N> {
                 capped: p.link.data_cap().is_some(),
                 extra_ok: self.extra_ok(p),
                 copies: false,
+                // The leave-out rule keeps a slow copy path out of the bonding set here.
+                copies_only: false,
             })
             .collect();
         let mut ranked: Vec<(Duration, u8)> = views
@@ -1523,8 +1540,9 @@ impl<N: Net> Client<N> {
     }
 
     /// The plan for the server's downloads: the bonding set, and the paths for copies. A capped
-    /// path takes only overflow. A copy path outside the bonding set is marked overflow too,
-    /// so the server does not bond on it.
+    /// path takes only overflow. A copy path outside the bonding set has share 0 and no
+    /// overflow: the server sends it copies only (R6). So an uncapped path of the bonding set
+    /// never has share 0 (it would read as copies only): it gets at least 1 per mille.
     fn plan_now(&self) -> Vec<PlanEntry> {
         let capped = |id: u8| {
             self.index_of_id(id)
@@ -1541,12 +1559,21 @@ impl<N: Net> Client<N> {
                 copies: self.copies.contains(&path),
             })
             .collect();
+        let raised = entries.iter().filter(|e| e.share == 0 && !e.overflow).count();
+        if raised > 0 {
+            for e in entries.iter_mut().filter(|e| e.share == 0 && !e.overflow) {
+                e.share = 1;
+            }
+            if let Some(largest) = entries.iter_mut().max_by_key(|e| e.share) {
+                largest.share = largest.share.saturating_sub(u16::try_from(raised).unwrap_or(u16::MAX));
+            }
+        }
         for &path in &self.copies {
             if !entries.iter().any(|e| e.path == path) {
                 entries.push(PlanEntry {
                     path,
                     share: 0,
-                    overflow: true,
+                    overflow: false,
                     copies: true,
                 });
             }
@@ -1554,7 +1581,8 @@ impl<N: Net> Client<N> {
         entries
     }
 
-    /// Sends the plan when it changed, and every 5 s while traffic flows.
+    /// Sends the plan when it changed, on the next `PLAN_AGAIN` ticks after a change (a lost
+    /// datagram must not keep the old plan for 5 s), and every 5 s while traffic flows.
     fn send_plan(&mut self, now: Instant) {
         let entries = self.plan_now();
         let changed = match &self.plan {
@@ -1562,7 +1590,7 @@ impl<N: Net> Client<N> {
             None => !entries.is_empty(),
         };
         let due = self.plan.is_some() && now >= self.plan_sent + PLAN_REPEAT;
-        if !changed && !due {
+        if !changed && !due && self.plan_again == 0 {
             return;
         }
         let Some(i) = self.active_index() else {
@@ -1575,6 +1603,7 @@ impl<N: Net> Client<N> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(entries.clone());
+            self.plan_again = if changed { PLAN_AGAIN } else { self.plan_again.saturating_sub(1) };
             self.plan = Some(entries);
             self.plan_sent = now;
         }

@@ -77,6 +77,44 @@ impl RttSamples {
     }
 }
 
+/// A server stamp this much (1 s) below the last one on a path means the server restarted:
+/// the path's one-way samples start again. Less is an answer that came out of order.
+const STAMP_BACK_US: u64 = 1_000_000;
+
+/// A path's one-way samples of the download direction (with `PRIORITY`), from the server's
+/// stamps on keep-alive answers (`linkfuse_wire::keepalive`).
+#[derive(Debug, Default)]
+pub(crate) struct OneWaySamples {
+    samples: RttSamples,
+    /// The highest server stamp in `samples`.
+    last_stamp: Option<u64>,
+}
+
+impl OneWaySamples {
+    /// Adds the answer that the server stamped `server_us` and that came at `ours` µs on the
+    /// PC's clock, at `now`. Each clock counts from its own start; the offset cancels in the
+    /// rise. A stamp far below the last one means the server restarted and counts from a new
+    /// start: the old samples would make a huge false rise, so they go.
+    pub(crate) fn add(&mut self, server_us: u64, ours: u64, now: Instant) {
+        match self.last_stamp {
+            Some(last) if server_us.saturating_add(STAMP_BACK_US) < last => {
+                *self = OneWaySamples::default();
+                self.last_stamp = Some(server_us);
+            }
+            Some(last) => self.last_stamp = Some(last.max(server_us)),
+            None => self.last_stamp = Some(server_us),
+        }
+        let ours = i64::try_from(ours).unwrap_or(i64::MAX);
+        let theirs = i64::try_from(server_us).unwrap_or(i64::MAX);
+        self.samples.add_us(ours.saturating_sub(theirs), now);
+    }
+
+    /// As `RttSamples::rise_us`.
+    pub(crate) fn rise_us(&self, since: Instant, now: Instant) -> u32 {
+        self.samples.rise_us(since, now)
+    }
+}
+
 /// What one path received in this session.
 #[derive(Debug)]
 struct PathCount {
@@ -410,6 +448,28 @@ mod tests {
         assert_eq!(s.rise_us(t0 + 50 * MS, t0 + 100 * MS), 18_000);
         s.add_us(i64::MAX, t0 + 200 * MS);
         assert_eq!(s.rise_us(t0 + 150 * MS, t0 + 200 * MS), u32::MAX, "never wraps");
+    }
+
+    /// A restarted server stamps from a new start: its stamps fall far below the last ones.
+    /// The old samples go, so there is no false rise (R12b). An answer out of order is a
+    /// good sample.
+    #[test]
+    fn a_restarted_servers_stamps_start_the_samples_again() {
+        let mut s = OneWaySamples::default();
+        let t0 = Instant::now();
+        // The server ran an hour; the one-way delay is 20 ms.
+        let (server, pc) = (3_600_000_000_u64, 50_000_000_u64);
+        s.add(server, pc + 20_000, t0);
+        s.add(server + 100_000, pc + 120_000 + 2_000, t0 + 100 * MS);
+        assert_eq!(s.rise_us(t0 + 50 * MS, t0 + 100 * MS), 2_000);
+        // An earlier answer that came late: a sample, not a restart.
+        s.add(server + 50_000, pc + 120_000 + 1_000, t0 + 100 * MS + MS);
+        assert_eq!(s.last_stamp, Some(server + 100_000));
+        // The server restarted at 200 ms: its stamps start near zero.
+        s.add(1_000, pc + 200_000 + 21_000, t0 + 200 * MS);
+        assert_eq!(s.rise_us(t0 + 150 * MS, t0 + 200 * MS), 0, "no false rise");
+        s.add(101_000, pc + 300_000 + 24_000, t0 + 300 * MS);
+        assert_eq!(s.rise_us(t0 + 250 * MS, t0 + 300 * MS), 3_000);
     }
 
     #[test]

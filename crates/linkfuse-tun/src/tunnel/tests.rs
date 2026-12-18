@@ -2726,3 +2726,24 @@ async fn an_upload_queue_never_counts_as_a_download_rise() {
     };
     assert!(rtt_ms >= 25, "the round trip grew: {rtt_ms} ms");
 }
+
+/// A restarted server stamps from a new start, lower than before: download reports after the
+/// restart show no false rise (R12b).
+#[tokio::test(start_paused = true)]
+async fn a_restarted_server_brings_no_false_download_rise() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.run_for(3 * SEC, Duration::from_millis(50)).await;
+    r.plain_download(SEC, 4).await;
+    r.restart_server().await;
+    let handshakes = r.net.handshakes();
+    assert!(r.both_ways(2, 5 * SEC).await, "{:?}", r.state());
+    assert!(r.net.handshakes() > handshakes, "a new handshake");
+    r.wait_until(10 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("features back");
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let before = r.reports().len();
+    r.plain_download(2 * SEC, 4).await;
+    let entries: Vec<_> = r.reports()[before..].iter().flatten().copied().collect();
+    assert!(entries.len() >= 15, "{} reports", entries.len());
+    assert!(entries.iter().all(|e| e.owd_rise_us <= 10_000), "{entries:?}");
+}

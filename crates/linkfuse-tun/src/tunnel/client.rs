@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::multipath::{DownCounts, DownReorder, RttSamples, ShareMeter, plan_differs};
+use super::multipath::{DownCounts, DownReorder, OneWaySamples, RttSamples, ShareMeter, plan_differs};
 use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
     BACKOFF_FIRST, BACKOFF_MAX, ClientOptions, Net, PathSocket, Shared, TunnelParams,
@@ -180,7 +180,7 @@ struct Path<S> {
     rtts: RttSamples,
     /// With `PRIORITY`: its download direction's one-way delays plus the clocks' offset, from
     /// the server's stamps (`linkfuse_wire::keepalive`), for the download reports.
-    owds: RttSamples,
+    owds: OneWaySamples,
     /// Bytes sent and received on it, for the shares the window shows (0.8).
     carried: u64,
 }
@@ -755,7 +755,7 @@ impl<N: Net> Client<N> {
                 was_dead: false,
                 handshakes_failed: 0,
                 rtts: RttSamples::default(),
-                owds: RttSamples::default(),
+                owds: OneWaySamples::default(),
                 carried: 0,
             });
             self.next_choose = now;
@@ -1140,6 +1140,10 @@ impl<N: Net> Client<N> {
         self.plan_again = 0;
         self.bonding_ids.clear();
         self.copies.clear();
+        // The server may have restarted: its stamps count from a new start.
+        for p in &mut self.paths {
+            p.owds = OneWaySamples::default();
+        }
         for m in self.measures.drain(..) {
             let _ = m.reply.send(None);
         }
@@ -1718,8 +1722,7 @@ impl<N: Net> Client<N> {
         let one_way = self.features.is_some_and(|f| f.contains(Features::PRIORITY));
         let rise = |id: u8| {
             paths.iter().find(|p| p.id == id).map_or(0, |p| {
-                let samples = if one_way { &p.owds } else { &p.rtts };
-                samples.rise_us(since, at)
+                if one_way { p.owds.rise_us(since, at) } else { p.rtts.rise_us(since, at) }
             })
         };
         let entries = self.down.take_report(rise);
@@ -1740,9 +1743,8 @@ impl<N: Net> Client<N> {
         if !self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
             return;
         }
-        let ours = i64::try_from(now.saturating_duration_since(self.epoch).as_micros()).unwrap_or(i64::MAX);
-        let theirs = i64::try_from(server_us).unwrap_or(i64::MAX);
-        self.paths[i].owds.add_us(ours.saturating_sub(theirs), now.into_std());
+        let ours = u64::try_from(now.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX);
+        self.paths[i].owds.add(server_us, ours, now.into_std());
         let active = Some(self.paths[i].link.id) == self.active;
         if active
             && self.downloading(now)

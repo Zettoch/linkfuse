@@ -11,8 +11,10 @@
 //! - `BONDED`: spread over the bondable paths in proportion to their rates. Each path is paced
 //!   by a token bucket at its rate. A capped path takes only what the uncapped paths cannot
 //!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
-//!   head of a queue has waited more than 5 ms, and that has lasted 100 ms without a break.
-//!   A burst such as a web page stays off it. Once on, overflow stays on for at least 1 s, and
+//!   head of a queue has waited more than 5 ms, and that has lasted 200 ms without a break.
+//!   A burst such as a web page, or one full read of the server, stays off it. So does the
+//!   first ramp of the uncapped paths' rates: until a report showed each of them full, packets
+//!   wait for the rate, not for the line. Once on, overflow stays on for at least 1 s, and
 //!   until the bonded bytes offered over the last second fit in 90 % of the uncapped paths'
 //!   rates. While on, a capped path takes a packet only when such a head has waited more than
 //!   5 ms and no uncapped bucket has the tokens. With one
@@ -74,8 +76,9 @@ const OVERFLOW_AFTER: Duration = Duration::from_millis(5);
 
 /// A capped path takes bonded packets (overflow) only once the uncapped paths have been behind
 /// for this long without a break. A burst, such as a web page, waits a little but is over
-/// before this; only sustained load uses a capped link.
-const OVERFLOW_SUSTAIN: Duration = Duration::from_millis(100);
+/// before this; only sustained load uses a capped link. One full read of the server (256
+/// packets, about 360 kB) takes 143 ms at 20 Mbit/s.
+const OVERFLOW_SUSTAIN: Duration = Duration::from_millis(200);
 
 /// Overflow, once on, stays on for at least this long. Then it ends once the bonded bytes
 /// offered over the last `OVERFLOW_RELEASE` fit in `RELEASE_SHARE` of what the uncapped
@@ -691,8 +694,13 @@ impl Scheduler {
 
     /// When the uncapped paths are behind if the heads stay as they are: the oldest bonded
     /// head has waited longer than `OVERFLOW_AFTER`, from the next nanosecond on. `None`
-    /// without a bonded head.
+    /// without a bonded head, or while the speed of an uncapped path is not found yet (its
+    /// rate still climbs for the first time).
     fn behind_at(&self) -> Option<Instant> {
+        let uncapped = self.bondable.iter().map(|&i| &self.paths[i]).filter(|s| !s.view.capped);
+        if !uncapped.into_iter().all(|s| s.rate.is_found()) {
+            return None;
+        }
         let head = self.oldest_bonded_head()?;
         Some(
             head.checked_add(OVERFLOW_AFTER + Duration::from_nanos(1))
@@ -1451,7 +1459,7 @@ mod tests {
         let sent = run_bursts(&mut s, start, Duration::from_secs(2));
         assert_eq!(sent[2], 0);
         assert!(sent[1] >= 15 * MBIT / 8 * 2 * 95 / 100, "{}", sent[1]);
-        // Sustained 30 Mbit/s for 3 s: the uncapped path cannot keep up, so after 100 ms of
+        // Sustained 30 Mbit/s for 3 s: the uncapped path cannot keep up, so after 200 ms of
         // waiting packets the phone takes the rest.
         let later = start + Duration::from_secs(2);
         let sent = run(
@@ -1478,8 +1486,8 @@ mod tests {
         s.set_paths(Some(1), &[view(1, 10), phone], t0);
         set_rate(&mut s, 1, 20 * MBIT, t0);
         set_rate(&mut s, 2, 20 * MBIT, t0);
-        // Sustained 30 Mbit/s for 3 s. The phone starts to help after about 105 ms. The queue
-        // built until then (about 130 kB) drains at 10 Mbit/s, by about 215 ms. From then on
+        // Sustained 30 Mbit/s for 3 s. The phone starts to help after about 205 ms. The queue
+        // built until then (about 250 kB) drains at 10 Mbit/s, by about 415 ms. From then on
         // the phone keeps helping: no packet waits long again (no cycles).
         let (sent, longest) = run_watching(
             &mut s,
@@ -1488,7 +1496,7 @@ mod tests {
             30 * MBIT,
             1200,
             Flags::BONDED,
-            250 * MS,
+            450 * MS,
         );
         assert!(longest <= 10 * MS, "a packet waited {longest:?}");
         assert!(sent[2] > 0);
@@ -1639,7 +1647,7 @@ mod tests {
         s.set_paths(Some(1), &[view(1, 10), phone], t0);
         set_rate(&mut s, 1, 8 * MBIT, t0);
         set_rate(&mut s, 2, 8 * MBIT, t0);
-        // 400 kB at once: far more than path 1 sends in 105 ms (about 120 kB).
+        // 400 kB at once: far more than path 1 sends in 205 ms (about 210 kB).
         for _ in 0..400 {
             assert!(s.enqueue(packet(1000, 0), Flags::BONDED, start));
         }
@@ -1658,13 +1666,88 @@ mod tests {
             assert!(ready > now, "ready at once but nothing went");
             now = ready;
         }
-        // The head waits more than 5 ms, then that lasts 100 ms: about 105 ms in all.
+        // The head waits more than 5 ms, then that lasts 200 ms: about 205 ms in all.
         let first = first_on_phone.expect("the phone takes overflow") - start;
         assert!(first > OVERFLOW_AFTER + OVERFLOW_SUSTAIN, "{first:?}");
         assert!(
             first <= OVERFLOW_AFTER + OVERFLOW_SUSTAIN + 2 * MS,
             "{first:?}"
         );
+    }
+
+    /// Like `run`, over an uncapped path 1 whose line carries `line_bps`, with its receiver's
+    /// report every 100 ms: what is sent above the line's speed queues there.
+    fn run_on_line(
+        s: &mut Scheduler,
+        start: Instant,
+        tenths: u32,
+        offered_bps: u64,
+        line_bps: u64,
+    ) -> [u64; 256] {
+        let mut sent = [0u64; 256];
+        for i in 0..tenths {
+            let now = start + 100 * MS * i;
+            let got = run(s, now, 100 * MS, offered_bps, 1400, Flags::BONDED);
+            let line = line_bps / 80;
+            let report = ReportInterval {
+                bytes: got[1].min(line),
+                packets: (got[1].min(line) / 1400) as u32,
+                lost: 0,
+                owd_rise_us: if got[1] > line { 10_000 } else { 0 },
+            };
+            s.on_report(1, &report, now + 100 * MS);
+            for (all, n) in sent.iter_mut().zip(got) {
+                *all += n;
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn the_first_ramp_of_a_fast_line_stays_off_the_capped_path() {
+        // Home carries 100 Mbit/s, but its rate starts at 10 and rises by 10 % per report. A
+        // 60 Mbit/s download waits for that ramp, not for the line: no reason for the phone.
+        let t0 = Instant::now();
+        for limits in [false, true] {
+            let paths = [server_view(1, false, false), server_view(2, true, false)];
+            let mut s = Scheduler::new(limits);
+            s.set_limits(limits);
+            s.set_paths(Some(1), &paths, t0);
+            let sent = run_on_line(&mut s, t0, 40, 60 * MBIT, 100 * MBIT);
+            assert_eq!(sent[2], 0, "bytes on the phone during the ramp (limits {limits})");
+            assert!(sent[1] > 60 * MBIT / 8 * 2, "{}", sent[1]);
+            // A 20 Mbit/s line under the same load is full: the phone helps within 2 s.
+            let mut s = Scheduler::new(limits);
+            s.set_limits(limits);
+            s.set_paths(Some(1), &paths, t0);
+            let sent = run_on_line(&mut s, t0, 20, 60 * MBIT, 20 * MBIT);
+            assert!(sent[2] > 0, "the phone never helped (limits {limits})");
+        }
+    }
+
+    #[test]
+    fn one_full_server_read_at_a_time_stays_off_the_capped_path() {
+        // The server reads up to 256 packets of a download at once: 358 kB, 143 ms at
+        // 20 Mbit/s. One each second is 3 Mbit/s: home carries it alone.
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+        set_rate(&mut s, 1, 20 * MBIT, t0);
+        set_rate(&mut s, 2, 20 * MBIT, t0);
+        let start = t0 + Duration::from_secs(1);
+        let (mut on_phone, mut spells, mut was_on) = (0, 0, false);
+        for i in 0..10_000u32 {
+            let now = start + MS * i;
+            if i % 1000 == 0 {
+                for _ in 0..256 {
+                    assert!(s.enqueue(packet(1400, 0), Flags::BONDED, now));
+                }
+            }
+            on_phone += drain(&mut s, now).iter().filter(|(.., send)| *send == Send::One(2)).count();
+            spells += u32::from(s.overflow_on && !was_on);
+            was_on = s.overflow_on;
+        }
+        assert_eq!((on_phone, spells), (0, 0), "(packets on the phone, times overflow came on)");
     }
 
     #[test]
@@ -1879,7 +1962,10 @@ mod tests {
         let paths = [server_view(1, false, true), capped_only, server_view(3, false, false)];
         srv.set_paths(Some(1), &paths, t0);
         assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
-        let mut now = t0;
+        // Both lines were full once: without that, no path takes overflow.
+        set_rate(&mut srv, 1, 10 * MBIT, t0);
+        set_rate(&mut srv, 3, 10 * MBIT, t0);
+        let mut now = t0 + 100 * MS;
         let mut used = Vec::new();
         for round in 0..2000u32 {
             for _ in 0..20 {
@@ -1899,7 +1985,9 @@ mod tests {
         let mut srv = Scheduler::new(true);
         let paths = [server_view(1, false, true), server_view(2, true, true), server_view(3, false, false)];
         srv.set_paths(Some(1), &paths, t0);
-        let mut now = t0;
+        set_rate(&mut srv, 1, 10 * MBIT, t0);
+        set_rate(&mut srv, 3, 10 * MBIT, t0);
+        let mut now = t0 + 100 * MS;
         let mut overflow = false;
         for round in 0..2000u32 {
             for _ in 0..20 {

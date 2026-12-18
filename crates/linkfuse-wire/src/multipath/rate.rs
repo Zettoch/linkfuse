@@ -64,6 +64,8 @@ const IDLE: Duration = Duration::from_secs(1);
 pub struct PathRate {
     rate: u64,
     full: bool,
+    /// Some report showed the path full.
+    found: bool,
     /// Where the interval of the next report starts: the last report, or the first send after
     /// a pause. `None` before either.
     start: Option<Instant>,
@@ -84,6 +86,7 @@ impl PathRate {
         PathRate {
             rate: START_RATE_BPS,
             full: false,
+            found: false,
             start: None,
             sent: 0,
             last_sent: None,
@@ -121,6 +124,7 @@ impl PathRate {
         let datagrams = u64::from(r.packets) + u64::from(r.lost);
         let lossy = r.lost > 0 && r.lost as f64 > FULL_LOSS * datagrams as f64;
         self.full = lossy || r.owd_rise_us > FULL_OWD_RISE_US;
+        self.found |= self.full;
         // An interval the sender did not fill says nothing about the path's speed.
         let busy = sent as f64 * 8.0 >= BUSY_SHARE * self.rate as f64 * secs;
         if !busy {
@@ -139,6 +143,12 @@ impl PathRate {
     /// The rate, in bits per second.
     pub fn rate_bps(&self) -> u64 {
         self.rate
+    }
+
+    /// True once any report showed the path full: the rate met the line's speed. Before that,
+    /// the rate only climbs from `START_RATE_BPS`, and the line may carry far more.
+    pub fn is_found(&self) -> bool {
+        self.found
     }
 
     /// True when the last report showed the path full.

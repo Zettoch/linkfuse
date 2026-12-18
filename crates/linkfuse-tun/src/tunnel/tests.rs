@@ -2134,6 +2134,14 @@ impl Rig {
         self.run_for(2 * SEC, Duration::from_millis(50)).await;
     }
 
+    /// Home's line is full for 0.3 s of bonded uploads (its round trip grows by 10 ms): its
+    /// speed is found. Without that, no path takes overflow.
+    async fn home_was_full(&mut self) {
+        self.net.delay(HOME, Duration::from_millis(10));
+        self.bonded_load(Duration::from_millis(300), 10, 1400).await;
+        self.net.delay(HOME, Duration::ZERO);
+    }
+
     /// Sends `per_step` bonded packets of `len` bytes each 10 ms for `time`.
     async fn bonded_load(&mut self, time: Duration, per_step: u32, len: usize) {
         let start = Instant::now();
@@ -2262,6 +2270,7 @@ async fn capped_link_not_listed_never_carries_bonded_packets() {
     // Far more than home's pace: the uploads wait, and overflow would start.
     let mut r = Rig::new().await;
     r.ready().await;
+    r.home_was_full().await;
     r.bonded_load(2 * SEC, 40, 1400).await;
     assert_eq!(r.net.sent(PHONE, Kind::Data), 0, "the phone carried bonded packets");
     assert!(r.net.sent(HOME, Kind::Data) > 100);
@@ -2272,6 +2281,7 @@ async fn capped_link_not_listed_never_carries_bonded_packets() {
     // Listed, the same load spills over to the phone: the test above proves something.
     let mut r = Rig::build_with(true, listing("phone"), false).await;
     r.ready().await;
+    r.home_was_full().await;
     r.bonded_load(2 * SEC, 40, 1400).await;
     assert!(r.net.sent(PHONE, Kind::Data) > 0, "a listed phone takes the overflow");
     let plan = r.plans().last().cloned().expect("a plan");
@@ -2491,8 +2501,8 @@ async fn a_slow_copy_path_gets_copies_but_no_bonded_downloads() {
     while start.elapsed() < 3 * SEC {
         let _ = r.client().send(&flow_up(seq, 64), BONDED);
         let _ = r.client().send(&game_up(seq), TWICE);
-        // 40 x 1,400 bytes each 10 ms: far more than a path's starting rate, so an overflow
-        // path would take some.
+        // 40 x 1,400 bytes each 10 ms: far more than a path's starting rate. (That a full home
+        // line sends nothing bonded to such a path either is checked in the server's tests.)
         for _ in 0..40 {
             r.server.dev.inject(&flow_down(seq, 1400)).await.expect("inject");
         }

@@ -4190,6 +4190,20 @@ mod features {
         assert!(Header::parse(&sent[0].1).is_ok(), "a 0.7 header: no flags");
     }
 
+    /// Path 0's line was full once, at about 10 Mbit/s: without that, no path takes overflow.
+    fn home_was_full(b: &Bare, down: &mut Download) {
+        let rate = down.sched.rate_mut(0).expect("path 0");
+        rate.on_sent(125_000, b.start);
+        let full = linkfuse_wire::multipath::ReportInterval {
+            bytes: 138_889,
+            packets: 100,
+            lost: 0,
+            owd_rise_us: 6_000,
+        };
+        rate.on_report(&full, b.start + ms(100));
+        assert!(rate.is_found());
+    }
+
     /// The phone's cap runs out during a bonded download (Review Focus 3): the PC's next plan
     /// leaves the phone out, and from then on nothing goes on it, also of what was queued.
     #[test]
@@ -4203,6 +4217,7 @@ mod features {
             plan_entry(1, 0, true, false),
         ]);
         let mut down = b.download();
+        home_was_full(&b, &mut down);
         let load = || -> Vec<Vec<u8>> { (0..3).map(|_| reply(5000, 443, 1400, 0)).collect() };
         // 33.6 Mbit/s against 10: the line is behind for long, so the phone takes overflow.
         let mut before = Vec::new();
@@ -4240,6 +4255,7 @@ mod features {
             plan_entry(1, 0, false, true),
         ]);
         let mut down = b.download();
+        home_was_full(&b, &mut down);
         // The same 33.6 Mbit/s against 10 as above, where an overflow path takes traffic.
         let load = || -> Vec<Vec<u8>> { (0..3).map(|_| reply(5000, 443, 1400, 0)).collect() };
         let mut bulk = Vec::new();

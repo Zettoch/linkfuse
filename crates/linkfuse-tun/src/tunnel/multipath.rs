@@ -53,7 +53,18 @@ impl RttSamples {
     /// The rise in microseconds: the lowest sample taken at or after `since`, minus the lowest
     /// sample of the last 10 s. 0 without a sample since then.
     pub(crate) fn rise_us(&self, since: Instant, now: Instant) -> u32 {
-        let recent = self.samples.iter().filter(|&&(at, _)| at >= since).map(|&(_, rtt)| rtt).min();
+        self.rise_us_or_newest(since, now, Duration::ZERO)
+    }
+
+    /// `rise_us`, but without a sample since `since` the newest sample counts instead if it is
+    /// at most `max_age` old.
+    pub(crate) fn rise_us_or_newest(&self, since: Instant, now: Instant, max_age: Duration) -> u32 {
+        let newest = self
+            .samples
+            .back()
+            .filter(|&&(at, _)| now.saturating_duration_since(at) <= max_age)
+            .map(|&(_, rtt)| rtt);
+        let recent = self.samples.iter().filter(|&&(at, _)| at >= since).map(|&(_, rtt)| rtt).min().or(newest);
         let base = self
             .samples
             .iter()
@@ -376,6 +387,23 @@ mod tests {
         // 10 s later the 20 ms sample has left the base.
         s.add(31 * MS, t0 + 10_250 * MS);
         assert_eq!(s.rise_us(t0 + 10_200 * MS, t0 + 10_250 * MS), 1_000);
+    }
+
+    #[test]
+    fn an_interval_without_a_sample_may_take_the_newest() {
+        let mut s = RttSamples::default();
+        let t0 = Instant::now();
+        s.add(20 * MS, t0);
+        s.add(32 * MS, t0 + 190 * MS);
+        // No sample in 200..300 ms: the newest is 110 ms old.
+        let (since, now) = (t0 + 200 * MS, t0 + 300 * MS);
+        assert_eq!(s.rise_us_or_newest(since, now, 250 * MS), 12_000);
+        assert_eq!(s.rise_us_or_newest(since, now, 100 * MS), 0, "too old");
+        assert_eq!(s.rise_us_or_newest(since, now, Duration::ZERO), 0, "no fallback");
+        assert_eq!(s.rise_us(since, now), 0);
+        // A sample of its own wins over the newest from before.
+        s.add(21 * MS, t0 + 250 * MS);
+        assert_eq!(s.rise_us_or_newest(since, now, 250 * MS), 1_000);
     }
 
     #[test]

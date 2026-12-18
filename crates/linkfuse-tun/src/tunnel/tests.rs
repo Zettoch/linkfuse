@@ -2584,3 +2584,104 @@ async fn a_control_message_before_the_hello_answer_is_dropped_unopened() {
     r.net.push_control(&Control::Hello { features: Features::ALL_08 });
     assert!(r.yield_until(|r| features(r) == Features::ALL_08).await, "{:?}", r.client.state());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Priority: the download reports of a plain download (Task 12).
+// ---------------------------------------------------------------------------------------------
+
+impl Rig {
+    /// A plain download for `time`: `per_step` packets of 1,400 bytes from the server's device
+    /// each 10 ms (1.1 Mbit/s for each packet per step).
+    async fn plain_download(&mut self, time: Duration, per_step: u32) {
+        let start = Instant::now();
+        let mut seq = 0;
+        while start.elapsed() < time {
+            for _ in 0..per_step {
+                self.server.dev.inject(&flow_down(seq, 1400)).await.expect("inject");
+                seq += 1;
+            }
+            self.step(Duration::from_millis(10)).await;
+            self.adapter_packets();
+        }
+    }
+}
+
+/// The times of the datagrams of `kind` sent on `ip` from `from` on.
+fn times_of(r: &Rig, ip: Ipv4Addr, kind: Kind, from: Instant) -> Vec<Instant> {
+    r.net.sent_of(ip, kind).iter().map(|s| s.at).filter(|&at| at >= from).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn priority_on_offers_the_priority_feature() {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    assert!(r.features().is_some_and(|f| f.contains(Features::PRIORITY)));
+    // Off: not offered, so the server never limits; the other features stay.
+    let options = ClientOptions { priority: false, ..ClientOptions::default() };
+    let mut r = Rig::build_with(true, options, false).await;
+    r.wait_up_on("home", 2 * SEC).await;
+    let want = Features::ALL_08.without(Features::PRIORITY);
+    r.wait_until(SEC, |r| r.features() == Some(want)).await.expect("the features without priority");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_download_brings_reports_and_fast_keepalives_with_priority_on() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let control = r.net.sent(HOME, Kind::Control);
+    // 4 packets each 10 ms: about 4.5 Mbit/s, plain (no bonding, no copies).
+    let from = Instant::now();
+    r.plain_download(2 * SEC, 4).await;
+    let reports = times_of(&r, HOME, Kind::Control, from);
+    assert!((17..=21).contains(&reports.len()), "{} reports in 2 s: one each 100 ms", reports.len());
+    for w in reports.windows(2) {
+        let gap = w[1] - w[0];
+        assert!(near(gap, Duration::from_millis(100), Duration::from_millis(15)), "{reports:?}");
+    }
+    let keepalives = times_of(&r, HOME, Kind::Keepalive, from + SEC / 2);
+    assert!((13..=16).contains(&keepalives.len()), "{} keep-alives in 1.5 s: one each 100 ms", keepalives.len());
+    assert!(r.plans().is_empty(), "no plan: nothing bonded");
+    assert_eq!(r.net.sent(PHONE, Kind::Control), 0);
+    // A second after it ends, the reports stop and the keep-alives slow down again.
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let control_after = r.net.sent(HOME, Kind::Control);
+    let quiet = Instant::now();
+    r.run_for(5 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), control_after, "no reports when idle");
+    let keepalives = times_of(&r, HOME, Kind::Keepalive, quiet);
+    assert!(keepalives.len() <= 21, "{} keep-alives in 5 s: one each 250 ms again", keepalives.len());
+    assert!(control_after > control);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_download_brings_no_reports_with_priority_off() {
+    let options = ClientOptions { priority: false, ..ClientOptions::default() };
+    let mut r = Rig::build_with(false, options, false).await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(3 * SEC, Duration::from_millis(50)).await;
+    let control = r.net.sent(HOME, Kind::Control);
+    let from = Instant::now();
+    r.plain_download(2 * SEC, 4).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), control, "no reports");
+    let keepalives = times_of(&r, HOME, Kind::Keepalive, from);
+    assert!(keepalives.len() <= 9, "{} keep-alives in 2 s of traffic: only when idle", keepalives.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trickle_of_plain_packets_is_not_a_download() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let control = r.net.sent(HOME, Kind::Control);
+    // 600 bytes each 10 ms: half a megabit a second, below the 1 Mbit/s that makes a download.
+    let start = Instant::now();
+    let mut seq = 0;
+    while start.elapsed() < 2 * SEC {
+        r.server.dev.inject(&flow_down(seq, 600)).await.expect("inject");
+        seq += 1;
+        r.step(Duration::from_millis(10)).await;
+        r.adapter_packets();
+    }
+    assert_eq!(r.net.sent(HOME, Kind::Control), control, "no reports for a trickle");
+}

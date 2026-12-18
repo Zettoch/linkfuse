@@ -88,6 +88,19 @@ const PLAN_AGAIN: u8 = 2;
 /// The PC's own queue time of an upload path: its round-trip samples over this long.
 const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
 
+/// With priority on: plain downloads on the active path of at least this many bytes in
+/// `DOWNLOAD_WINDOW` (1 Mbit/s) are a download. While one comes, a download report goes out
+/// each `MULTIPATH_TICK` and the active path gets the bonding keep-alives, so the server can
+/// see the delay rise and hold the download just under the line's speed. A download ends
+/// `FLOW_WINDOW` after its last such window.
+const DOWNLOAD_BYTES: u64 = 12_500;
+const DOWNLOAD_WINDOW: Duration = Duration::from_millis(100);
+
+/// A download report's delay rise uses the newest round-trip sample when none came in its
+/// interval, if that sample is at most this old: a keep-alive's answer may come just after the
+/// report.
+const RISE_SAMPLE_AGE: Duration = Duration::from_millis(250);
+
 /// A bonded download waits for a lower counter the paths' round-trip spread plus this.
 const HOLD_MARGIN: Duration = Duration::from_millis(10);
 
@@ -255,6 +268,10 @@ struct Client<N: Net> {
     shares: ShareMeter,
     /// Bonded or copied traffic flows until then.
     flowing_until: Option<Instant>,
+    /// With priority on, a plain download comes until then (`DOWNLOAD_BYTES`).
+    downloading_until: Option<Instant>,
+    /// The current `DOWNLOAD_WINDOW`: when it started and the plain download bytes in it.
+    download_window: (Instant, u64),
     next_tick: Instant,
     /// When the last download report went out (its queue times start there).
     last_report: Instant,
@@ -319,6 +336,8 @@ pub(crate) async fn run<N: Net>(
         delivered: Vec::new(),
         shares: ShareMeter::default(),
         flowing_until: None,
+        downloading_until: None,
+        download_window: (now, 0),
         next_tick: now,
         last_report: now,
         plan: None,
@@ -576,6 +595,15 @@ impl<N: Net> Client<N> {
             self.shares.clear();
             self.set_up();
         }
+        if self.downloading(now) {
+            // While bonded traffic flows, its tick sends the reports.
+            if !self.flowing(now) && now >= self.next_tick {
+                self.next_tick = now + MULTIPATH_TICK;
+                self.send_report(now);
+            }
+        } else {
+            self.downloading_until = None;
+        }
         self.reorder.poll(now.into_std(), &mut self.delivered);
         self.deliver();
         if self.queued > 0 {
@@ -637,7 +665,7 @@ impl<N: Net> Client<N> {
             at(h.next);
         }
         if self.features.is_some() {
-            if let Some(until) = self.flowing_until {
+            for until in [self.flowing_until, self.downloading_until].into_iter().flatten() {
                 at(until);
                 if until > now {
                     at(self.next_tick);
@@ -661,9 +689,13 @@ impl<N: Net> Client<N> {
 
     fn role(&self, i: usize, now: Instant) -> Role {
         let p = &self.paths[i];
+        let active = Some(p.link.id) == self.active;
         if self.flowing(now) && (self.bonding_ids.contains(&p.id) || self.copies.contains(&p.id)) {
             Role::Bonding
-        } else if Some(p.link.id) == self.active {
+        } else if active && self.downloading(now) {
+            // A round-trip sample for each download report, also while data comes.
+            Role::Bonding
+        } else if active {
             Role::Active
         } else {
             Role::Standby {
@@ -1067,7 +1099,18 @@ impl<N: Net> Client<N> {
         h.sent += 1;
         h.next = now + HELLO_EVERY;
         if let Some(i) = self.active_index() {
-            self.send_control(i, &Control::Hello { features: Features::ALL_08 }, now);
+            let features = self.offered();
+            self.send_control(i, &Control::Hello { features }, now);
+        }
+    }
+
+    /// The features this PC offers in its `Hello`: all of 0.8's, but `PRIORITY` only with
+    /// priority on (the server then holds downloads by their delay).
+    fn offered(&self) -> Features {
+        if self.options.priority {
+            Features::ALL_08
+        } else {
+            Features::ALL_08.without(Features::PRIORITY)
         }
     }
 
@@ -1089,6 +1132,8 @@ impl<N: Net> Client<N> {
         self.down = DownCounts::default();
         self.shares.clear();
         self.flowing_until = None;
+        self.downloading_until = None;
+        self.download_window.1 = 0;
         self.plan = None;
         self.plan_again = 0;
         self.bonding_ids.clear();
@@ -1218,6 +1263,7 @@ impl<N: Net> Client<N> {
                     self.note_flowing(now);
                 } else if Some(self.paths[i].link.id) == self.active {
                     self.path_confirmed = true;
+                    self.note_download(datagram.len(), now);
                 } else if self.path_confirmed {
                     self.need_path_active(now);
                 }
@@ -1327,7 +1373,8 @@ impl<N: Net> Client<N> {
         if self.features.is_some() {
             return;
         }
-        let features = features.intersection(Features::ALL_08);
+        // Only what this PC offered: a server answers with all it has.
+        let features = features.intersection(self.offered());
         info!(features = features.0, "the tunnel server answered Hello");
         self.features = Some(features);
         self.shared.set_features(features);
@@ -1460,10 +1507,43 @@ impl<N: Net> Client<N> {
         let was = self.flowing(now);
         self.flowing_until = Some(now + FLOW_WINDOW);
         if !was {
-            // The first report covers the flow only: the bytes from before are left out.
+            // The first report covers the flow only: the bytes from before are left out. A
+            // download's reports already go: they carry on.
+            if !self.downloading(now) {
+                let _ = self.down.take_report(|_| 0);
+                self.last_report = now;
+            }
+            self.multipath_tick(now);
+        }
+    }
+
+    fn downloading(&self, now: Instant) -> bool {
+        self.downloading_until.is_some_and(|t| now < t)
+    }
+
+    /// A plain download datagram of `len` bytes came on the active path. With `PRIORITY`,
+    /// enough of them in one `DOWNLOAD_WINDOW` are a download: its reports start at once
+    /// (the first one a tick later, with the bytes from before left out), and the active path
+    /// gets the bonding keep-alives.
+    fn note_download(&mut self, len: usize, now: Instant) {
+        if !self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
+            return;
+        }
+        let (start, bytes) = &mut self.download_window;
+        if now.saturating_duration_since(*start) >= DOWNLOAD_WINDOW {
+            *start = now;
+            *bytes = 0;
+        }
+        *bytes = bytes.saturating_add(len as u64);
+        if *bytes < DOWNLOAD_BYTES {
+            return;
+        }
+        let was = self.downloading(now);
+        self.downloading_until = Some(now + FLOW_WINDOW);
+        if !was && !self.flowing(now) {
             let _ = self.down.take_report(|_| 0);
             self.last_report = now;
-            self.multipath_tick(now);
+            self.next_tick = now + MULTIPATH_TICK;
         }
     }
 
@@ -1629,11 +1709,17 @@ impl<N: Net> Client<N> {
         }
         let at = now.into_std();
         let paths = &self.paths;
+        // With priority on, an interval without a sample of its own takes the newest one.
+        let fallback = if self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
+            RISE_SAMPLE_AGE
+        } else {
+            Duration::ZERO
+        };
         let rise = |id: u8| {
             paths
                 .iter()
                 .find(|p| p.id == id)
-                .map_or(0, |p| p.rtts.rise_us(since, at))
+                .map_or(0, |p| p.rtts.rise_us_or_newest(since, at, fallback))
         };
         let entries = self.down.take_report(rise);
         if entries.is_empty() {

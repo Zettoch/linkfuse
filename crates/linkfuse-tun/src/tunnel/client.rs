@@ -691,7 +691,14 @@ impl<N: Net> Client<N> {
     fn role(&self, i: usize, now: Instant) -> Role {
         let p = &self.paths[i];
         let active = Some(p.link.id) == self.active;
-        if self.flowing(now) && (self.bonding_ids.contains(&p.id) || self.copies.contains(&p.id)) {
+        // The active path without a round-trip time is timed too while bonded or copied
+        // traffic flows: as the active path it would wait for idle, which a game's steady
+        // answers never give, and without a round-trip time it takes no bonded packets or
+        // copies once another path has one.
+        let timed = self.bonding_ids.contains(&p.id)
+            || self.copies.contains(&p.id)
+            || (active && p.health.srtt().is_none());
+        if self.flowing(now) && timed {
             Role::Bonding
         } else if active && self.downloading(now) {
             // A round-trip sample for each download report, also while data comes.

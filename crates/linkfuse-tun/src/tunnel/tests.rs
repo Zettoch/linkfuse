@@ -69,6 +69,8 @@ struct ShimState {
     slow_responses: Mutex<HashMap<Ipv4Addr, Duration>>,
     /// Datagrams of these kinds that the client sends are lost (a 0.7 server drops `Control`).
     lost_kinds: Mutex<HashSet<u8>>,
+    /// Datagrams of these kinds that the client sends on these links are lost.
+    lost_on_link: Mutex<HashSet<(Ipv4Addr, u8)>>,
     /// The sockets of these links fail from now on.
     failed_links: Mutex<HashSet<Ipv4Addr>>,
     /// What the client sends on these links leaves this much later.
@@ -201,6 +203,16 @@ impl ShimNet {
         self.state.lost_kinds.lock().expect("lock").insert(kind as u8);
     }
 
+    /// Datagrams of `kind` that the client sends on `ip` are lost (`on`) or not.
+    fn lose_kind_on(&self, ip: Ipv4Addr, kind: Kind, on: bool) {
+        let mut lost = self.state.lost_on_link.lock().expect("lock");
+        if on {
+            lost.insert((ip, kind as u8));
+        } else {
+            lost.remove(&(ip, kind as u8));
+        }
+    }
+
     /// The flags of each datagram of `kind` that reached the client on `ip`.
     fn arrived(&self, ip: Ipv4Addr, kind: Kind) -> Vec<u8> {
         let arrived = self.state.arrived.lock().expect("lock");
@@ -303,7 +315,8 @@ impl PathSocket for ShimSocket {
         if self.state.refused.lock().expect("lock").contains(&self.local) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        let lose_kind = self.state.lost_kinds.lock().expect("lock").contains(&kind);
+        let lose_kind = self.state.lost_kinds.lock().expect("lock").contains(&kind)
+            || self.state.lost_on_link.lock().expect("lock").contains(&(self.local, kind));
         let lose = lose_kind
             || kind == Kind::PathActive as u8
                 && self
@@ -2315,6 +2328,55 @@ async fn twice_sends_one_datagram_on_two_links() {
     let mut up: Vec<u32> = r.device_packets().await.iter().map(|p| seq_of(p)).collect();
     up.sort_unstable();
     assert_eq!(up, (0..20).collect::<Vec<_>>(), "each packet delivered once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_game_that_never_pauses_still_gets_copies_when_the_first_keepalive_was_lost() {
+    // Found by the multipath simulation (tests/docker/multipath): on a line with loss, the
+    // home line's first keep-alive answer was lost, then a game's answers came every 20 ms.
+    // The active path waits for idle before a keep-alive, so it never got a round-trip time
+    // while the phone had one, and copies need one on both paths: no copies for good.
+    let mut r = Rig::build(false).await;
+    // Home's keep-alives are lost from the start; the phone's are answered.
+    r.net.lose_kind_on(HOME, Kind::Keepalive, true);
+    r.wait_up_on("home", 2 * SEC).await;
+    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.device_packets().await;
+    r.adapter_packets();
+    let copies = |r: &Rig, ip| {
+        let flags = Flags::TWICE.union(Flags::COPY).0;
+        r.net.sent_of(ip, Kind::Data).iter().filter(|s| s.flags == flags).count()
+    };
+    let mut seq = 0;
+    let mut game = |r: &Rig| {
+        let _ = r.client().send(&up_packet(seq), TWICE);
+        seq += 1;
+        seq
+    };
+    // The game starts; its answers keep the home line busy.
+    let start = Instant::now();
+    while start.elapsed() < 2 * SEC {
+        let s = game(&r);
+        r.server.dev.inject(&down_packet(s)).await.expect("inject");
+        r.step(Duration::from_millis(20)).await;
+    }
+    assert!(!r.net.arrived(PHONE, Kind::Keepalive).is_empty(), "the phone has a round-trip time");
+    // Home's keep-alives get through again. The game goes on, never pausing: within a second
+    // home has a round-trip time, and every game packet goes on both links.
+    r.net.lose_kind_on(HOME, Kind::Keepalive, false);
+    let mut before = None;
+    let start = Instant::now();
+    while start.elapsed() < 3 * SEC {
+        if before.is_none() && start.elapsed() >= SEC {
+            before = Some((copies(&r, HOME), copies(&r, PHONE)));
+        }
+        let s = game(&r);
+        r.server.dev.inject(&down_packet(s)).await.expect("inject");
+        r.step(Duration::from_millis(20)).await;
+    }
+    let before = before.expect("counted after a second");
+    let after = (copies(&r, HOME), copies(&r, PHONE));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (100, 100), "copies before {before:?}, after {after:?}");
 }
 
 #[tokio::test(start_paused = true)]

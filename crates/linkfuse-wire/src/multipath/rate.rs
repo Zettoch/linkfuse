@@ -55,6 +55,11 @@ const RISE_FACTOR: f64 = 1.1;
 /// Below it the sender, not the path, set the pace, so the rate does not change.
 const BUSY_SHARE: f64 = 0.5;
 
+/// A full report counts as "speed found" only when the sender sent at least this share of what
+/// the rate allowed: one lost packet or late interval of light traffic says nothing about the
+/// line's speed. Lower than `BUSY_SHARE`: a paced upload may stay under that on a full line.
+const FOUND_SHARE: f64 = 0.25;
+
 /// A pause in sending longer than this ends the measurement. It starts again at the next send.
 const IDLE: Duration = Duration::from_secs(1);
 
@@ -64,7 +69,7 @@ const IDLE: Duration = Duration::from_secs(1);
 pub struct PathRate {
     rate: u64,
     full: bool,
-    /// Some report showed the path full.
+    /// Some report of real load (`FOUND_SHARE`) showed the path full.
     found: bool,
     /// Where the interval of the next report starts: the last report, or the first send after
     /// a pause. `None` before either.
@@ -124,9 +129,11 @@ impl PathRate {
         let datagrams = u64::from(r.packets) + u64::from(r.lost);
         let lossy = r.lost > 0 && r.lost as f64 > FULL_LOSS * datagrams as f64;
         self.full = lossy || r.owd_rise_us > FULL_OWD_RISE_US;
-        self.found |= self.full;
+        let sent_bits = sent as f64 * 8.0;
+        let allowed_bits = self.rate as f64 * secs;
+        self.found |= self.full && sent_bits >= FOUND_SHARE * allowed_bits;
         // An interval the sender did not fill says nothing about the path's speed.
-        let busy = sent as f64 * 8.0 >= BUSY_SHARE * self.rate as f64 * secs;
+        let busy = sent_bits >= BUSY_SHARE * allowed_bits;
         if !busy {
             return;
         }
@@ -145,8 +152,9 @@ impl PathRate {
         self.rate
     }
 
-    /// True once any report showed the path full: the rate met the line's speed. Before that,
-    /// the rate only climbs from `START_RATE_BPS`, and the line may carry far more.
+    /// True once a report of real load (at least a quarter of the rate) showed the path full:
+    /// the rate met the line's speed. Before that, the rate only climbs from `START_RATE_BPS`,
+    /// and the line may carry far more.
     pub fn is_found(&self) -> bool {
         self.found
     }
@@ -264,6 +272,32 @@ mod tests {
                 owd_rise as u32,
             )
         }
+    }
+
+    #[test]
+    fn only_a_full_report_of_real_load_finds_the_speed() {
+        let t0 = Instant::now();
+        // 100 ms at 10 Mbit/s is 125,000 bytes; a quarter of that is real load.
+        let found = |sent: usize, lost: u32, rise: u32| {
+            let mut r = PathRate::new();
+            r.on_sent(sent, t0);
+            r.on_report(&report(sent as u64, 17, lost, rise), t0 + 100 * MS);
+            assert_eq!(r.is_full(), lost > 0 || rise > 5_000);
+            r.is_found()
+        };
+        for (lost, rise) in [(1, 0), (0, 6_000)] {
+            assert!(!found(25_000, lost, rise), "2 Mbit/s, lost {lost}, rise {rise}");
+            assert!(!found(31_249, lost, rise), "just below, lost {lost}, rise {rise}");
+            assert!(found(31_250, lost, rise), "a quarter, lost {lost}, rise {rise}");
+        }
+        assert!(!found(125_000, 0, 0), "a clean report");
+        // Once found, a light or clean report does not take it back.
+        let mut r = PathRate::new();
+        r.on_sent(125_000, t0);
+        r.on_report(&report(125_000, 90, 0, 6_000), t0 + 100 * MS);
+        r.on_sent(1_000, t0 + 100 * MS);
+        r.on_report(&report(1_000, 1, 0, 0), t0 + 200 * MS);
+        assert!(r.is_found());
     }
 
     #[test]

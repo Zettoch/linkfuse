@@ -13,7 +13,7 @@
 //!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
 //!   head of a queue has waited more than 5 ms, and that has lasted 200 ms without a break.
 //!   A burst such as a web page, or one full read of the server, stays off it. So does the
-//!   first ramp of the uncapped paths' rates: until a report showed each of them full, packets
+//!   first ramp of the uncapped paths' rates: until a report of real load showed each of them full, packets
 //!   wait for the rate, not for the line. Once on, overflow stays on for at least 1 s, and
 //!   until the bonded bytes offered over the last second fit in 90 % of the uncapped paths'
 //!   rates. While on, a capped path takes a packet only when such a head has waited more than
@@ -1723,6 +1723,30 @@ mod tests {
             let sent = run_on_line(&mut s, t0, 20, 60 * MBIT, 20 * MBIT);
             assert!(sent[2] > 0, "the phone never helped (limits {limits})");
         }
+    }
+
+    #[test]
+    fn a_bad_report_of_light_traffic_does_not_end_the_first_ramp() {
+        // Light browsing on a jittery line, then the download of the test above: one lost
+        // packet, or one late interval, says nothing about the speed of the line.
+        let t0 = Instant::now();
+        let start = t0 + 100 * MS;
+        let mut on_phone = Vec::new();
+        for (lost, owd_rise_us) in [(0, 0), (1, 0), (0, 6_000)] {
+            let after_light = |line_bps: u64| {
+                let mut s = Scheduler::new(true);
+                s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+                let light = run(&mut s, t0, 100 * MS, 2 * MBIT, 1400, Flags::BONDED)[1];
+                let packets = (light / 1400) as u32 - lost;
+                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us };
+                s.on_report(1, &report, start);
+                run_on_line(&mut s, start, 40, 60 * MBIT, line_bps)[2]
+            };
+            on_phone.push((lost, owd_rise_us, after_light(100 * MBIT)));
+            // On a 20 Mbit/s line the same download does fill it: the phone helps.
+            assert!(after_light(20 * MBIT) > 0, "lost {lost}, rise {owd_rise_us}: the phone never helped");
+        }
+        assert!(on_phone.iter().all(|&(.., bytes)| bytes == 0), "(lost, rise, bytes on the phone): {on_phone:?}");
     }
 
     #[test]

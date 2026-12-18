@@ -2415,19 +2415,22 @@ impl Download {
             _ => None,
         };
         let mut unpaced = 0;
-        while datagrams < BATCH {
-            let next = match (binding, now) {
-                (Some(path), Some(now)) => self.next_limited(path, now),
-                _ => self.urgent.pop_front().or_else(|| self.bulk.pop_front()),
-            };
-            let Some((packet, flags)) = next else {
-                break;
-            };
-            if binding.is_none() {
-                unpaced += packet.len;
+        if let (Some(path), Some(now)) = (binding, now) {
+            while datagrams < BATCH
+                && let Some((packet, flags)) = self.next_limited(path, now)
+            {
+                self.chunk.push(Item::Device(packet, flags));
+                datagrams += 1;
             }
-            self.chunk.push(Item::Device(packet, flags));
-            datagrams += 1;
+        } else {
+            for queue in [&mut self.urgent, &mut self.bulk] {
+                let n = queue.len().min(BATCH.saturating_sub(datagrams));
+                self.chunk.extend(queue.drain(..n).map(|(packet, flags)| {
+                    unpaced += packet.len;
+                    Item::Device(packet, flags)
+                }));
+                datagrams += n;
+            }
         }
         if let (Some(path), Some(now), None) = (limited, now, binding)
             && unpaced > 0

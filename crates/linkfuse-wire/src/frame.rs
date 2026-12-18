@@ -162,9 +162,12 @@ impl Header {
 
     /// Appends the 16 header bytes to `out`.
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&[self.version, self.kind as u8, self.path, self.flags.0]);
-        out.extend_from_slice(&self.session.to_be_bytes());
-        out.extend_from_slice(&self.counter.to_be_bytes());
+        // One append, not one per field: this runs for every datagram.
+        let mut bytes = [0u8; HEADER_LEN];
+        bytes[..4].copy_from_slice(&[self.version, self.kind as u8, self.path, self.flags.0]);
+        bytes[4..8].copy_from_slice(&self.session.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.counter.to_be_bytes());
+        out.extend_from_slice(&bytes);
     }
 }
 

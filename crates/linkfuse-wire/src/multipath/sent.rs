@@ -139,7 +139,13 @@ impl SentLog {
 
 impl PathLog {
     fn push(&mut self, counter: u64) {
-        // Usually the newest: then it goes at the end. Else its place from the end.
+        if self.ring.back().is_some_and(|&c| c < counter) {
+            // Usually the newest: it goes at the end.
+            self.ring.push_back(counter);
+            self.trim();
+            return;
+        }
+        // Its place, from the end.
         let at = self
             .ring
             .iter()
@@ -154,6 +160,11 @@ impl PathLog {
             return;
         }
         self.ring.insert(at, counter);
+        self.trim();
+    }
+
+    /// Keeps the ring at `SENT_LOG` counters: the oldest goes.
+    fn trim(&mut self) {
         if self.ring.len() > SENT_LOG
             && let Some(c) = self.ring.pop_front()
         {

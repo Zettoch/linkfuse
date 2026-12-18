@@ -56,8 +56,13 @@ const RISE_FACTOR: f64 = 1.1;
 const BUSY_SHARE: f64 = 0.5;
 
 /// A full report counts as "speed found" only when the sender sent at least this share of what
-/// the rate allowed: one lost packet or late interval of light traffic says nothing about the
-/// line's speed. Lower than `BUSY_SHARE`: a paced upload may stay under that on a full line.
+/// it was allowed to send (the rate, or the delay limit if that is lower): one lost packet or
+/// late interval of light traffic says nothing about the line's speed. Lower than `BUSY_SHARE`:
+/// a paced upload may stay under that on a full line.
+///
+/// Accepted: late reports also set the delay limit. So with limits on, three or more of them in
+/// a row during light traffic can count as found. The line did show a queue then, and a little
+/// data on a capped link is better than no help for a slow line.
 const FOUND_SHARE: f64 = 0.25;
 
 /// A pause in sending longer than this ends the measurement. It starts again at the next send.
@@ -117,6 +122,12 @@ impl PathRate {
     /// first send after a pause. A report with no such time (the first one before any send)
     /// only starts the measurement.
     pub fn on_report(&mut self, r: &ReportInterval, now: Instant) {
+        self.on_report_limited(r, None, now);
+    }
+
+    /// Like `on_report`, for a path whose sender was also held at `limit_bps` (its delay limit)
+    /// in the interval. A slow line may be held far below a rate that is still at its start.
+    pub fn on_report_limited(&mut self, r: &ReportInterval, limit_bps: Option<u64>, now: Instant) {
         let interval = self
             .start
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
@@ -130,10 +141,10 @@ impl PathRate {
         let lossy = r.lost > 0 && r.lost as f64 > FULL_LOSS * datagrams as f64;
         self.full = lossy || r.owd_rise_us > FULL_OWD_RISE_US;
         let sent_bits = sent as f64 * 8.0;
-        let allowed_bits = self.rate as f64 * secs;
-        self.found |= self.full && sent_bits >= FOUND_SHARE * allowed_bits;
+        let allowed_bps = limit_bps.map_or(self.rate, |limit| limit.min(self.rate));
+        self.found |= self.full && sent_bits >= FOUND_SHARE * allowed_bps as f64 * secs;
         // An interval the sender did not fill says nothing about the path's speed.
-        let busy = sent_bits >= BUSY_SHARE * allowed_bits;
+        let busy = sent_bits >= BUSY_SHARE * self.rate as f64 * secs;
         if !busy {
             return;
         }
@@ -152,9 +163,9 @@ impl PathRate {
         self.rate
     }
 
-    /// True once a report of real load (at least a quarter of the rate) showed the path full:
-    /// the rate met the line's speed. Before that, the rate only climbs from `START_RATE_BPS`,
-    /// and the line may carry far more.
+    /// True once a report of real load (at least a quarter of what the sender was allowed to
+    /// send) showed the path full: the rate met the line's speed. Before that, the rate only
+    /// climbs from `START_RATE_BPS`, and the line may carry far more.
     pub fn is_found(&self) -> bool {
         self.found
     }
@@ -298,6 +309,26 @@ mod tests {
         r.on_sent(1_000, t0 + 100 * MS);
         r.on_report(&report(1_000, 1, 0, 0), t0 + 200 * MS);
         assert!(r.is_found());
+    }
+
+    #[test]
+    fn the_share_of_a_limited_path_is_that_of_its_limit() {
+        let t0 = Instant::now();
+        // 2 Mbit/s for 100 ms, with the rate at its start of 10 Mbit/s.
+        let after = |limit: Option<u64>, rise: u32| {
+            let mut r = PathRate::new();
+            r.on_sent(25_000, t0);
+            r.on_report_limited(&report(25_000, 18, 0, rise), limit, t0 + 100 * MS);
+            (r.is_found(), r.rate_bps())
+        };
+        assert_eq!(after(None, 6_000), (false, START_RATE_BPS));
+        // Held at 2 Mbit/s: all it was allowed to send. The rate itself does not change.
+        assert_eq!(after(Some(2_000_000), 6_000), (true, START_RATE_BPS));
+        assert_eq!(after(Some(8_000_000), 6_000), (true, START_RATE_BPS));
+        assert_eq!(after(Some(8_000_001), 6_000), (false, START_RATE_BPS));
+        // A limit above the rate changes nothing, and neither does a clean report.
+        assert_eq!(after(Some(50_000_000), 6_000), (false, START_RATE_BPS));
+        assert_eq!(after(Some(2_000_000), 0), (false, START_RATE_BPS));
     }
 
     #[test]

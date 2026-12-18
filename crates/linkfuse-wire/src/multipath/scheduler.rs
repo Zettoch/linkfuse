@@ -13,14 +13,14 @@
 //!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
 //!   head of a queue has waited more than 5 ms, and that has lasted 200 ms without a break.
 //!   A burst such as a web page, or one full read of the server, stays off it. So does the
-//!   first ramp of the uncapped paths' rates: until a report of real load showed each of them full, packets
-//!   wait for the rate, not for the line. Once on, overflow stays on for at least 1 s, and
-//!   until the bonded bytes offered over the last second fit in 90 % of the uncapped paths'
-//!   rates. While on, a capped path takes a packet only when such a head has waited more than
-//!   5 ms and no uncapped bucket has the tokens. With one
-//!   bondable path there is no bonding and no pacing: the packet goes on that path. With no
-//!   uncapped bondable path there is no bonding either: the packet goes on the active path,
-//!   like a plain one, so a phone never carries a bonded flow alone.
+//!   first ramp of the uncapped paths' rates: until a report of real load showed each of them
+//!   full, packets wait for the rate, not for the line. Once on, overflow stays on for at
+//!   least 1 s, and until the bonded bytes offered over the last second fit in 90 % of the
+//!   uncapped paths' rates. While on, a capped path takes a packet only when such a head has
+//!   waited more than 5 ms and no uncapped bucket has the tokens. With one bondable path there
+//!   is no bonding and no pacing: the packet goes on that path. With no uncapped bondable path
+//!   there is no bonding either: the packet goes on the active path, like a plain one, so a
+//!   phone never carries a bonded flow alone.
 //!
 //! The flags come out as they went in: they tell the other end how to treat the flow.
 //!
@@ -411,7 +411,9 @@ impl Scheduler {
     pub fn on_report(&mut self, path: u8, r: &ReportInterval, now: Instant) {
         let limits = self.limits;
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
-            s.rate.on_report(r, now);
+            // The limit that held while the packets of this report went out.
+            let held = s.limit.limit_bps().filter(|_| limits);
+            s.rate.on_report_limited(r, held, now);
             if limits {
                 s.limit.on_report(r, now);
             }
@@ -1747,6 +1749,95 @@ mod tests {
             assert!(after_light(20 * MBIT) > 0, "lost {lost}, rise {owd_rise_us}: the phone never helped");
         }
         assert!(on_phone.iter().all(|&(.., bytes)| bytes == 0), "(lost, rise, bytes on the phone): {on_phone:?}");
+    }
+
+    /// One TCP-like download for 20 s over home (path 1, `home_bps`, first in first out) and a
+    /// capped phone (path 2, 20 Mbit/s), both with `rtt`. Its window starts at 10 packets and
+    /// grows by one per round trip; each packet that arrives lets the next one go. Reports come
+    /// every 100 ms. Returns the bytes sent on the phone.
+    fn phone_bytes_of_a_download(limits: bool, home_bps: u64, rtt: Duration) -> u64 {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(limits);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+        let speeds = [home_bps, 20 * MBIT];
+        // Per line: when it is free again, and the packets on it: (arrival, time queued).
+        let mut free = [t0; 2];
+        let mut on_line: [VecDeque<(Instant, Duration)>; 2] = Default::default();
+        let mut acks: Vec<Instant> = Vec::new();
+        let (mut window, mut flying, mut on_phone) = (10.0f64, 0u32, 0u64);
+        let mut arrived = [(0u32, Duration::MAX); 2];
+        for i in 0..20_000u32 {
+            let now = t0 + MS * i;
+            let before = acks.len();
+            acks.retain(|&at| at > now);
+            let acked = (before - acks.len()) as u32;
+            flying -= acked;
+            window += f64::from(acked) / window;
+            while f64::from(flying) < window {
+                s.enqueue(packet(1400, 0), Flags::BONDED, now);
+                flying += 1;
+            }
+            while let Some((p, _, send)) = s.dequeue(now) {
+                let Send::One(path) = send else { panic!("{send:?}") };
+                let line = usize::from(path) - 1;
+                let queued = free[line].saturating_duration_since(now);
+                free[line] = free[line].max(now) + Duration::from_nanos(1400 * 8 * 1_000_000_000 / speeds[line]);
+                on_line[line].push_back((free[line] + rtt / 2, queued));
+                acks.push(free[line] + rtt);
+                on_phone += if path == 2 { p.len() as u64 } else { 0 };
+            }
+            for (line, packets) in on_line.iter_mut().enumerate() {
+                while packets.front().is_some_and(|&(at, _)| at <= now) {
+                    let (_, queued) = packets.pop_front().expect("a packet");
+                    arrived[line] = (arrived[line].0 + 1, arrived[line].1.min(queued));
+                }
+                if i % 100 == 99 && arrived[line].0 > 0 {
+                    let (packets, queued) = std::mem::replace(&mut arrived[line], (0, Duration::MAX));
+                    let report = ReportInterval {
+                        bytes: u64::from(packets) * 1400,
+                        packets,
+                        lost: 0,
+                        owd_rise_us: queued.as_micros() as u32,
+                    };
+                    s.on_report(line as u8 + 1, &report, now);
+                }
+            }
+        }
+        on_phone
+    }
+
+    #[test]
+    fn the_phone_helps_a_slow_line_held_at_its_delay_limit() {
+        // Home is held near 2 Mbit/s, the limit's floor: a fifth of the rate estimate, which
+        // is still at its start. That is all it was allowed to send, so the line is full.
+        let got = [40, 60, 100].map(|rtt| {
+            let bytes = phone_bytes_of_a_download(true, 2 * MBIT, MS * rtt);
+            (rtt, bytes as f64 * 8.0 / 20.0 / MBIT as f64)
+        });
+        assert!(got.iter().all(|&(_, mbit)| mbit > 2.0), "(rtt in ms, Mbit/s on the phone): {got:?}");
+    }
+
+    #[test]
+    fn a_bad_report_of_light_traffic_with_limits_on_does_not_end_the_first_ramp() {
+        // As above, with limits on: one lost packet, one late interval, or two late ones. The
+        // second one sets a limit, but that did not hold yet when its packets went out.
+        let t0 = Instant::now();
+        for (lost, rises) in [(1, &[0][..]), (0, &[6_000]), (0, &[6_000, 6_000])] {
+            let mut s = Scheduler::new(true);
+            s.set_limits(true);
+            s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+            let mut now = t0;
+            for &owd_rise_us in rises {
+                let light = run(&mut s, now, 100 * MS, 2 * MBIT, 1400, Flags::BONDED)[1];
+                now += 100 * MS;
+                let packets = (light / 1400) as u32 - lost;
+                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us };
+                s.on_report(1, &report, now);
+            }
+            let sent = run_on_line(&mut s, now, 40, 60 * MBIT, 100 * MBIT);
+            assert_eq!(sent[2], 0, "bytes on the phone, lost {lost}, rises {rises:?}");
+        }
     }
 
     #[test]

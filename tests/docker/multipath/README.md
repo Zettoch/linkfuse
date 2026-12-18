@@ -102,7 +102,11 @@ that limit, so C1 also shows that a queue on it does not put it out. With 10 and
   never makes a download slower than the best line).
 - **C3** (gate, goal 2) send twice for the echo stream, 5 % loss each way on line A: the
   stream loses less than 0.1 % of its packets over 30 seconds (1,920 packets: one lost packet
-  passes, two fail). The same stream without send twice is recorded next to it.
+  passes, two fail). Its median round trip (p50) is at most 12 ms: line A's 10 ms plus 2. Every
+  recorded run gave 10.3 or 10.4 ms, so the margin is five times what the tunnel and the containers add,
+  and leaves room for a busy PC. A stream that waited for line B one way would show about 25 ms,
+  both ways 40. Only p50 has a gate: about one packet in ten loses its copy on line A and does
+  wait for line B (p95 is about 25 ms). The same stream without send twice is recorded next to it.
 - **C5** (recorded) line A alone, priority on and then off: the echo stream's round-trip time
   idle, and during a full download (p50, p95, p99), and that download's speed. The gate for
   priority (goal 4) is the live test on the real line.
@@ -113,6 +117,8 @@ that limit, so C1 also shows that a queue on it does not put it out. With 10 and
   stream gets at most about 92 % of a line's rate: 18.4 Mbit/s of 20, 36.9 of 20 + 20.
 - The kernel is Docker's (on Windows, WSL2's), and the CPU is shared with whatever else runs.
   Numbers differ by a few percent from run to run: that is why each check runs several times.
+- C5's stream has packets of 100 to 200 bytes. With the tunnel's rule, those over 160 bytes count
+  as bulk and don't go first, so its p95 is worse than a real ping's.
 - C5's "off" rise is the line's own queue filling up (about 100 ms here, by the queue limit
   above). With priority on, the server holds the download just under the line's speed while
   the delay rises.

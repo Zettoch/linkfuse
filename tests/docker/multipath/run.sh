@@ -65,6 +65,8 @@ readonly BOND_MIN_MBIT=32
 # compared with.
 readonly SINGLE_MIN_MBIT=17
 readonly TWICE_MAX_LOSS_PCT=0.1
+# Send twice: the median round trip is at most line A's plus this many ms (README.md, C3).
+readonly TWICE_DELAY_MARGIN_MS=2
 # Bonding off: at least this share of the single line's speed, and at most this share of the
 # bytes on the second line (keep-alives only).
 readonly SAME_SHARE=0.95
@@ -126,6 +128,7 @@ is_number() { [[ "${1:-}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; }
 compare() { is_number "$1" && is_number "$3" && awk -v a="$1" -v b="$3" "BEGIN { exit !(a $2 b) }"; }
 at_least() { compare "$1" ">=" "$2" && echo true || echo false; }
 below() { compare "$1" "<" "$2" && echo true || echo false; }
+at_most() { compare "$1" "<=" "$2" && echo true || echo false; }
 # calc <number> <operator> <number>: two decimals, or "none" when a number is missing.
 calc() {
     if is_number "$1" && is_number "$3"; then
@@ -398,6 +401,10 @@ line B ${b:-none} (want < ${IDLE_LINE_SHARE} of all)"
     loss="$(field "${twice}" loss_pct)"
     gate "C3.${r}" "send twice, ${LOSS_PCT} % loss on line A: echo stream (64/s) loses < ${TWICE_MAX_LOSS_PCT} %" \
         "$(below "${loss:-100}" "${TWICE_MAX_LOSS_PCT}")" "${twice:-no result}"
+    p50="$(field "${twice}" rtt_ms_p50)"
+    want=$((FAST_RTT + TWICE_DELAY_MARGIN_MS))
+    gate "C3.${r}" "send twice: the echo stream's p50 round trip <= ${want} ms (line A's ${FAST_RTT} ms)" \
+        "$(at_most "${p50}" "${want}")" "p50 ${p50:-none} ms"
     start_sim "r${r}-once" 45 --path "${PATH_A}" --path "${PATH_B}"
     once="$(echo_stream 30)"
     end_sim "r${r}-once"

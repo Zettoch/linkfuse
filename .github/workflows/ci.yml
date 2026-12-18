@@ -2,8 +2,8 @@
 # - checks (Windows): clippy, the tests, cargo-deny and cargo-audit for the whole workspace
 #   (the same checks as docs/release-checklist.md, step 1).
 # - server-linux (Linux): the parts only Linux builds or runs. Clippy and the tests of
-#   linkfuse-server and linkfuse-wire, which cover file modes and owners, link refusal and the
-#   daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
+#   linkfuse-server (its examples too) and linkfuse-wire, which cover file modes and owners, link
+#   refusal and the daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
 #   dependencies; bash -n and shellcheck on scripts/server-install.sh, and shellcheck on the
 #   scripts of the smoke test and the multipath simulation (not their runs). No test there
 #   needs root: all run as the runner's user.
@@ -111,6 +111,11 @@ jobs:
       - name: Tests (server and wire)
         run: cargo test -p linkfuse-server -p linkfuse-wire --locked --no-fail-fast
 
+      - name: Tests (the server's examples)
+        # A plain cargo test only builds them: the benchmark, the smoke test's client and the
+        # multipath simulation's client have tests of their own.
+        run: cargo test -p linkfuse-server --examples --locked --no-fail-fast
+
       - name: The server's Linux dependencies (cargo-deny)
         # deny.toml lists Windows targets only, so the Windows job never sees these.
         run: cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-unknown-linux-gnu --exclude-dev check
@@ -123,4 +128,5 @@ jobs:
         run: |
           shellcheck --version
           shellcheck scripts/server-install.sh tests/docker/server-smoke/run.sh tests/docker/server-smoke/init.sh \
+            tests/docker/server-smoke/buffers.sh \
             tests/docker/multipath/run.sh tests/docker/multipath/init.sh

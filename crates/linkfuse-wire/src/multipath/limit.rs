@@ -139,6 +139,12 @@ impl DelayLimit {
         self.limit
     }
 
+    /// True when the limit counts at `now`: there is one, and it is not stale.
+    /// Without that, `ready_at` is always `now`.
+    pub fn binds(&self, now: Instant) -> bool {
+        self.limit.is_some() && !self.stale(now)
+    }
+
     /// Counts a packet of `bytes` sent on the path at `now`, paced or not. With a limit it
     /// takes its tokens: at most down to the debt floor. After a pause, or without a report
     /// for too long, the limit goes first.
@@ -507,8 +513,11 @@ mod tests {
         // Without a send meanwhile, the stale limit holds nothing either.
         let mut l = DelayLimit::new();
         let now = limited(&mut l, Instant::now());
+        assert!(l.binds(now));
         let later = now + Duration::from_millis(1100);
         assert_eq!(l.ready_at(1_000_000, Class::Bulk, later), later);
+        assert!(!l.binds(later), "stale: it no longer counts");
+        assert!(!DelayLimit::new().binds(now));
     }
 
     #[test]

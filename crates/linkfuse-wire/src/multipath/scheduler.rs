@@ -410,6 +410,12 @@ impl Scheduler {
         self.limit_of(path).and_then(DelayLimit::limit_bps)
     }
 
+    /// True when the limit of `path` counts at `now` (`DelayLimit::binds`).
+    /// Without that, `plain_ready_at` is `now` for every packet.
+    pub fn limit_binds(&self, path: u8, now: Instant) -> bool {
+        self.limit_of(path).is_some_and(|limit| limit.binds(now))
+    }
+
     /// When a packet of `len` bytes and `class` that does not go through the queues may go on
     /// `path`, from `now` on: at once without limits or without a limit on the path.
     pub fn plain_ready_at(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {

@@ -28,7 +28,8 @@
 //!   packets through the tunnel for `--seconds`. `--bond`: every packet is bonded (a bonded app
 //!   list of all apps). `--twice`: UDP packets to port 7 are sent twice and are a game (the
 //!   echo stream). It prints `INFO READY` once the server answered `Hello`, `INFO` lines with
-//!   `--stats`, and an `INFO TOTAL` line per path at the end.
+//!   `--stats`, and per path at the end `INFO LEFTOUT` (how often and how long it
+//!   was left out of bonding while traffic flowed) and `INFO TOTAL` (its bytes).
 //! - `echo` sends a game-like UDP stream (100 to 200 bytes, `--rate` packets per second,
 //!   default 64) to a UDP echo server through the normal network, and prints one `RESULT` line:
 //!   what was lost, and the round-trip times.
@@ -747,9 +748,32 @@ struct Client {
     plan_again: u8,
     bonding_ids: Vec<u8>,
     copies: Vec<u8>,
+    /// For the statistics: how often each path was left out of bonding.
+    left_out: Vec<LeftOut>,
     to_tun: mpsc::Sender<Vec<u8>>,
     /// Packets the TUN queue had no room for.
     dropped: u64,
+}
+
+/// How often and how long a living path with a round-trip time was out of the bonding set while
+/// bonded or copied traffic flowed. Not part of the PC client: only for the statistics.
+#[derive(Debug, Clone, Default)]
+struct LeftOut {
+    times: u32,
+    total: Duration,
+    /// Since when it is out, as last counted.
+    since: Option<Instant>,
+}
+
+impl LeftOut {
+    fn note(&mut self, out: bool, now: Instant) {
+        if let Some(since) = self.since {
+            self.total += now.saturating_duration_since(since);
+        } else if out {
+            self.times += 1;
+        }
+        self.since = out.then_some(now);
+    }
 }
 
 impl Client {
@@ -807,9 +831,11 @@ impl Client {
             plan_again: 0,
             bonding_ids: Vec::new(),
             copies: Vec::new(),
+            left_out: Vec::new(),
             to_tun,
             dropped: 0,
         };
+        c.left_out = vec![LeftOut::default(); c.paths.len()];
         // The handshake's path answered.
         c.paths[0].health.on_valid();
         c.need_path_active(now);
@@ -1395,6 +1421,11 @@ impl Client {
             .iter()
             .map(|&(id, _)| id)
             .collect();
+        let flowing = self.flowing(now);
+        for (v, left) in views.iter().zip(&mut self.left_out) {
+            let out = v.alive && v.srtt.is_some() && !self.bonding_ids.contains(&v.path);
+            left.note(flowing && out, now);
+        }
         let srtts = views
             .iter()
             .filter(|v| self.bonding_ids.contains(&v.path))
@@ -1898,7 +1929,13 @@ async fn run_tunnel(opts: &Options) -> io::Result<bool> {
         },
     )
     .await;
-    for p in &c.paths {
+    for (p, left) in c.paths.iter().zip(&c.left_out) {
+        say(format!(
+            "INFO LEFTOUT path {} times {} ms {}",
+            p.id,
+            left.times,
+            left.total.as_millis()
+        ));
         say(format!(
             "INFO TOTAL path {} sent {} received {}",
             p.id, p.sent_bytes, p.received_bytes

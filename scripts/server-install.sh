@@ -259,20 +259,34 @@ fi
 
 # The server asks for 4 MiB socket buffers: with the kernel's default a fast upload lost
 # datagrams before the server could read them. The kernel gives at most net.core.rmem_max and
-# wmem_max. The script raises a lower one to 4 MiB and never lowers one. Its file has a low
-# number, so an administrator's own file comes after it and wins. A key that another sysctl
-# file sets is the administrator's: the script leaves it. A container can't change them
-# (they belong to the host): there the script leaves them and says so. A key the script set
-# before stays in its file. A second run finds them high enough and changes nothing.
+# wmem_max. The script raises a lower one to 4 MiB and never lowers one: it sets each low key
+# alone, never the whole file. Its file has a low number, so an administrator's own file comes
+# after it and wins. A key that another sysctl file sets is the administrator's: the script
+# leaves it. A container can't change them (they belong to the host): there the script leaves
+# them and says so. A key the script set before stays in its file, and is raised again when
+# it was lowered since. A second run finds them high enough and changes nothing.
 buffer_lines=""
+raise_keys=""
 for key in net.core.rmem_max net.core.wmem_max; do
     line="${key} = ${SOCKET_BUFFER}"
+    value="$(sysctl -n "${key}" 2>/dev/null || true)"
+    low=no
+    if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -lt "${SOCKET_BUFFER}" ]; then
+        low=yes
+    fi
+    # The key's file: net.core.rmem_max is /proc/sys/net/core/rmem_max.
+    writable=no
+    [ -w "/proc/sys/${key//.//}" ] && writable=yes
     if [ -f "${BUFFER_SYSCTL_FILE}" ] && grep -qxF -- "${line}" "${BUFFER_SYSCTL_FILE}"; then
         buffer_lines+="${line}"$'\n'
+        if [ "${low}" = yes ] && [ "${writable}" = yes ]; then
+            raise_keys+=" ${key}"
+        elif [ "${low}" = yes ]; then
+            say "Note: ${key} is ${value} and can't be changed here, so the script leaves it."
+        fi
         continue
     fi
-    value="$(sysctl -n "${key}" 2>/dev/null || true)"
-    if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -ge "${SOCKET_BUFFER}" ]; then
+    if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${low}" = no ]; then
         continue
     fi
     # The key as a pattern: net.core.rmem_max, or net/core/rmem_max, at the start of a line.
@@ -284,9 +298,9 @@ for key in net.core.rmem_max net.core.wmem_max; do
         say "Note: ${key} is ${value:-unknown}, set in $(printf '%s' "${others}" | head -n 1)."
         say "The script leaves it. The server works with smaller socket buffers, but a fast"
         say "upload may lose a few packets."
-    # The key's file: net.core.rmem_max is /proc/sys/net/core/rmem_max.
-    elif [[ "${value}" =~ ^[0-9]+$ ]] && [ -w "/proc/sys/${key//.//}" ]; then
+    elif [ "${low}" = yes ] && [ "${writable}" = yes ]; then
         buffer_lines+="${line}"$'\n'
+        raise_keys+=" ${key}"
     else
         say "Note: ${key} is ${value:-unknown} and can't be changed here, so the script leaves"
         say "it. The server works with smaller socket buffers, but a fast upload may lose a few"
@@ -297,8 +311,10 @@ if [ -n "${buffer_lines}" ] \
     && ! printf '%s' "${buffer_lines}" | cmp -s - "${BUFFER_SYSCTL_FILE}" 2>/dev/null; then
     printf '%s' "${buffer_lines}" >"${BUFFER_SYSCTL_FILE}"
     chmod 0644 -- "${BUFFER_SYSCTL_FILE}"
-    sysctl -q -p "${BUFFER_SYSCTL_FILE}"
 fi
+for key in ${raise_keys}; do
+    sysctl -q -w "${key}=${SOCKET_BUFFER}"
+done
 
 # Loaded by the service before it starts (ExecStartPre) and removed when it stops.
 # - The tunnel may not reach local, private or special addresses: the cloud metadata service

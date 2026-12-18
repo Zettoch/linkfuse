@@ -1092,7 +1092,11 @@ struct Server {
     measure: Measure,
     /// Counts the new client states, so a measurement from before one is not answered.
     client_state: u64,
-    /// Where the stamps of keep-alive answers count from (`keepalive::stamped`).
+    /// Where the stamps of keep-alive answers count from (`keepalive::stamped`). `Instant` is
+    /// CLOCK_MONOTONIC on Linux, which NTP may slew. A drift between this clock and the PC's
+    /// reads as a delay rise: over the 10 s the PC's rise looks back, at most 5 ms at the
+    /// kernel's 500 ppm slew limit, and usually far less. A cut needs 2 rising reports, and the
+    /// limit's no-effect guard releases a limit that a steady drift keeps cutting.
     epoch: Instant,
 }
 
@@ -1338,15 +1342,16 @@ impl Server {
             Kind::Keepalive => {
                 self.note(opened.counter, now);
                 // With `PRIORITY` the answer carries our send time too: the PC times the
-                // download direction alone with it.
-                let stamped = self
-                    .features
-                    .is_some_and(|f| f.contains(Features::PRIORITY))
-                    .then(|| {
-                        let us = now.saturating_duration_since(self.epoch).as_micros();
-                        keepalive::stamped(&self.plain, u64::try_from(us).unwrap_or(u64::MAX))
-                    })
-                    .flatten();
+                // download direction alone with it. Only when the Hello came in this
+                // keep-alive's session: after a new handshake the client may be 0.7, whose
+                // keep-alives read only the 8 bytes they sent.
+                let stamped = (self.hello_in(opened.session)
+                    && self.features.is_some_and(|f| f.contains(Features::PRIORITY)))
+                .then(|| {
+                    let us = now.saturating_duration_since(self.epoch).as_micros();
+                    keepalive::stamped(&self.plain, u64::try_from(us).unwrap_or(u64::MAX))
+                })
+                .flatten();
                 let answer = stamped.as_ref().map_or(&self.plain[..], |s| &s[..]);
                 if seal(
                     &mut self.sessions,
@@ -2238,20 +2243,29 @@ impl Download {
         let Some(limit) = self.sched.limit_bps(path) else {
             return;
         };
-        let now = (self.clock)();
-        if self
-            .head_ready(&self.bulk, Class::Bulk, path, now)
-            .is_none_or(|at| at <= now)
-        {
-            // Nothing is held: what waits goes in the next round.
-            return;
-        }
-        let budget = (limit as f64 / 8.0 * HELD_TIME.as_secs_f64()) as usize;
-        let mut bytes: usize = self.bulk.iter().map(|(p, _)| p.len).sum();
         let mut dropped = 0usize;
-        while self.bulk.len() > HELD_BULK
-            || (bytes > budget && self.bulk.len() > 1)
-            || self.urgent.len() + self.bulk.len() > HELD_MAX
+        // Held interactive packets are bounded even when no bulk waits.
+        while self.urgent.len() > HELD_MAX {
+            if let Some((packet, _)) = self.urgent.pop_front() {
+                give_back(packet.buf);
+                dropped += 1;
+            }
+        }
+        let now = (self.clock)();
+        let held = self
+            .head_ready(&self.bulk, Class::Bulk, path, now)
+            .is_some_and(|at| at > now);
+        // Without held bulk, what waits goes in the next round.
+        let budget = (limit as f64 / 8.0 * HELD_TIME.as_secs_f64()) as usize;
+        let mut bytes: usize = if held {
+            self.bulk.iter().map(|(p, _)| p.len).sum()
+        } else {
+            0
+        };
+        while held
+            && (self.bulk.len() > HELD_BULK
+                || (bytes > budget && self.bulk.len() > 1)
+                || self.urgent.len() + self.bulk.len() > HELD_MAX)
         {
             let Some((packet, _)) = self.bulk.pop_front() else {
                 break;
@@ -2259,12 +2273,6 @@ impl Download {
             bytes -= packet.len;
             give_back(packet.buf);
             dropped += 1;
-        }
-        while self.urgent.len() > HELD_MAX {
-            if let Some((packet, _)) = self.urgent.pop_front() {
-                give_back(packet.buf);
-                dropped += 1;
-            }
         }
         if dropped > 0 {
             debug!(
@@ -2394,21 +2402,35 @@ impl Download {
     /// packets, then its other packets, then what the scheduler lets go now. The device's
     /// packets came before any in the scheduler (see `Download`), so each flow keeps its order.
     /// With a limit on the return path (`limited`), a device packet goes only when the limit
-    /// allows it, and counts against it.
+    /// allows it, and counts against it. While that path has no limit in force, the packets go
+    /// as without limits and the round's bytes count once, at its end.
     fn pick(&mut self) {
         let mut datagrams = self.chunk.len();
         let limited = self.limited();
         let now = (limited.is_some() || self.scheduled > 0).then(|| (self.clock)());
+        let binding = match (limited, now) {
+            (Some(path), Some(now)) => self.sched.limit_binds(path, now).then_some(path),
+            _ => None,
+        };
+        let mut unpaced = 0;
         while datagrams < BATCH {
-            let next = match (limited, now) {
+            let next = match (binding, now) {
                 (Some(path), Some(now)) => self.next_limited(path, now),
                 _ => self.urgent.pop_front().or_else(|| self.bulk.pop_front()),
             };
             let Some((packet, flags)) = next else {
                 break;
             };
+            if binding.is_none() {
+                unpaced += packet.len;
+            }
             self.chunk.push(Item::Device(packet, flags));
             datagrams += 1;
+        }
+        if let (Some(path), Some(now), None) = (limited, now, binding)
+            && unpaced > 0
+        {
+            self.sched.charge_plain(path, unpaced, now);
         }
         let Some(now) = now.filter(|_| self.scheduled > 0) else {
             return;

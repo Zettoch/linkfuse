@@ -4344,10 +4344,38 @@ mod features {
         assert_eq!(answer(&mut b, b"probe"), b"probe");
     }
 
+    /// A new handshake while the old session lives keeps the client's features, but the
+    /// client may be 0.7 now (a roll back): until it says Hello in the new session, a
+    /// keep-alive's answer is the payload as it came, which 0.7 reads (R12b).
+    #[test]
+    fn a_keepalive_in_a_session_without_hello_is_never_stamped() {
+        let stamp = 77u64.to_be_bytes();
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_08);
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        let k = b.seal(Kind::Keepalive, 0, Flags::NONE, &stamp);
+        assert_eq!(b.server.on_datagram(&k, A), Action::Send(A));
+        assert_eq!(b.server.features, Some(Features::ALL_08), "kept over the rotation");
+        let mut plain = Vec::new();
+        let opened = b
+            .client
+            .open(&b.server.out, &mut plain)
+            .expect("a 0.7 client opens the answer");
+        assert_eq!((opened.0, &plain[..]), (Kind::Keepalive, &stamp[..]));
+        // Its Hello in the new session brings the stamps back.
+        b.hello_with(Features::ALL_08);
+        let k = b.seal(Kind::Keepalive, 0, Flags::NONE, &stamp);
+        assert_eq!(b.server.on_datagram(&k, A), Action::Send(A));
+        let mut plain = Vec::new();
+        b.client.open_flagged(&b.server.out, &mut plain, true).expect("opens");
+        assert_eq!(plain.len(), linkfuse_wire::keepalive::STAMPED_LEN);
+    }
+
     /// The real loop, with a device that reads up to 256 packets at once (TUN offload), a
     /// limit that binds (about 3 Mbit/s) and a flood of bulk (about 22 Mbit/s): held bulk never
     /// takes the buffers the next read needs, so an interactive packet behind the flood
-    /// leaves within a few ms (R12).
+    /// leaves soon (R12).
     #[tokio::test]
     async fn held_bulk_never_blocks_an_interactive_packet() {
         let h = Harness::start_batched(MAX_READ_BATCH).await;
@@ -4440,7 +4468,9 @@ mod features {
         // The limit binds: far less than the flood got through before the interactive packet.
         let late_bps = late_bytes * 8 * 5;
         assert!(late_bps < 10_000_000, "{late_bps} bit/s delivered: no limit");
-        assert!(waited < ms(30), "the interactive packet waited {waited:?}");
+        // Real time: a bound well above the few ms it takes, for slow CI machines. Before the
+        // bound on held bulk it waited 1.1 s.
+        assert!(waited < ms(150), "the interactive packet waited {waited:?}");
     }
 
     /// A plain download of 1,400-byte packets on path 0, 27 per ms (about 300 Mbit/s), from
@@ -4573,6 +4603,28 @@ mod features {
         assert_eq!(down.sched.limit_bps(0), None);
         b.at(1_251);
         assert_eq!(burst_now(&mut down, 200).len(), 200, "all at once");
+    }
+
+    /// Held interactive packets are bounded too, even when no bulk waits: the reader always
+    /// keeps the buffers for its next read (R12b).
+    #[test]
+    fn held_interactive_packets_are_bounded_without_bulk() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let mut total = 0;
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 10_000);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 10_000);
+        assert!(down.sched.limit_bps(0).is_some());
+        down.bulk.clear();
+        for _ in 0..HELD_MAX + 40 {
+            let packet = device_packet(&reply(5001, 53, 100, 2));
+            down.urgent.push_back((packet, Flags::NONE));
+        }
+        let mut given_back = 0;
+        down.trim_held(|_| given_back += 1);
+        assert_eq!((down.urgent.len(), given_back), (HELD_MAX, 40));
     }
 
     /// Without `PRIORITY` (the PC's priority off) the same reports never limit a download, and

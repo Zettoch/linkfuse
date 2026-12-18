@@ -246,6 +246,14 @@ CLIENT_KEY="$(docker exec "${CLIENT}" "${SMOKE_CLIENT}" genkey /root/client.key)
 stop_timer "client build"
 
 # ===========================================================================================
+# The socket buffer limits before the install changes them, to put them back after A13d.
+# Where the container may change them (a kernel that keeps them per network namespace).
+buffers_seen="$(sx '[ -w /proc/sys/net/core/rmem_max ] && echo yes || echo no')"
+buffers_before=""
+if [ "${buffers_seen}" = yes ]; then
+    buffers_before="$(sx 'sysctl -n net.core.rmem_max net.core.wmem_max | tr "\n" " "')"
+fi
+
 log "Layer A: install."
 start_timer
 set +e
@@ -254,6 +262,9 @@ docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts
 code=$?
 set -e
 stop_timer "install 1"
+# Whether install 1 wrote the line for wmem_max too (both limits were low): it stays.
+buffers_both="$(sx 'grep -qxF "net.core.wmem_max = 4194304" /etc/sysctl.d/10-linkfuse-buffers.conf \
+    && echo yes || echo no')"
 tail_out="$(tail -n 12 "${OUT}/install-1.log")"
 if [ "${code}" = 0 ] &&
     grep -q "^The server's public key (enter it in LinkFuse on the PC):$" "${OUT}/install-1.log" &&
@@ -602,12 +613,10 @@ fi
 # A ping range that allows some groups, but not linkfuse's: the script must leave it as it is
 # and say so. Its own file is put aside for the run and back afterwards, for the reboot (A15b).
 # The same run checks the socket buffer limits (A13d). Where the container may change them (a
-# kernel that keeps them per network namespace), rmem_max is set lower than the server's 4 MiB:
-# the script must raise it, and only it. Elsewhere it must leave them, and say so if low.
-buffers_seen="$(sx '[ -w /proc/sys/net/core/rmem_max ] && echo yes || echo no')"
-buffers_before=""
+# kernel that keeps them per network namespace), rmem_max is set lower than the server's 4 MiB
+# and wmem_max higher: the script must raise rmem_max alone, and keep the lines it wrote at
+# install 1. Elsewhere it must leave them, and say so if low.
 if [ "${buffers_seen}" = yes ]; then
-    buffers_before="$(sx 'sysctl -n net.core.rmem_max net.core.wmem_max | tr "\n" " "')"
     sx 'sysctl -q -w net.core.rmem_max=212992 net.core.wmem_max=8388608'
 fi
 sx 'mv /etc/sysctl.d/10-linkfuse-ping.conf /root/10-linkfuse-ping.conf.saved
@@ -629,14 +638,20 @@ mv /root/10-linkfuse-ping.conf.saved /etc/sysctl.d/10-linkfuse-ping.conf
 sysctl -q -p /etc/sysctl.d/10-linkfuse-ping.conf
 [ "${code}" = 0 ] && [ "${r}" = "0 0" ] && [ "${w}" = none ] && [ "${note}" = 1 ]'
 if [ "${buffers_seen}" = yes ]; then
-    expect A13d "a lower socket buffer limit is raised, a higher one kept" "before=\"${buffers_before}\"; code=${code}"'
+    expect A13d "a lower socket buffer limit is raised, a higher one kept" \
+        "before=\"${buffers_before}\"; both=${buffers_both}; code=${code}"'
 r="$(sysctl -n net.core.rmem_max)"; w="$(sysctl -n net.core.wmem_max)"
 f="$(cat /etc/sysctl.d/10-linkfuse-buffers.conf 2>/dev/null || echo none)"
 m="$(stat -c "%U:%G %a" /etc/sysctl.d/10-linkfuse-buffers.conf 2>/dev/null || echo none)"
-echo "limits before the test: ${before}; after the run: rmem_max ${r}, wmem_max ${w}; file (${m}): ${f}"
+# The rmem_max line, and the wmem_max line when install 1 wrote it: it stays.
+want="net.core.rmem_max = 4194304"
+[ "${both}" = yes ] && want="${want}
+net.core.wmem_max = 4194304"
+echo "limits before install 1: ${before}; after the run: rmem_max ${r}, wmem_max ${w};" \
+    "file (${m}): ${f}"
 [ "${code}" = 0 ] && [ "${r}" = 4194304 ] && [ "${w}" = 8388608 ] &&
-    [ "${f}" = "net.core.rmem_max = 4194304" ] && [ "${m}" = "root:root 644" ]'
-    # Both limits back as they were before the test.
+    [ "${f}" = "${want}" ] && [ "${m}" = "root:root 644" ]'
+    # Both limits back as they were before install 1.
     sx "sysctl -q -w net.core.rmem_max=$(printf '%s' "${buffers_before}" | cut -d' ' -f1) \
         net.core.wmem_max=$(printf '%s' "${buffers_before}" | cut -d' ' -f2)"
 else

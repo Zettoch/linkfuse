@@ -13,7 +13,7 @@ test on the real server is the gate.
 You need Docker (Docker Desktop on Windows works). From the source folder:
 
 ```bash
-bash tests/docker/bench/run.sh [--seconds <n>] [--fresh]
+bash tests/docker/bench/run.sh [--seconds <n>] [--hello none|plain|priority] [--fresh]
 ```
 
 On Windows, run it in Git Bash. The first run builds in release mode and takes a few minutes;
@@ -21,6 +21,11 @@ later runs take about 40 seconds (three runs of 10 seconds each, plus a short bu
 
 - `--seconds <n>` is how long each run measures (default 10, at most 600). Each run also has a
   1 second warm-up that is not counted.
+- `--hello none|plain|priority` is what the client says after the handshake (default `none`).
+  `none` is a 0.7 PC. `plain` is a 0.8 PC with traffic priority off, `priority` one with it
+  on: then the server counts each download against the path's delay limit. The client sends
+  no reports, so there is no limit; this shows only its cost. Compare `plain` and `priority`
+  with the same build.
 - `--fresh` deletes the cache volumes first (`linkfuse-bench-cargo`, `linkfuse-bench-target`).
 
 The exit code is 0 when all three runs worked, 1 when one failed, and 2 when the benchmark

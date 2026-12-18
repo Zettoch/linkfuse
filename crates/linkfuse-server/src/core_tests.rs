@@ -4288,6 +4288,168 @@ mod features {
         assert_eq!(down.scheduled, 0);
     }
 
+    // ---- The delay limit on downloads (Task 12) ----
+
+    impl Bare {
+        /// The client says `Hello` with `features` from `A` on path 0. Returns the server's
+        /// answer.
+        fn hello_with(&mut self, features: Features) -> Control {
+            let d = self.control(0, &Control::Hello { features });
+            assert_eq!(self.server.on_datagram(&d, A), Action::Send(A));
+            self.open_reply().1.expect("an answer")
+        }
+    }
+
+    /// A plain download of 1,400-byte packets on path 0, 27 per ms (about 300 Mbit/s), from
+    /// `from` ms for 100 ms, pumped as the loop does each ms. Then the client's report about
+    /// path 0 with `rise_us`, which reaches the download side. Returns the datagrams.
+    fn plain_interval(
+        b: &mut Bare,
+        link: &mut DownloadLink,
+        down: &mut Download,
+        total: &mut u64,
+        from: u64,
+        rise_us: u32,
+    ) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut sent = Vec::new();
+        for t in from..from + 100 {
+            b.at(t);
+            let packets: Vec<Vec<u8>> = (0..27).map(|_| reply(5000, 443, 1400, 0)).collect();
+            sent.extend(pump(down, &packets));
+        }
+        b.at(from + 100);
+        sent.extend(pump(down, &[]));
+        let got: Vec<&Vec<u8>> = sent.iter().map(|(_, d)| d).collect();
+        *total += got.len() as u64;
+        let entry = ReportEntry {
+            path: 0,
+            bytes: got.iter().map(|d| d.len() as u64).sum(),
+            packets: u32::try_from(*total).expect("count"),
+            highest: got.iter().map(|d| counter_of(d)).max().expect("some"),
+            owd_rise_us: rise_us,
+        };
+        let d = b.control(0, &Control::PathReport(vec![entry]));
+        assert_eq!(b.feed(&d, A).0, Action::Nothing);
+        let rx = link.feedback.as_mut().expect("the channel");
+        while let Ok(note) = rx.try_recv() {
+            down.on_feedback(note);
+        }
+        sent
+    }
+
+    /// `bulk` bulk device packets at the current time: what goes at once.
+    fn burst_now(down: &mut Download, bulk: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+        let packets: Vec<Vec<u8>> = (0..bulk).map(|_| reply(5000, 443, 1400, 1)).collect();
+        pump(down, &packets)
+    }
+
+    /// With the PC's priority on (the `PRIORITY` feature), the download on the one path the
+    /// client has is held just under the rate it delivered once its reports show the delay
+    /// rising: bulk packets wait in the device's buffers, interactive ones pass them. Without
+    /// a rise there is no limit, and the plain packets count against the path's rate.
+    #[test]
+    fn priority_limits_a_plain_download_while_its_delay_rises() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        assert_eq!(
+            b.hello_with(Features::ALL_08),
+            Control::Hello {
+                features: Features::ALL_08
+            }
+        );
+        let mut down = b.download();
+        let mut total = 0;
+        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 0);
+        assert_eq!(sent.len(), 2_700, "no rise: all at once");
+        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 0);
+        assert_eq!(sent.len(), 2_700);
+        assert_eq!(down.sched.limit_bps(0), None);
+        let rate = down.sched.rate_mut(0).expect("the return path").rate_bps();
+        assert!(rate > 10_000_000, "plain packets count: {rate}");
+        // The delay rises: a limit just under what the path delivered.
+        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 200, 8_000);
+        assert_eq!(sent.len(), 2_700);
+        let limit = down.sched.limit_bps(0).expect("a limit");
+        assert!(
+            (270_000_000..=285_000_000).contains(&limit),
+            "{limit}: 0.9 times the delivered ~305 Mbit/s"
+        );
+        // 200 bulk packets at once: the bucket's 5 ms go, the rest wait.
+        b.at(310);
+        let went = burst_now(&mut down, 200).len();
+        assert!((100..=130).contains(&went), "{went} went");
+        assert_eq!(down.bulk.len(), 200 - went);
+        assert!(!down.ready());
+        let wake = down.next_wake().expect("bulk waits for the limit");
+        assert!(wake > b.now() && wake <= b.now() + ms(1), "{:?}", wake - b.now());
+        // An interactive packet passes the full bulk queue at once.
+        let sent = pump(&mut down, &[reply(5000, 443, 60, 9)]);
+        assert_eq!(sent.len(), 1);
+        let (_, plain) = b.open_download(&sent[0].1).expect("it opens");
+        assert_eq!(plain, reply(5000, 443, 60, 9));
+        // As time passes, the bulk goes at the limit: 20 ms more of 300 Mbit/s offered.
+        b.at(311);
+        assert!(down.ready());
+        let mut went = 0;
+        for t in 311..=330 {
+            b.at(t);
+            went += burst_now(&mut down, 27).len();
+        }
+        let per_20ms = limit as f64 / 8.0 * 0.02 / 1400.0;
+        assert!((went as f64 - per_20ms).abs() < 5.0, "{went} in 20 ms");
+        // The delay falls: the limit climbs back.
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 400, 0);
+        let higher = down.sched.limit_bps(0).expect("a limit");
+        assert!(higher > limit, "{higher} after {limit}");
+    }
+
+    /// Without `PRIORITY` (the PC's priority off) the same reports never limit a download, and
+    /// nothing changes from before: no path state for a client without a plan.
+    #[test]
+    fn without_priority_rising_reports_never_limit_downloads() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        let offered = Features::ALL_08.without(Features::PRIORITY);
+        assert_eq!(
+            b.hello_with(offered),
+            Control::Hello {
+                features: Features::ALL_08
+            }
+        );
+        let mut down = b.download();
+        let mut total = 0;
+        for from in [0, 100, 200] {
+            let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, from, 30_000);
+            assert_eq!(sent.len(), 2_700);
+        }
+        assert_eq!(down.sched.limit_bps(0), None);
+        assert!(down.sched.rate_mut(0).is_none(), "no plan, no path state");
+        b.at(310);
+        assert_eq!(burst_now(&mut down, 200).len(), 200, "all at once");
+        assert_eq!(down.next_wake(), None);
+    }
+
+    /// With a plan that holds the return path, the limit sits on that path's state: the plan's
+    /// path is not added twice, and the plan's other paths get their own limits.
+    #[test]
+    fn the_limit_uses_the_plans_entry_for_the_return_path() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.path_b();
+        b.hello_with(Features::ALL_08);
+        b.plan(vec![
+            plan_entry(0, 500, false, false),
+            plan_entry(1, 500, false, false),
+        ]);
+        let mut down = b.download();
+        let mut total = 0;
+        assert_eq!(down.views.len(), 2, "the return path is in the plan");
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 0);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 8_000);
+        assert!(down.sched.limit_bps(0).is_some());
+        assert_eq!(down.sched.limit_bps(1), None);
+    }
+
     /// The server measures a game server's round-trip time when the PC asks (`measure`).
     mod measuring {
         use crate::measure::{Done, IN_FLIGHT, Job, Measure, PER_SECOND, Refused};

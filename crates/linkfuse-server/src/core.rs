@@ -2121,6 +2121,10 @@ impl Download {
     /// After a rekey, until the Hello in the session that seals, the paths stay but none may
     /// carry bonded packets or copies (R1'): everything goes on the return path, unpaced and
     /// without flags, and each path keeps its rate for when the Hello comes.
+    ///
+    /// With the client's `PRIORITY` the scheduler's delay limits are on, and the path to send
+    /// on is always one of its paths, in the plan or not: its limit holds the plain downloads
+    /// too (`limited`).
     fn update_paths(&mut self) {
         let hello = self.side.features_now().is_some();
         if self.side.features.is_none() && !self.planned && self.scheduled == 0 {
@@ -2141,10 +2145,64 @@ impl Download {
                 });
             }
         }
+        let limits = self.limits_on();
+        self.sched.set_limits(limits);
+        if limits
+            && let Some((path, _)) = self.side.to
+            && !self.views.iter().any(|v| v.path == path)
+            && self.views.len() < MAX_PATHS
+        {
+            // Only for its limit: it carries no bonded packets or copies.
+            self.views.push(PathView {
+                path,
+                alive: true,
+                srtt: None,
+                capped: false,
+                extra_ok: false,
+                copies: false,
+                copies_only: true,
+            });
+        }
         self.planned = !self.views.is_empty();
         let now = (self.clock)();
         let active = self.side.to.map(|(path, _)| path);
         self.sched.set_paths(active, &self.views, now);
+    }
+
+    /// True when the downloads go by the delay limits: the client offered `PRIORITY` (its
+    /// priority is on). Kept over a rekey until the next Hello, as the rates are.
+    fn limits_on(&self) -> bool {
+        self.side
+            .features
+            .is_some_and(|f| f.contains(Features::PRIORITY))
+    }
+
+    /// The return path, when its delay limit holds the device's packets.
+    fn limited(&self) -> Option<u8> {
+        self.side
+            .to
+            .map(|(path, _)| path)
+            .filter(|_| self.limits_on())
+    }
+
+    /// When the device packet at the head of `queue` may go on `path`, as its limit allows.
+    /// `None`: the queue is empty.
+    fn head_ready(
+        &self,
+        queue: &VecDeque<(DevicePacket, Flags)>,
+        class: Class,
+        path: u8,
+        now: Instant,
+    ) -> Option<Instant> {
+        let (packet, _) = queue.front()?;
+        Some(self.sched.plain_ready_at(path, packet.len, class, now))
+    }
+
+    /// When the first device packet may go on the limited `path`. `None`: none waits.
+    fn device_ready(&self, path: u8, now: Instant) -> Option<Instant> {
+        let urgent = self.head_ready(&self.urgent, Class::Interactive, path, now);
+        let bulk = self.head_ready(&self.bulk, Class::Bulk, path, now);
+        urgent.into_iter().chain(bulk).min()
     }
 
     /// The flags for a download of `packet`: its flow's, as far as the client's `features`
@@ -2227,7 +2285,12 @@ impl Download {
 
     /// True when a packet may go now.
     fn ready(&self) -> bool {
-        if !self.urgent.is_empty() || !self.bulk.is_empty() {
+        if let Some(path) = self.limited() {
+            let now = (self.clock)();
+            if self.device_ready(path, now).is_some_and(|at| at <= now) {
+                return true;
+            }
+        } else if !self.urgent.is_empty() || !self.bulk.is_empty() {
             return true;
         }
         self.scheduled > 0
@@ -2237,31 +2300,43 @@ impl Download {
                 .is_some_and(|at| at <= (self.clock)())
     }
 
-    /// When a paced packet may go. `None`: nothing waits for pacing.
+    /// When a paced packet, or a device packet held by the limit, may go. `None`: nothing
+    /// waits for either.
     fn next_wake(&self) -> Option<Instant> {
-        if self.scheduled == 0 {
-            return None;
-        }
-        self.sched.next_ready()
+        let device = self
+            .limited()
+            .and_then(|path| self.device_ready(path, (self.clock)()));
+        let scheduled = if self.scheduled == 0 {
+            None
+        } else {
+            self.sched.next_ready()
+        };
+        device.into_iter().chain(scheduled).min()
     }
 
     /// Chooses what goes out in this round, at most `BATCH` datagrams: the device's interactive
     /// packets, then its other packets, then what the scheduler lets go now. The device's
     /// packets came before any in the scheduler (see `Download`), so each flow keeps its order.
+    /// With a limit on the return path (`limited`), a device packet goes only when the limit
+    /// allows it, and counts against it.
     fn pick(&mut self) {
         let mut datagrams = self.chunk.len();
+        let limited = self.limited();
+        let now = (limited.is_some() || self.scheduled > 0).then(|| (self.clock)());
         while datagrams < BATCH {
-            let Some((packet, flags)) = self.urgent.pop_front().or_else(|| self.bulk.pop_front())
-            else {
+            let next = match (limited, now) {
+                (Some(path), Some(now)) => self.next_limited(path, now),
+                _ => self.urgent.pop_front().or_else(|| self.bulk.pop_front()),
+            };
+            let Some((packet, flags)) = next else {
                 break;
             };
             self.chunk.push(Item::Device(packet, flags));
             datagrams += 1;
         }
-        if self.scheduled == 0 {
+        let Some(now) = now.filter(|_| self.scheduled > 0) else {
             return;
-        }
-        let now = (self.clock)();
+        };
         // Room for a packet that goes twice.
         while datagrams + 2 <= BATCH {
             let Some((packet, flags, route)) = self.sched.dequeue(now) else {
@@ -2274,6 +2349,25 @@ impl Download {
             };
             self.chunk.push(Item::Scheduled(packet, flags, route));
         }
+    }
+
+    /// The next device packet that the limit of `path` lets go at `now`, counted against it:
+    /// interactive first. `None`: none may go yet.
+    fn next_limited(&mut self, path: u8, now: Instant) -> Option<(DevicePacket, Flags)> {
+        let ready = |q, class| {
+            self.head_ready(q, class, path, now)
+                .is_some_and(|at| at <= now)
+        };
+        let queue = if ready(&self.urgent, Class::Interactive) {
+            &mut self.urgent
+        } else if ready(&self.bulk, Class::Bulk) {
+            &mut self.bulk
+        } else {
+            return None;
+        };
+        let (packet, flags) = queue.pop_front()?;
+        self.sched.charge_plain(path, packet.len, now);
+        Some((packet, flags))
     }
 
     /// Seals the round's packets in order and hands each datagram to `send`, with where it
@@ -2358,9 +2452,8 @@ impl Download {
                     let Some(interval) = self.log.on_report(session, entry) else {
                         continue;
                     };
-                    if let Some(rate) = self.sched.rate_mut(entry.path) {
-                        rate.on_report(&interval, now);
-                    }
+                    // The rate, and with `PRIORITY` the delay limit.
+                    self.sched.on_report(entry.path, &interval, now);
                 }
             }
         }

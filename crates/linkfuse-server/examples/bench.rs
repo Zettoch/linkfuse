@@ -21,6 +21,11 @@
 //! down: 1234.5 Mbit/s, 108765 packets/s
 //! ```
 //!
+//! `--hello none|plain|priority` (default none): after the handshake the client says nothing
+//! (a 0.7 PC), or `Hello` with the 0.8 features without or with `PRIORITY` (a PC with traffic
+//! priority off or on). With `priority` the server counts each download against the path's
+//! delay limit; no reports come, so there is no limit, only its cost.
+//!
 //! The first second is a warm-up and is not counted. UDP on loopback drops what the receiver
 //! cannot take, so the count is on the receiving side. The client counts datagrams in the
 //! down direction and opens one of every 256, to check that they are real. The exit code is 1
@@ -37,6 +42,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use linkfuse_server::{DEFAULT_CLIENT_INNER, PacketDevice, ServerConfig};
+use linkfuse_wire::control::{Control, Features};
 use linkfuse_wire::frame::{HEADER_LEN, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::session::{Initiator, MAX_INNER, Session, TAG_LEN};
@@ -76,15 +82,47 @@ impl Direction {
     }
 }
 
+/// What the client says in its `Hello` after the handshake, if anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hello {
+    /// No Hello: as a 0.7 PC.
+    None,
+    /// The 0.8 features without `PRIORITY`: a PC with priority off.
+    Plain,
+    /// All the 0.8 features: a PC with priority on. The server then charges each download
+    /// against the path's delay limit (no reports come, so there is no limit).
+    Priority,
+}
+
+impl Hello {
+    fn features(self) -> Option<Features> {
+        match self {
+            Hello::None => None,
+            Hello::Plain => Some(Features::ALL_08.without(Features::PRIORITY)),
+            Hello::Priority => Some(Features::ALL_08),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Hello::None => "none",
+            Hello::Plain => "plain",
+            Hello::Priority => "priority",
+        }
+    }
+}
+
 struct Options {
     seconds: u64,
     direction: Direction,
+    hello: Hello,
 }
 
 impl Options {
     fn parse(args: &[String]) -> Result<Options, String> {
         let mut seconds = 10;
         let mut direction = Direction::Both;
+        let mut hello = Hello::None;
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -105,10 +143,24 @@ impl Options {
                         }
                     };
                 }
+                "--hello" => {
+                    hello = match value.as_str() {
+                        "none" => Hello::None,
+                        "plain" => Hello::Plain,
+                        "priority" => Hello::Priority,
+                        other => {
+                            return Err(format!("--hello: {other} is not none, plain or priority"));
+                        }
+                    };
+                }
                 other => return Err(format!("unknown option {other}")),
             }
         }
-        Ok(Options { seconds, direction })
+        Ok(Options {
+            seconds,
+            direction,
+            hello,
+        })
     }
 }
 
@@ -161,7 +213,10 @@ fn main() -> ExitCode {
         Ok(opts) => opts,
         Err(e) => {
             eprintln!("{e}");
-            eprintln!("usage: bench [--seconds <1-600>] [--direction down|up|both]");
+            eprintln!(
+                "usage: bench [--seconds <1-600>] [--direction down|up|both] \
+                 [--hello none|plain|priority]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -219,14 +274,19 @@ fn run(opts: &Options) -> io::Result<bool> {
         Err(e) => return Err(e),
     };
     keepalive(&sock, &session)?;
+    if let Some(features) = opts.hello.features() {
+        say_hello(&sock, &session, features)?;
+    }
     eprintln!(
-        "bench: connected to {server_addr}; {} s, {INNER_LEN}-byte packets, direction {}",
+        "bench: connected to {server_addr}; {} s, {INNER_LEN}-byte packets, direction {}, \
+         hello {}",
         opts.seconds,
         match opts.direction {
             Direction::Down => "down",
             Direction::Up => "up",
             Direction::Both => "both",
-        }
+        },
+        opts.hello.name()
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -419,6 +479,32 @@ fn keepalive(sock: &UdpSocket, session: &Mutex<Session>) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "no keep-alive echo"))
 }
 
+/// The client's `Hello` with `features` on path 0, and the server's answer.
+fn say_hello(sock: &UdpSocket, session: &Mutex<Session>, features: Features) -> io::Result<()> {
+    let mut payload = Vec::new();
+    Control::Hello { features }.encode(&mut payload);
+    let mut out = Vec::with_capacity(MAX_DATAGRAM);
+    lock(session)
+        .seal(Kind::Control, 0, &payload, &mut out)
+        .map_err(io::Error::other)?;
+    sock.send(&out)?;
+    let mut buf = [0u8; 2048];
+    let mut plain = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let Some(n) = recv_some(sock, &mut buf)? else {
+            continue;
+        };
+        let Some(datagram) = buf.get(..n) else {
+            continue;
+        };
+        if matches!(lock(session).open(datagram, &mut plain), Ok((Kind::Control, _))) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "no answer to Hello"))
+}
+
 /// Counts the datagrams of the down direction, and opens a sample of them.
 fn receive_loop(
     sock: &UdpSocket,
@@ -545,7 +631,12 @@ mod tests {
     fn options_are_checked() {
         let args = |s: &[&str]| s.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let o = Options::parse(&args(&["--seconds", "5", "--direction", "up"])).expect("ok");
-        assert_eq!((o.seconds, o.direction), (5, Direction::Up));
+        assert_eq!((o.seconds, o.direction, o.hello), (5, Direction::Up, Hello::None));
+        let o = Options::parse(&args(&["--hello", "priority"])).expect("ok");
+        assert_eq!(o.hello.features(), Some(Features::ALL_08));
+        let o = Options::parse(&args(&["--hello", "plain"])).expect("ok");
+        assert_eq!(o.hello.features(), Some(Features::ALL_08.without(Features::PRIORITY)));
+        assert!(Options::parse(&args(&["--hello", "loud"])).is_err());
         assert!(Options::parse(&args(&["--seconds", "0"])).is_err());
         assert!(Options::parse(&args(&["--direction", "sideways"])).is_err());
         assert!(Options::parse(&args(&["--seconds"])).is_err());

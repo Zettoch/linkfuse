@@ -16,6 +16,8 @@
 #   service loads both when it starts and removes them when it stops;
 # - lets the service's group use ping sockets when no group may (net.ipv4.ping_group_range),
 #   so the server can measure round-trip times for the PC;
+# - raises net.core.rmem_max and wmem_max to 4 MiB when they are lower, for the server's
+#   socket buffers;
 # - installs and enables the systemd service, and starts it once the PC's key is set.
 #
 # Running it again updates the server in place: it rebuilds, reinstalls and restarts.
@@ -43,6 +45,9 @@ readonly IPT_SCRIPT="${ETC_DIR}/iptables.sh"
 readonly UNIT="/etc/systemd/system/linkfuse-server.service"
 readonly SYSCTL_FILE="/etc/sysctl.d/90-linkfuse.conf"
 readonly PING_SYSCTL_FILE="/etc/sysctl.d/10-linkfuse-ping.conf"
+readonly BUFFER_SYSCTL_FILE="/etc/sysctl.d/10-linkfuse-buffers.conf"
+# The socket buffers the server asks for (4 MiB): SOCKET_BUFFER in crates/linkfuse-server.
+readonly SOCKET_BUFFER=4194304
 readonly IP="/usr/sbin/ip"
 readonly NFT="/usr/sbin/nft"
 readonly IPTABLES="/usr/sbin/iptables"
@@ -250,6 +255,33 @@ elif [ "${SERVICE_GID}" -lt "${ping_low}" ] || [ "${SERVICE_GID}" -gt "${ping_hi
     say "Note: net.ipv4.ping_group_range is ${ping_low} ${ping_high}, without the group"
     say "${SERVICE_USER} (${SERVICE_GID}). The script leaves it as it is, so the server can't measure"
     say "round-trip times for the PC. To turn that on, add the group to the range yourself."
+fi
+
+# The server asks for 4 MiB socket buffers: with the kernel's default a fast upload lost
+# datagrams before the server could read them. The kernel gives at most net.core.rmem_max and
+# wmem_max. The script raises a lower one to 4 MiB and never lowers one. Its file has a low
+# number, so an administrator's own file comes after it and wins. A container can't change
+# them (they belong to the host): there the script leaves them and says so.
+# A second run finds them high enough and changes nothing.
+buffer_lines=""
+for key in net.core.rmem_max net.core.wmem_max; do
+    value="$(sysctl -n "${key}" 2>/dev/null || true)"
+    if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -ge "${SOCKET_BUFFER}" ]; then
+        continue
+    fi
+    # The key's file: net.core.rmem_max is /proc/sys/net/core/rmem_max.
+    if [[ "${value}" =~ ^[0-9]+$ ]] && [ -w "/proc/sys/${key//.//}" ]; then
+        buffer_lines+="${key} = ${SOCKET_BUFFER}"$'\n'
+    else
+        say "Note: ${key} is ${value:-unknown} and can't be changed here, so the script leaves"
+        say "it. The server works with smaller socket buffers, but a fast upload may lose a few"
+        say "packets."
+    fi
+done
+if [ -n "${buffer_lines}" ]; then
+    printf '%s' "${buffer_lines}" >"${BUFFER_SYSCTL_FILE}"
+    chmod 0644 -- "${BUFFER_SYSCTL_FILE}"
+    sysctl -q -p "${BUFFER_SYSCTL_FILE}"
 fi
 
 # Loaded by the service before it starts (ExecStartPre) and removed when it stops.

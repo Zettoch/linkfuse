@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Loopback throughput benchmark of the LinkFuse tunnel server in Docker. See README.md here.
 #
-#   bash tests/docker/bench/run.sh [--seconds <n>] [--fresh]
+#   bash tests/docker/bench/run.sh [--seconds <n>] [--hello none|plain|priority] [--fresh]
 #
 # Builds crates/linkfuse-server/examples/bench.rs in release mode in the Rust image, then runs
 # it three times: down, up and both, for <n> seconds each (default 10).
 #
 # --seconds  how long each run measures (1 to 600).
+# --hello    what the client says after the handshake (default none; see bench.rs).
 # --fresh    deletes the cache volumes first (the crates and the build).
 #
 # Exit code: 0 when all three runs worked, 1 when one failed, 2 when the benchmark could not run
@@ -30,12 +31,14 @@ readonly RUST_IMG="rust:1.99.1-bookworm"
 readonly VOLUMES=(linkfuse-bench-cargo linkfuse-bench-target)
 
 SECONDS_PER_RUN=10
+HELLO=none
 FRESH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --seconds) SECONDS_PER_RUN="${2:?--seconds needs a number}"; shift ;;
+        --hello) HELLO="${2:?--hello needs none, plain or priority}"; shift ;;
         --fresh) FRESH=1 ;;
-        *) echo "usage: bash run.sh [--seconds <n>] [--fresh]" >&2; exit 2 ;;
+        *) echo "usage: bash run.sh [--seconds <n>] [--hello none|plain|priority] [--fresh]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -46,6 +49,10 @@ if [ "${SECONDS_PER_RUN}" -lt 1 ] || [ "${SECONDS_PER_RUN}" -gt 600 ]; then
     echo "Error: --seconds must be a number from 1 to 600." >&2
     exit 2
 fi
+case "${HELLO}" in
+    none | plain | priority) ;;
+    *) echo "Error: --hello must be none, plain or priority." >&2; exit 2 ;;
+esac
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
@@ -60,7 +67,7 @@ fi
 
 # The source is mounted read-only; the build goes to the target volume. The three runs are in
 # one container, so they share the same CPUs and the same build.
-log "Building and running the benchmark (${SECONDS_PER_RUN} s per direction)."
+log "Building and running the benchmark (${SECONDS_PER_RUN} s per direction, hello ${HELLO})."
 code=0
 docker run --rm \
     -v "${REPO_DOCKER}:/src:ro" \
@@ -77,12 +84,12 @@ docker run --rm \
         for direction in down up both; do
             echo "--- direction ${direction}"
             rc=0
-            "${bench}" --seconds "$1" --direction "${direction}" || rc=$?
+            "${bench}" --seconds "$1" --direction "${direction}" --hello "$2" || rc=$?
             # 2: the bench refused its command line; the other runs would too.
             if [ "${rc}" = 2 ]; then exit 4; fi
             if [ "${rc}" != 0 ]; then status=1; fi
         done
-        exit "${status}"' bench "${SECONDS_PER_RUN}" || code=$?
+        exit "${status}"' bench "${SECONDS_PER_RUN}" "${HELLO}" || code=$?
 
 # 125, 126 and 127 come from Docker itself: the container did not start, or its command could
 # not run.

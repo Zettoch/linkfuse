@@ -103,6 +103,12 @@ The script also does this:
   writes nothing. A range that leaves the group out is kept as it is; the script says so, and
   the server can't measure for the PC until you add the group yourself. The server's log says
   so too, once;
+- raises the socket buffer limits `net.core.rmem_max` and `wmem_max` to 4 MiB when they are
+  lower, in `/etc/sysctl.d/10-linkfuse-buffers.conf`. The server asks for 4 MiB buffers on its
+  socket: with the kernel's default (about 208 KiB) a fast upload lost packets before the
+  server could read them. A higher limit is kept, and so is one the machine doesn't let it
+  change (in a container); the script then says so. If the limits are lower, the server's log
+  says so when it starts;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;
@@ -201,12 +207,12 @@ sudo systemctl disable --now linkfuse-server
 sudo rm /etc/systemd/system/linkfuse-server.service
 sudo systemctl daemon-reload
 sudo rm /usr/local/bin/linkfuse-server /etc/sysctl.d/90-linkfuse.conf
-sudo rm -f /etc/sysctl.d/10-linkfuse-ping.conf
+sudo rm -f /etc/sysctl.d/10-linkfuse-ping.conf /etc/sysctl.d/10-linkfuse-buffers.conf
 ```
 
-The ping setting (`net.ipv4.ping_group_range`), if the script set it, goes back to the
-system's own at the next restart. Turn off IPv4 forwarding only if nothing else on the machine
-needs it (for example Docker or another VPN):
+The ping setting (`net.ipv4.ping_group_range`) and the buffer limits, if the script set them, go
+back to the system's own at the next restart. Turn off IPv4 forwarding only if nothing else on
+the machine needs it (for example Docker or another VPN):
 
 ```bash
 sudo sysctl -w net.ipv4.ip_forward=0

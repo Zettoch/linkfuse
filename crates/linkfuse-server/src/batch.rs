@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use tokio::net::UdpSocket;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// The most datagrams `recv_batch` gives out per call, and the most messages one receive
 /// system call takes. The loop also takes at most this many device packets per wake.
@@ -36,6 +36,60 @@ const GSO_MAX_SEGMENTS: usize = 64;
 
 /// The most bytes in one GSO send: the biggest IPv4 UDP payload (65,535 - 20 - 8).
 const GSO_MAX_BYTES: usize = 65_507;
+
+/// What the server asks for each buffer of its socket: 4 MiB. Linux's default (about 208 KiB)
+/// dropped about 3 % of a fast upload's datagrams before the loop could read them. The kernel
+/// gives at most `net.core.rmem_max` and `wmem_max`; the install script raises them to this.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+/// One of the socket's two buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum Buffer {
+    Receive,
+    Send,
+}
+
+/// Asks for `SOCKET_BUFFER` for each buffer with `set`, then reads back with `get` what the
+/// kernel gave, in the same terms. Says so in the log when that is less. Returns the sizes,
+/// receive then send; `None` where `get` failed. A failure never stops the server: the socket
+/// works with smaller buffers, as before.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn size_buffers(
+    mut set: impl FnMut(Buffer, usize) -> io::Result<()>,
+    mut get: impl FnMut(Buffer) -> io::Result<usize>,
+) -> [Option<usize>; 2] {
+    [Buffer::Receive, Buffer::Send].map(|which| {
+        if let Err(e) = set(which, SOCKET_BUFFER) {
+            warn!(error = %e, ?which, "could not size the socket's buffer");
+        }
+        match get(which) {
+            Ok(size) => {
+                if size < SOCKET_BUFFER {
+                    let sysctl = match which {
+                        Buffer::Receive => "net.core.rmem_max",
+                        Buffer::Send => "net.core.wmem_max",
+                    };
+                    warn!(
+                        ?which,
+                        bytes = size,
+                        wanted = SOCKET_BUFFER,
+                        "the socket's buffer is smaller than asked for: {sysctl} is lower \
+                         (the install script raises it)"
+                    );
+                } else {
+                    debug!(?which, bytes = size, "the socket's buffer");
+                }
+                Some(size)
+            }
+            Err(e) => {
+                debug!(error = %e, ?which, "could not read the socket's buffer size");
+                None
+            }
+        }
+    })
+}
 
 /// What one receive gave for one message slot.
 #[derive(Debug, Clone, Copy)]
@@ -507,7 +561,7 @@ mod linux {
     use tokio::net::UdpSocket;
     use tracing::debug;
 
-    use super::{BATCH, GSO_MAX_SEGMENTS, Received, SLOT};
+    use super::{BATCH, Buffer, GSO_MAX_SEGMENTS, Received, SLOT};
 
     /// How many receives so far gave a GRO run of more than one datagram, in all sockets. Tests
     /// read it to see that the kernel really joined datagrams.
@@ -515,8 +569,26 @@ mod linux {
     pub(crate) static GRO_RUNS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    /// Turns on GRO and returns the most datagrams per GSO send (1 without GSO).
+    /// Sizes the buffers (`size_buffers`), turns on GRO and returns the most datagrams per GSO
+    /// send (1 without GSO).
     pub(super) fn setup(socket: &UdpSocket) -> usize {
+        super::size_buffers(
+            |which, size| {
+                match which {
+                    Buffer::Receive => setsockopt(socket, sockopt::RcvBuf, &size),
+                    Buffer::Send => setsockopt(socket, sockopt::SndBuf, &size),
+                }
+                .map_err(io::Error::from)
+            },
+            |which| {
+                let got = match which {
+                    Buffer::Receive => getsockopt(socket, sockopt::RcvBuf),
+                    Buffer::Send => getsockopt(socket, sockopt::SndBuf),
+                };
+                // Linux reports twice the size it was asked for: the rest is its bookkeeping.
+                got.map(|bytes| bytes / 2).map_err(io::Error::from)
+            },
+        );
         if let Err(e) = setsockopt(socket, sockopt::UdpGroSegment, &true) {
             debug!(error = %e, "UDP GRO is not available");
         }
@@ -851,6 +923,68 @@ mod tests {
         out.into_iter()
             .map(|(from, range)| (from, s.received(range).to_vec()))
             .collect()
+    }
+
+    /// Both buffers are asked for at `SOCKET_BUFFER`, and what the kernel gave is read back,
+    /// also when it gave less or the request failed.
+    #[test]
+    fn socket_buffers_are_asked_for_and_read_back() {
+        let mut asked = Vec::new();
+        let sizes = size_buffers(
+            |which, size| {
+                asked.push((which, size));
+                if which == Buffer::Send {
+                    return Err(io::Error::other("refused"));
+                }
+                Ok(())
+            },
+            |which| match which {
+                Buffer::Receive => Ok(SOCKET_BUFFER),
+                Buffer::Send => Ok(212_992),
+            },
+        );
+        assert_eq!(
+            asked,
+            [
+                (Buffer::Receive, SOCKET_BUFFER),
+                (Buffer::Send, SOCKET_BUFFER)
+            ]
+        );
+        assert_eq!(sizes, [Some(SOCKET_BUFFER), Some(212_992)]);
+        assert_eq!(SOCKET_BUFFER, 4 * 1024 * 1024);
+        let unknown = size_buffers(|_, _| Ok(()), |_| Err(io::Error::other("no")));
+        assert_eq!(unknown, [None, None]);
+    }
+
+    /// A real socket asks for bigger buffers and gets what the kernel allows: 4 MiB, or less
+    /// where `net.core.rmem_max` and `wmem_max` are lower. Those two are not per network
+    /// namespace: a container may not show them, and then only the request is seen.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_real_socket_asks_for_bigger_buffers() {
+        use nix::sys::socket::{getsockopt, sockopt};
+
+        let max = |name: &str| -> Option<usize> {
+            let text = std::fs::read_to_string(format!("/proc/sys/net/core/{name}")).ok()?;
+            text.trim().parse().ok()
+        };
+        let plain = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let default = getsockopt(&plain, sockopt::RcvBuf).expect("SO_RCVBUF");
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let io = UdpIo::new(socket);
+        // Linux reports twice the size asked for (the rest is its own bookkeeping).
+        let rcv = getsockopt(&*io.socket, sockopt::RcvBuf).expect("SO_RCVBUF");
+        let snd = getsockopt(&*io.socket, sockopt::SndBuf).expect("SO_SNDBUF");
+        match (max("rmem_max"), max("wmem_max")) {
+            (Some(rmem), Some(wmem)) => {
+                assert_eq!(rcv, 2 * SOCKET_BUFFER.min(rmem));
+                assert_eq!(snd, 2 * SOCKET_BUFFER.min(wmem));
+            }
+            // A size was asked for: the default is not doubled, an asked-for size is.
+            _ => assert_ne!(rcv, default, "the receive buffer was sized"),
+        }
     }
 
     #[tokio::test]

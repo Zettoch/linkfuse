@@ -27,16 +27,24 @@ const SHARE_STEP: u16 = 20;
 /// The window over which the links' shares are measured.
 const SHARE_WINDOW: Duration = Duration::from_secs(1);
 
-/// A path's keep-alive round-trip times, to tell how much its queue grew: the lowest sample
-/// of an interval minus the lowest of the last 10 s (the one-way delay rise of path reports;
-/// the round trip holds both ways).
+/// A path's delay samples, to tell how much its queue grew: the lowest sample of an interval
+/// minus the lowest of the last 10 s (the one-way delay rise of path reports). Two kinds:
+/// keep-alive round-trip times (both ways), and with `PRIORITY` the one-way delay of the
+/// download direction plus the clocks' offset (`linkfuse_wire::keepalive`), which may be
+/// below zero; the offset cancels in the rise.
 #[derive(Debug, Default)]
 pub(crate) struct RttSamples {
-    samples: VecDeque<(Instant, Duration)>,
+    /// (when it came, microseconds).
+    samples: VecDeque<(Instant, i64)>,
 }
 
 impl RttSamples {
     pub(crate) fn add(&mut self, rtt: Duration, now: Instant) {
+        self.add_us(i64::try_from(rtt.as_micros()).unwrap_or(i64::MAX), now);
+    }
+
+    /// Adds a sample of `us` microseconds that came at `now`.
+    pub(crate) fn add_us(&mut self, us: i64, now: Instant) {
         while self
             .samples
             .front()
@@ -47,34 +55,23 @@ impl RttSamples {
         if self.samples.len() >= MAX_SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back((now, rtt));
+        self.samples.push_back((now, us));
     }
 
-    /// The rise in microseconds: the lowest sample taken at or after `since`, minus the lowest
-    /// sample of the last 10 s. 0 without a sample since then.
+    /// The rise in microseconds: the lowest sample that came after `since`, minus the lowest
+    /// sample of the last 10 s. 0 without a sample since then. A sample that came at `since`
+    /// belongs to the interval before: each one counts in one interval only.
     pub(crate) fn rise_us(&self, since: Instant, now: Instant) -> u32 {
-        self.rise_us_or_newest(since, now, Duration::ZERO)
-    }
-
-    /// `rise_us`, but without a sample since `since` the newest sample counts instead if it is
-    /// at most `max_age` old.
-    pub(crate) fn rise_us_or_newest(&self, since: Instant, now: Instant, max_age: Duration) -> u32 {
-        let newest = self
-            .samples
-            .back()
-            .filter(|&&(at, _)| now.saturating_duration_since(at) <= max_age)
-            .map(|&(_, rtt)| rtt);
-        let recent = self.samples.iter().filter(|&&(at, _)| at >= since).map(|&(_, rtt)| rtt).min().or(newest);
+        let recent = self.samples.iter().filter(|&&(at, _)| at > since).map(|&(_, us)| us).min();
         let base = self
             .samples
             .iter()
             .filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE)
-            .map(|&(_, rtt)| rtt)
+            .map(|&(_, us)| us)
             .min();
         match (recent, base) {
-            (Some(recent), Some(base)) => {
-                u32::try_from(recent.saturating_sub(base).as_micros()).unwrap_or(u32::MAX)
-            }
+            // The base is the lowest of all, so the difference is never below zero.
+            (Some(recent), Some(base)) => u32::try_from(recent.saturating_sub(base).max(0)).unwrap_or(u32::MAX),
             _ => 0,
         }
     }
@@ -390,20 +387,29 @@ mod tests {
     }
 
     #[test]
-    fn an_interval_without_a_sample_may_take_the_newest() {
+    fn a_sample_counts_in_one_interval_only() {
         let mut s = RttSamples::default();
         let t0 = Instant::now();
         s.add(20 * MS, t0);
         s.add(32 * MS, t0 + 190 * MS);
-        // No sample in 200..300 ms: the newest is 110 ms old.
-        let (since, now) = (t0 + 200 * MS, t0 + 300 * MS);
-        assert_eq!(s.rise_us_or_newest(since, now, 250 * MS), 12_000);
-        assert_eq!(s.rise_us_or_newest(since, now, 100 * MS), 0, "too old");
-        assert_eq!(s.rise_us_or_newest(since, now, Duration::ZERO), 0, "no fallback");
-        assert_eq!(s.rise_us(since, now), 0);
-        // A sample of its own wins over the newest from before.
+        // A report at 190 ms took the 32 ms sample; the next interval has none of its own.
+        assert_eq!(s.rise_us(t0 + 100 * MS, t0 + 190 * MS), 12_000);
+        assert_eq!(s.rise_us(t0 + 190 * MS, t0 + 300 * MS), 0);
         s.add(21 * MS, t0 + 250 * MS);
-        assert_eq!(s.rise_us_or_newest(since, now, 250 * MS), 1_000);
+        assert_eq!(s.rise_us(t0 + 190 * MS, t0 + 300 * MS), 1_000);
+    }
+
+    #[test]
+    fn one_way_samples_carry_the_clocks_offset_which_cancels() {
+        // The server's clock is far ahead: every sample is below zero.
+        let mut s = RttSamples::default();
+        let t0 = Instant::now();
+        let offset = -5_000_000_000_i64;
+        s.add_us(offset + 12_000, t0);
+        s.add_us(offset + 30_000, t0 + 100 * MS);
+        assert_eq!(s.rise_us(t0 + 50 * MS, t0 + 100 * MS), 18_000);
+        s.add_us(i64::MAX, t0 + 200 * MS);
+        assert_eq!(s.rise_us(t0 + 150 * MS, t0 + 200 * MS), u32::MAX, "never wraps");
     }
 
     #[test]

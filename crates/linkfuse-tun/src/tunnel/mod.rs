@@ -160,6 +160,9 @@ pub(crate) struct Shared {
     /// The path plans sent, for the tests.
     #[cfg(test)]
     pub(crate) sent_plans: Mutex<Vec<Vec<linkfuse_wire::control::PlanEntry>>>,
+    /// The path reports sent, for the tests.
+    #[cfg(test)]
+    pub(crate) sent_reports: Mutex<Vec<Vec<linkfuse_wire::control::ReportEntry>>>,
 }
 
 impl Shared {
@@ -178,6 +181,8 @@ impl Shared {
             features: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             sent_plans: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            sent_reports: Mutex::new(Vec::new()),
         }
     }
 

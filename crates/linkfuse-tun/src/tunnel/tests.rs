@@ -7,7 +7,8 @@
 //! Time is tokio's paused clock, and it only moves when a test steps it. A blocking task holds
 //! back tokio's automatic time jumps for the whole test, and after each step the test waits a
 //! little real time, so the loopback datagrams of that step arrive before time moves on. The
-//! server's own clock is the real one; nothing in these tests depends on it.
+//! server runs on the same paused clock, so the one-way delays its stamps give are those of
+//! the shim.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -489,7 +490,9 @@ async fn start_server(addr: SocketAddr, key: &StaticKeypair, client: &StaticKeyp
             linkfuse_server::measure::FakePinger::new(Duration::ZERO).answer(PUBLIC, MEASURED),
         )),
     };
-    let task = tokio::spawn(linkfuse_server::run(cfg, socket, device));
+    // On tokio's paused clock, as the client: both ends see the same time.
+    let clock = || Instant::now().into_std();
+    let task = tokio::spawn(linkfuse_server::testing::run_with_clock(cfg, socket, device, clock));
     (Server { task, dev }, addr)
 }
 
@@ -633,6 +636,11 @@ impl Rig {
             TunnelState::Up { features_known, .. } => Some(features_known),
             _ => None,
         }
+    }
+
+    /// The path reports the client sent so far.
+    fn reports(&self) -> Vec<Vec<linkfuse_wire::control::ReportEntry>> {
+        self.client().shared.sent_reports.lock().expect("lock").clone()
     }
 
     /// The path plans the client sent so far.
@@ -2630,6 +2638,7 @@ async fn a_plain_download_brings_reports_and_fast_keepalives_with_priority_on() 
     r.ready().await;
     r.run_for(2 * SEC, Duration::from_millis(50)).await;
     let control = r.net.sent(HOME, Kind::Control);
+    let before = r.reports().len();
     // 4 packets each 10 ms: about 4.5 Mbit/s, plain (no bonding, no copies).
     let from = Instant::now();
     r.plain_download(2 * SEC, 4).await;
@@ -2638,6 +2647,18 @@ async fn a_plain_download_brings_reports_and_fast_keepalives_with_priority_on() 
     for w in reports.windows(2) {
         let gap = w[1] - w[0];
         assert!(near(gap, Duration::from_millis(100), Duration::from_millis(15)), "{reports:?}");
+    }
+    // Each report: the download on the active path, and no real rise (nothing queues here). The
+    // phone's path has its entry too, with its keep-alives' answers only.
+    let sent = r.reports();
+    assert_eq!(sent.len() - before, reports.len());
+    let active = sent[before][0].path;
+    for report in &sent[before..] {
+        let download = report.iter().find(|e| e.path == active).expect("the active path");
+        assert!(download.bytes > 10_000 && download.packets > 0, "{report:?}");
+        assert!(report.iter().all(|e| e.path == active || e.bytes < 1_000), "{report:?}");
+        // At most one step of the test clock: an answer may wait for the next step.
+        assert!(report.iter().all(|e| e.owd_rise_us <= 10_000), "{report:?}");
     }
     let keepalives = times_of(&r, HOME, Kind::Keepalive, from + SEC / 2);
     assert!((13..=16).contains(&keepalives.len()), "{} keep-alives in 1.5 s: one each 100 ms", keepalives.len());
@@ -2684,4 +2705,24 @@ async fn a_trickle_of_plain_packets_is_not_a_download() {
         r.adapter_packets();
     }
     assert_eq!(r.net.sent(HOME, Kind::Control), control, "no reports for a trickle");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_queue_never_counts_as_a_download_rise() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.plain_download(SEC, 4).await;
+    // From now on what the client sends leaves 30 ms late, as behind a full upload: its round
+    // trips grow, the download's one-way delay does not.
+    r.net.delay(HOME, Duration::from_millis(30));
+    let before = r.reports().len();
+    r.plain_download(2 * SEC, 4).await;
+    let entries: Vec<_> = r.reports()[before..].iter().flatten().copied().collect();
+    assert!(entries.len() >= 15, "{} reports", entries.len());
+    // At most one step of the test clock, far less than the 30 ms the round trip grew.
+    assert!(entries.iter().all(|e| e.owd_rise_us <= 10_000), "{entries:?}");
+    let TunnelState::Up { rtt_ms, .. } = r.state() else {
+        panic!("not up: {:?}", r.state());
+    };
+    assert!(rtt_ms >= 25, "the round trip grew: {rtt_ms} ms");
 }

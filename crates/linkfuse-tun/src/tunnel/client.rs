@@ -17,6 +17,7 @@ use std::time::Duration;
 use linkfuse_core::{Link, LinkTable, Treatment};
 use linkfuse_wire::control::{Control, Features, PlanEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
+use linkfuse_wire::keepalive;
 use linkfuse_wire::multipath::scheduler::{PathView, Send as Route};
 use linkfuse_wire::multipath::{Scheduler, SentLog};
 use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, SessionError, TAG_LEN};
@@ -89,17 +90,16 @@ const PLAN_AGAIN: u8 = 2;
 const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
 
 /// With priority on: plain downloads on the active path of at least this many bytes in
-/// `DOWNLOAD_WINDOW` (1 Mbit/s) are a download. While one comes, a download report goes out
-/// each `MULTIPATH_TICK` and the active path gets the bonding keep-alives, so the server can
-/// see the delay rise and hold the download just under the line's speed. A download ends
-/// `FLOW_WINDOW` after its last such window.
+/// `DOWNLOAD_WINDOW` (1 Mbit/s) are a download. While one comes, the active path gets the
+/// bonding keep-alives (one each `MULTIPATH_TICK`), and a download report goes out with each
+/// answer that carries the server's stamp: so each report has one fresh one-way sample of its
+/// own, and the server can see the delay rise and hold the download just under the line's
+/// speed. A download ends `FLOW_WINDOW` after its last such window.
 const DOWNLOAD_BYTES: u64 = 12_500;
 const DOWNLOAD_WINDOW: Duration = Duration::from_millis(100);
 
-/// A download report's delay rise uses the newest round-trip sample when none came in its
-/// interval, if that sample is at most this old: a keep-alive's answer may come just after the
-/// report.
-const RISE_SAMPLE_AGE: Duration = Duration::from_millis(250);
+/// Download reports come at most this often (two answers that came close together).
+const MIN_REPORT_GAP: Duration = Duration::from_millis(50);
 
 /// A bonded download waits for a lower counter the paths' round-trip spread plus this.
 const HOLD_MARGIN: Duration = Duration::from_millis(10);
@@ -178,6 +178,9 @@ struct Path<S> {
     handshakes_failed: u32,
     /// Its keep-alive round-trip times, for the queue time in path reports (0.8).
     rtts: RttSamples,
+    /// With `PRIORITY`: its download direction's one-way delays plus the clocks' offset, from
+    /// the server's stamps (`linkfuse_wire::keepalive`), for the download reports.
+    owds: RttSamples,
     /// Bytes sent and received on it, for the shares the window shows (0.8).
     carried: u64,
 }
@@ -595,13 +598,8 @@ impl<N: Net> Client<N> {
             self.shares.clear();
             self.set_up();
         }
-        if self.downloading(now) {
-            // While bonded traffic flows, its tick sends the reports.
-            if !self.flowing(now) && now >= self.next_tick {
-                self.next_tick = now + MULTIPATH_TICK;
-                self.send_report(now);
-            }
-        } else {
+        if !self.downloading(now) {
+            // The download's reports go with the keep-alives' answers (`on_one_way`).
             self.downloading_until = None;
         }
         self.reorder.poll(now.into_std(), &mut self.delivered);
@@ -665,11 +663,14 @@ impl<N: Net> Client<N> {
             at(h.next);
         }
         if self.features.is_some() {
-            for until in [self.flowing_until, self.downloading_until].into_iter().flatten() {
+            if let Some(until) = self.flowing_until {
                 at(until);
                 if until > now {
                     at(self.next_tick);
                 }
+            }
+            if let Some(until) = self.downloading_until {
+                at(until);
             }
             if let Some(t) = self.reorder.next_deadline() {
                 at(Instant::from_std(t));
@@ -754,6 +755,7 @@ impl<N: Net> Client<N> {
                 was_dead: false,
                 handshakes_failed: 0,
                 rtts: RttSamples::default(),
+                owds: RttSamples::default(),
                 carried: 0,
             });
             self.next_choose = now;
@@ -1281,11 +1283,14 @@ impl<N: Net> Client<N> {
             }
             Kind::Keepalive => {
                 self.note_counter(opened.session, opened.counter, now);
-                if let Ok(stamp) = <[u8; 8]>::try_from(&self.plain[..]) {
-                    let sent = self.epoch + Duration::from_nanos(u64::from_be_bytes(stamp));
+                if let Some((stamp, server_us)) = keepalive::read(&self.plain) {
+                    let sent = self.epoch + Duration::from_nanos(stamp);
                     if sent <= now {
                         self.paths[i].health.on_rtt(now - sent);
                         self.paths[i].rtts.add(now - sent, now.into_std());
+                    }
+                    if let Some(server_us) = server_us {
+                        self.on_one_way(i, server_us, now);
                     }
                 }
             }
@@ -1522,9 +1527,8 @@ impl<N: Net> Client<N> {
     }
 
     /// A plain download datagram of `len` bytes came on the active path. With `PRIORITY`,
-    /// enough of them in one `DOWNLOAD_WINDOW` are a download: its reports start at once
-    /// (the first one a tick later, with the bytes from before left out), and the active path
-    /// gets the bonding keep-alives.
+    /// enough of them in one `DOWNLOAD_WINDOW` are a download: its reports start (with the
+    /// bytes from before left out), and the active path gets the bonding keep-alives.
     fn note_download(&mut self, len: usize, now: Instant) {
         if !self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
             return;
@@ -1543,7 +1547,6 @@ impl<N: Net> Client<N> {
         if !was && !self.flowing(now) {
             let _ = self.down.take_report(|_| 0);
             self.last_report = now;
-            self.next_tick = now + MULTIPATH_TICK;
         }
     }
 
@@ -1698,6 +1701,9 @@ impl<N: Net> Client<N> {
     }
 
     /// Sends what each path received since the last report, in the session that seals now.
+    /// With `PRIORITY` each path's rise is that of its one-way samples (the download direction
+    /// alone), else that of its round trips. Only samples that came since the last report
+    /// count: none, no rise.
     fn send_report(&mut self, now: Instant) {
         let Some(sending) = self.sessions.as_ref().map(|s| s.sending().id()) else {
             return;
@@ -1709,24 +1715,41 @@ impl<N: Net> Client<N> {
         }
         let at = now.into_std();
         let paths = &self.paths;
-        // With priority on, an interval without a sample of its own takes the newest one.
-        let fallback = if self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
-            RISE_SAMPLE_AGE
-        } else {
-            Duration::ZERO
-        };
+        let one_way = self.features.is_some_and(|f| f.contains(Features::PRIORITY));
         let rise = |id: u8| {
-            paths
-                .iter()
-                .find(|p| p.id == id)
-                .map_or(0, |p| p.rtts.rise_us_or_newest(since, at, fallback))
+            paths.iter().find(|p| p.id == id).map_or(0, |p| {
+                let samples = if one_way { &p.owds } else { &p.rtts };
+                samples.rise_us(since, at)
+            })
         };
         let entries = self.down.take_report(rise);
         if entries.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.shared.sent_reports.lock().expect("lock").push(entries.clone());
         if let Some(i) = self.active_index() {
             self.send_control(i, &Control::PathReport(entries), now);
+        }
+    }
+
+    /// A keep-alive's answer on path `i` carried the server's send time `server_us`: a one-way
+    /// sample of the download direction. During a plain download it goes in a report at once,
+    /// on the active path (while bonded traffic flows, its tick sends the reports).
+    fn on_one_way(&mut self, i: usize, server_us: u64, now: Instant) {
+        if !self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
+            return;
+        }
+        let ours = i64::try_from(now.saturating_duration_since(self.epoch).as_micros()).unwrap_or(i64::MAX);
+        let theirs = i64::try_from(server_us).unwrap_or(i64::MAX);
+        self.paths[i].owds.add_us(ours.saturating_sub(theirs), now.into_std());
+        let active = Some(self.paths[i].link.id) == self.active;
+        if active
+            && self.downloading(now)
+            && !self.flowing(now)
+            && now.saturating_duration_since(self.last_report) >= MIN_REPORT_GAP
+        {
+            self.send_report(now);
         }
     }
 

@@ -3,21 +3,30 @@
 //!
 //! The queue that makes a ping slow during a big download sits in the line or at the ISP, not
 //! in the server. Putting interactive packets first cannot shorten it; only sending a little
-//! below the line's speed can. The receiver's reports say how much the one-way delay rose
-//! (`ReportInterval::owd_rise_us`): that is the signal.
+//! below the line's speed can. The receiver's reports say how much the one-way delay of the
+//! download direction rose (`ReportInterval::owd_rise_us`): that is the signal.
 //!
 //! - Without a rise there is no limit: the path sends as fast as it can. A path whose sender
 //!   is the bottleneck (the server's CPU) shows no rise, so it is never limited.
-//! - A report of a busy interval whose delay rose by more than 5 ms sets the limit below the
-//!   highest rate the path delivered over the last second (the peak): 0.9 times it, or less
-//!   for a bigger rise, so the queue the rise shows drains in about one interval (at least
-//!   half the peak). Each further such report cuts again from the lower of the limit and the
-//!   peak.
-//! - A busy report without a rise raises the limit by 8 %. So the limit climbs back when the
+//! - Two reports in a row of busy intervals whose delay rose by more than 5 ms set the limit
+//!   below the highest rate the path delivered over the last second (the peak): by the share
+//!   of the interval the rise takes, so the queue it shows drains in about one interval (at
+//!   least 5 % less, at most half). One rising report alone (one late or noisy sample)
+//!   changes nothing. A cut takes a while to show in the samples, so the next cut needs two
+//!   rising reports again; it cuts from the lower of the limit and the peak.
+//! - The limit never goes below its floor: 2 Mbit/s, or half the highest rate the path
+//!   delivered over the last 10 s if that is more.
+//! - A busy report without a rise raises the limit by 6 %. So the limit climbs back when the
 //!   delay falls, and swings just around the line's speed.
 //! - Busy: the sender sent at least half of what the limit allowed (half of the delivered peak
 //!   before there is a limit). A report of a quiet interval changes nothing, so the tail of a
 //!   download, or a pause, never drags the limit down. Loss alone changes nothing either.
+//!
+//! The limit fails open:
+//! - Three cuts in a row while the rise does not fall: the queue is not ours (someone else's
+//!   traffic on the line). The limit goes, and no new one comes for a second.
+//! - No report for a second while the path sends (the receiver stopped reporting), or a pause
+//!   of a second in sending: the limit goes. A new download starts without one.
 //!
 //! The limit is a token bucket of 5 ms. Bulk packets wait for its tokens. Interactive packets
 //! never wait for them while they stay within their own share: they take what they need and may
@@ -27,22 +36,31 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::rate::{MIN_RATE_BPS, ReportInterval};
+use super::rate::ReportInterval;
 use super::scheduler::Class;
 use crate::frame::MAX_DATAGRAM;
 
 /// A report whose one-way delay rose by more than this shows a queue: the line is full.
 pub const LIMIT_RISE_US: u32 = 5_000;
 
+/// The lowest limit, in bits per second (`DelayLimit` has a higher floor on a faster path).
+pub const LIMIT_FLOOR_BPS: u64 = 2_000_000;
+
+/// The floor's share of the highest rate delivered over `FLOOR_WINDOW`.
+const FLOOR_SHARE: f64 = 0.5;
+
+/// The window of the floor's highest delivered rate.
+const FLOOR_WINDOW: Duration = Duration::from_secs(10);
+
 /// The limit after a rise, as a share of the delivered peak (or of the limit before): at most
 /// this, lower for a bigger rise (`cut`).
-const CUT: f64 = 0.9;
+const CUT: f64 = 0.95;
 
 /// The deepest cut after one report, as a share of the delivered peak.
 const DEEPEST_CUT: f64 = 0.5;
 
 /// How much the limit rises per busy report without a rise.
-const RISE: f64 = 1.08;
+const RISE: f64 = 1.06;
 
 /// The interval was busy when the sender sent at least this share of the limit (or of the
 /// delivered peak, before there is a limit).
@@ -51,15 +69,25 @@ const BUSY_SHARE: f64 = 0.5;
 /// The delivered peak is the highest delivered rate over this long.
 const PEAK_WINDOW: Duration = Duration::from_secs(1);
 
-/// The most delivered rates kept for the peak. Reports come every 100 ms, so 10 cover it.
-const PEAKS: usize = 32;
+/// The most delivered rates kept. Reports come every 100 ms, so 100 cover `FLOOR_WINDOW`.
+const DELIVERED: usize = 128;
 
 /// A report interval counts as at least this long. Two reports that arrive bunched would make
 /// the second one's interval short and its delivered rate far too high.
 const MIN_INTERVAL: Duration = Duration::from_millis(50);
 
-/// A pause in sending longer than this ends the measurement. It starts again at the next send.
+/// A pause in sending longer than this ends the measurement and the limit. Both start again
+/// at the next send.
 const IDLE: Duration = Duration::from_secs(1);
+
+/// A limit with no report for longer than this while the path sends goes.
+const NO_REPORT: Duration = Duration::from_secs(1);
+
+/// This many cuts in a row while the rise does not fall: the queue is not ours.
+const NO_EFFECT_CUTS: u8 = 3;
+
+/// After a limit went because the queue was not ours, no new one comes for this long.
+const RELEASE_HOLD: Duration = Duration::from_secs(1);
 
 /// The bucket holds this much of the limit.
 const BURST: Duration = Duration::from_millis(5);
@@ -87,8 +115,17 @@ pub struct DelayLimit {
     /// Bytes sent since `start`.
     sent: u64,
     last_sent: Option<Instant>,
+    /// When the last report came.
+    last_report: Option<Instant>,
     /// The delivered rate of each recent report, oldest first: (when, bits per second).
     delivered: VecDeque<(Instant, u64)>,
+    /// The last busy report showed a rise.
+    rising: bool,
+    /// Cuts in a row (no busy report without a rise between them), and the rise at the first.
+    cuts: u8,
+    first_cut_rise: u32,
+    /// No new limit before this (`RELEASE_HOLD`).
+    hold_until: Option<Instant>,
 }
 
 impl DelayLimit {
@@ -103,7 +140,8 @@ impl DelayLimit {
     }
 
     /// Counts a packet of `bytes` sent on the path at `now`, paced or not. With a limit it
-    /// takes its tokens: at most down to the debt floor.
+    /// takes its tokens: at most down to the debt floor. After a pause, or without a report
+    /// for too long, the limit goes first.
     pub fn on_sent(&mut self, bytes: usize, now: Instant) {
         let paused = self
             .last_sent
@@ -111,6 +149,9 @@ impl DelayLimit {
         if paused {
             self.start = Some(now);
             self.sent = 0;
+        }
+        if paused || self.stale(now) {
+            self.forget();
         }
         self.last_sent = Some(now);
         self.sent = self.sent.saturating_add(bytes as u64);
@@ -129,41 +170,57 @@ impl DelayLimit {
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
         let sent = std::mem::take(&mut self.sent);
         self.start = Some(now);
+        self.last_report = Some(now);
         if interval.is_zero() {
             return;
         }
         let secs = interval.max(MIN_INTERVAL).as_secs_f64();
         let peak = self.note_delivered(r.bytes as f64 * 8.0 / secs, now);
         let sent_bps = sent as f64 * 8.0 / secs;
-        let rising = r.owd_rise_us > LIMIT_RISE_US;
-        let new = match self.limit {
-            None => {
-                // Only a rise while this sender kept the path busy is its own queue.
-                if !rising || peak <= 0.0 || sent_bps < BUSY_SHARE * peak {
-                    return;
-                }
-                peak * cut(r.owd_rise_us, secs)
-            }
-            Some(limit) => {
-                let limit = limit as f64;
-                if sent_bps < BUSY_SHARE * limit {
-                    return;
-                }
-                if rising {
-                    limit.min(peak) * cut(r.owd_rise_us, secs)
-                } else {
-                    limit * RISE
-                }
-            }
+        let busy = match self.limit {
+            None => peak > 0.0 && sent_bps >= BUSY_SHARE * peak,
+            Some(limit) => sent_bps >= BUSY_SHARE * limit as f64,
         };
-        self.set_limit(clamp(new), now);
+        if !busy {
+            return;
+        }
+        if r.owd_rise_us <= LIMIT_RISE_US {
+            self.rising = false;
+            self.cuts = 0;
+            if let Some(limit) = self.limit {
+                self.set_limit(clamp(limit as f64 * RISE), now);
+            }
+            return;
+        }
+        // Only the second rise in a row cuts: one late sample is not a queue.
+        if !std::mem::replace(&mut self.rising, true) {
+            return;
+        }
+        if self.hold_until.is_some_and(|t| now < t) {
+            return;
+        }
+        if self.cuts == 0 {
+            self.first_cut_rise = r.owd_rise_us;
+        }
+        self.cuts = self.cuts.saturating_add(1);
+        if self.cuts >= NO_EFFECT_CUTS && r.owd_rise_us >= self.first_cut_rise {
+            // The cuts did not shorten the queue: it is someone else's.
+            self.forget();
+            self.hold_until = now.checked_add(RELEASE_HOLD);
+            return;
+        }
+        let from = self.limit.map_or(peak, |limit| (limit as f64).min(peak));
+        let new = clamp(from * cut(r.owd_rise_us, secs)).max(self.floor_bps(now));
+        self.set_limit(new, now);
+        // The next cut needs two rising reports again: the samples lag the cut.
+        self.rising = false;
     }
 
     /// When a packet of `len` bytes and `class` may go, from `now` on: `now` without a limit.
     /// A bulk packet needs its size in tokens; an interactive one only leaves the bucket at or
     /// above the debt floor.
     pub fn ready_at(&self, len: usize, class: Class, now: Instant) -> Instant {
-        let Some(speed) = self.speed() else {
+        let Some(speed) = self.speed().filter(|_| !self.stale(now)) else {
             return now;
         };
         let need = match class {
@@ -178,6 +235,36 @@ impl DelayLimit {
         let nanos = (missing / speed * 1e9).ceil() + 1.0;
         now.checked_add(Duration::from_nanos(nanos as u64))
             .unwrap_or(now)
+    }
+
+    /// True when the limit has had no report for too long: it no longer counts.
+    fn stale(&self, now: Instant) -> bool {
+        self.limit.is_some()
+            && self
+                .last_report
+                .is_none_or(|t| now.saturating_duration_since(t) > NO_REPORT)
+    }
+
+    /// Drops the limit and what led to it. The delivered rates stay: they are measurements.
+    fn forget(&mut self) {
+        self.limit = None;
+        self.tokens = 0.0;
+        self.filled = None;
+        self.rising = false;
+        self.cuts = 0;
+    }
+
+    /// The lowest limit at `now`: `LIMIT_FLOOR_BPS`, or half the highest rate delivered over
+    /// the last 10 s if that is more.
+    fn floor_bps(&self, now: Instant) -> u64 {
+        let highest = self
+            .delivered
+            .iter()
+            .filter(|&&(at, _)| now.saturating_duration_since(at) <= FLOOR_WINDOW)
+            .map(|&(_, bps)| bps)
+            .max()
+            .unwrap_or(0);
+        clamp(highest as f64 * FLOOR_SHARE).max(LIMIT_FLOOR_BPS)
     }
 
     /// The limit in bytes per second.
@@ -209,17 +296,18 @@ impl DelayLimit {
         while self
             .delivered
             .front()
-            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > PEAK_WINDOW)
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > FLOOR_WINDOW)
         {
             self.delivered.pop_front();
         }
-        if self.delivered.len() >= PEAKS {
+        if self.delivered.len() >= DELIVERED {
             self.delivered.pop_front();
         }
         // `as` saturates, and turns NaN into 0.
         self.delivered.push_back((now, bps.round() as u64));
         self.delivered
             .iter()
+            .filter(|&&(at, _)| now.saturating_duration_since(at) <= PEAK_WINDOW)
             .map(|&(_, bps)| bps)
             .max()
             .unwrap_or(0) as f64
@@ -258,10 +346,10 @@ fn cut(rise_us: u32, secs: f64) -> f64 {
     (1.0 - f64::from(rise_us) / 1e6 / secs).clamp(DEEPEST_CUT, CUT)
 }
 
-/// `bps` as a limit: rounded, and between `MIN_RATE_BPS` and `MAX_LIMIT_BPS`.
+/// `bps` as a limit: rounded, and between `LIMIT_FLOOR_BPS` and `MAX_LIMIT_BPS`.
 fn clamp(bps: f64) -> u64 {
     // `as` saturates, and turns NaN into 0.
-    (bps.round() as u64).clamp(MIN_RATE_BPS, MAX_LIMIT_BPS)
+    (bps.round() as u64).clamp(LIMIT_FLOOR_BPS, MAX_LIMIT_BPS)
 }
 
 #[cfg(test)]
@@ -293,6 +381,15 @@ mod tests {
         bps / 8 / 10
     }
 
+    /// Two reports in a row of 300 Mbit/s with a rise of 10 ms: a limit of 270 Mbit/s (the
+    /// rise takes a tenth of the interval).
+    fn limited(l: &mut DelayLimit, mut now: Instant) -> Instant {
+        now = interval(l, now, per_step(300_000_000), 10_000);
+        now = interval(l, now, per_step(300_000_000), 10_000);
+        assert_eq!(l.limit_bps(), Some(270_000_000));
+        now
+    }
+
     #[test]
     fn no_rise_means_no_limit() {
         let mut l = DelayLimit::new();
@@ -309,23 +406,43 @@ mod tests {
     }
 
     #[test]
+    fn one_rising_report_alone_never_cuts() {
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        // A rise every other report (jitter, one late sample): never two in a row.
+        for _ in 0..50 {
+            now = interval(&mut l, now, per_step(300_000_000), 20_000);
+            now = interval(&mut l, now, per_step(300_000_000), 0);
+        }
+        assert_eq!(l.limit_bps(), None);
+        // Two in a row cut.
+        let _ = limited(&mut l, now);
+    }
+
+    #[test]
     fn a_rise_sets_the_limit_below_the_peak_and_it_climbs_back_when_the_delay_falls() {
         let mut l = DelayLimit::new();
         let mut now = Instant::now();
         // 200 Mbit/s, then 300 Mbit/s delivered: no rise yet.
         now = interval(&mut l, now, per_step(200_000_000), 0);
         now = interval(&mut l, now, per_step(300_000_000), 0);
-        // A rise while 250 Mbit/s arrive: 0.9 times the peak of the last second.
+        // A rise of 8 ms while 250 Mbit/s arrive, twice: 0.92 times the peak of the last
+        // second.
         now = interval(&mut l, now, per_step(250_000_000), 8_000);
-        assert_eq!(l.limit_bps(), Some(270_000_000));
-        // The rise goes on while the sender keeps the limit busy: 10 % less each time.
-        now = interval(&mut l, now, per_step(270_000_000), 9_000);
-        assert_eq!(l.limit_bps(), Some(243_000_000));
-        // The delay falls: 8 % more per busy report.
-        now = interval(&mut l, now, per_step(243_000_000), 1_000);
-        assert_eq!(l.limit_bps(), Some(262_440_000));
-        let _ = interval(&mut l, now, per_step(262_440_000), 0);
-        assert_eq!(l.limit_bps(), Some(283_435_200));
+        assert_eq!(l.limit_bps(), None, "one rise is not enough");
+        now = interval(&mut l, now, per_step(250_000_000), 8_000);
+        assert_eq!(l.limit_bps(), Some(276_000_000));
+        // The rise goes on while the sender keeps the limit busy: the next cut also needs two
+        // rising reports. A rise of 6 ms cuts 6 %.
+        now = interval(&mut l, now, per_step(276_000_000), 6_000);
+        assert_eq!(l.limit_bps(), Some(276_000_000));
+        now = interval(&mut l, now, per_step(276_000_000), 6_000);
+        assert_eq!(l.limit_bps(), Some(259_440_000));
+        // The delay falls: 6 % more per busy report.
+        now = interval(&mut l, now, per_step(259_440_000), 1_000);
+        assert_eq!(l.limit_bps(), Some(275_006_400));
+        let _ = interval(&mut l, now, per_step(275_006_400), 0);
+        assert_eq!(l.limit_bps(), Some(291_506_784));
     }
 
     #[test]
@@ -335,19 +452,21 @@ mod tests {
         now = interval(&mut l, now, per_step(300_000_000), 0);
         // The tail of a download: little sent, the queue from before still there.
         now = interval(&mut l, now, 20_000, 30_000);
-        assert_eq!(l.limit_bps(), None, "no limit from a quiet interval");
-        now = interval(&mut l, now, per_step(300_000_000), 8_000);
-        assert_eq!(l.limit_bps(), Some(270_000_000));
+        now = interval(&mut l, now, 20_000, 30_000);
+        assert_eq!(l.limit_bps(), None, "no limit from quiet intervals");
+        now = limited(&mut l, now);
         // Quiet again, with or without a rise: the limit stays.
         now = interval(&mut l, now, 20_000, 30_000);
         now = interval(&mut l, now, 20_000, 0);
         assert_eq!(l.limit_bps(), Some(270_000_000));
-        // A long pause, then a report: it only starts the measurement.
-        now += Duration::from_secs(5);
-        l.on_report(&report(1_000_000, 0), now);
-        assert_eq!(l.limit_bps(), Some(270_000_000));
+        // A quiet report between two rising ones neither counts as a fall nor breaks the pair.
+        now = interval(&mut l, now, per_step(270_000_000), 0);
+        assert_eq!(l.limit_bps(), Some(286_200_000));
+        now = interval(&mut l, now, per_step(286_200_000), 10_000);
+        now = interval(&mut l, now, 20_000, 0);
+        let _ = interval(&mut l, now, per_step(286_200_000), 10_000);
+        assert_eq!(l.limit_bps(), Some(257_580_000));
     }
-
     #[test]
     fn loss_alone_never_sets_or_lowers_a_limit() {
         let mut l = DelayLimit::new();
@@ -360,6 +479,120 @@ mod tests {
             l.on_report(&r, now);
         }
         assert_eq!(l.limit_bps(), None);
+    }
+
+    #[test]
+    fn reports_that_stop_while_the_path_sends_end_the_limit() {
+        let mut l = DelayLimit::new();
+        let mut now = limited(&mut l, Instant::now());
+        // The receiver stops reporting (a download below its threshold, lost reports) while
+        // the path sends more than the limit: the limit holds for a second, then the path
+        // sends freely.
+        let last_report = now;
+        while now < last_report + Duration::from_millis(900) {
+            l.on_sent(200_000, now);
+            now += 5 * MS;
+        }
+        assert_eq!(l.limit_bps(), Some(270_000_000));
+        assert!(l.ready_at(1400, Class::Bulk, now) > now, "still held");
+        while now <= last_report + Duration::from_millis(1100) {
+            l.on_sent(200_000, now);
+            now += 5 * MS;
+        }
+        assert_eq!(l.limit_bps(), None);
+        for _ in 0..1000 {
+            assert_eq!(l.ready_at(1400, Class::Bulk, now), now);
+            l.on_sent(1400, now);
+        }
+        // Without a send meanwhile, the stale limit holds nothing either.
+        let mut l = DelayLimit::new();
+        let now = limited(&mut l, Instant::now());
+        let later = now + Duration::from_millis(1100);
+        assert_eq!(l.ready_at(1_000_000, Class::Bulk, later), later);
+    }
+
+    #[test]
+    fn a_new_download_after_a_pause_starts_unlimited() {
+        let mut l = DelayLimit::new();
+        let now = limited(&mut l, Instant::now());
+        // Nothing sent for more than a second; the receiver's last reports came meanwhile.
+        let later = now + Duration::from_millis(1500);
+        l.on_report(&report(0, 0), now + Duration::from_millis(500));
+        l.on_report(&report(0, 0), later - MS);
+        l.on_sent(1400, later);
+        assert_eq!(l.limit_bps(), None);
+        for _ in 0..1000 {
+            assert_eq!(l.ready_at(1400, Class::Bulk, later), later);
+            l.on_sent(1400, later);
+        }
+    }
+
+    #[test]
+    fn a_queue_that_is_not_ours_releases_the_limit() {
+        // Someone else's traffic keeps a queue of 30 ms on the line. Our cuts do not shorten
+        // it: after three cuts without the rise falling, the limit goes.
+        let mut l = DelayLimit::new();
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut limited_reports = 0;
+        let mut lowest = u64::MAX;
+        let mut released_after = None;
+        for i in 0..50 {
+            let bytes = l.limit_bps().map_or(per_step(100_000_000), per_step);
+            now = interval(&mut l, now, bytes, 30_000);
+            if let Some(limit) = l.limit_bps() {
+                limited_reports += 1;
+                lowest = lowest.min(limit);
+            } else if limited_reports > 0 && released_after.is_none() {
+                released_after = Some(i);
+            }
+        }
+        assert!(
+            released_after.is_some_and(|i| i <= 5),
+            "released after {released_after:?}"
+        );
+        // At most half of the time limited, and never below half the delivered peak.
+        assert!(
+            limited_reports <= 25,
+            "{limited_reports} of 50 reports limited"
+        );
+        assert!(lowest >= 50_000_000, "{lowest}");
+    }
+
+    #[test]
+    fn a_shrinking_queue_keeps_its_limit() {
+        // Our own queue: each cut shortens it, so the cuts go on.
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        now = interval(&mut l, now, per_step(100_000_000), 0);
+        for rise in [40_000, 35_000, 30_000, 25_000, 20_000, 15_000, 10_000] {
+            let bytes = l.limit_bps().map_or(per_step(100_000_000), per_step);
+            now = interval(&mut l, now, bytes, rise);
+        }
+        let limit = l.limit_bps().expect("a limit");
+        assert!(limit < 80_000_000, "{limit}");
+    }
+
+    #[test]
+    fn the_limit_never_goes_below_its_floor() {
+        // Half the highest rate delivered over the last 10 s.
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        now = interval(&mut l, now, per_step(100_000_000), 0);
+        for i in 0..20 {
+            let bytes = l.limit_bps().map_or(per_step(100_000_000), per_step);
+            now = interval(&mut l, now, bytes, 60_000 - i * 1_000);
+        }
+        assert_eq!(l.limit_bps(), Some(50_000_000));
+        // And at least 2 Mbit/s.
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        now = interval(&mut l, now, per_step(1_000_000), 0);
+        for i in 0..20 {
+            let bytes = l.limit_bps().map_or(per_step(1_000_000), per_step);
+            now = interval(&mut l, now, bytes, 60_000 - i * 1_000);
+        }
+        assert_eq!(l.limit_bps(), Some(LIMIT_FLOOR_BPS));
     }
 
     /// A line of fixed speed with a FIFO queue in front of it (the ISP's), 300 ms deep.
@@ -394,20 +627,37 @@ mod tests {
         }
     }
 
+    /// A small random number source for the tests (xorshift).
+    struct Noise(u64);
+
+    impl Noise {
+        /// A number in `0..1`.
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
     /// A greedy download through `line`, sent at most at `cpu` (the server's own limit), paced
     /// by `l`, for `secs`, in 1 ms steps, with a report every 100 ms. The report's rise is the
-    /// queue delay at the one keep-alive of the interval. Returns, over the second half: the
-    /// mean delivered rate, the mean queue delay in ms, and the lowest limit seen.
+    /// queue delay just before the report (the receiver reports when a sample comes), plus up
+    /// to `jitter_us` of noise (the lowest noise is 0, as the receiver's base). Returns, over
+    /// the second half: the mean delivered rate, the mean queue delay in ms, and the lowest
+    /// limit seen.
     fn download(
         l: &mut DelayLimit,
         line: &mut Line,
         t0: Instant,
         cpu: u64,
         secs: u64,
+        jitter_us: f64,
     ) -> (f64, f64, Option<u64>) {
         const PACKET: usize = 1400;
         let steps = secs * 1000;
         let cpu_per_ms = cpu as f64 / 8.0 / 1000.0;
+        let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
         let mut since_report = 0.0;
         let (mut late_bytes, mut late_delay, mut late_steps) = (0.0, 0.0, 0u64);
         let mut lowest: Option<u64> = None;
@@ -426,8 +676,8 @@ mod tests {
             credit = credit.min(cpu_per_ms.max(PACKET as f64));
             let out = line.step(sent, MS);
             since_report += out;
-            if i % 100 == 50 {
-                sample = line.delay_us();
+            if i % 100 == 99 {
+                sample = line.delay_us() + noise.next() * jitter_us;
             }
             if i % 100 == 99 {
                 l.on_report(&report(since_report as u64, sample as u32), now + MS);
@@ -466,9 +716,21 @@ mod tests {
         // With the limit: at most 10 % slower than the line, and the queue stays short.
         let mut l = DelayLimit::new();
         let mut line = Line::new(LINE);
-        let (rate, delay_ms, _) = download(&mut l, &mut line, Instant::now(), 2 * LINE, 6);
+        let (rate, delay_ms, _) = download(&mut l, &mut line, Instant::now(), 2 * LINE, 6, 0.0);
         assert!(rate >= LINE as f64 * 0.9, "delivered {rate} bit/s");
         assert!(delay_ms <= 5.0, "mean queue delay {delay_ms} ms");
+    }
+
+    #[test]
+    fn a_jittery_line_keeps_its_speed() {
+        // Each sample has up to 10 ms of noise, more than the 5 ms that counts as a rise.
+        const LINE: u64 = 300_000_000;
+        let mut l = DelayLimit::new();
+        let mut line = Line::new(LINE);
+        let (rate, delay_ms, _) =
+            download(&mut l, &mut line, Instant::now(), 2 * LINE, 10, 10_000.0);
+        assert!(rate >= LINE as f64 * 0.9, "delivered {rate} bit/s");
+        assert!(delay_ms <= 30.0, "mean queue delay {delay_ms} ms");
     }
 
     #[test]
@@ -476,7 +738,8 @@ mod tests {
         // The line could take 300 Mbit/s; the server sends only 150. No queue, no limit.
         let mut l = DelayLimit::new();
         let mut line = Line::new(300_000_000);
-        let (rate, delay_ms, lowest) = download(&mut l, &mut line, Instant::now(), 150_000_000, 4);
+        let (rate, delay_ms, lowest) =
+            download(&mut l, &mut line, Instant::now(), 150_000_000, 4, 0.0);
         assert_eq!(l.limit_bps(), None);
         assert_eq!(lowest, None);
         assert!(rate >= 140_000_000.0, "{rate}");
@@ -485,12 +748,9 @@ mod tests {
         // A limit from an earlier full line, 270 Mbit/s; now the CPU is the bottleneck at
         // 150: the limit never goes down.
         let mut l = DelayLimit::new();
-        let mut now = Instant::now();
-        now = interval(&mut l, now, per_step(300_000_000), 0);
-        let _ = interval(&mut l, now, per_step(300_000_000), 8_000);
-        assert_eq!(l.limit_bps(), Some(270_000_000));
+        let now = limited(&mut l, Instant::now());
         let mut line = Line::new(300_000_000);
-        let (_, _, lowest) = download(&mut l, &mut line, now, 150_000_000, 4);
+        let (_, _, lowest) = download(&mut l, &mut line, now, 150_000_000, 4, 0.0);
         assert!(lowest.is_some_and(|x| x >= 270_000_000), "{lowest:?}");
     }
 
@@ -498,8 +758,8 @@ mod tests {
     fn interactive_packets_pass_the_limit_within_their_own_share() {
         let mut l = DelayLimit::new();
         let mut now = Instant::now();
-        now = interval(&mut l, now, per_step(10_000_000), 0);
-        now = interval(&mut l, now, per_step(10_000_000), 8_000);
+        now = interval(&mut l, now, per_step(10_000_000), 10_000);
+        now = interval(&mut l, now, per_step(10_000_000), 10_000);
         // 9 Mbit/s: 1,125 bytes per ms; the bucket holds 5 ms.
         assert_eq!(l.limit_bps(), Some(9_000_000));
         // The bulk uses up the bucket.
@@ -526,28 +786,15 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_never_goes_below_the_floor() {
-        let mut l = DelayLimit::new();
-        let mut now = Instant::now();
-        now = interval(&mut l, now, per_step(1_000_000), 0);
-        for _ in 0..100 {
-            let bytes = l.limit_bps().map_or(per_step(1_000_000), per_step);
-            now = interval(&mut l, now, bytes, 50_000);
-        }
-        assert_eq!(l.limit_bps(), Some(MIN_RATE_BPS));
-    }
-
-    #[test]
     fn bunched_reports_do_not_make_a_huge_peak() {
         let mut l = DelayLimit::new();
         let mut now = Instant::now();
-        now = interval(&mut l, now, per_step(100_000_000), 0);
+        now = interval(&mut l, now, per_step(100_000_000), 8_000);
         // The next report arrives 1 ms after the one before: counted as 50 ms.
         l.on_sent(1_250_000, now);
-        l.on_report(&report(1_250_000, 0), now + MS);
-        now += MS;
-        let _ = interval(&mut l, now, per_step(100_000_000), 8_000);
-        // The peak is 1,250,000 bytes over 50 ms: 200 Mbit/s, not 10 Gbit/s.
-        assert_eq!(l.limit_bps(), Some(180_000_000));
+        l.on_report(&report(1_250_000, 8_000), now + MS);
+        // The peak is 1,250,000 bytes over 50 ms: 200 Mbit/s, not 10 Gbit/s. The rise of 8 ms
+        // takes 16 % of the 50 ms.
+        assert_eq!(l.limit_bps(), Some(168_000_000));
     }
 }

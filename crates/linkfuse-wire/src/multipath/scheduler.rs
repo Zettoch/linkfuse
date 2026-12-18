@@ -1784,29 +1784,12 @@ mod tests {
             ..server_view(2, false, true)
         };
         let mut srv = Scheduler::new(true);
-        srv.set_paths(
-            Some(1),
-            &[
-                server_view(1, false, true),
-                server_only,
-                server_view(3, false, false),
-            ],
-            t0,
-        );
-        assert_eq!(
-            srv.bonding_set()
-                .iter()
-                .map(|&(p, _)| p)
-                .collect::<Vec<_>>(),
-            vec![1, 3]
-        );
+        srv.set_paths(Some(1), &[server_view(1, false, true), server_only, server_view(3, false, false)], t0);
+        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
         // Copies go on both, before any load.
         for sched in [&mut s, &mut srv] {
             assert!(sched.enqueue(packet(200, 0), Flags::TWICE, t0));
-            let sent: Vec<Send> = drain(sched, t0)
-                .into_iter()
-                .map(|(_, _, send)| send)
-                .collect();
+            let sent: Vec<Send> = drain(sched, t0).into_iter().map(|(_, _, send)| send).collect();
             assert_eq!(sent, vec![Send::Twice(1, 2)]);
         }
         // Not an overflow path, even capped and under sustained load: two uncapped paths are
@@ -1815,19 +1798,9 @@ mod tests {
             capped: true,
             ..server_only
         };
-        let paths = [
-            server_view(1, false, true),
-            capped_only,
-            server_view(3, false, false),
-        ];
+        let paths = [server_view(1, false, true), capped_only, server_view(3, false, false)];
         srv.set_paths(Some(1), &paths, t0);
-        assert_eq!(
-            srv.bonding_set()
-                .iter()
-                .map(|&(p, _)| p)
-                .collect::<Vec<_>>(),
-            vec![1, 3]
-        );
+        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
         let mut now = t0;
         let mut used = Vec::new();
         for round in 0..2000u32 {
@@ -1841,22 +1814,12 @@ mod tests {
             }
             now += MS;
         }
-        assert!(
-            !used.contains(&Send::One(2)),
-            "a bonded packet on a copies-only path: {used:?}"
-        );
-        assert!(
-            used.contains(&Send::One(1)) && used.contains(&Send::One(3)),
-            "{used:?}"
-        );
+        assert!(!used.contains(&Send::One(2)), "a bonded packet on a copies-only path: {used:?}");
+        assert!(used.contains(&Send::One(1)) && used.contains(&Send::One(3)), "{used:?}");
         // The same load with path 2 an ordinary capped path does overflow onto it: the check
         // above proves something.
         let mut srv = Scheduler::new(true);
-        let paths = [
-            server_view(1, false, true),
-            server_view(2, true, true),
-            server_view(3, false, false),
-        ];
+        let paths = [server_view(1, false, true), server_view(2, true, true), server_view(3, false, false)];
         srv.set_paths(Some(1), &paths, t0);
         let mut now = t0;
         let mut overflow = false;
@@ -1864,9 +1827,7 @@ mod tests {
             for _ in 0..20 {
                 srv.enqueue(packet(1400, round as u8), Flags::BONDED, now);
             }
-            overflow |= drain(&mut srv, now)
-                .iter()
-                .any(|&(_, _, send)| send == Send::One(2));
+            overflow |= drain(&mut srv, now).iter().any(|&(_, _, send)| send == Send::One(2));
             now += MS;
         }
         assert!(overflow, "an ordinary capped path took no overflow");
@@ -1968,9 +1929,9 @@ mod tests {
         let mut s = Scheduler::new(true);
         s.set_limits(true);
         s.set_paths(Some(1), &[limit_view(1)], t0);
-        let mut t = plain_interval(&mut s, 1, t0, 0);
-        t = plain_interval(&mut s, 1, t, 8_000);
-        // 0.9 times the 300 Mbit/s delivered.
+        let mut t = plain_interval(&mut s, 1, t0, 10_000);
+        t = plain_interval(&mut s, 1, t, 10_000);
+        // Two rising reports: 0.9 times the 300 Mbit/s delivered.
         assert_eq!(s.limit_bps(1), Some(270_000_000));
         // Plain packets outside the queues: the bucket's 5 ms, then bulk waits.
         let mut bulk = 0;
@@ -2020,8 +1981,8 @@ mod tests {
         let mut s = Scheduler::new(true);
         s.set_limits(true);
         s.set_paths(Some(1), &[limit_view(1)], t0);
-        let t = plain_interval(&mut s, 1, t0, 0);
-        let t = plain_interval(&mut s, 1, t, 8_000);
+        let t = plain_interval(&mut s, 1, t0, 10_000);
+        let t = plain_interval(&mut s, 1, t, 10_000);
         assert!(s.limit_bps(1).is_some());
         s.set_limits(false);
         assert_eq!(s.limit_bps(1), None);

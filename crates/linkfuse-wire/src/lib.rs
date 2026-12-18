@@ -5,6 +5,7 @@
 
 pub mod control;
 pub mod frame;
+pub mod keepalive;
 pub mod keys;
 pub mod multipath;
 pub mod replay;

@@ -97,11 +97,16 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     edit != *saved
 }
 
-/// The Save message when the engine refused bonding or games settings that were saved (see
-/// `Shared::apply_error`).
-fn show_apply_error(form: &mut SettingsForm, why: String) {
-    form.message = Some((false, format!("Saved, but not applied: {}", tunnel_card::sentence(&why))));
-    form.message_at = Instant::now();
+/// What the Settings screen says while the engine refuses bonding or games settings that were
+/// saved (see `Shared::apply_error`).
+fn apply_error_text(why: &str) -> String {
+    format!("Saved, but not applied: {}", tunnel_card::sentence(why))
+}
+
+/// Whether the last save's message shows next to an apply error: "Not saved" does, but "Saved"
+/// would contradict it.
+fn save_message_shown(apply_error: bool, message: Option<&(bool, String)>) -> bool {
+    !apply_error || message.is_some_and(|(ok, _)| !ok)
 }
 
 /// [`save_form_checked`] when every pairing has its record (for tests).
@@ -112,6 +117,9 @@ fn save_form(form: &mut SettingsForm, path: Option<&Path>, restart: bool, phase:
 
 /// The Save message when a running whole-system LinkFuse takes a tunnel change with the mode Off.
 const TUNNEL_OFF_TEXT: &str = "Saved. The tunnel is off: new connections go direct.";
+
+/// The Save message when a running tunnel takes another priority setting: it needs a new client.
+const PRIORITY_TEXT: &str = "Saved. The priority changed, so connections through the tunnel restart.";
 
 /// Save the Settings screen's changes to `path` (`None`: there is no place for the file) and
 /// set the form's message. Returns the commands for the controller: notifications, then a
@@ -186,6 +194,12 @@ fn save_form_checked(
             } else if live_tunnel && form.saved.tunnel_mode == TunnelMode::Off {
                 // Direct whether or not the pairing is confirmed.
                 TUNNEL_OFF_TEXT
+            } else if live_tunnel
+                && in_record
+                && before.tunnel_mode != TunnelMode::Off
+                && before.tunnel_priority != form.saved.tunnel_priority
+            {
+                PRIORITY_TEXT
             } else if live_tunnel && in_record {
                 "Saved. New connections follow the new tunnel settings."
             } else {
@@ -729,15 +743,6 @@ impl LinkFuseApp {
         self.refresh_saved(true);
     }
 
-    /// The engine refused saved bonding or games settings: the Settings screen says why, as it
-    /// says a save's result (the engine has logged it too).
-    fn take_apply_error(&mut self) {
-        let Some(why) = lock(&self.shared).apply_error.take() else { return };
-        if let Some(form) = &mut self.form {
-            show_apply_error(form, why);
-        }
-    }
-
     /// Read the settings file again for the tray if it changed since the last read (or `force`).
     fn refresh_saved(&mut self, force: bool) {
         let stamp = paths::config_path().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.modified().ok(), m.len()));
@@ -1165,7 +1170,6 @@ impl eframe::App for LinkFuseApp {
         self.poll_metered_job();
         self.poll_setup_job();
         self.take_cap_moves();
-        self.take_apply_error();
         if self.tray.is_some() {
             // What the tray shows: the settings file, the taskbar's theme and the adapters can
             // change at any time (also outside LinkFuse), so look again every few seconds.
@@ -2448,8 +2452,7 @@ mod tests {
         assert!(!needs_restart(&f.edit, &f.saved), "bonding, games and priority apply live");
         let edited = f.edit.clone();
         let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
-        let live = "Saved. New connections follow the new tunnel settings.";
-        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(live));
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(PRIORITY_TEXT));
         // The file holds the form, and reads back as the same settings.
         let cfg = linkfuse_core::Config::load(&path).expect("saved");
         assert_eq!(Settings::from_config(&cfg), edited);
@@ -2472,6 +2475,8 @@ mod tests {
         assert_eq!(bonding_commands(&cmds).len(), 1);
         assert!(tunnel_commands(&cmds).is_empty(), "{cmds:?}");
         assert_eq!(linkfuse_core::Config::load(&path).expect("saved").games.apps[0].route, GameRouteChoice::Server);
+        let live = "Saved. New connections follow the new tunnel settings.";
+        assert_eq!(f.message.as_ref().map(|m| m.1.as_str()), Some(live), "no connection restarts for it");
         // Nothing changed: nothing sent. "Save and restart" reads the file instead.
         assert!(bonding_commands(&save_form(&mut f, Some(&path), false, Phase::Running, true)).is_empty());
         f.edit.bonding.enabled = false;
@@ -2502,11 +2507,13 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_error_shows_as_the_save_message() {
-        let mut f = form(s());
-        show_apply_error(&mut f, "bonding.apps: \"x\" must be a program file name".into());
-        let (ok, text) = f.message.clone().expect("message");
-        assert!(!ok);
+    fn an_apply_error_stands_in_for_the_saved_message() {
+        let text = apply_error_text("bonding.apps: \"x\" must be a program file name");
         assert_eq!(text, "Saved, but not applied: Bonding.apps: \"x\" must be a program file name.");
+        let (saved, failed) = ((true, "Saved.".to_string()), (false, "Not saved: no".to_string()));
+        assert!(save_message_shown(false, Some(&saved)));
+        assert!(!save_message_shown(true, Some(&saved)), "it was not applied");
+        assert!(save_message_shown(true, Some(&failed)), "a failed save still shows");
+        assert!(!save_message_shown(true, None));
     }
 }

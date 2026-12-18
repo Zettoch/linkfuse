@@ -133,10 +133,10 @@ impl LinkFuseApp {
         let mut autostart_click = None;
         let mut reload = false;
         // The tunnel needs whole-system mode: the mode running now, else the one chosen.
-        let (system, tunnel_problem, tunnel_live) = {
+        let (system, tunnel_problem, apply_error, tunnel_live) = {
             let s = lock(&self.shared);
             let system = s.info.as_ref().map_or(self.system, |i| i.system);
-            (system, s.tunnel_problem.clone(), tunnel_card::TunnelLive::take(&s))
+            (system, s.tunnel_problem.clone(), s.apply_error.clone(), tunnel_card::TunnelLive::take(&s))
         };
         let mut tunnel_action = None;
 
@@ -156,7 +156,15 @@ impl LinkFuseApp {
                 self.load_form(&ctx);
             }
             if let Some(form) = &mut self.form {
-                message(ui, form);
+                // It stays until a change works, also when the tray made the change and this
+                // screen was not open then.
+                if let Some(why) = &apply_error {
+                    widgets::banner(ui, Tone::Error, &super::apply_error_text(why), 1.0);
+                    ui.add_space(GAP);
+                }
+                if super::save_message_shown(apply_error.is_some(), form.message.as_ref()) {
+                    message(ui, form);
+                }
                 connections_card(ui, form);
                 ui.add_space(GAP);
                 traffic_card(ui, form);

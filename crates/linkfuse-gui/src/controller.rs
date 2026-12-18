@@ -55,7 +55,8 @@ pub struct Shared {
     /// that works, and at each stop; replaced at each start.
     pub tunnel_problem: Option<String>,
     /// Why the last bonding and games change was not applied (the settings were saved). The
-    /// window takes it to show it.
+    /// Settings screen shows it. Cleared by the next change that works, and at each stop (the
+    /// next start reads the file).
     pub apply_error: Option<String>,
     /// What was learned for the listed games set to Automatic (none for a game never
     /// measured), from the running engine.
@@ -429,6 +430,7 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
     s.info = None;
     s.status = None;
     s.tunnel_problem = None;
+    s.apply_error = None;
     s.history = History::default();
     drop(s);
     repaint();
@@ -704,8 +706,10 @@ mod tests {
         assert_eq!(tunnel, Some(false), "the tunnel's status is read from the engine at once");
         // Stopping clears it, and the rest of the window's state with it.
         lock(&shared).tunnel_problem = Some("another".into());
+        lock(&shared).apply_error = Some("refused".into());
         stop(&mut engine, &shared, "test", &|| {});
         let s = lock(&shared);
+        assert_eq!(s.apply_error, None);
         assert_eq!((s.phase, s.tunnel_problem.clone(), s.info.is_none(), s.status.is_none()), (Phase::Stopped, None, true, true));
     }
 

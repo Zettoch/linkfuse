@@ -1146,7 +1146,9 @@ pub(super) fn games_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, liv
         }
         let t = &mut form.tunnel;
         let full = games.apps.len() >= MAX_GAMES;
-        ui.add_space(4.0);
+        // A fixed route has no note under it: keep the field away from its route choice.
+        let fixed_last = games.apps.last().is_some_and(|g| g.route != GameRouteChoice::Auto);
+        ui.add_space(if fixed_last { 14.0 } else { 4.0 });
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 90.0).max(120.0);
             let edit = ui.add_enabled(

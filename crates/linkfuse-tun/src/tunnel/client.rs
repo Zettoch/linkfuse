@@ -1583,7 +1583,9 @@ impl<N: Net> Client<N> {
     }
 
     /// Tells the scheduler what each path looks like now. Copies go on the two paths with the
-    /// lowest round-trip times that may carry them. The reorder hold follows the bonding set.
+    /// lowest round-trip times that may carry them. The reorder hold follows the bonding set;
+    /// when a living path leaves the set, its packets are still on the way, so the old hold
+    /// stays a little (`DownReorder::set_hold`).
     fn update_paths(&mut self, now: Instant) {
         if self.features.is_none() {
             return;
@@ -1596,6 +1598,7 @@ impl<N: Net> Client<N> {
                 path: p.id,
                 alive: p.usable(now),
                 srtt: p.health.srtt(),
+                base_rtt: p.rtts.lowest(now.into_std()),
                 capped: p.link.data_cap().is_some(),
                 extra_ok: self.extra_ok(p),
                 copies: false,
@@ -1618,7 +1621,11 @@ impl<N: Net> Client<N> {
         }
         let active = self.active.and_then(|a| self.path(a)).map(|p| p.id);
         self.scheduler.set_paths(active, &views, now.into_std());
+        let before = std::mem::take(&mut self.bonding_ids);
         self.bonding_ids = self.scheduler.bonding_set().iter().map(|&(id, _)| id).collect();
+        let left = before
+            .iter()
+            .any(|id| !self.bonding_ids.contains(id) && views.iter().any(|v| v.path == *id && v.alive));
         let srtts = views
             .iter()
             .filter(|v| self.bonding_ids.contains(&v.path))
@@ -1630,7 +1637,7 @@ impl<N: Net> Client<N> {
             (Some(low), Some(high)) => high.saturating_sub(low),
             _ => Duration::ZERO,
         };
-        self.reorder.set_hold(spread + HOLD_MARGIN);
+        self.reorder.set_hold(spread + HOLD_MARGIN, left, now.into_std());
     }
 
     /// A path died, broke or went: what waited for its downloads goes out at once.

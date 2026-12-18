@@ -452,6 +452,20 @@ impl RttSamples {
         self.samples.push_back((now, us));
     }
 
+    /// The lowest sample of the last 10 s.
+    fn lowest_us(&self, now: Instant) -> Option<i64> {
+        self.samples
+            .iter()
+            .filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE)
+            .map(|&(_, us)| us)
+            .min()
+    }
+
+    fn lowest(&self, now: Instant) -> Option<Duration> {
+        self.lowest_us(now)
+            .map(|us| Duration::from_micros(u64::try_from(us).unwrap_or(0)))
+    }
+
     /// The lowest sample that came after `since`, minus the lowest of the last 10 s.
     fn rise_us(&self, since: Instant, now: Instant) -> u32 {
         let recent = self
@@ -460,13 +474,7 @@ impl RttSamples {
             .filter(|&&(at, _)| at > since)
             .map(|&(_, us)| us)
             .min();
-        let base = self
-            .samples
-            .iter()
-            .filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE)
-            .map(|&(_, us)| us)
-            .min();
-        match (recent, base) {
+        match (recent, self.lowest_us(now)) {
             (Some(recent), Some(base)) => {
                 u32::try_from(recent.saturating_sub(base).max(0)).unwrap_or(u32::MAX)
             }
@@ -633,6 +641,8 @@ struct DownReorder {
     buf: ReorderBuffer,
     session: Option<u32>,
     fresh: bool,
+    hold: Duration,
+    kept: Option<(Duration, Instant)>,
 }
 
 impl Default for DownReorder {
@@ -641,6 +651,8 @@ impl Default for DownReorder {
             buf: ReorderBuffer::new(MAX_HOLD, MAX_HELD),
             session: None,
             fresh: false,
+            hold: MAX_HOLD,
+            kept: None,
         }
     }
 }
@@ -671,15 +683,50 @@ impl DownReorder {
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
+        self.expire(now);
         self.enter(session, out);
         self.buf.push(counter, bonded, packet, now, out);
         self.settle(out);
     }
 
     fn note(&mut self, session: u32, counter: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.expire(now);
         self.enter(session, out);
         self.buf.note(counter, now, out);
         self.settle(out);
+    }
+
+    fn poll(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.expire(now);
+        self.buf.poll(now, out);
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let due = self.buf.next_deadline()?;
+        Some(self.kept.map_or(due, |(_, until)| due.min(until)))
+    }
+
+    /// `left`: a living path just left the bonding set; the hold of before stays a little.
+    fn set_hold(&mut self, hold: Duration, left: bool, now: Instant) {
+        self.expire(now);
+        if left {
+            let before = self.current_hold();
+            self.kept = now.checked_add(before).map(|until| (before, until));
+        }
+        self.hold = hold;
+        self.buf.set_hold(self.current_hold());
+    }
+
+    fn current_hold(&self) -> Duration {
+        let kept = self.kept.map_or(Duration::ZERO, |(hold, _)| hold);
+        self.hold.max(kept).min(MAX_HOLD)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.kept.is_some_and(|(_, until)| now >= until) {
+            self.kept = None;
+            self.buf.set_hold(self.current_hold());
+        }
     }
 }
 
@@ -907,7 +954,7 @@ impl Client {
         if !self.downloading(now) {
             self.downloading_until = None;
         }
-        self.reorder.buf.poll(now, &mut self.delivered);
+        self.reorder.poll(now, &mut self.delivered);
         self.deliver();
         if self.queued > 0 {
             self.drain_scheduler(now);
@@ -941,7 +988,7 @@ impl Client {
             if let Some(until) = self.downloading_until {
                 at(until);
             }
-            if let Some(t) = self.reorder.buf.next_deadline() {
+            if let Some(t) = self.reorder.next_deadline() {
                 at(t);
             }
             if self.queued > 0
@@ -1394,6 +1441,7 @@ impl Client {
                 path: self.paths[i].id,
                 alive: self.usable(i, now),
                 srtt: self.paths[i].health.srtt,
+                base_rtt: self.paths[i].rtts.lowest(now),
                 capped: false,
                 extra_ok: true,
                 copies: false,
@@ -1415,12 +1463,16 @@ impl Client {
         }
         let active = self.paths[self.active].id;
         self.scheduler.set_paths(Some(active), &views, now);
+        let before = std::mem::take(&mut self.bonding_ids);
         self.bonding_ids = self
             .scheduler
             .bonding_set()
             .iter()
             .map(|&(id, _)| id)
             .collect();
+        let left = before.iter().any(|id| {
+            !self.bonding_ids.contains(id) && views.iter().any(|v| v.path == *id && v.alive)
+        });
         let flowing = self.flowing(now);
         for (v, left) in views.iter().zip(&mut self.left_out) {
             let out = v.alive && v.srtt.is_some() && !self.bonding_ids.contains(&v.path);
@@ -1443,7 +1495,7 @@ impl Client {
             (Some(low), Some(high)) => high.saturating_sub(low),
             _ => Duration::ZERO,
         };
-        self.reorder.buf.set_hold(spread + HOLD_MARGIN);
+        self.reorder.set_hold(spread + HOLD_MARGIN, left, now);
     }
 
     /// The plan (client.rs `plan_now`; no path here has a cap).

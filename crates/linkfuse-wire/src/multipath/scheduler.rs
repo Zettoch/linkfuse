@@ -24,8 +24,11 @@
 //!
 //! A path is bondable while it is alive, may carry extra traffic (`extra_ok`), and its
 //! round-trip time is at most twice the best one plus 20 ms. A path far slower to answer than
-//! the best one would make the bonded packets wait for it at the receiver. When no path has a
-//! round-trip time (the server), there is no such rule, and paths rank by their order.
+//! the best one would make the bonded packets wait for it at the receiver. This compares the
+//! lowest round-trip times of the last 10 s (`base_rtt`), so a queue that our own download
+//! builds on a line does not put the line out. A path already in bonding leaves only above 1.25
+//! times that limit, so one near it does not come and go. When no path has a round-trip time
+//! (the server), there is no such rule, and paths rank by their order.
 //!
 //! Every packet sent counts against its path's bucket, paced or not, so the bonded packets on
 //! the active path leave room for the plain ones.
@@ -61,7 +64,8 @@ const BURST: Duration = Duration::from_millis(5);
 /// rate). Bonded packets on that path then wait until it is paid back.
 const MAX_DEBT: Duration = Duration::from_millis(100);
 
-/// The leave-out rule's margin: a path is bondable up to twice the best srtt plus this.
+/// The leave-out rule's margin: a path is bondable up to twice the best base round-trip time
+/// plus this.
 const LEAVE_OUT_MARGIN: Duration = Duration::from_millis(20);
 
 /// The uncapped paths are behind when the oldest bonded packet at the head of a queue has
@@ -131,6 +135,9 @@ pub struct PathView {
     /// The smoothed round-trip time. `None` before the first measurement. While other paths
     /// have one, such a path is not used for bonding or copies.
     pub srtt: Option<Duration>,
+    /// The lowest round-trip time of the last 10 s: the line without the queue our own traffic
+    /// builds on it. Only the leave-out rule uses it. `None`: `srtt` stands in.
+    pub base_rtt: Option<Duration>,
     /// The link has a data cap: it takes bonded packets only as overflow.
     pub capped: bool,
     /// The path may carry bonded or copied packets: healthy, not degraded, and if capped then
@@ -165,6 +172,8 @@ struct PathState {
     current: i128,
     /// The delay limit. Used only with `Scheduler::limits`.
     limit: DelayLimit,
+    /// The path was bondable at the last `set_paths`.
+    bonded: bool,
 }
 
 impl PathState {
@@ -176,6 +185,7 @@ impl PathState {
             filled: now,
             current: 0,
             limit: DelayLimit::new(),
+            bonded: false,
         };
         state.tokens = state.burst();
         state
@@ -334,16 +344,14 @@ impl Scheduler {
             |s: &PathState| s.view.alive && s.view.extra_ok && (no_rtts || s.view.srtt.is_some());
         // A copies-only path is never bondable, so it does not set the leave-out limit either.
         let bonds = |s: &PathState| usable(s) && !s.view.copies_only;
-        let best = self
-            .paths
-            .iter()
-            .filter(|s| bonds(s))
-            .filter_map(|s| s.view.srtt)
-            .min();
-        // The leave-out rule. Without srtts there is nothing to leave out by.
+        let base = |s: &PathState| s.view.base_rtt.or(s.view.srtt);
+        let best = self.paths.iter().filter(|s| bonds(s)).filter_map(base).min();
+        // The leave-out rule. Without round-trip times there is nothing to leave out by.
         let limit = best.map(|best| best.saturating_mul(2).saturating_add(LEAVE_OUT_MARGIN));
-        let near = |s: &PathState| match (s.view.srtt, limit) {
-            (Some(srtt), Some(limit)) => srtt <= limit,
+        let near = |s: &PathState| match (base(s), limit) {
+            // A path in bonding leaves only above 1.25 times the limit.
+            (Some(rtt), Some(limit)) if s.bonded => rtt <= limit.saturating_add(limit / 4),
+            (Some(rtt), Some(limit)) => rtt <= limit,
             _ => no_rtts,
         };
         let bondable = self
@@ -352,6 +360,9 @@ impl Scheduler {
             .enumerate()
             .filter(|(_, s)| bonds(s) && near(s));
         self.bondable = bondable.map(|(i, _)| i).collect();
+        for (i, s) in self.paths.iter_mut().enumerate() {
+            s.bonded = self.bondable.contains(&i);
+        }
 
         // Copies: the marked paths if any are marked, else all usable ones; the best two by
         // srtt, or by order without srtts.
@@ -892,6 +903,7 @@ mod tests {
             path,
             alive: true,
             srtt: Some(Duration::from_millis(srtt_ms)),
+            base_rtt: None,
             capped: false,
             extra_ok: true,
             copies: false,
@@ -1270,8 +1282,68 @@ mod tests {
         // At exactly twice the best plus 20 ms, a path is still in.
         s.set_paths(Some(1), &[view(1, 10), view(2, 40)], start);
         assert_eq!(s.bonding_set(), vec![(1, 500), (2, 500)]);
-        s.set_paths(Some(1), &[view(1, 10), view(2, 41)], start);
+        // Once in, it leaves above 1.25 times that.
+        s.set_paths(Some(1), &[view(1, 10), view(2, 51)], start);
         assert_eq!(s.bonding_set(), vec![(1, 1000)]);
+    }
+
+    /// A path with lowest round-trip time `base_ms`, and `srtt_ms` under load.
+    fn loaded(path: u8, base_ms: u64, srtt_ms: u64) -> PathView {
+        PathView {
+            base_rtt: Some(Duration::from_millis(base_ms)),
+            ..view(path, srtt_ms)
+        }
+    }
+
+    fn bonded_paths(s: &Scheduler) -> Vec<u8> {
+        s.bonding_set().iter().map(|&(p, _)| p).collect()
+    }
+
+    #[test]
+    fn a_queue_of_our_own_does_not_put_a_line_out() {
+        // The simulation's lines, 10 and 40 ms: exactly at the limit. A download builds a
+        // queue on the second one.
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        for (i, queue) in [0, 5, 20, 60, 100, 10].into_iter().enumerate() {
+            let t = t0 + 100 * MS * i as u32;
+            s.set_paths(Some(1), &[loaded(1, 10, 10), loaded(2, 40, 40 + queue)], t);
+            assert_eq!(bonded_paths(&s), vec![1, 2], "with {queue} ms of queue");
+        }
+        // A line that is slow to answer without any queue is left out, also when a queue on
+        // the first one makes the two look alike.
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[loaded(1, 10, 60), loaded(2, 80, 80)], t0);
+        assert_eq!(bonded_paths(&s), vec![1]);
+    }
+
+    #[test]
+    fn a_path_leaves_bonding_above_the_limit_and_a_quarter_and_returns_at_the_limit() {
+        // The best is 10 ms: the limit is 40 ms, and a path in bonding leaves above 50 ms.
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        let mut t = t0;
+        let mut step = |s: &mut Scheduler, base_ms: u64, want: &[u8], why: &str| {
+            t += 100 * MS;
+            s.set_paths(Some(1), &[loaded(1, 10, 10), loaded(2, base_ms, base_ms)], t);
+            assert_eq!(bonded_paths(s), want, "{base_ms} ms: {why}");
+        };
+        step(&mut s, 41, &[1], "never in, so the plain limit counts");
+        step(&mut s, 40, &[1, 2], "at the limit");
+        step(&mut s, 50, &[1, 2], "in, up to 1.25 times the limit");
+        step(&mut s, 51, &[1], "above that it leaves");
+        step(&mut s, 50, &[1], "out, so the plain limit counts");
+        step(&mut s, 41, &[1], "still above it");
+        step(&mut s, 40, &[1, 2], "back at the limit");
+        // A path that died starts over: it is not in bonding any more.
+        let dead = PathView {
+            alive: false,
+            ..loaded(2, 45, 45)
+        };
+        s.set_paths(Some(1), &[loaded(1, 10, 10), dead], t0 + 2_000 * MS);
+        assert_eq!(bonded_paths(&s), vec![1]);
+        s.set_paths(Some(1), &[loaded(1, 10, 10), loaded(2, 45, 45)], t0 + 2_100 * MS);
+        assert_eq!(bonded_paths(&s), vec![1]);
     }
 
     #[test]

@@ -2514,6 +2514,28 @@ async fn a_slow_copy_path_gets_copies_but_no_bonded_downloads() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queue_on_the_phone_keeps_it_in_bonding_but_a_slow_line_leaves() {
+    // Both links answer at once, so the limit is 20 ms. The phone's round trip grows to 60 ms.
+    // For a few seconds that may be a queue of our own: it stays. Still there after 10 s, it
+    // is the line: the phone leaves, and it comes back with its short round trip.
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    let paths_after = async |r: &mut Rig, time: Duration| {
+        r.bonded_load(time, 1, 400).await;
+        r.device_packets().await;
+        r.plans().last().cloned().expect("a plan").iter().filter(|e| e.share > 0).count()
+    };
+    assert_eq!(paths_after(&mut r, SEC).await, 2);
+    let plans = r.plans().len();
+    r.net.delay(PHONE, Duration::from_millis(60));
+    assert_eq!(paths_after(&mut r, 8 * SEC).await, 2, "{:?}", r.plans().last());
+    assert!(r.plans()[plans..].iter().all(|p| p.iter().all(|e| e.share > 0)), "{:?}", &r.plans()[plans..]);
+    assert_eq!(paths_after(&mut r, 4 * SEC).await, 1, "{:?}", r.plans().last());
+    r.net.delay(PHONE, Duration::ZERO);
+    assert_eq!(paths_after(&mut r, SEC).await, 2, "{:?}", r.plans().last());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_server_back_as_0_7_after_no_path_answers_turns_features_off() {
     let mut r = Rig::new().await;
     r.ready().await;

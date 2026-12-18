@@ -1,6 +1,10 @@
 //! The PC's side of multipath (0.8), without I/O: what the client task keeps to put bonded
 //! downloads back in order, to report what each path received, to time each path's queue and
 //! to show how much each link carries. The client task (`client.rs`) does the sending.
+//!
+//! Keep in sync: `crates/linkfuse-server/examples/sim_client.rs` (the multipath simulation's
+//! client) has copies of `RttSamples`, `OneWaySamples`, `DownCounts`, `DownReorder` and
+//! `plan_differs`, and of what `client.rs` does with them.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -63,17 +67,22 @@ impl RttSamples {
     /// belongs to the interval before: each one counts in one interval only.
     pub(crate) fn rise_us(&self, since: Instant, now: Instant) -> u32 {
         let recent = self.samples.iter().filter(|&&(at, _)| at > since).map(|&(_, us)| us).min();
-        let base = self
-            .samples
-            .iter()
-            .filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE)
-            .map(|&(_, us)| us)
-            .min();
-        match (recent, base) {
+        match (recent, self.lowest_us(now)) {
             // The base is the lowest of all, so the difference is never below zero.
             (Some(recent), Some(base)) => u32::try_from(recent.saturating_sub(base).max(0)).unwrap_or(u32::MAX),
             _ => 0,
         }
+    }
+
+    /// The lowest sample of the last 10 s.
+    fn lowest_us(&self, now: Instant) -> Option<i64> {
+        let recent = self.samples.iter().filter(|&&(at, _)| now.saturating_duration_since(at) <= RTT_BASE);
+        recent.map(|&(_, us)| us).min()
+    }
+
+    /// The lowest round-trip time of the last 10 s: the line without our own queue on it.
+    pub(crate) fn lowest(&self, now: Instant) -> Option<Duration> {
+        self.lowest_us(now).map(|us| Duration::from_micros(u64::try_from(us).unwrap_or(0)))
     }
 }
 
@@ -256,11 +265,22 @@ pub(crate) struct DownReorder {
     buf: ReorderBuffer,
     session: Option<u32>,
     fresh: bool,
+    /// The hold that the bonding set needs now.
+    hold: Duration,
+    /// A path left the bonding set: its packets are still on the way, so the hold of before
+    /// stays until this time.
+    kept: Option<(Duration, Instant)>,
 }
 
 impl Default for DownReorder {
     fn default() -> DownReorder {
-        DownReorder { buf: ReorderBuffer::new(MAX_HOLD, MAX_HELD), session: None, fresh: false }
+        DownReorder {
+            buf: ReorderBuffer::new(MAX_HOLD, MAX_HELD),
+            session: None,
+            fresh: false,
+            hold: MAX_HOLD,
+            kept: None,
+        }
     }
 }
 
@@ -292,6 +312,7 @@ impl DownReorder {
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
+        self.expire(now);
         self.enter(session, out);
         self.buf.push(counter, bonded, packet, now, out);
         self.settle(out);
@@ -299,6 +320,7 @@ impl DownReorder {
 
     /// A counter of `session` that carried no data packet: it fills its gap.
     pub(crate) fn note(&mut self, session: u32, counter: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.expire(now);
         self.enter(session, out);
         self.buf.note(counter, now, out);
         self.settle(out);
@@ -306,15 +328,40 @@ impl DownReorder {
 
     /// The held packets whose hold ran out.
     pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
+        self.expire(now);
         self.buf.poll(now, out);
     }
 
+    /// When the first held packet goes out, or when the kept hold ends if that is earlier: then
+    /// the shorter hold counts for what is held.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.buf.next_deadline()
+        let due = self.buf.next_deadline()?;
+        Some(self.kept.map_or(due, |(_, until)| due.min(until)))
     }
 
-    pub(crate) fn set_hold(&mut self, hold: Duration) {
-        self.buf.set_hold(hold);
+    /// Sets the hold (at most `MAX_HOLD`). `left`: a living path just left the bonding set.
+    /// Then the hold of before stays for as long as it is itself, unless the new one is longer.
+    pub(crate) fn set_hold(&mut self, hold: Duration, left: bool, now: Instant) {
+        self.expire(now);
+        if left {
+            let before = self.current_hold();
+            self.kept = now.checked_add(before).map(|until| (before, until));
+        }
+        self.hold = hold;
+        self.buf.set_hold(self.current_hold());
+    }
+
+    fn current_hold(&self) -> Duration {
+        let kept = self.kept.map_or(Duration::ZERO, |(hold, _)| hold);
+        self.hold.max(kept).min(MAX_HOLD)
+    }
+
+    /// Drops the kept hold once its time is over.
+    fn expire(&mut self, now: Instant) {
+        if self.kept.is_some_and(|(_, until)| now >= until) {
+            self.kept = None;
+            self.buf.set_hold(self.current_hold());
+        }
     }
 
     /// A path died: what waited for its packets goes out at once.
@@ -541,8 +588,8 @@ mod tests {
     #[test]
     fn reorder_releases_held_packets_when_a_path_dies() {
         let mut r = DownReorder::default();
-        r.set_hold(MAX_HOLD);
         let t0 = Instant::now();
+        r.set_hold(MAX_HOLD, false, t0);
         let mut out = Vec::new();
         r.push(5, 0, true, vec![0], t0, &mut out);
         assert_eq!(out, vec![vec![0]]);
@@ -559,6 +606,71 @@ mod tests {
         out.clear();
         r.push(5, 1, true, vec![1], t0, &mut out);
         assert_eq!(out, vec![vec![1]]);
+    }
+
+    #[test]
+    fn the_old_hold_stays_for_its_own_length_after_a_path_leaves() {
+        let t0 = Instant::now();
+        let held = |r: &mut DownReorder, counter: u64, at: Instant| {
+            let mut out = Vec::new();
+            r.push(5, counter, true, vec![counter as u8], at, &mut out);
+            out.is_empty()
+        };
+        let released = |r: &mut DownReorder, at: Instant| {
+            let mut out = Vec::new();
+            r.poll(at, &mut out);
+            out.len()
+        };
+        let mut r = DownReorder::default();
+        r.set_hold(40 * MS, false, t0);
+        assert!(!held(&mut r, 0, t0));
+        // The slower path leaves: its packets (1) are still on the way, 40 ms at most.
+        r.set_hold(10 * MS, true, t0);
+        assert!(held(&mut r, 2, t0 + MS));
+        // The next ticks set the new hold again: the old one still counts.
+        r.set_hold(10 * MS, false, t0 + 10 * MS);
+        assert_eq!(released(&mut r, t0 + 39 * MS), 0, "the old hold is dropped too early");
+        // The wake-up is at the moment it drops, not later.
+        assert_eq!(r.next_deadline(), Some(t0 + 40 * MS));
+        assert_eq!(released(&mut r, t0 + 40 * MS), 1, "39 ms old: past the new hold");
+        // From now on the new hold counts.
+        assert!(held(&mut r, 4, t0 + 50 * MS));
+        assert_eq!(r.next_deadline(), Some(t0 + 60 * MS));
+        assert_eq!(released(&mut r, t0 + 60 * MS), 1);
+
+        // Never above the global limit, neither the hold nor the time it is kept.
+        let mut r = DownReorder::default();
+        r.set_hold(10 * MAX_HOLD, false, t0);
+        r.set_hold(10 * MS, true, t0);
+        assert!(!held(&mut r, 0, t0));
+        assert!(held(&mut r, 2, t0));
+        assert_eq!(r.next_deadline(), Some(t0 + MAX_HOLD));
+        assert_eq!(released(&mut r, t0 + MAX_HOLD), 1);
+        assert!(held(&mut r, 4, t0 + MAX_HOLD));
+        assert_eq!(r.next_deadline(), Some(t0 + MAX_HOLD + 10 * MS));
+
+        // A path that came back meanwhile with a longer hold: the longer one counts.
+        let mut r = DownReorder::default();
+        r.set_hold(20 * MS, false, t0);
+        r.set_hold(10 * MS, true, t0);
+        r.set_hold(50 * MS, false, t0 + MS);
+        assert!(!held(&mut r, 0, t0));
+        assert!(held(&mut r, 2, t0 + 2 * MS));
+        assert_eq!(released(&mut r, t0 + 51 * MS), 0);
+        assert_eq!(released(&mut r, t0 + 52 * MS), 1);
+    }
+
+    #[test]
+    fn the_lowest_round_trip_is_that_of_the_last_10_s() {
+        let mut r = RttSamples::default();
+        let t0 = Instant::now();
+        assert_eq!(r.lowest(t0), None);
+        r.add(40 * MS, t0);
+        r.add(90 * MS, t0 + 5000 * MS);
+        assert_eq!(r.lowest(t0 + 5000 * MS), Some(40 * MS));
+        assert_eq!(r.lowest(t0 + RTT_BASE), Some(40 * MS));
+        assert_eq!(r.lowest(t0 + RTT_BASE + MS), Some(90 * MS));
+        assert_eq!(r.lowest(t0 + 2 * RTT_BASE), None);
     }
 
     #[test]

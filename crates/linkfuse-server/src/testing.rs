@@ -2,11 +2,12 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::PacketDevice;
+use crate::{PacketDevice, ServerConfig};
 
 /// How many packets each direction of the fake device holds.
 const QUEUE: usize = 256;
@@ -16,6 +17,9 @@ const QUEUE: usize = 256;
 pub struct FakeDevice {
     incoming: Mutex<mpsc::Receiver<Vec<u8>>>,
     written: mpsc::Sender<Vec<u8>>,
+    /// The most packets one read gives (`PacketDevice::batch_size`), as a TUN device with
+    /// offload.
+    batch: usize,
 }
 
 /// The test side: puts packets into the device and reads what the server wrote to it.
@@ -27,11 +31,17 @@ pub struct FakeDeviceHandle {
 
 /// A new fake device and its handle.
 pub fn fake_device() -> (Arc<FakeDevice>, FakeDeviceHandle) {
+    fake_device_batched(1)
+}
+
+/// A new fake device whose reads give up to `batch` packets at once, and its handle.
+pub fn fake_device_batched(batch: usize) -> (Arc<FakeDevice>, FakeDeviceHandle) {
     let (in_tx, in_rx) = mpsc::channel(QUEUE);
     let (out_tx, out_rx) = mpsc::channel(QUEUE);
     let device = FakeDevice {
         incoming: Mutex::new(in_rx),
         written: out_tx,
+        batch: batch.max(1),
     };
     let handle = FakeDeviceHandle {
         incoming: in_tx,
@@ -82,4 +92,41 @@ impl PacketDevice for FakeDevice {
             .await
             .map_err(|_| closed())
     }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+
+    /// Waits for one packet, then takes those already there, up to the buffers given.
+    async fn recv_batch(&self, bufs: &mut [Vec<u8>], lens: &mut [usize]) -> io::Result<usize> {
+        let mut incoming = self.incoming.lock().await;
+        let want = bufs.len().min(lens.len());
+        let mut n = 0;
+        while n < want {
+            let packet = if n == 0 {
+                incoming.recv().await.ok_or_else(closed)?
+            } else {
+                match incoming.try_recv() {
+                    Ok(packet) => packet,
+                    Err(_) => break,
+                }
+            };
+            let len = packet.len().min(bufs[n].len());
+            bufs[n][..len].copy_from_slice(&packet[..len]);
+            lens[n] = len;
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+/// Runs the server as `crate::run` does, but on the time `clock` gives. A test that pauses
+/// tokio's clock passes that one, so both ends of a tunnel see the same time.
+pub async fn run_with_clock<D: PacketDevice + 'static>(
+    cfg: ServerConfig,
+    socket: UdpSocket,
+    dev: Arc<D>,
+    clock: impl Fn() -> Instant + Send + Sync + 'static,
+) -> io::Result<()> {
+    crate::core::run_with_clock(cfg, socket, dev, Arc::new(clock)).await
 }

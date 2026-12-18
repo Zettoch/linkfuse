@@ -37,7 +37,9 @@
 //! Payloads: `Data` is one raw IPv4 packet whose source is in `ServerConfig::client_inner` and
 //! whose destination is a public address (`linkfuse_wire::is_never_tunnelled`); anything else
 //! is dropped. `Keepalive` is answered with a `Keepalive` on the same path, with the same
-//! payload, so the client can time each path. `PathActive` is one byte: the path id to send on.
+//! payload, so the client can time each path; with the client's `PRIORITY` (0.8) the answer
+//! adds the server's send time (`linkfuse_wire::keepalive`). `PathActive` is one byte: the path
+//! id to send on.
 //!
 //! 0.8 features (bonding, send twice) are used only with a client that said `Hello`:
 //! - Until then the server refuses datagrams with header flags, and opens a `Control` datagram
@@ -83,6 +85,7 @@ use std::time::{Duration, Instant};
 
 use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
+use linkfuse_wire::keepalive;
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::multipath::scheduler::{
     BULK_QUEUE, Class, INTERACTIVE_QUEUE, PathView, Send as Route, classify,
@@ -112,6 +115,15 @@ pub(crate) const DEVICE_BUFFERS: usize = 512;
 /// The most buffers one device read may fill (`PacketDevice::batch_size`). Half the set, so
 /// the loop always has buffers too.
 pub const MAX_READ_BATCH: usize = DEVICE_BUFFERS / 2;
+
+/// With a download limit (`Download::trim_held`): the most bulk device packets held back,
+/// and the most they may hold of the limit's time. More are dropped, oldest first.
+const HELD_BULK: usize = 64;
+const HELD_TIME: Duration = Duration::from_millis(10);
+
+/// The most device packets held back by a download limit: the reader always keeps the
+/// buffers for one whole read.
+const HELD_MAX: usize = DEVICE_BUFFERS - MAX_READ_BATCH;
 
 /// The buffers for packets that wait for the device writer. When all of them are in use, a
 /// packet for the device is dropped, as a full network queue does. The loop lets the writer
@@ -609,6 +621,7 @@ async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
         }
         let failed = down.take(&mut incoming, |buf| reader.give_back(buf));
         down.pick();
+        down.trim_held(|buf| reader.give_back(buf));
         idle = down.chunk.is_empty();
         if !idle {
             down.seal_chunk(|to, datagram| socket.queue(to, datagram));
@@ -1079,10 +1092,13 @@ struct Server {
     measure: Measure,
     /// Counts the new client states, so a measurement from before one is not answered.
     client_state: u64,
+    /// Where the stamps of keep-alive answers count from (`keepalive::stamped`).
+    epoch: Instant,
 }
 
 impl Server {
     fn new(cfg: ServerConfig, clock: Clock) -> Server {
+        let epoch = clock();
         Server {
             mac1: Mac1Key::new(&cfg.keypair.public),
             keypair: cfg.keypair,
@@ -1110,6 +1126,7 @@ impl Server {
             control: Vec::new(),
             measure: Measure::new(cfg.pinger.unwrap_or_else(SharedPinger::none)),
             client_state: 0,
+            epoch,
         }
     }
 
@@ -1320,12 +1337,23 @@ impl Server {
             Kind::Data => self.on_data(&opened, now),
             Kind::Keepalive => {
                 self.note(opened.counter, now);
+                // With `PRIORITY` the answer carries our send time too: the PC times the
+                // download direction alone with it.
+                let stamped = self
+                    .features
+                    .is_some_and(|f| f.contains(Features::PRIORITY))
+                    .then(|| {
+                        let us = now.saturating_duration_since(self.epoch).as_micros();
+                        keepalive::stamped(&self.plain, u64::try_from(us).unwrap_or(u64::MAX))
+                    })
+                    .flatten();
+                let answer = stamped.as_ref().map_or(&self.plain[..], |s| &s[..]);
                 if seal(
                     &mut self.sessions,
                     now,
                     Kind::Keepalive,
                     opened.path,
-                    &self.plain,
+                    answer,
                     &mut self.out,
                 ) {
                     self.sent_on(arrived);
@@ -2196,6 +2224,54 @@ impl Download {
     ) -> Option<Instant> {
         let (packet, _) = queue.front()?;
         Some(self.sched.plain_ready_at(path, packet.len, class, now))
+    }
+
+    /// With a limit that holds bulk device packets back, keeps what waits short: at most
+    /// `HELD_BULK` packets and `HELD_TIME` at the limit, and never so many that the reader
+    /// lacks the buffers for its next read (`MAX_READ_BATCH`), or an interactive packet would
+    /// wait behind them in the device. The oldest bulk goes first, as from a full queue; its
+    /// buffer goes back with `give_back`. Call it after `pick`.
+    fn trim_held(&mut self, mut give_back: impl FnMut(Vec<u8>)) {
+        let Some(path) = self.limited() else {
+            return;
+        };
+        let Some(limit) = self.sched.limit_bps(path) else {
+            return;
+        };
+        let now = (self.clock)();
+        if self
+            .head_ready(&self.bulk, Class::Bulk, path, now)
+            .is_none_or(|at| at <= now)
+        {
+            // Nothing is held: what waits goes in the next round.
+            return;
+        }
+        let budget = (limit as f64 / 8.0 * HELD_TIME.as_secs_f64()) as usize;
+        let mut bytes: usize = self.bulk.iter().map(|(p, _)| p.len).sum();
+        let mut dropped = 0usize;
+        while self.bulk.len() > HELD_BULK
+            || (bytes > budget && self.bulk.len() > 1)
+            || self.urgent.len() + self.bulk.len() > HELD_MAX
+        {
+            let Some((packet, _)) = self.bulk.pop_front() else {
+                break;
+            };
+            bytes -= packet.len;
+            give_back(packet.buf);
+            dropped += 1;
+        }
+        while self.urgent.len() > HELD_MAX {
+            if let Some((packet, _)) = self.urgent.pop_front() {
+                give_back(packet.buf);
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            debug!(
+                dropped,
+                "dropped device packets held back by the download limit"
+            );
+        }
     }
 
     /// When the first device packet may go on the limited `path`. `None`: none waits.

@@ -106,9 +106,10 @@ The script also does this:
 - raises the socket buffer limits `net.core.rmem_max` and `wmem_max` to 4 MiB when they are
   lower, in `/etc/sysctl.d/10-linkfuse-buffers.conf`. The server asks for 4 MiB buffers on its
   socket: with the kernel's default (about 208 KiB) a fast upload lost packets before the
-  server could read them. A higher limit is kept, and so is one the machine doesn't let it
-  change (in a container); the script then says so. If the limits are lower, the server's log
-  says so when it starts;
+  server could read them. A higher limit is kept. So is one that another sysctl file of yours
+  sets, and one the machine doesn't let it change (in a container): the script then says so.
+  A limit it raised before stays raised. If the limits are lower, the server's log says so
+  when it starts;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;

@@ -636,7 +636,9 @@ m="$(stat -c "%U:%G %a" /etc/sysctl.d/10-linkfuse-buffers.conf 2>/dev/null || ec
 echo "limits before the test: ${before}; after the run: rmem_max ${r}, wmem_max ${w}; file (${m}): ${f}"
 [ "${code}" = 0 ] && [ "${r}" = 4194304 ] && [ "${w}" = 8388608 ] &&
     [ "${f}" = "net.core.rmem_max = 4194304" ] && [ "${m}" = "root:root 644" ]'
-    sx "sysctl -q -w net.core.wmem_max=$(printf '%s' "${buffers_before}" | cut -d' ' -f2)"
+    # Both limits back as they were before the test.
+    sx "sysctl -q -w net.core.rmem_max=$(printf '%s' "${buffers_before}" | cut -d' ' -f1) \
+        net.core.wmem_max=$(printf '%s' "${buffers_before}" | cut -d' ' -f2)"
 else
     notes="$(grep -cE '^Note: net\.core\.[rw]mem_max is' "${OUT}/install-3.log" || true)"
     expect A13d "socket buffer limits the container can't change are left as they are" \
@@ -646,7 +648,8 @@ f="$([ -e /etc/sysctl.d/10-linkfuse-buffers.conf ] && echo written || echo none)
 want=0
 [ "${r}" -lt 4194304 ] && want=$((want + 1))
 [ "${w}" -lt 4194304 ] && want=$((want + 1))
-echo "read-only here: rmem_max ${r}, wmem_max ${w}; 10-linkfuse-buffers.conf: ${f}; exit ${code}; notes ${notes} (want ${want})"
+echo "read-only here: rmem_max ${r}, wmem_max ${w}; 10-linkfuse-buffers.conf: ${f};" \
+    "exit ${code}; notes ${notes} (want ${want})"
 [ "${code}" = 0 ] && [ "${f}" = none ] && [ "${notes}" = "${want}" ]'
 fi
 client_test B1 handshake

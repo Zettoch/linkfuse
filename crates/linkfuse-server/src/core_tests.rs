@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::measure::FakePinger;
-use crate::testing::{FakeDeviceHandle, fake_device};
+use crate::testing::{FakeDeviceHandle, fake_device, fake_device_batched};
 
 /// How long a test waits to be sure nothing comes.
 const SILENCE: Duration = Duration::from_millis(500);
@@ -42,27 +42,36 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start() -> Harness {
-        Harness::start_with(None, None).await
+        Harness::start_with(None, None, 1).await
     }
 
     /// A server whose clock stands still unless the test moves it.
     async fn start_frozen() -> Harness {
-        Harness::start_with(Some(Instant::now()), None).await
+        Harness::start_with(Some(Instant::now()), None, 1).await
     }
 
     /// A server that measures with `pinger`.
     async fn start_measuring(pinger: FakePinger) -> Harness {
-        Harness::start_with(None, Some(SharedPinger::new(pinger))).await
+        Harness::start_with(None, Some(SharedPinger::new(pinger)), 1).await
     }
 
-    async fn start_with(frozen: Option<Instant>, pinger: Option<SharedPinger>) -> Harness {
+    /// A server whose device reads up to `batch` packets at once (TUN offload).
+    async fn start_batched(batch: usize) -> Harness {
+        Harness::start_with(None, None, batch).await
+    }
+
+    async fn start_with(
+        frozen: Option<Instant>,
+        pinger: Option<SharedPinger>,
+        batch: usize,
+    ) -> Harness {
         test_log();
         let keypair = StaticKeypair::generate();
         let server = keypair.public;
         let client = StaticKeypair::generate();
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
         let addr = socket.local_addr().expect("local addr");
-        let (device, dev) = fake_device();
+        let (device, dev) = fake_device_batched(batch);
         let offset = Arc::new(AtomicU64::new(0));
         let off = offset.clone();
         let clock: Clock = Arc::new(move || {
@@ -3867,6 +3876,7 @@ mod features {
         let mut sent = Vec::new();
         loop {
             down.pick();
+            down.trim_held(drop);
             if down.chunk.is_empty() {
                 return sent;
             }
@@ -4300,6 +4310,139 @@ mod features {
         }
     }
 
+    /// With the PC's `PRIORITY`, the server adds its send time to a keep-alive's answer
+    /// (`keepalive::stamped`), in microseconds: an answer 25 ms later has a stamp 25,000
+    /// higher. Before a `Hello`, without `PRIORITY`, and for a payload that is not one stamp,
+    /// the answer is the payload as it came, as from a 0.7 server.
+    #[test]
+    fn keepalive_answers_carry_the_servers_stamp_only_with_priority() {
+        let stamp = 77u64.to_be_bytes();
+        let answer = |b: &mut Bare, payload: &[u8]| {
+            let k = b.seal(Kind::Keepalive, 0, Flags::NONE, payload);
+            assert_eq!(b.server.on_datagram(&k, A), Action::Send(A));
+            let mut plain = Vec::new();
+            let opened = b
+                .client
+                .open_flagged(&b.server.out, &mut plain, true)
+                .expect("the answer opens");
+            assert_eq!(opened.kind, Kind::Keepalive);
+            plain
+        };
+        let mut b = Bare::new();
+        assert_eq!(answer(&mut b, &stamp), stamp, "before a Hello");
+        b.hello_with(Features::ALL_08.without(Features::PRIORITY));
+        assert_eq!(answer(&mut b, &stamp), stamp, "without PRIORITY");
+        b.hello_with(Features::ALL_08);
+        b.at(1_000);
+        let first = linkfuse_wire::keepalive::read(&answer(&mut b, &stamp));
+        b.at(1_025);
+        let second = linkfuse_wire::keepalive::read(&answer(&mut b, &stamp));
+        let (Some((77, Some(first))), Some((77, Some(second)))) = (first, second) else {
+            panic!("not stamped: {first:?} {second:?}");
+        };
+        assert_eq!(second - first, 25_000);
+        assert_eq!(answer(&mut b, b"probe"), b"probe");
+    }
+
+    /// The real loop, with a device that reads up to 256 packets at once (TUN offload), a
+    /// limit that binds (about 3 Mbit/s) and a flood of bulk (about 22 Mbit/s): held bulk never
+    /// takes the buffers the next read needs, so an interactive packet behind the flood
+    /// leaves within a few ms (R12).
+    #[tokio::test]
+    async fn held_bulk_never_blocks_an_interactive_packet() {
+        let h = Harness::start_batched(MAX_READ_BATCH).await;
+        let sock = h.socket().await;
+        let mut s = h.handshake(&sock).await;
+        let mut hello = Vec::new();
+        Control::Hello {
+            features: Features::ALL_08,
+        }
+        .encode(&mut hello);
+        h.send(&sock, &mut s, Kind::Control, 0, &hello).await;
+        assert_eq!(recv_open(&sock, &mut s).await.0, Kind::Control);
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // When the client asked for the interactive packet.
+        let asked: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let flood = async {
+            let mut tick = tokio::time::interval(ms(1));
+            let mut sent_interactive = false;
+            while !stop.load(Ordering::SeqCst) {
+                tick.tick().await;
+                for _ in 0..20 {
+                    h.dev.inject(&reply(5000, 443, 1400, 1)).await.expect("inject");
+                }
+                let wanted = asked.lock().expect("lock").is_some();
+                if wanted && !sent_interactive {
+                    h.dev.inject(&reply(5000, 443, 60, 9)).await.expect("inject");
+                    sent_interactive = true;
+                }
+            }
+        };
+        let client = async {
+            let start = Instant::now();
+            let (mut packets, mut highest, mut bytes) = (0u32, 0u64, 0u64);
+            let mut late_bytes = 0u64;
+            let mut reports = 0u32;
+            let mut next_report = start + ms(100);
+            let mut buf = vec![0u8; 2048];
+            let mut plain = Vec::new();
+            let waited = loop {
+                let now = Instant::now();
+                if now >= next_report {
+                    // Two rising reports set the limit at 0.8 times the 4 Mbit/s claimed;
+                    // then no rise, so it climbs 6 % per report.
+                    let rise = if reports < 2 { 20_000 } else { 0 };
+                    let entry = ReportEntry {
+                        path: 0,
+                        bytes: bytes.min(50_000),
+                        packets,
+                        highest,
+                        owd_rise_us: rise,
+                    };
+                    let mut payload = Vec::new();
+                    Control::PathReport(vec![entry]).encode(&mut payload);
+                    h.send(&sock, &mut s, Kind::Control, 0, &payload).await;
+                    reports += 1;
+                    bytes = 0;
+                    next_report += ms(100);
+                    if reports == 6 {
+                        *asked.lock().expect("lock") = Some(Instant::now());
+                    }
+                }
+                assert!(now < start + Duration::from_secs(5), "the interactive packet never came");
+                let wait = next_report.saturating_duration_since(now);
+                let Ok(Ok((n, _))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await
+                else {
+                    continue;
+                };
+                let Ok((kind, _)) = s.open(&buf[..n], &mut plain) else {
+                    continue;
+                };
+                if kind != Kind::Data {
+                    continue;
+                }
+                packets = packets.wrapping_add(1);
+                highest = highest.max(counter_of(&buf[..n]));
+                bytes += plain.len() as u64;
+                if (4..6).contains(&reports) {
+                    late_bytes += plain.len() as u64;
+                }
+                if plain.len() == 60 && plain.last() == Some(&9) {
+                    let asked = asked.lock().expect("lock").expect("asked for");
+                    break asked.elapsed();
+                }
+            };
+            stop.store(true, Ordering::SeqCst);
+            (waited, late_bytes)
+        };
+        let ((waited, late_bytes), ()) = tokio::join!(client, flood);
+        // The limit binds: far less than the flood got through before the interactive packet.
+        let late_bps = late_bytes * 8 * 5;
+        assert!(late_bps < 10_000_000, "{late_bps} bit/s delivered: no limit");
+        assert!(waited < ms(30), "the interactive packet waited {waited:?}");
+    }
+
     /// A plain download of 1,400-byte packets on path 0, 27 per ms (about 300 Mbit/s), from
     /// `from` ms for 100 ms, pumped as the loop does each ms. Then the client's report about
     /// path 0 with `rise_us`, which reaches the download side. Returns the datagrams.
@@ -4361,13 +4504,13 @@ mod features {
         let mut total = 0;
         let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 0);
         assert_eq!(sent.len(), 2_700, "no rise: all at once");
-        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 0);
+        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 10_000);
         assert_eq!(sent.len(), 2_700);
-        assert_eq!(down.sched.limit_bps(0), None);
+        assert_eq!(down.sched.limit_bps(0), None, "one rising report is not enough");
         let rate = down.sched.rate_mut(0).expect("the return path").rate_bps();
         assert!(rate > 10_000_000, "plain packets count: {rate}");
-        // The delay rises: a limit just under what the path delivered.
-        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 200, 8_000);
+        // The delay rose in two reports in a row: a limit just under what the path delivered.
+        let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 200, 10_000);
         assert_eq!(sent.len(), 2_700);
         let limit = down.sched.limit_bps(0).expect("a limit");
         assert!(
@@ -4378,7 +4521,8 @@ mod features {
         b.at(310);
         let went = burst_now(&mut down, 200).len();
         assert!((100..=130).contains(&went), "{went} went");
-        assert_eq!(down.bulk.len(), 200 - went);
+        // What waits is kept short: 64 packets at most (10 ms at the limit would be more).
+        assert_eq!(down.bulk.len(), HELD_BULK.min(200 - went));
         assert!(!down.ready());
         let wake = down.next_wake().expect("bulk waits for the limit");
         assert!(wake > b.now() && wake <= b.now() + ms(1), "{:?}", wake - b.now());
@@ -4401,6 +4545,34 @@ mod features {
         plain_interval(&mut b, &mut link, &mut down, &mut total, 400, 0);
         let higher = down.sched.limit_bps(0).expect("a limit");
         assert!(higher > limit, "{higher} after {limit}");
+    }
+
+    /// The limit fails open: when the client's reports stop while the server keeps sending
+    /// (its download fell below what it reports on), the limit goes a second after the last
+    /// report, and everything goes at once again (R12).
+    #[test]
+    fn the_limit_goes_when_the_reports_stop() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let mut total = 0;
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 10_000);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 10_000);
+        assert!(down.sched.limit_bps(0).is_some());
+        // No report from 200 ms on; the download goes on, held by the limit.
+        for t in (201..=1_150).step_by(10) {
+            b.at(t);
+            burst_now(&mut down, 27);
+        }
+        assert!(down.sched.limit_bps(0).is_some(), "held for a second");
+        for t in (1_151..=1_250).step_by(10) {
+            b.at(t);
+            burst_now(&mut down, 27);
+        }
+        assert_eq!(down.sched.limit_bps(0), None);
+        b.at(1_251);
+        assert_eq!(burst_now(&mut down, 200).len(), 200, "all at once");
     }
 
     /// Without `PRIORITY` (the PC's priority off) the same reports never limit a download, and
@@ -4444,8 +4616,8 @@ mod features {
         let mut down = b.download();
         let mut total = 0;
         assert_eq!(down.views.len(), 2, "the return path is in the plan");
-        plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 0);
-        plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 8_000);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 0, 10_000);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 10_000);
         assert!(down.sched.limit_bps(0).is_some());
         assert_eq!(down.sched.limit_bps(1), None);
     }

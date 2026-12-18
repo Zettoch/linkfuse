@@ -1,8 +1,9 @@
-# Roadmap: 0.3 to 0.7
+# Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.7.1 are released. Developing and testing needs
-Smart App Control off: with it on, newly built programs (and often the compiler's own helpers)
-are blocked until Microsoft clears them.
+0.3.0 to 0.7.1 are released. 0.8 is built and tested in a simulation, but not released yet; tests
+on real connections come first. Developing and testing needs Smart App Control off: with it on,
+newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
+them.
 
 ## 0.3: reliability (released 2026-11-12)
 
@@ -353,17 +354,70 @@ unchanged.
 - IPv6 that has only a private (ULA) address, as with NAT66, doesn't count as internet IPv6:
   LinkFuse doesn't take IPv6 then, and it can bypass LinkFuse. This is rare.
 
-## After 0.7
+## 0.8: bonding, games and priority (not released yet)
 
-- **Bonding** (one download over several links at once), on the tunnel's packet format, later.
-  What it needs: off by default; easy to switch on and off from the window and the tray; per
-  app if possible; never uses up a phone's cap by accident; customizable.
-- **Game routes through the server.** Kept, with a note: Counter-Strike 2 already uses Valve's
-  relays, so the gain there is small.
-- **Traffic priority** (small packets first) on the server, for the ping under a full load and
-  the upload during a download (see 0.7's known limits).
-- **1.0**: feature freeze, a full security review, documentation, release. Before it, find out
-  why the tunnel stops at about 300 Mbit/s and make it faster where it can be, and polish.
+Goal: one download over several connections at once, the faster way for each game, and a low
+ping during a big download. All of it goes through the user's own server, and works with a 0.7
+server as 0.7 does.
+
+### Done
+
+- **Bonding**: off by default, switched on in the window or the tray, for all tunnel traffic or
+  only for listed apps. A link with a daily cap takes part only when the user allows it, and only
+  while the other links are full, so a phone's cap isn't used up by accident.
+- **Games**: a route for each listed game (measured, direct or through the server), and *Send
+  twice*: every packet over two links. A note from before still holds: Counter-Strike 2 already
+  uses Valve's relays, so the gain there is small.
+- **Traffic priority**: small packets and listed games go first, and the server holds a download
+  just under the line's speed. The plan had only the order. Live measurements showed why that
+  isn't enough: the packets wait in the internet line, not in the server.
+- **Server socket buffers** of 4 MiB: with the default size, the server's socket dropped about
+  3 % of a fast upload's packets.
+
+### Results in the simulation (2026-12-19)
+
+These are not live results. The simulation (`bash tests/docker/multipath/run.sh`) runs the real
+server in Docker and limits the lines' speed and delay. A test client takes the place of the
+Windows app. Three rounds, all checks passed:
+
+| Test | Result |
+|---|---|
+| Line A alone (20 Mbit/s), one download | 18.1 to 18.2 Mbit/s |
+| Bonding, 20 + 20 Mbit/s, round trips 10 and 40 ms: one download | 33.2 to 34.4 Mbit/s |
+| The same, one upload | 36.0 to 36.2 Mbit/s |
+| Bonding, 20 + 5 Mbit/s: one download | 20.5 to 21.2 Mbit/s |
+| *Send twice*, 5 % loss each way on one line: game packets lost | 0 of 1,920 |
+| The same without *Send twice* | 8.6 to 10.0 % |
+| Ping added by a full download on one 20 Mbit/s line | 8 ms (priority off: 83 ms) |
+| Speed of that download | 18.05 Mbit/s (priority off: 18.24) |
+
+Cost of the new work per packet, in the loopback benchmark against 0.7.1 with priority on: a
+download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, the download is
+2.6 % slower and the upload 0.5 % faster.
+
+### Known limits
+
+- A listed game's name lookups follow the tunnel's rules, not the game's route.
+- On a home line below about 2 Mbit/s, a phone with a cap adds almost nothing: 2 Mbit/s is the
+  lowest speed the server holds a download to.
+- Traffic on the same line outside the tunnel can't be held back, and makes the ping worse.
+
+## 0.9: a faster tunnel
+
+- Less work per packet, in the app and on the server (see the 2.6 % above).
+- Find what stops the tunnel at about 300 Mbit/s. The VM's CPU is one limit. In a later test, a
+  direct download from a distant server reached about the same speed, so the way there may be
+  another.
+
+## 1.0: polish
+
+- Polish, and optimisation from real use.
+- A game's name lookups by the game's own route, if real games show they need it.
+- More help from a phone with a cap on very slow home lines.
+- Feature freeze, a full review and security audit, documentation, release.
+
+## Later
+
 - **2.0**: distribution to other computers (code signing or the Microsoft Store).
 - Security, from audit 2:
   - A pairing record that only an administrator can change: done in 0.7.

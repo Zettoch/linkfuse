@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.8.0 (unreleased)
+
+The tunnel can use several connections at once, games get a route of their own, and a big
+download slows pings less. All of it goes through your own server: update it too (see
+[docs/server.md](docs/server.md#update)). A 0.8 PC works with a 0.7 server and the other way
+round, as 0.7 did. You don't pair again. The speed and ping numbers below come from a simulation
+and a benchmark in Docker; tests on real connections are still to come.
+
+### Added
+
+- **Bonding** (off by default): one connection through the tunnel uses several links at once, for
+  all tunnel traffic or only for listed apps. Links that are unreliable or much slower to answer
+  than the best one are left out. A link with a daily cap takes part only with *Use for bonding*
+  on, and carries bonded traffic only while the others are full. Switch it on in *Settings →
+  Tunnel* or in the tray menu. In the simulation, one download over two 20 Mbit/s lines ran at 33
+  to 34 Mbit/s; one line alone gave 18.
+- **Games**: a list of games, each with a route: *Automatic* (measured while you play),
+  *Always direct* or *Always through the server*. Their packets go first in the tunnel.
+- **Send twice** for listed games (off by default): each packet goes over two links, and the
+  first copy counts. It uses double the data. In the simulation, with 5 % loss each way on one of
+  the two lines, no game packet was lost; without it, 9 to 10 % were.
+- **Traffic priority** (on by default): small packets and listed games go first in the tunnel,
+  and the server holds a big download just under the line's speed. In the simulation, a full
+  download on a 20 Mbit/s line added 8 ms to the ping, not 83 ms, and ran 1 % slower. Turn it off
+  with `priority = false` under `[tunnel]`.
+- The Overview shows which connections bonding uses, and each one's share. The window says when
+  the server needs an update for the new features.
+- New settings: `[bonding]` (`enabled`, `scope`, `apps`, `capped_links`), `[games]` (`apps`,
+  `send_twice`) and `priority` under `[tunnel]`. See `linkfuse.example.toml`.
+
+### Changed
+
+- The server asks for 4 MiB socket buffers, and the install script raises the system's limits for
+  it when they are lower. With the default size, a fast upload lost packets before the server
+  could read them.
+- The install script lets the server use ping sockets, to measure the way to a game server.
+- The cost of the new work per packet, against 0.7.1 in the loopback benchmark with priority on:
+  a download or an upload alone is within 1 %. A download during a full upload is 2.6 % slower.
+
+### Known limits
+
+- A listed game's name lookups (DNS) follow the tunnel's rules, not the game's route. In mode
+  *All*, a game that goes direct may be given a game server near your tunnel server.
+- While games or bonded apps are listed, LinkFuse looks up the program of each new connection
+  first, so a game's first packets can come late or get lost.
+- Changing `priority` closes the connections in the tunnel; their apps reconnect.
+- With a home line below about 2 Mbit/s, a phone with a cap adds almost nothing to bonding.
+- Other downloads on the same line, outside the tunnel, make the ping under load worse again.
+- To go back to 0.7, first remove `[bonding]`, `[games]` and `priority` from `linkfuse.toml`: 0.7
+  refuses settings it doesn't know.
+
 ## 0.7.1 (2026-12-04)
 
 A clean-up release: small fixes and polish from 0.7, and one older delay fixed. The tunnel's

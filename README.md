@@ -13,9 +13,10 @@ ways:
 - **Whole-system mode** (`linkfuse run --system`, needs administrator rights): every app,
   TCP and UDP, with no proxy settings.
 
-New in 0.6, optional: an encrypted [tunnel to your own server](#tunnel-to-your-own-server), so
-connections keep running when the line they use drops. 0.7 makes the tunnel faster, and
-makes pairing safer.
+Optional, since 0.6: an encrypted [tunnel to your own server](#tunnel-to-your-own-server), so
+connections keep running when the line they use drops. New in 0.8, through that tunnel:
+[bonding](#bonding) (a single download over several connections at once), a route for each of
+your [games](#games), and [traffic priority](#traffic-priority) (a big download slows pings less).
 
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
@@ -29,9 +30,9 @@ makes pairing safer.
 > so they wait their own timer before they use IPv4. (With `ipv6 = "route"`, a link that has
 > IPv6 carries it instead.)
 >
-> A *single* connection (one plain download, one video stream, a speed test that
-> uses one stream) still runs at one link's speed. Merging a single connection needs a bonding
-> server, which comes in a later phase.
+> A *single* connection (one plain download, one video stream, a speed test that uses one
+> stream) runs at one link's speed, unless you use [bonding](#bonding), which needs a server
+> of your own.
 
 ## Requirements
 
@@ -103,7 +104,8 @@ dark look (the colours of its icon), with short animations.
   Ethernet 2, 21 ms", "Tunnel: connecting…", "Tunnel: off") and how much went through your
   server this month. While the server can't be reached it says "Tunnel unavailable: using your
   connections directly", with a banner, and a notification says so once it has lasted 5
-  seconds (and once more when the tunnel is back).
+  seconds (and once more when the tunnel is back). While [bonding](#bonding) uses more than one
+  connection, the card names them and shows each one's share.
 - **History**: data use per connection for each of the last 30 days, and per month (see
   [Data use history](#data-use-history)). While the tunnel runs, a line gives this month's
   total through your server; it is not added to the totals (the connections that carried it
@@ -111,10 +113,11 @@ dark look (the colours of its icon), with short animations.
 - **Settings**: which connections LinkFuse may use (switch one off, for example Wi-Fi that
   shares a line with your Ethernet), IPv6 (Block / Route / Pass), game mode, automatic weights,
   daily data caps and *Mobile data* (Backup only / When full / Always), the tunnel,
-  notifications and start when I log in. Changes collect in a bar at the bottom: *Save* writes
-  only those settings to `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your comments and every
-  other setting, after checking the result is valid (the previous file is kept as
-  `linkfuse.toml.bak`); *Save and restart* applies them at once; *Discard* undoes them.
+  [bonding](#bonding), [games](#games), notifications and start when I log in. Changes collect
+  in a bar at the bottom: *Save* writes only those settings to
+  `%APPDATA%\LinkFuse\linkfuse.toml`, keeping your comments and every other setting, after
+  checking the result is valid (the previous file is kept as `linkfuse.toml.bak`); *Save and
+  restart* applies them at once; *Discard* undoes them.
   The **Tunnel** card pairs this PC with your own server: it shows this PC's public key (with
   *Copy*) and takes the server's address and key, checked like `linkfuse server pair` checks
   them. Pairing is saved at once, in the settings file and in the [pairing record](#pairing),
@@ -152,12 +155,12 @@ window back. Right-click it for the menu:
 - **Start** and **Stop**, and **Whole-system mode** (changeable while stopped). Untick it, or
   start with `linkfuse-gui.exe --proxy`, to use proxy mode only, which needs no administrator
   rights.
-- **Settings**: notifications, start when I log in, the tunnel's mode, game mode, automatic
-  weights, save mobile data, IPv6 (Block / Route / Pass) and which connections to use, one click
-  each. They are saved like the Settings screen saves them. While LinkFuse runs, changing any of
-  them except notifications and the tunnel's mode restarts it (a second or two; open connections
-  are closed and apps reconnect), and the menu says so. *Tunnel* is greyed out until the PC is
-  paired, and in proxy mode.
+- **Settings**: notifications, start when I log in, the tunnel's mode, bonding, game mode,
+  automatic weights, mobile data, IPv6 (Block / Route / Pass) and which connections to use, one
+  click each. They are saved like the Settings screen saves them. While LinkFuse runs, changing
+  any of them except notifications, the tunnel's mode and bonding restarts it (a second or two;
+  open connections are closed and apps reconnect), and the menu says so. *Tunnel* and *Bonding*
+  are greyed out until the PC is paired, and in proxy mode.
   *All settings…* opens the Settings screen.
 - **Quit LinkFuse**: stops LinkFuse, saving today's data usage and removing its routes and
   adapter (well under 1 s).
@@ -213,7 +216,7 @@ change everything later under *Settings*.
 Quit LinkFuse (tray menu → *Quit LinkFuse*), then double-click **`scripts\uninstall.cmd`** and
 click Yes. It removes the *Start when I log in* task, the shortcuts,
 `C:\Program Files\LinkFuse` and the pairing records (`HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse`),
-and asks before deleting your settings, data use, tunnel key, logs
+and asks before deleting your settings, data use, tunnel key, learned game routes, logs
 and crash record (`%APPDATA%\LinkFuse`, `%LOCALAPPDATA%\LinkFuse` and the notification
 registration). To remove the tunnel server too, see [docs/server.md](docs/server.md#uninstall).
 
@@ -313,7 +316,8 @@ What happens:
   its link for the whole session. It moves only if that link goes down, because changing links
   mid-match changes your IP and could disconnect you. Bulk UDP (QUIC on port 443) is still spread
   by speed. The window marks the game link with `GAME`. This can't make your best ping lower,
-  but it keeps games off a slow or spiky link.
+  but it keeps games off a slow or spiky link. It covers game traffic that goes direct. With a
+  tunnel, you can also give a game its own route (see [Games](#games)).
 - When LinkFuse stops (Quit in the tray, or Ctrl+C in the console), the routes and the adapter
   are removed. They are never saved, so they are also gone after a crash or a reboot.
 
@@ -364,8 +368,9 @@ LAN-sharing feature) keep loading as long as those are off or empty.
   the next link is tried in parallel and the first to connect wins. A failed attempt moves to
   the next link at once.
 - **Failover**: UDP flows (games, calls, DNS) move to another link as soon as theirs goes down
-  or their socket breaks. TCP connections already open on a dead link can't move (that needs a
-  bonding server); apps reconnect, and the new connection uses a working link.
+  or their socket breaks. Direct TCP connections already open on a dead link can't move; apps
+  reconnect, and the new connection uses a working link. Connections in the
+  [tunnel](#tunnel-to-your-own-server) do move.
 - **Automatic weights**: every second LinkFuse measures how much each link actually delivers
   and keeps a slowly fading peak (half-life 5 minutes). The fastest link gets weight 10, slower
   links proportionally less, but never below 3: a link only shows the speed of the connections
@@ -446,8 +451,8 @@ connections and UDP flows (games, calls) go back to it, and a second notificatio
 the backup was used and how much data it took. A UDP flow that moved back doesn't move back
 again for 30 s. While the backup stands in for a line, that line's own "stopped working" and
 "working again" notifications are left out; other connections keep theirs. TCP connections
-already open over the phone stay there until they close (moving them needs a bonding server);
-the Overview says how many are left.
+already open over the phone stay there until they close (only those in the tunnel can move); the
+Overview says how many are left.
 
 - Upload and download both count, per local calendar day. The count is kept across restarts in
   `%APPDATA%\LinkFuse\usage.toml`.
@@ -467,6 +472,8 @@ the Overview says how many are left.
   the Overview says so; set the cap in *Settings* then. Remove caps for names you no longer
   use, so it stays clear.
 - `linkfuse list` shows whether each cap matches an adapter.
+- *Mobile data* doesn't decide about bonding and *Send twice*. They use a link with a cap only
+  when you switch on *Use for bonding* under its cap (see [Bonding](#bonding)).
 
 ### Data use history
 
@@ -509,12 +516,16 @@ proxy mode never uses it.
 Oracle Cloud A1 VM with 2 OCPUs carried about 290 to 300 Mbit/s of downloads (0.6 gave about
 200) and about 100 Mbit/s of uploads, while that day's home line alone gave about 318 down and
 100 up. What limits it is the VM: its CPU is shared, and the server's busiest thread is full.
-0.7 sends and reads packets in batches, and its server uses two threads, one for each
-direction. A big download makes pings much less slower than in 0.6, but a full speed test
-still adds about 17 ms, and an upload during a big download gets a third to most of its speed.
-The numbers are in [docs/roadmap.md](docs/roadmap.md). With *All except
-listed*, list the apps or sites of large downloads (a game store, for example): they go
-direct, at full speed.
+In those tests a full speed test added about 17 ms to the ping, and an upload during a big
+download got a third to most of its speed. 0.8 adds [traffic priority](#traffic-priority) for
+that; these tests have not been repeated with it yet. The numbers are in
+[docs/roadmap.md](docs/roadmap.md). With *All except listed*, list the apps or sites of large
+downloads (a game store, for example): they go direct, at full speed.
+
+**Server version.** Bonding, *Send twice*, measuring a game's routes and traffic priority need a
+0.8 server. A 0.7 server keeps working as before, without them. The window then says "Update your
+server to use bonding and send twice." under *Settings*, and on the Overview while bonding or
+*Send twice* is on. To update it, see [docs/server.md](docs/server.md#update).
 
 ### Pairing
 
@@ -617,6 +628,114 @@ so a phone's daily cap covers its tunnel traffic too. The tunnel card on the Ove
 History screen also show this month's total *through your server* (not added to the totals).
 The usage history keeps that total under the name `(LinkFuse tunnel)`.
 
+### Bonding
+
+Bonding sends the packets of one connection over several of your links at once. The server puts
+them together again for uploads, and LinkFuse does so for downloads. So one download can be
+faster than any single link. It needs the tunnel, a [0.8 server](docs/server.md#update) and at
+least two [different internet connections](#will-combining-help-me). It is **off by default**.
+
+Switch it on under *Settings → Tunnel → Bonding*, or in the tray menu. Then choose what is
+bonded: *All tunnel traffic*, or *Only listed apps* (program file names, at most 256). Changes
+apply to new connections at once. Only connections that go through the tunnel can be bonded: a
+listed app that goes direct is not.
+
+**Which links take part.** Every working link without a daily cap, each by its measured speed.
+These are left out until they recover:
+
+- a link that is [unreliable](#mobile-data-daily-caps-and-data-saver);
+- a link that answers much slower than the best one: more than twice the best round-trip time
+  plus 20 ms (the lowest times of the last 10 seconds count). Its packets would hold up all the
+  others. A link that already takes part leaves only a quarter above that limit, so one near it
+  doesn't come and go.
+
+**A phone with a daily cap** takes part only if you switch on *Use for bonding* under its cap in
+*Settings → Daily data caps* (off by default). Even then it carries bonded traffic only while the
+links without a cap are full, and it stops when its cap is used up. A web page doesn't count as
+full; a large download does, after a moment. While bonded traffic flows, the tunnel also checks
+such a phone 10 times a second with very small packets, which count toward the cap. Without a
+usable link that has no cap there is no bonding: the tunnel then works as it does without it.
+
+**Limits:**
+
+- The total can't go above what your server can carry (see *Speed* above).
+- Packets that arrive early wait for the ones before them, at most 0.1 seconds. That suits
+  downloads and uploads better than calls: for calls, use *Only listed apps*. Listed
+  [games](#games) are never bonded.
+- If your only line without a cap is slower than about 2 Mbit/s, a phone with a cap adds almost
+  nothing.
+- IPv4 and whole-system mode only, like the tunnel.
+
+### Games
+
+*Settings → Games* lists games by program file name, like `cs2.exe` (at most 64). Each one has a
+route:
+
+| Route | File value | The game's new connections |
+|---|---|---|
+| **Automatic** (default) | `"auto"` | take the faster way, direct or through your server, as measured |
+| **Always direct** | `"direct"` | go direct |
+| **Always through the server** | `"server"` | go through the tunnel |
+
+The list works while the tunnel is on and its mode isn't *Off*; otherwise games go direct. A
+listed game follows its route, not the tunnel's mode and lists. Its packets go first in the
+tunnel (see [Traffic priority](#traffic-priority)).
+
+**Automatic** goes direct until there is a measurement. While the game runs, LinkFuse pings up to
+three of the addresses it talks to, once a minute: from this PC, and from your server. The other
+route must be at least 3 ms faster to replace the current one. The window shows the result, like
+"through the server: 12 ms faster". Many game servers don't answer ping. Then it says "can't
+measure, going direct". A new route applies to connections the game opens after that; open ones
+stay where they are. LinkFuse remembers the routes in `%APPDATA%\LinkFuse\game-routes.toml`.
+
+**Send twice** (one switch for all listed games, **off by default**) sends each packet of a game
+over two links at once, and the first copy to arrive is used. So a packet lost on one link
+doesn't cause lag.
+
+- It **uses double the data**.
+- It always goes through your server, whatever the game's route says: the game must see one
+  address. Nothing is measured while it is on.
+- It uses the two reliable links with the lowest round-trip times. With only one, packets go
+  once.
+- A link with a daily cap is used only with *Use for bonding* on. Unlike bonding, it then carries
+  copies all the time you play, not only while the other links are full. They count toward the
+  cap.
+
+**Good to know:**
+
+- **Server region.** A listed game's name lookups (DNS) follow the tunnel's rules, not the game's
+  route, because Windows makes them for the game. In mode *All*, they go out from your server. So
+  a game that goes direct may be given a game server near your tunnel server, not near you. If
+  that matters, use *Only listed*, or *All except listed* with the game's sites in the Sites list.
+- **First packets.** While games are listed, or bonding is on for listed apps, LinkFuse looks up
+  the program of each new connection before it sends anything. That takes at most a second. If
+  no answer comes, as when very many connections start at once, the connection is treated like one
+  of an unlisted program until it closes. So a game's first packets can come late or get lost.
+
+### Traffic priority
+
+A big download fills the queue in your internet line, and everything else waits in it: pings go
+up. With traffic priority, **on by default**, small packets (160 bytes or less: calls, name
+lookups, most game packets) and the packets of listed [games](#games) go before the rest in the
+tunnel. While a big download comes through it, LinkFuse also tells the server how much the delay
+rose. The server then sends the download just under the line's speed, so the queue stays short.
+This needs a [0.8 server](docs/server.md#update).
+
+**Limits:**
+
+- It works only on traffic in the tunnel. Another download on the same line that goes direct, or
+  comes from another device, fills the same queue. Then the server may slow the tunnel's
+  download for nothing, or stop holding it back, and pings rise again.
+- It is mainly for downloads. Uploads are never held back, and are put in order only while packets
+  wait in LinkFuse itself, as with bonding. A full upload can still make pings slower.
+- The server never holds a download below 2 Mbit/s. On a slower line, it can't keep the queue
+  short.
+
+To turn it off, for example to find a problem, set `priority = false` under `[tunnel]` in
+`linkfuse.toml` and restart LinkFuse. There is no switch in the window. Until you restart, a
+change to the tunnel's mode or lists may already apply it. The connections in the tunnel then
+close, and their apps reconnect.
+
 ### The key
 
 This PC's private key is kept in `%APPDATA%\LinkFuse\tunnel-key.bin`, encrypted by Windows
@@ -654,8 +773,8 @@ way. Its config file has its own pairing record.
   non-administrator created. Without it, a program running as you could put a junction in
   `%APPDATA%\LinkFuse` and make LinkFuse write somewhere it shouldn't. (Needs Windows 10 21H2,
   Windows 11 or later; the log says if it isn't available.) Redirection Guard doesn't stop file
-  links, so the settings, usage and history files (and the settings backup and crash record) are
-  written to a new temporary file that is opened without following links, then renamed into
+  links, so the settings, usage, history and game route files (and the settings backup and crash
+  record) are written to a new temporary file that is opened without following links, then renamed into
   place; the logs also start as new files that way, and no file is read through a link. LinkFuse
   doesn't write there at all if its folder in `%APPDATA%` or `%LOCALAPPDATA%` is itself a link.
 - `unsafe` is denied across the workspace, with six small, documented exceptions:
@@ -757,7 +876,9 @@ way. Its config file has its own pairing record.
   that doesn't carry a valid check made with its public key (`mac1`, as in WireGuard), so a port
   scan sees nothing, and only the one paired PC can finish a handshake. It never forwards to
   local, private or special addresses (such as the cloud's metadata service), and runs as its
-  own user with only the right to use that port. See [docs/server.md](docs/server.md).
+  own user with only the right to use that port. Its only traffic of its own is the ping to a
+  listed game's server, when the paired PC asks: at most 4 a second, and never to those
+  addresses. See [docs/server.md](docs/server.md).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,
@@ -766,8 +887,8 @@ way. Its config file has its own pairing record.
   everything itself, with no web engine, scripting or plugins. Its only network use of its own
   is in the [first-run setup](#first-run-setup): one public-IP lookup per connection, the same
   one LinkFuse makes for its [shared-line warning](#how-it-works). It reads and writes only
-  `%APPDATA%\LinkFuse\` (settings, usage and its history, the tunnel key) and
-  `%LOCALAPPDATA%\LinkFuse\` (its log,
+  `%APPDATA%\LinkFuse\` (settings, usage and its history, the tunnel key, the routes learned for
+  games) and `%LOCALAPPDATA%\LinkFuse\` (its log,
   a lock file that keeps it to one window), never a file in the current folder, and writes the
   [pairing record](#pairing) under `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse` when you pair. For
   notifications it registers the name "LinkFuse" and its icon under
@@ -794,9 +915,10 @@ cargo deny --manifest-path crates/linkfuse-server/Cargo.toml --target aarch64-un
   `cargo deny check` (Windows only) doesn't see. GitHub Actions runs the first four checks on a
   clean Windows machine for every pull request and every push to `master`
   (`.github/workflows/ci.yml`). A second job does the server's checks on Linux: clippy and the
-  tests of the server and the tunnel protocol, clippy for 64-bit ARM, the last `cargo deny` line
-  and a syntax check of the install script. The workflow can only read the repository, and each action it
-  uses is pinned to an exact commit.
+  tests of the server (its examples too) and the tunnel protocol, clippy for 64-bit ARM, the last
+  `cargo deny` line, and checks of the install script and the Docker tests' scripts. It doesn't
+  run the Docker tests. The workflow can only read the repository, and each action it uses is
+  pinned to an exact commit.
 
 ## Roadmap
 
@@ -808,15 +930,16 @@ Done:
 4. ✅ Encrypted tunnel to your own server, with seamless failover between links (0.6)
 5. ✅ A faster tunnel and a pairing record only an administrator can change (0.7)
 6. ✅ Clean-up: IPv6 sites connect at once, and small fixes from the 0.7 reviews (0.7.1)
+7. ✅ Bonding, game routes and traffic priority, through the same server (0.8)
 
 Planned:
 
-- **Bonding mode (coming in a future version):** the tunnel uses several links at once, so even
-  a single download or video stream gets the combined speed. It needs the same small always-on
-  server as the tunnel: a VPS, or a free cloud tier such as Oracle Cloud Always Free (sign-up
-  needs a credit card or a debit card that works like one). Until then, use a download manager
-  with multi-part downloads to get the combined speed for big files.
+- 0.9: a faster tunnel
+- 1.0: polish, optimisation from real use, and a full review and security audit
 - Android app (VpnService + Wi-Fi + cellular)
+
+Without a server of your own, use a download manager with multi-part downloads to get the
+combined speed for big files.
 
 More detail on what comes next, and the results of the live tests, is in
 [docs/roadmap.md](docs/roadmap.md).

@@ -20,6 +20,8 @@ What it does and does not do:
   never to local, private or special addresses. Many game servers don't answer ping; then the
   PC sends the game direct. The ping follows the machine's own routes, which may differ from
   the tunnel's, as tunnel traffic only goes out of the internet interface.
+- It sends small packets (160 bytes or less) and listed games' packets to the PC before bulk
+  traffic. See [Traffic priority](#traffic-priority).
 
 The server is tested live on Ubuntu 26.04 on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
@@ -175,6 +177,22 @@ server does not start when others could change them, or when either is a link.
 
 Restart the service after a change: `sudo systemctl restart linkfuse-server`.
 
+## Traffic priority
+
+There is nothing to set on the server. The PC decides, with `priority` under `[tunnel]` in its
+`linkfuse.toml` (on by default).
+
+- **Order.** Small packets and listed games go to the PC before bulk traffic. A 0.7 PC doesn't
+  say which packets are a game's, so for it only small packets go first.
+- **Holding downloads.** With priority on, a 0.8 PC reports 10 times a second how much longer
+  packets take on their way to it while a download comes. When that time rises by more than 5 ms
+  in two reports in a row, the server sends downloads on that line a little slower than the line
+  can carry. The queue then waits in the server, where small packets can pass it, and not in the
+  line, where they can't.
+- **Never too slow.** The server doesn't go below 2 Mbit/s, or below half the best speed of the
+  last 10 seconds if that is more. If slowing down doesn't help, or no report comes for a second,
+  it stops holding the download for a while.
+
 ## Make a new key
 
 ```bash
@@ -193,7 +211,15 @@ Get the new source into the same folder (for example `git pull`), then run the s
 sudo bash scripts/server-install.sh
 ```
 
-It rebuilds and reinstalls the server and restarts it. The key and the config are kept.
+It rebuilds and reinstalls the server and restarts it. The key and the config are kept, so you
+don't pair the PC again.
+
+**From 0.7 to 0.8.** You can update the PC or the server first: each version works with the other
+as 0.7 did. Bonding, *Send twice*, measuring a game's routes and traffic priority start once both
+are 0.8. A 0.8 PC with a 0.7 server says "Update your server to use bonding and send twice." The
+script also sets two things that 0.7 didn't have, the ping permission and the socket buffer
+limits (see [Install](#install)), so run the script; a new program alone is not enough. There are
+no new settings in `server.toml`.
 
 If the VM's internet interface changes, run the script again too. It removes the iptables
 rules for the old interface and writes them for the new one. If the script stops with an error

@@ -57,6 +57,11 @@ Layer A, the install:
 - a second run of the script updates in place, and keeps the sysctl files as they are;
 - a third run, with a ping range that allows some groups but not `linkfuse` ("0 0"), leaves
   the range as it is, writes no ping file and says so;
+- `buffers.sh`: the part of the script that raises the socket buffer limits, against a fake
+  `sysctl` in a temp folder (a container can't change the real limits). It raises low limits and
+  keeps them, changes nothing on a second run, raises a lowered limit alone, and leaves a limit
+  that an administrator's file sets. It needs no Docker and no root:
+  `bash tests/docker/server-smoke/buffers.sh`;
 - after a restart of the container (a reboot), the service starts by itself, and
   systemd-sysctl sets `net.ipv4.ip_forward` and `net.ipv4.ping_group_range` again (Docker
   starts them at 0 and "1 0" at every start);

@@ -262,9 +262,10 @@ fi
 # wmem_max. The script raises a lower one to 4 MiB and never lowers one: it sets each low key
 # alone, never the whole file. Its file has a low number, so an administrator's own file comes
 # after it and wins. A key that another sysctl file sets is the administrator's: the script
-# leaves it. A container can't change them (they belong to the host): there the script leaves
-# them and says so. A key the script set before stays in its file, and is raised again when
-# it was lowered since. A second run finds them high enough and changes nothing.
+# leaves it, also when the script set that key before. A container can't change them (they
+# belong to the host): there the script leaves them and says so. A key the script set before
+# stays in its file, and is raised again when it was lowered since. A second run finds them
+# high enough and changes nothing.
 buffer_lines=""
 raise_keys=""
 for key in net.core.rmem_max net.core.wmem_max; do
@@ -277,16 +278,13 @@ for key in net.core.rmem_max net.core.wmem_max; do
     # The key's file: net.core.rmem_max is /proc/sys/net/core/rmem_max.
     writable=no
     [ -w "/proc/sys/${key//.//}" ] && writable=yes
+    kept=no
     if [ -f "${BUFFER_SYSCTL_FILE}" ] && grep -qxF -- "${line}" "${BUFFER_SYSCTL_FILE}"; then
+        kept=yes
         buffer_lines+="${line}"$'\n'
-        if [ "${low}" = yes ] && [ "${writable}" = yes ]; then
-            raise_keys+=" ${key}"
-        elif [ "${low}" = yes ]; then
-            say "Note: ${key} is ${value} and can't be changed here, so the script leaves it."
-        fi
-        continue
     fi
-    if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${low}" = no ]; then
+    # High enough, or kept and not readable here: nothing to do.
+    if [ "${low}" = no ] && { [ "${kept}" = yes ] || [[ "${value}" =~ ^[0-9]+$ ]]; }; then
         continue
     fi
     # The key as a pattern: net.core.rmem_max, or net/core/rmem_max, at the start of a line.
@@ -299,7 +297,7 @@ for key in net.core.rmem_max net.core.wmem_max; do
         say "The script leaves it. The server works with smaller socket buffers, but a fast"
         say "upload may lose a few packets."
     elif [ "${low}" = yes ] && [ "${writable}" = yes ]; then
-        buffer_lines+="${line}"$'\n'
+        [ "${kept}" = yes ] || buffer_lines+="${line}"$'\n'
         raise_keys+=" ${key}"
     else
         say "Note: ${key} is ${value:-unknown} and can't be changed here, so the script leaves"

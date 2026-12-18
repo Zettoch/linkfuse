@@ -4622,7 +4622,8 @@ mod features {
     }
 
     /// Held interactive packets are bounded too, even when no bulk waits: the reader always
-    /// keeps the buffers for its next read (R12b).
+    /// keeps the buffers for its next read (R12b). Ones the limit does not hold go out in the
+    /// next rounds, so none of them is dropped.
     #[test]
     fn held_interactive_packets_are_bounded_without_bulk() {
         let mut b = Bare::new();
@@ -4639,6 +4640,14 @@ mod features {
             down.urgent.push_back((packet, Flags::NONE));
         }
         let mut given_back = 0;
+        // Within the interactive share: they may go now.
+        assert!(down.ready());
+        down.trim_held(|_| given_back += 1);
+        assert_eq!((down.urgent.len(), given_back), (HELD_MAX + 40, 0));
+        // The share is used up (more than 100 ms at the limit): now the limit holds them.
+        let now = b.now();
+        down.sched.charge_plain(0, 8_000_000, now);
+        assert!(!down.ready());
         down.trim_held(|_| given_back += 1);
         assert_eq!((down.urgent.len(), given_back), (HELD_MAX, 40));
     }

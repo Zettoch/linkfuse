@@ -2246,14 +2246,19 @@ impl Download {
             return;
         };
         let mut dropped = 0usize;
-        // Held interactive packets are bounded even when no bulk waits.
-        while self.urgent.len() > HELD_MAX {
-            if let Some((packet, _)) = self.urgent.pop_front() {
-                give_back(packet.buf);
-                dropped += 1;
-            }
-        }
         let now = (self.clock)();
+        // Held interactive packets are bounded even when no bulk waits. Ones that the limit does
+        // not hold go out in the next rounds: none of them is dropped.
+        let urgent_held = self
+            .head_ready(&self.urgent, Class::Interactive, path, now)
+            .is_some_and(|at| at > now);
+        while urgent_held && self.urgent.len() > HELD_MAX {
+            let Some((packet, _)) = self.urgent.pop_front() else {
+                break;
+            };
+            give_back(packet.buf);
+            dropped += 1;
+        }
         let held = self
             .head_ready(&self.bulk, Class::Bulk, path, now)
             .is_some_and(|at| at > now);

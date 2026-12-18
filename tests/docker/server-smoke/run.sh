@@ -667,6 +667,9 @@ echo "read-only here: rmem_max ${r}, wmem_max ${w}; 10-linkfuse-buffers.conf: ${
     "exit ${code}; notes ${notes} (want ${want})"
 [ "${code}" = 0 ] && [ "${f}" = none ] && [ "${notes}" = "${want}" ]'
 fi
+# The branches that A13d can't reach here: the same block against a fake sysctl, as a normal user.
+expect A13e "the socket buffer block against a fake sysctl (buffers.sh)" \
+    'runuser -u ubuntu -- bash /home/ubuntu/linkfuse/tests/docker/server-smoke/buffers.sh'
 client_test B1 handshake
 
 log "Reboot: restart the server container."

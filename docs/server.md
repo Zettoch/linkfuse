@@ -109,7 +109,8 @@ The script also does this:
   server could read them. A higher limit is kept. So is one that another sysctl file of yours
   sets, and one the machine doesn't let it change (in a container): the script then says so.
   A limit it raised before stays in its file, and a new run raises it again if it was lowered
-  since. If the limits are lower, the server's log says so when it starts;
+  since, unless another sysctl file of yours sets it. If the limits are lower, the server's log
+  says so when it starts;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;

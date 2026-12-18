@@ -393,7 +393,7 @@ impl Decision {
 /// its route: through the server with send twice on, or when set to "server", or set to
 /// "auto" and `learned` says so; else direct. Any other flow is decided by [`decide`]. A flow
 /// through the tunnel gets the rules' [`TunnelRules::treatment`] for `app`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn decide_flow(
     rules: &TunnelRules,
     learned: impl Fn(&str) -> Learned,

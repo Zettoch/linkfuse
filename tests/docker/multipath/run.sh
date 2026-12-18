@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# Multipath simulation of LinkFuse 0.8 in Docker. See README.md in this folder.
+#
+#   bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep]
+#        [--out <folder>]
+#
+# A server container (the release linkfuse-server on a TUN device), a client container
+# (sim_client: the PC's multipath logic on Linux, with a TUN device and one UDP socket per
+# network) and a target container (iperf3 and a UDP echo). Two networks between client and
+# server are the two lines, each shaped with tc on both sides (rate, delay, loss).
+#
+# --rounds   how many times every check runs (default 3, 1 to 10).
+# --seconds  how long each download is measured (default 20, 5 to 60), after 2 s of warm-up.
+# --fresh    deletes the cache volumes first (crates and builds).
+# --keep     leaves the containers running at the end, for a look inside. Remove them with a
+#            second run, or: docker rm -f linkfuse-mpsim-server linkfuse-mpsim-client
+#            linkfuse-mpsim-target; docker network rm linkfuse-mpsim-a linkfuse-mpsim-b
+#            linkfuse-mpsim-wan
+# --out      where the logs and results go (default: a new temp folder).
+#
+# Exit code: 0 when every gated check passed, 1 when one failed, 2 when the test could not run.
+
+set -euo pipefail
+
+# Git Bash on Windows would turn container paths such as /target into Windows paths.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd -- "${HERE}/../../.." && pwd)"
+# Paths given to docker itself must be native ones (C:/... in Git Bash).
+HERE_DOCKER="${HERE}"
+REPO_DOCKER="${REPO}"
+if command -v cygpath >/dev/null 2>&1; then
+    HERE_DOCKER="$(cygpath -m "${HERE}")"
+    REPO_DOCKER="$(cygpath -m "${REPO}")"
+fi
+
+readonly NET_A="linkfuse-mpsim-a" SUBNET_A="10.231.1.0/24" SERVER_A="10.231.1.2" CLIENT_A="10.231.1.3"
+readonly NET_B="linkfuse-mpsim-b" SUBNET_B="10.231.2.0/24" SERVER_B="10.231.2.2" CLIENT_B="10.231.2.3"
+readonly NET_WAN="linkfuse-mpsim-wan" SUBNET_WAN="198.51.100.0/24"
+readonly SERVER_WAN="198.51.100.10" TARGET_IP="198.51.100.20"
+readonly SERVER="linkfuse-mpsim-server" CLIENT="linkfuse-mpsim-client" TARGET="linkfuse-mpsim-target"
+readonly BUILDER="linkfuse-mpsim-builder"
+readonly IMG="linkfuse-mpsim-img"
+readonly RUST_IMG="rust:1.99.1-bookworm"
+readonly VOLUMES=(linkfuse-mpsim-cargo linkfuse-mpsim-target)
+readonly SIM="/target/release/examples/sim_client"
+readonly KEY_FILE="/root/client.key"
+readonly PATH_A="${CLIENT_A},${SERVER_A}:443"
+readonly PATH_B="${CLIENT_B},${SERVER_B}:443"
+
+# The lines. Rates in kbit/s, round-trip delays in ms (half each way), loss in percent per
+# direction. The queue of each side holds the one-way delay plus BUFFER_MS at the line's rate,
+# in 1,500-byte packets: what a real line buffers.
+readonly FAST_KBIT=20000 FAST_RTT=10
+readonly SLOW_KBIT=20000 SLOW_RTT=40
+readonly THIN_KBIT=5000
+readonly LOSS_PCT=5
+readonly BUFFER_MS=100
+
+# The gates (docs/superpowers/specs/2026-12-14-v0.8-design.md, goals 1, 2 and 5).
+readonly BOND_MIN_MBIT=32
+readonly TWICE_MAX_LOSS_PCT=0.1
+# Bonding off: at least this share of the single line's speed, and at most this share of the
+# bytes on the second line (keep-alives only).
+readonly SAME_SHARE=0.95
+readonly IDLE_LINE_SHARE=0.01
+
+ROUNDS=3
+MEASURE=20
+FRESH=0
+KEEP=0
+OUT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --rounds) ROUNDS="${2:?--rounds needs a number}"; shift ;;
+        --seconds) MEASURE="${2:?--seconds needs a number}"; shift ;;
+        --fresh) FRESH=1 ;;
+        --keep) KEEP=1 ;;
+        --out) OUT="${2:?--out needs a folder}"; shift ;;
+        *)
+            echo "usage: bash run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep] [--out <folder>]" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+case "${ROUNDS}${MEASURE}" in
+    *[!0-9]*) echo "Error: --rounds and --seconds take numbers." >&2; exit 2 ;;
+esac
+if [ "${ROUNDS}" -lt 1 ] || [ "${ROUNDS}" -gt 10 ] || [ "${MEASURE}" -lt 5 ] || [ "${MEASURE}" -gt 60 ]; then
+    echo "Error: --rounds must be 1 to 10, --seconds 5 to 60." >&2
+    exit 2
+fi
+if [ -z "${OUT}" ]; then
+    OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-mpsim.XXXXXX")"
+fi
+mkdir -p -- "${OUT}"
+RESULTS="${OUT}/results.tsv"
+: >"${RESULTS}"
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
+
+# record <id> <PASS|FAIL|INFO> <check> <evidence>
+record() {
+    local evidence
+    evidence="$(printf '%s' "$4" | tr '\t\r\n' '  ' | sed 's/  */ /g' | cut -c1-400)"
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${evidence}" >>"${RESULTS}"
+    printf '  %-6s %-4s %s: %s\n' "$1" "$2" "$3" "${evidence}"
+}
+
+# gate <id> <check> <true|false> <evidence>
+gate() {
+    if [ "$3" = true ]; then record "$1" PASS "$2" "$4"; else record "$1" FAIL "$2" "$4"; fi
+}
+
+# Comparisons of decimal numbers.
+at_least() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }' && echo true || echo false; }
+below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }' && echo true || echo false; }
+calc() { awk "BEGIN { printf \"%.2f\", $1 }"; }
+
+cx() { docker exec "${CLIENT}" "$@"; }
+sx() { docker exec "${SERVER}" "$@"; }
+
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap below (SC2317 in shellcheck 0.9)
+teardown() {
+    local code=$?
+    if [ "${KEEP}" = 1 ]; then
+        log "--keep: containers left running."
+    else
+        docker rm -f "${SERVER}" "${CLIENT}" "${TARGET}" "${BUILDER}" >/dev/null 2>&1 || true
+        docker network rm "${NET_A}" "${NET_B}" "${NET_WAN}" >/dev/null 2>&1 || true
+        docker image rm "${IMG}" >/dev/null 2>&1 || true
+    fi
+    log "Logs and results: ${OUT}"
+    exit "${code}"
+}
+
+command -v docker >/dev/null || die "docker is not installed."
+docker info >/dev/null 2>&1 || die "Docker is not running."
+
+# Leftovers of an earlier run.
+docker rm -f "${SERVER}" "${CLIENT}" "${TARGET}" "${BUILDER}" >/dev/null 2>&1 || true
+docker network rm "${NET_A}" "${NET_B}" "${NET_WAN}" >/dev/null 2>&1 || true
+if [ "${FRESH}" = 1 ]; then
+    log "Deleting the cache volumes (--fresh)."
+    docker volume rm "${VOLUMES[@]}" >/dev/null 2>&1 || true
+fi
+trap teardown EXIT
+# A command that fails where failures stop the script means the test could not run: say
+# where, and exit 2 (not the command's own code, which could look like a failed check).
+set -E
+trap '[[ $- == *e* ]] && { echo "run.sh: a command failed at line ${LINENO}" >&2; exit 2; }' ERR
+
+# ===========================================================================================
+log "Building the server and sim_client (release)."
+docker image inspect "${RUST_IMG}" >/dev/null 2>&1 || docker pull -q "${RUST_IMG}" >/dev/null
+docker run --rm --name "${BUILDER}" \
+    -v "${REPO_DOCKER}:/src:ro" \
+    -v linkfuse-mpsim-cargo:/usr/local/cargo/registry \
+    -v linkfuse-mpsim-target:/target \
+    -e CARGO_TARGET_DIR=/target -w /src \
+    "${RUST_IMG}" cargo build -q --release --locked -p linkfuse-server \
+    --bin linkfuse-server --example sim_client \
+    >"${OUT}/build.log" 2>&1 || die "the build failed: see ${OUT}/build.log"
+
+log "Setup: image, networks, containers."
+docker build -q -t "${IMG}" - >/dev/null <<'EOF'
+FROM debian:bookworm-slim
+RUN apt-get update -q \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+        iproute2 iperf3 jq nftables procps util-linux \
+    && rm -rf /var/lib/apt/lists/*
+EOF
+docker network create --subnet "${SUBNET_A}" "${NET_A}" >/dev/null
+docker network create --subnet "${SUBNET_B}" "${NET_B}" >/dev/null
+docker network create --subnet "${SUBNET_WAN}" "${NET_WAN}" >/dev/null
+common=(--init -v linkfuse-mpsim-target:/target:ro -v "${HERE_DOCKER}/init.sh:/init.sh:ro")
+# NET_ADMIN (tc, the TUN devices, NAT) for the containers' setup only: the server itself runs
+# as user linkfuse with no capability (init.sh start-server). Unprivileged ports start at 0
+# (Docker's default, made explicit), so it can listen on 443 without CAP_NET_BIND_SERVICE.
+docker run -d --name "${SERVER}" --hostname "${SERVER}" "${common[@]}" \
+    --cap-add NET_ADMIN --device /dev/net/tun \
+    --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+    --network "${NET_A}" --ip "${SERVER_A}" "${IMG}" sleep infinity >/dev/null
+docker network connect --ip "${SERVER_B}" "${NET_B}" "${SERVER}"
+docker network connect --ip "${SERVER_WAN}" "${NET_WAN}" "${SERVER}"
+docker run -d --name "${CLIENT}" --hostname "${CLIENT}" "${common[@]}" \
+    --cap-add NET_ADMIN --device /dev/net/tun \
+    --network "${NET_A}" --ip "${CLIENT_A}" "${IMG}" sleep infinity >/dev/null
+docker network connect --ip "${CLIENT_B}" "${NET_B}" "${CLIENT}"
+docker run -d --name "${TARGET}" --hostname "${TARGET}" "${common[@]}" \
+    --network "${NET_WAN}" --ip "${TARGET_IP}" "${IMG}" sleep infinity >/dev/null
+
+CLIENT_KEY="$(cx "${SIM}" genkey "${KEY_FILE}")"
+SERVER_KEY="$(sx sh /init.sh server "${SERVER_WAN}" "${CLIENT_KEY}")"
+cx sh /init.sh client "${TARGET_IP}"
+docker exec "${TARGET}" sh /init.sh target
+cx true >/dev/null
+TUNNEL=(--server-key "${SERVER_KEY}" --key-file "${KEY_FILE}")
+
+restart_server() {
+    sx sh /init.sh stop-server
+    docker exec -d "${SERVER}" sh /init.sh start-server
+    # The root of a container may not see the sockets of another user's process (ss -p), so:
+    # the server runs, and port 443 listens.
+    for _ in $(seq 1 50); do
+        if sx pgrep -x linkfuse-server >/dev/null && [ -n "$(sx ss -Huln "sport = :443")" ]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    die "the server did not start: see the server log (docker exec ${SERVER} cat /tmp/server.log)"
+}
+
+# packets <kbit/s> <one-way ms>: the queue limit of one side of a line.
+packets() { echo $((($1 * ($2 + BUFFER_MS) + 11999) / 12000)); }
+
+# shape <A|B> <kbit/s> <rtt ms> <loss %>: both sides of a line.
+shape() {
+    local c s one_way limit
+    if [ "$1" = A ]; then c="${CLIENT_A}"; s="${SERVER_A}"; else c="${CLIENT_B}"; s="${SERVER_B}"; fi
+    one_way=$(($3 / 2))
+    limit="$(packets "$2" "${one_way}")"
+    cx sh /init.sh shape "${c}" "${2}kbit" "${one_way}ms" "${4}%" "${limit}"
+    sx sh /init.sh shape "${s}" "${2}kbit" "${one_way}ms" "${4}%" "${limit}"
+    printf '%s\tline %s: %s kbit/s, rtt %s ms, loss %s %% each way, queue %s packets\n' \
+        "$(date +%H:%M:%S)" "$1" "$2" "$3" "$4" "${limit}" >>"${OUT}/shaping.log"
+}
+
+# start_sim <name> <seconds> <sim_client run options...>: a fresh server, then the client.
+start_sim() {
+    local name="$1" seconds="$2"
+    shift 2
+    restart_server
+    docker exec -d "${CLIENT}" sh -c 'exec "$@" >/tmp/sim.log 2>&1' sh \
+        "${SIM}" run "${TUNNEL[@]}" --tun lfsim --seconds "${seconds}" --stats "$@"
+    for _ in $(seq 1 100); do
+        if cx grep -q '^INFO READY' /tmp/sim.log 2>/dev/null; then
+            cx grep '^INFO READY' /tmp/sim.log >>"${OUT}/${name}.sim.log"
+            return 0
+        fi
+        sleep 0.1
+    done
+    cx cat /tmp/sim.log >"${OUT}/${name}.sim.log" 2>&1 || true
+    die "sim_client did not connect: see ${OUT}/${name}.sim.log"
+}
+
+# end_sim <name>: waits for the client to end, keeps its log.
+end_sim() {
+    for _ in $(seq 1 600); do
+        cx pgrep -x sim_client >/dev/null || break
+        sleep 0.1
+    done
+    cx pkill -x sim_client || true
+    cx cat /tmp/sim.log >"${OUT}/$1.sim.log"
+    sx cat /tmp/server.log >"${OUT}/server.log"
+}
+
+# The bytes path <id> received, from the client's TOTAL lines.
+received() { awk -v p="$2" '$1 == "INFO" && $2 == "TOTAL" && $4 == p { print $8 }' "${OUT}/$1.sim.log"; }
+
+# download <name> <sim_client run options...>: one TCP download through the tunnel; prints
+# its Mbit/s after the warm-up.
+download() {
+    local name="$1" mbit
+    shift
+    start_sim "${name}" $((MEASURE + 8)) "$@"
+    cx iperf3 --client "${TARGET_IP}" --reverse --time "${MEASURE}" --omit 2 --json \
+        >"${OUT}/${name}.iperf.json" 2>&1 || true
+    end_sim "${name}"
+    mbit="$(docker exec -i "${CLIENT}" jq -r '.end.sum_received.bits_per_second / 1e6' \
+        <"${OUT}/${name}.iperf.json" 2>/dev/null || true)"
+    case "${mbit}" in
+        '' | null | *[!0-9.]*) echo 0 ;;
+        *) calc "${mbit}" ;;
+    esac
+}
+
+# echo_stream <seconds> [rate]: the game-like stream through the tunnel; prints its RESULT.
+echo_stream() {
+    cx "${SIM}" echo --target "${TARGET_IP}:7" --seconds "$1" --rate "${2:-64}" | grep '^RESULT' || true
+}
+
+# field <RESULT line> <name>
+field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+
+# ===========================================================================================
+log "Checks before the rounds."
+restart_server
+pid="$(sx pgrep -x linkfuse-server)"
+caps="$(sx grep -E '^(CapEff|CapBnd|CapAmb)' "/proc/${pid}/status" | tr '\t\n' '= ')"
+user="$(sx ps -o user= -p "${pid}" | tr -d ' ')"
+gate S1 "the server runs as linkfuse with no capability" \
+    "$([ "${user}" = linkfuse ] && echo "${caps}" | grep -q 'CapEff:=0000000000000000' &&
+        echo "${caps}" | grep -q 'CapBnd:=0000000000000000' && echo true || echo false)" \
+    "user ${user}; ${caps}"
+shape A "${FAST_KBIT}" "${FAST_RTT}" 0
+shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
+set +e
+out="$(cx "${SIM}" self-test --path "${PATH_A}" --path "${PATH_B}" "${TUNNEL[@]}" 2>&1)"
+code=$?
+set -e
+printf '%s\n' "${out}" >"${OUT}/self-test.log"
+while IFS= read -r line; do
+    status="${line%% *}"
+    rest="${line#* }"
+    case "${status}" in
+        PASS | FAIL) record S0 "${status}" "self-test ${rest%%: *}" "${rest#*: }" ;;
+    esac
+done <<<"${out}"
+if [ "${code}" -ne 0 ] && ! grep -q '^FAIL' <<<"${out}"; then
+    record S0 FAIL "self-test" "sim_client exited with ${code}: ${out}"
+fi
+
+# ===========================================================================================
+for r in $(seq 1 "${ROUNDS}"); do
+    log "Round ${r} of ${ROUNDS}."
+    shape A "${FAST_KBIT}" "${FAST_RTT}" 0
+    shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
+
+    single="$(download "r${r}-single" --path "${PATH_A}")"
+    record "B0.${r}" INFO "line A alone (20 Mbit/s, 10 ms), one TCP download" "${single} Mbit/s"
+
+    bond="$(download "r${r}-bond-20-20" --path "${PATH_A}" --path "${PATH_B}" --bond)"
+    gate "C1.${r}" "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP download >= ${BOND_MIN_MBIT} Mbit/s" \
+        "$(at_least "${bond}" "${BOND_MIN_MBIT}")" "${bond} Mbit/s (line A alone ${single})"
+
+    nobond="$(download "r${r}-nobond" --path "${PATH_A}" --path "${PATH_B}")"
+    a="$(received "r${r}-nobond" 0)"
+    b="$(received "r${r}-nobond" 1)"
+    share="$(calc "${b:-0} / (${a:-0} + ${b:-0} + 1)")"
+    want="$(calc "${single} * ${SAME_SHARE}")"
+    ok=false
+    if [ "$(at_least "${nobond}" "${want}")" = true ] && [ "$(below "${share}" "${IDLE_LINE_SHARE}")" = true ]; then
+        ok=true
+    fi
+    gate "C4.${r}" "bonding off, two lines: the line A speed, line B idle" "${ok}" \
+        "${nobond} Mbit/s (line A alone ${single}, want >= ${want}); line B received ${b:-?} of $((${a:-0} + ${b:-0})) bytes (share ${share}, want < ${IDLE_LINE_SHARE})"
+
+    shape B "${THIN_KBIT}" "${SLOW_RTT}" 0
+    thin="$(download "r${r}-bond-20-5" --path "${PATH_A}" --path "${PATH_B}" --bond)"
+    gate "C2.${r}" "bonding 20 + 5 Mbit/s: one TCP download >= line A alone" \
+        "$(at_least "${thin}" "${single}")" "${thin} Mbit/s (line A alone ${single})"
+
+    shape A "${FAST_KBIT}" "${FAST_RTT}" "${LOSS_PCT}"
+    shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
+    start_sim "r${r}-twice" 45 --path "${PATH_A}" --path "${PATH_B}" --twice
+    twice="$(echo_stream 30)"
+    end_sim "r${r}-twice"
+    loss="$(field "${twice}" loss_pct)"
+    gate "C3.${r}" "send twice, ${LOSS_PCT} % loss on line A: echo stream (64/s) loses < ${TWICE_MAX_LOSS_PCT} %" \
+        "$(below "${loss:-100}" "${TWICE_MAX_LOSS_PCT}")" "${twice:-no result}"
+    start_sim "r${r}-once" 45 --path "${PATH_A}" --path "${PATH_B}"
+    once="$(echo_stream 30)"
+    end_sim "r${r}-once"
+    record "C3.${r}" INFO "the same stream without send twice" "${once:-no result}"
+
+    shape A "${FAST_KBIT}" "${FAST_RTT}" 0
+    for priority in on off; do
+        name="r${r}-priority-${priority}"
+        start_sim "${name}" 50 --path "${PATH_A}" --priority "${priority}"
+        idle="$(echo_stream 8)"
+        cx iperf3 --client "${TARGET_IP}" --reverse --time 25 --json >"${OUT}/${name}.iperf.json" 2>&1 &
+        iperf=$!
+        sleep 5
+        loaded="$(echo_stream 15)"
+        wait "${iperf}" || true
+        end_sim "${name}"
+        mbit="$(docker exec -i "${CLIENT}" jq -r '.end.sum_received.bits_per_second / 1e6' \
+            <"${OUT}/${name}.iperf.json" 2>/dev/null || echo 0)"
+        rise="$(calc "$(field "${loaded}" rtt_ms_p50) - $(field "${idle}" rtt_ms_p50)")"
+        record "C5.${r}" INFO "priority ${priority}: echo rtt during a full download (line A)" \
+            "idle p50 $(field "${idle}" rtt_ms_p50) ms; loaded p50 $(field "${loaded}" rtt_ms_p50) p95 $(field "${loaded}" rtt_ms_p95) p99 $(field "${loaded}" rtt_ms_p99) ms (rise ${rise} ms); loaded lost $(field "${loaded}" lost) of $(field "${loaded}" sent); download $(calc "${mbit:-0}") Mbit/s"
+    done
+done
+
+# ===========================================================================================
+sx tc -s qdisc >"${OUT}/server-qdisc.txt" 2>&1 || true
+cx tc -s qdisc >"${OUT}/client-qdisc.txt" 2>&1 || true
+pass="$(cut -f2 "${RESULTS}" | grep -c '^PASS' || true)"
+fail="$(cut -f2 "${RESULTS}" | grep -c '^FAIL' || true)"
+log "Result: ${pass} PASS, ${fail} FAIL (and the INFO lines above)."
+if [ "${fail}" != 0 ]; then
+    grep $'\tFAIL\t' "${RESULTS}" | sed 's/^/  /'
+    exit 1
+fi
+exit 0

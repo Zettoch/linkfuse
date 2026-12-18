@@ -5,7 +5,8 @@
 #   linkfuse-server and linkfuse-wire, which cover file modes and owners, link refusal and the
 #   daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
 #   dependencies; bash -n and shellcheck on scripts/server-install.sh, and shellcheck on the
-#   smoke test's scripts. No test there needs root: all run as the runner's user.
+#   scripts of the smoke test and the multipath simulation (not their runs). No test there
+#   needs root: all run as the runner's user.
 #
 # Kept small on purpose, because a private repository has a monthly allowance of Actions
 # minutes (Windows minutes count double, Linux minutes once): it runs only for pull requests and
@@ -121,4 +122,5 @@ jobs:
         # shellcheck comes with the ubuntu-24.04 runner image.
         run: |
           shellcheck --version
-          shellcheck scripts/server-install.sh tests/docker/server-smoke/run.sh tests/docker/server-smoke/init.sh
+          shellcheck scripts/server-install.sh tests/docker/server-smoke/run.sh tests/docker/server-smoke/init.sh \
+            tests/docker/multipath/run.sh tests/docker/multipath/init.sh

@@ -9,7 +9,6 @@
 #   sh /init.sh target                                 iperf3 and the UDP echo
 #   sh /init.sh shape <address> <rate> <delay> <loss> <limit>
 #                                                      shape the line of this address (egress)
-#   sh /init.sh unshape <address>
 #
 # The binaries come from the build volume, mounted at /target.
 set -eu
@@ -106,10 +105,6 @@ EOF
         tc qdisc add dev "${dev}" root handle 1: tbf rate "${rate}" burst 1600 limit 100000
         tc qdisc add dev "${dev}" parent 1:1 handle 10: netem delay "${delay}" loss "${loss}" \
             limit "${limit}"
-        ;;
-    unshape)
-        dev="$(device_of "${2:?address}")"
-        tc qdisc del dev "${dev}" root 2>/dev/null || true
         ;;
     *)
         fail "unknown command ${1:-none}"

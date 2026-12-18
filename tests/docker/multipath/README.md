@@ -18,7 +18,7 @@ bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--k
 ```
 
 On Windows, run it in Git Bash. The first run builds the server and the client in release mode
-(a few minutes). Then each round takes about 5 minutes; the default is 3 rounds. At the end it
+(a few minutes). Then each round takes about 6 minutes; the default is 3 rounds. At the end it
 prints a PASS, FAIL or INFO line for each check and the folder with the logs. The exit code is 0
 when every gated check passed, 1 when one failed, and 2 when the test could not run.
 
@@ -69,6 +69,9 @@ on the server's side (downloads), with the same values:
   5 Mbit/s and 20 ms). netem's default of 1,000 packets would be 600 ms at 20 Mbit/s, far
   more than a real line buffers.
 
+A transfer without a result (iperf3 failed) is shown as `none` and fails its gate. C1, C2 and U1
+also show how often and how long line B was left out of bonding.
+
 Each measurement starts a fresh server and a fresh client, so nothing carries over from the one
 before. Downloads are one TCP stream: `iperf3 --reverse`, measured for `--seconds` after
 2 seconds of warm-up. The echo stream is game-like: 64 UDP packets a second of 100 to 200
@@ -83,13 +86,16 @@ Checks before the rounds:
 
 Each round (lines: A 20 Mbit/s and 10 ms round trip; B 20 Mbit/s and 40 ms):
 
-The 10 and 40 ms are round trips on purpose. Bonding leaves a line out when its round trip is
-more than twice the best one plus 20 ms. With 10 and 40 ms each way (20 and 80 ms round trip),
-line B would be left out by that rule, and C1 could not pass.
+The 10 and 40 ms are round trips on purpose. Bonding leaves a line out when its lowest round
+trip of the last 10 seconds is more than twice the best one plus 20 ms. Line B is exactly at
+that limit, so C1 also shows that a queue on it does not put it out. With 10 and 40 ms each way
+(20 and 80 ms round trip), the rule would always leave line B out, and C1 could not pass.
 
-- **B0** (recorded) line A alone: one TCP download, priority on, no bonding. The other checks
-  compare with it.
+- **B0** (gate) line A alone: one TCP download of at least 17 Mbit/s, priority on, no bonding.
+  C2 and C4 compare with it. If it gives no result at all, the test ends with exit code 2: there
+  is nothing to compare with.
 - **C1** (gate, goal 1) bonding on, A + B: one TCP download of at least 32 Mbit/s.
+- **U1** (recorded) the same for one TCP upload.
 - **C4** (gate, goal 5) bonding off, A + B: the download keeps at least 95 % of B0's speed, and
   line B carries less than 1 % of the bytes (keep-alives only).
 - **C2** (gate, goal 1) bonding on, line B at 5 Mbit/s: the download is at least B0's (bonding

@@ -61,11 +61,17 @@ readonly BUFFER_MS=100
 
 # The gates (docs/superpowers/specs/2026-12-14-v0.8-design.md, goals 1, 2 and 5).
 readonly BOND_MIN_MBIT=32
+# Line A alone must reach this: below it, the line or the tunnel is not what the others are
+# compared with.
+readonly SINGLE_MIN_MBIT=17
 readonly TWICE_MAX_LOSS_PCT=0.1
 # Bonding off: at least this share of the single line's speed, and at most this share of the
 # bytes on the second line (keep-alives only).
 readonly SAME_SHARE=0.95
 readonly IDLE_LINE_SHARE=0.01
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
 
 ROUNDS=3
 MEASURE=20
@@ -74,11 +80,14 @@ KEEP=0
 OUT=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --rounds) ROUNDS="${2:?--rounds needs a number}"; shift ;;
-        --seconds) MEASURE="${2:?--seconds needs a number}"; shift ;;
+        --rounds | --seconds | --out) [ -n "${2:-}" ] || die "$1 needs a value." ;;
+    esac
+    case "$1" in
+        --rounds) ROUNDS="$2"; shift ;;
+        --seconds) MEASURE="$2"; shift ;;
         --fresh) FRESH=1 ;;
         --keep) KEEP=1 ;;
-        --out) OUT="${2:?--out needs a folder}"; shift ;;
+        --out) OUT="$2"; shift ;;
         *)
             echo "usage: bash run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep] [--out <folder>]" >&2
             exit 2
@@ -87,21 +96,17 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "${ROUNDS}${MEASURE}" in
-    *[!0-9]*) echo "Error: --rounds and --seconds take numbers." >&2; exit 2 ;;
+    *[!0-9]*) die "--rounds and --seconds take numbers." ;;
 esac
 if [ "${ROUNDS}" -lt 1 ] || [ "${ROUNDS}" -gt 10 ] || [ "${MEASURE}" -lt 5 ] || [ "${MEASURE}" -gt 60 ]; then
-    echo "Error: --rounds must be 1 to 10, --seconds 5 to 60." >&2
-    exit 2
+    die "--rounds must be 1 to 10, --seconds 5 to 60."
 fi
 if [ -z "${OUT}" ]; then
-    OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-mpsim.XXXXXX")"
+    OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-mpsim.XXXXXX")" || die "could not make a temp folder."
 fi
-mkdir -p -- "${OUT}"
+mkdir -p -- "${OUT}" || die "could not make the folder ${OUT}."
 RESULTS="${OUT}/results.tsv"
-: >"${RESULTS}"
-
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
+: >"${RESULTS}" || die "could not write to ${RESULTS}."
 
 # record <id> <PASS|FAIL|INFO> <check> <evidence>
 record() {
@@ -116,10 +121,29 @@ gate() {
     if [ "$3" = true ]; then record "$1" PASS "$2" "$4"; else record "$1" FAIL "$2" "$4"; fi
 }
 
-# Comparisons of decimal numbers.
-at_least() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }' && echo true || echo false; }
-below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }' && echo true || echo false; }
-calc() { awk "BEGIN { printf \"%.2f\", $1 }"; }
+# Decimal numbers. A missing result is "none" (or empty), never 0: no comparison with it is true.
+is_number() { [[ "${1:-}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; }
+compare() { is_number "$1" && is_number "$3" && awk -v a="$1" -v b="$3" "BEGIN { exit !(a $2 b) }"; }
+at_least() { compare "$1" ">=" "$2" && echo true || echo false; }
+below() { compare "$1" "<" "$2" && echo true || echo false; }
+# calc <number> <operator> <number>: two decimals, or "none" when a number is missing.
+calc() {
+    if is_number "$1" && is_number "$3"; then
+        awk -v a="$1" -v b="$3" "BEGIN { printf \"%.2f\", a $2 b }"
+    else
+        echo none
+    fi
+}
+
+# idle_line <bytes on A> <bytes on B>: true when B carried less than IDLE_LINE_SHARE of all.
+idle_line() {
+    if is_number "$1" && is_number "$2" && [ "$1" -gt 0 ] &&
+        awk -v a="$1" -v b="$2" -v s="${IDLE_LINE_SHARE}" 'BEGIN { exit !(b < s * (a + b)) }'; then
+        echo true
+    else
+        echo false
+    fi
+}
 
 cx() { docker exec "${CLIENT}" "$@"; }
 sx() { docker exec "${SERVER}" "$@"; }
@@ -262,21 +286,34 @@ end_sim() {
 # The bytes path <id> received, from the client's TOTAL lines.
 received() { awk -v p="$2" '$1 == "INFO" && $2 == "TOTAL" && $4 == p { print $8 }' "${OUT}/$1.sim.log"; }
 
-# download <name> <sim_client run options...>: one TCP download through the tunnel; prints
-# its Mbit/s after the warm-up.
-download() {
-    local name="$1" mbit
-    shift
+# left_out <id>: how often and how long path <id> was out of bonding in the run <name>.
+left_out() {
+    awk -v p="$2" '$1 == "INFO" && $2 == "LEFTOUT" && $4 == p { print $6 " times, " $8 " ms" }' \
+        "${OUT}/$1.sim.log"
+}
+
+# mbit_of <name> <exit code of iperf3>: what the receiver got, in Mbit/s, or "none" when iperf3
+# failed or gave no such number.
+mbit_of() {
+    local mbit=""
+    if [ "$2" = 0 ]; then
+        mbit="$(docker exec -i "${CLIENT}" jq -r '.end.sum_received.bits_per_second / 1e6' \
+            <"${OUT}/$1.iperf.json" 2>/dev/null || true)"
+    fi
+    calc "${mbit}" + 0
+}
+
+# transfer <name> <down|up> <sim_client run options...>: one TCP stream through the tunnel;
+# prints its Mbit/s after the warm-up, or "none".
+transfer() {
+    local name="$1" code=0 direction=()
+    [ "$2" = up ] || direction=(--reverse)
+    shift 2
     start_sim "${name}" $((MEASURE + 8)) "$@"
-    cx iperf3 --client "${TARGET_IP}" --reverse --time "${MEASURE}" --omit 2 --json \
-        >"${OUT}/${name}.iperf.json" 2>&1 || true
+    cx iperf3 --client "${TARGET_IP}" ${direction[@]+"${direction[@]}"} --time "${MEASURE}" --omit 2 \
+        --json >"${OUT}/${name}.iperf.json" 2>&1 || code=$?
     end_sim "${name}"
-    mbit="$(docker exec -i "${CLIENT}" jq -r '.end.sum_received.bits_per_second / 1e6' \
-        <"${OUT}/${name}.iperf.json" 2>/dev/null || true)"
-    case "${mbit}" in
-        '' | null | *[!0-9.]*) echo 0 ;;
-        *) calc "${mbit}" ;;
-    esac
+    mbit_of "${name}" "${code}"
 }
 
 # echo_stream <seconds> [rate]: the game-like stream through the tunnel; prints its RESULT.
@@ -321,29 +358,37 @@ for r in $(seq 1 "${ROUNDS}"); do
     shape A "${FAST_KBIT}" "${FAST_RTT}" 0
     shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
 
-    single="$(download "r${r}-single" --path "${PATH_A}")"
-    record "B0.${r}" INFO "line A alone (20 Mbit/s, 10 ms), one TCP download" "${single} Mbit/s"
+    single="$(transfer "r${r}-single" down --path "${PATH_A}")"
+    is_number "${single}" || die "line A alone gave no result: see ${OUT}/r${r}-single.iperf.json"
+    gate "B0.${r}" "line A alone (20 Mbit/s, 10 ms): one TCP download >= ${SINGLE_MIN_MBIT} Mbit/s" \
+        "$(at_least "${single}" "${SINGLE_MIN_MBIT}")" "${single} Mbit/s"
 
-    bond="$(download "r${r}-bond-20-20" --path "${PATH_A}" --path "${PATH_B}" --bond)"
+    bond="$(transfer "r${r}-bond-20-20" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
     gate "C1.${r}" "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP download >= ${BOND_MIN_MBIT} Mbit/s" \
-        "$(at_least "${bond}" "${BOND_MIN_MBIT}")" "${bond} Mbit/s (line A alone ${single})"
+        "$(at_least "${bond}" "${BOND_MIN_MBIT}")" \
+        "${bond} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-20" 1)"
 
-    nobond="$(download "r${r}-nobond" --path "${PATH_A}" --path "${PATH_B}")"
+    up="$(transfer "r${r}-bond-up" up --path "${PATH_A}" --path "${PATH_B}" --bond)"
+    record "U1.${r}" INFO "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP upload" \
+        "${up} Mbit/s; line B left out $(left_out "r${r}-bond-up" 1)"
+
+    nobond="$(transfer "r${r}-nobond" down --path "${PATH_A}" --path "${PATH_B}")"
     a="$(received "r${r}-nobond" 0)"
     b="$(received "r${r}-nobond" 1)"
-    share="$(calc "${b:-0} / (${a:-0} + ${b:-0} + 1)")"
-    want="$(calc "${single} * ${SAME_SHARE}")"
+    want="$(calc "${single}" "*" "${SAME_SHARE}")"
     ok=false
-    if [ "$(at_least "${nobond}" "${want}")" = true ] && [ "$(below "${share}" "${IDLE_LINE_SHARE}")" = true ]; then
+    if [ "$(at_least "${nobond}" "${want}")" = true ] && [ "$(idle_line "${a}" "${b}")" = true ]; then
         ok=true
     fi
     gate "C4.${r}" "bonding off, two lines: the line A speed, line B idle" "${ok}" \
-        "${nobond} Mbit/s (line A alone ${single}, want >= ${want}); line B received ${b:-?} of $((${a:-0} + ${b:-0})) bytes (share ${share}, want < ${IDLE_LINE_SHARE})"
+        "${nobond} Mbit/s (line A alone ${single}, want >= ${want}); bytes received: line A ${a:-none}, \
+line B ${b:-none} (want < ${IDLE_LINE_SHARE} of all)"
 
     shape B "${THIN_KBIT}" "${SLOW_RTT}" 0
-    thin="$(download "r${r}-bond-20-5" --path "${PATH_A}" --path "${PATH_B}" --bond)"
+    thin="$(transfer "r${r}-bond-20-5" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
     gate "C2.${r}" "bonding 20 + 5 Mbit/s: one TCP download >= line A alone" \
-        "$(at_least "${thin}" "${single}")" "${thin} Mbit/s (line A alone ${single})"
+        "$(at_least "${thin}" "${single}")" \
+        "${thin} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-5" 1)"
 
     shape A "${FAST_KBIT}" "${FAST_RTT}" "${LOSS_PCT}"
     shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
@@ -367,13 +412,18 @@ for r in $(seq 1 "${ROUNDS}"); do
         iperf=$!
         sleep 5
         loaded="$(echo_stream 15)"
-        wait "${iperf}" || true
+        code=0
+        wait "${iperf}" || code=$?
         end_sim "${name}"
-        mbit="$(docker exec -i "${CLIENT}" jq -r '.end.sum_received.bits_per_second / 1e6' \
-            <"${OUT}/${name}.iperf.json" 2>/dev/null || echo 0)"
-        rise="$(calc "$(field "${loaded}" rtt_ms_p50) - $(field "${idle}" rtt_ms_p50)")"
+        mbit="$(mbit_of "${name}" "${code}")"
+        # A stream with no answers has no times: "none", and the run goes on.
+        before="$(field "${idle}" rtt_ms_p50)"
+        p50="$(field "${loaded}" rtt_ms_p50)"
+        rise="$(calc "${p50}" - "${before}")"
         record "C5.${r}" INFO "priority ${priority}: echo rtt during a full download (line A)" \
-            "idle p50 $(field "${idle}" rtt_ms_p50) ms; loaded p50 $(field "${loaded}" rtt_ms_p50) p95 $(field "${loaded}" rtt_ms_p95) p99 $(field "${loaded}" rtt_ms_p99) ms (rise ${rise} ms); loaded lost $(field "${loaded}" lost) of $(field "${loaded}" sent); download $(calc "${mbit:-0}") Mbit/s"
+            "idle p50 ${before:-none} ms; loaded p50 ${p50:-none} p95 $(field "${loaded}" rtt_ms_p95) \
+p99 $(field "${loaded}" rtt_ms_p99) ms (rise ${rise} ms); loaded lost $(field "${loaded}" lost) of \
+$(field "${loaded}" sent); download ${mbit} Mbit/s"
     done
 done
 

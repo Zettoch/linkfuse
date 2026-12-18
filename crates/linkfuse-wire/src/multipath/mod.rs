@@ -1,11 +1,13 @@
 //! Multipath (0.8): what both ends need to spread one session's packets over several paths.
 //! No I/O and no clock: callers pass the time in.
 
+pub mod limit;
 pub mod rate;
 mod reorder;
 pub mod scheduler;
 mod sent;
 
+pub use limit::DelayLimit;
 pub use rate::{PathRate, ReportInterval};
 pub use reorder::ReorderBuffer;
 pub use scheduler::Scheduler;

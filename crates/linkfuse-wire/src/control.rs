@@ -27,8 +27,13 @@ impl Features {
     pub const TWICE: Features = Features(2);
     /// The server measures its round-trip time to an address on request.
     pub const MEASURE: Features = Features(4);
+    /// Traffic priority is on at the PC (`[tunnel] priority`). The PC sends download reports
+    /// while a download comes, and the server holds its downloads on each path just under the
+    /// line's speed while those reports show the delay rising (`multipath::limit`). The PC
+    /// offers it only with priority on.
+    pub const PRIORITY: Features = Features(8);
     /// Every feature of 0.8.
-    pub const ALL_08: Features = Features(7);
+    pub const ALL_08: Features = Features(15);
 
     /// True when every bit of `other` is set here.
     pub const fn contains(self, other: Features) -> bool {
@@ -44,6 +49,11 @@ impl Features {
     /// side does not know; they drop out here.
     pub const fn intersection(self, other: Features) -> Features {
         Features(self.0 & other.0)
+    }
+
+    /// These bits without those of `other`.
+    pub const fn without(self, other: Features) -> Features {
+        Features(self.0 & !other.0)
     }
 }
 
@@ -410,7 +420,7 @@ mod tests {
             encoded(&Control::Hello {
                 features: Features::ALL_08
             }),
-            [1, 7]
+            [1, 15]
         );
         assert_eq!(
             encoded(&Control::PathPlan(vec![PlanEntry {
@@ -652,11 +662,18 @@ mod tests {
 
     #[test]
     fn features_contains_and_intersection() {
-        assert_eq!(Features::ALL_08, Features(7));
+        assert_eq!(Features::PRIORITY, Features(8));
+        assert_eq!(Features::ALL_08, Features(15));
         assert!(Features::ALL_08.contains(Features::BONDING));
         assert!(Features::ALL_08.contains(Features::TWICE));
         assert!(Features::ALL_08.contains(Features::MEASURE));
+        assert!(Features::ALL_08.contains(Features::PRIORITY));
         assert!(!Features::BONDING.contains(Features::TWICE));
+        assert_eq!(Features::ALL_08.without(Features::PRIORITY), Features(7));
+        assert_eq!(
+            Features::BONDING.without(Features::TWICE),
+            Features::BONDING
+        );
         // A newer peer may offer bits this side does not know: only the common ones count.
         assert_eq!(
             Features(0xF3).intersection(Features::ALL_08),

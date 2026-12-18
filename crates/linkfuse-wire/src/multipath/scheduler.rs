@@ -29,11 +29,19 @@
 //!
 //! Every packet sent counts against its path's bucket, paced or not, so the bonded packets on
 //! the active path leave room for the plain ones.
+//!
+//! The delay limit (`set_limits`, the server with the PC's priority on): each path also has a
+//! `DelayLimit`, which the receiver's reports set. Then every packet waits for its path's
+//! limit as well: a bulk packet for its tokens, an interactive one only past its own share.
+//! Copies (`TWICE`) count against it but never wait for it. The server's plain downloads leave
+//! from the device's queues, not from these: `plain_ready_at` says when one may go and
+//! `charge_plain` counts it. Without limits, those two change nothing, as in 0.7.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::rate::PathRate;
+use super::limit::DelayLimit;
+use super::rate::{PathRate, ReportInterval};
 use crate::MAX_PATHS;
 use crate::frame::{Flags, MAX_DATAGRAM};
 
@@ -87,6 +95,15 @@ const LOAD_BUCKETS: u64 = 10;
 pub enum Class {
     Interactive,
     Bulk,
+}
+
+/// The class of a queue: interactive or not.
+fn class_of(interactive: bool) -> Class {
+    if interactive {
+        Class::Interactive
+    } else {
+        Class::Bulk
+    }
 }
 
 /// The class of `packet`: interactive when `flags` has `INTERACTIVE` (a listed game), or when
@@ -146,6 +163,8 @@ struct PathState {
     filled: Instant,
     /// The smooth weighted round robin's current weight.
     current: i128,
+    /// The delay limit. Used only with `Scheduler::limits`.
+    limit: DelayLimit,
 }
 
 impl PathState {
@@ -156,6 +175,7 @@ impl PathState {
             tokens: 0.0,
             filled: now,
             current: 0,
+            limit: DelayLimit::new(),
         };
         state.tokens = state.burst();
         state
@@ -220,6 +240,8 @@ enum Bonding {
 /// Chooses the path for each packet and paces bonded packets. Keep one per sender.
 pub struct Scheduler {
     priority: bool,
+    /// The delay limit is on (`set_limits`).
+    limits: bool,
     active: Option<u8>,
     paths: Vec<PathState>,
     /// Indexes into `paths` of the bondable paths.
@@ -253,6 +275,7 @@ impl std::fmt::Debug for Scheduler {
         // Never the packets: they are the user's traffic.
         f.debug_struct("Scheduler")
             .field("priority", &self.priority)
+            .field("limits", &self.limits)
             .field("active", &self.active)
             .field("bonding_set", &self.bonding_set())
             .field("interactive", &self.interactive.len())
@@ -266,6 +289,7 @@ impl Scheduler {
     pub fn new(priority: bool) -> Scheduler {
         Scheduler {
             priority,
+            limits: false,
             active: None,
             paths: Vec::new(),
             bondable: Vec::new(),
@@ -357,6 +381,74 @@ impl Scheduler {
             .map(|s| &mut s.rate)
     }
 
+    /// Turns the delay limit on or off (see the module text). Off, every path forgets its
+    /// limit.
+    pub fn set_limits(&mut self, on: bool) {
+        if self.limits && !on {
+            for s in &mut self.paths {
+                s.limit = DelayLimit::new();
+            }
+        }
+        self.limits = on;
+    }
+
+    /// Takes the receiver's report about `path`, received at `now`: it sets the path's rate,
+    /// and with limits on its limit. A path not in the last `set_paths` is left out.
+    pub fn on_report(&mut self, path: u8, r: &ReportInterval, now: Instant) {
+        let limits = self.limits;
+        if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
+            s.rate.on_report(r, now);
+            if limits {
+                s.limit.on_report(r, now);
+            }
+        }
+    }
+
+    /// The limit of `path` in bits per second. `None`: no limit (or limits off, or no such
+    /// path).
+    pub fn limit_bps(&self, path: u8) -> Option<u64> {
+        self.limit_of(path).and_then(DelayLimit::limit_bps)
+    }
+
+    /// When a packet of `len` bytes and `class` that does not go through the queues may go on
+    /// `path`, from `now` on: at once without limits or without a limit on the path.
+    pub fn plain_ready_at(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {
+        self.limit_of(path)
+            .map_or(now, |limit| limit.ready_at(len, class, now))
+    }
+
+    /// Counts a packet of `len` bytes sent on `path` at `now` that did not go through the
+    /// queues (the server's plain downloads): against the path's rate, its bucket and its
+    /// limit. Only with limits on: without them, nothing changes.
+    pub fn charge_plain(&mut self, path: u8, len: usize, now: Instant) {
+        if !self.limits {
+            return;
+        }
+        self.advance(now);
+        if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
+            s.fill(now);
+            s.charge(len, now);
+            s.limit.on_sent(len, now);
+        }
+    }
+
+    /// The limit of `path`, with limits on.
+    fn limit_of(&self, path: u8) -> Option<&DelayLimit> {
+        if !self.limits {
+            return None;
+        }
+        self.paths
+            .iter()
+            .find(|s| s.view.path == path)
+            .map(|s| &s.limit)
+    }
+
+    /// When a queued packet of `len` bytes and `class` may go on `path` as its limit allows:
+    /// `now` without limits.
+    fn limit_ready(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {
+        self.plain_ready_at(path, len, class, now)
+    }
+
     /// Queues `packet`. Returns false when its queue is full: the packet is dropped.
     pub fn enqueue(&mut self, packet: Vec<u8>, flags: Flags, now: Instant) -> bool {
         self.advance(now);
@@ -395,7 +487,7 @@ impl Scheduler {
                 continue;
             };
             let (len, flags) = (packet.len(), *flags);
-            let Some(send) = self.choose(len, flags, now) else {
+            let Some(send) = self.choose(len, flags, class_of(interactive), now) else {
                 continue;
             };
             let queue = if interactive {
@@ -422,10 +514,12 @@ impl Scheduler {
     /// `None` when nothing waits, or when what waits needs a path there is none of.
     pub fn next_ready(&self) -> Option<Instant> {
         let now = self.now?;
-        [&self.interactive, &self.bulk]
+        [(true, &self.interactive), (false, &self.bulk)]
             .into_iter()
-            .filter_map(|queue| queue.front())
-            .filter_map(|(packet, flags, _)| self.ready_at(packet.len(), *flags, now))
+            .filter_map(|(interactive, queue)| Some((class_of(interactive), queue.front()?)))
+            .filter_map(|(class, (packet, flags, _))| {
+                self.ready_at(packet.len(), *flags, class, now)
+            })
             .min()
     }
 
@@ -667,72 +761,87 @@ impl Scheduler {
         Some(t.max(on))
     }
 
-    /// Where a packet of `len` bytes with `flags` goes at `now` (`watch` ran). `None`: it must
-    /// wait.
-    fn choose(&mut self, len: usize, flags: Flags, now: Instant) -> Option<Send> {
+    /// Where a packet of `len` bytes with `flags`, from the queue of `class`, goes at `now`
+    /// (`watch` ran). `None`: it must wait. With limits on, it also waits for its path's limit,
+    /// unless it is a copy.
+    fn choose(&mut self, len: usize, flags: Flags, class: Class, now: Instant) -> Option<Send> {
         if flags.contains(Flags::TWICE) {
             return match self.twice {
                 Some((a, b)) => Some(Send::Twice(a, b)),
                 None => self.active.map(Send::One),
             };
         }
+        let allowed = |path: u8| self.limit_ready(path, len, class, now) <= now;
+        let active = self.active.filter(|&a| allowed(a)).map(Send::One);
         if !flags.contains(Flags::BONDED) {
-            return self.active.map(Send::One);
+            return active;
         }
         match self.bonding() {
-            Bonding::Off => self.active.map(Send::One),
-            // No bonding: no pacing.
-            Bonding::Single(only) => Some(Send::One(self.paths[only].view.path)),
+            Bonding::Off => active,
+            // No bonding: no pacing but the limit's.
+            Bonding::Single(only) => {
+                let path = self.paths[only].view.path;
+                allowed(path).then_some(Send::One(path))
+            }
             Bonding::On => {
                 // `overflow_on` is up to date: `watch` ran at `now`. A capped path only for a
                 // head that waited: a burst that has not waited stays off it.
                 let overflow = self.overflow_on && self.behind(now);
-                self.pick_bonded(len, overflow).map(Send::One)
+                self.pick_bonded(len, class, overflow, now).map(Send::One)
             }
         }
     }
 
-    /// When a packet of `len` bytes with `flags` may go: what `choose` would wait for.
-    fn ready_at(&self, len: usize, flags: Flags, now: Instant) -> Option<Instant> {
-        let unpaced = if flags.contains(Flags::TWICE) {
-            self.twice.is_some() || self.active.is_some()
-        } else if !flags.contains(Flags::BONDED) {
-            self.active.is_some()
-        } else {
-            match self.bonding() {
-                Bonding::Off => self.active.is_some(),
-                Bonding::Single(_) => true,
-                Bonding::On => {
-                    // A capped path only while the overflow rule allows it. From `now` on: the
-                    // rule may have changed since the bucket was ready.
-                    let paths = self.bondable.iter().map(|&i| &self.paths[i]);
-                    return paths
-                        .filter_map(|s| {
-                            let ready = s.ready_at(len)?;
-                            if s.view.capped {
-                                self.overflow_from(ready.max(now))
-                            } else {
-                                Some(ready)
-                            }
-                        })
-                        .min();
-                }
+    /// When a packet of `len` bytes with `flags`, from the queue of `class`, may go: what
+    /// `choose` would wait for.
+    fn ready_at(&self, len: usize, flags: Flags, class: Class, now: Instant) -> Option<Instant> {
+        let limit = |path: u8| self.limit_ready(path, len, class, now);
+        if flags.contains(Flags::TWICE) {
+            return (self.twice.is_some() || self.active.is_some()).then_some(now);
+        }
+        if !flags.contains(Flags::BONDED) {
+            return self.active.map(limit);
+        }
+        match self.bonding() {
+            Bonding::Off => self.active.map(limit),
+            Bonding::Single(only) => Some(limit(self.paths[only].view.path)),
+            Bonding::On => {
+                // A capped path only while the overflow rule allows it. From `now` on: the
+                // rule may have changed since the bucket was ready.
+                let paths = self.bondable.iter().map(|&i| &self.paths[i]);
+                paths
+                    .filter_map(|s| {
+                        let ready = s.ready_at(len)?.max(limit(s.view.path));
+                        if s.view.capped {
+                            self.overflow_from(ready.max(now))
+                        } else {
+                            Some(ready)
+                        }
+                    })
+                    .min()
             }
-        };
-        unpaced.then_some(now)
+        }
     }
 
-    /// A bondable path for a bonded packet of `len` bytes, by smooth weighted round robin on
-    /// the rates among the uncapped paths whose bucket allows it; if there are none and
-    /// `overflow`, among the capped ones. `None`: no bucket allows it yet.
-    fn pick_bonded(&mut self, len: usize, overflow: bool) -> Option<u8> {
+    /// A bondable path for a bonded packet of `len` bytes and `class`, by smooth weighted
+    /// round robin on the rates among the uncapped paths whose bucket (and limit) allows it;
+    /// if there are none and `overflow`, among the capped ones. `None`: none allows it yet.
+    fn pick_bonded(
+        &mut self,
+        len: usize,
+        class: Class,
+        overflow: bool,
+        now: Instant,
+    ) -> Option<u8> {
+        let limits = self.limits;
         let kinds: &[bool] = if overflow { &[false, true] } else { &[false] };
         for &capped in kinds {
             let mut total = 0i128;
             let mut best: Option<(usize, i128)> = None;
             for &i in &self.bondable {
                 let s = &mut self.paths[i];
-                if s.view.capped != capped || s.tokens < s.need(len) {
+                let limited = limits && s.limit.ready_at(len, class, now) > now;
+                if s.view.capped != capped || s.tokens < s.need(len) || limited {
                     continue;
                 }
                 let weight = i128::from(s.rate.rate_bps());
@@ -751,10 +860,15 @@ impl Scheduler {
         None
     }
 
-    /// Counts a packet of `len` bytes sent on `path`.
+    /// Counts a packet of `len` bytes sent on `path` (`tick` ran): against its rate and
+    /// bucket, and with limits on its limit.
     fn charge(&mut self, path: u8, len: usize, now: Instant) {
+        let limits = self.limits;
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             s.charge(len, now);
+            if limits {
+                s.limit.on_sent(len, now);
+            }
         }
     }
 }
@@ -1670,12 +1784,29 @@ mod tests {
             ..server_view(2, false, true)
         };
         let mut srv = Scheduler::new(true);
-        srv.set_paths(Some(1), &[server_view(1, false, true), server_only, server_view(3, false, false)], t0);
-        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
+        srv.set_paths(
+            Some(1),
+            &[
+                server_view(1, false, true),
+                server_only,
+                server_view(3, false, false),
+            ],
+            t0,
+        );
+        assert_eq!(
+            srv.bonding_set()
+                .iter()
+                .map(|&(p, _)| p)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
         // Copies go on both, before any load.
         for sched in [&mut s, &mut srv] {
             assert!(sched.enqueue(packet(200, 0), Flags::TWICE, t0));
-            let sent: Vec<Send> = drain(sched, t0).into_iter().map(|(_, _, send)| send).collect();
+            let sent: Vec<Send> = drain(sched, t0)
+                .into_iter()
+                .map(|(_, _, send)| send)
+                .collect();
             assert_eq!(sent, vec![Send::Twice(1, 2)]);
         }
         // Not an overflow path, even capped and under sustained load: two uncapped paths are
@@ -1684,9 +1815,19 @@ mod tests {
             capped: true,
             ..server_only
         };
-        let paths = [server_view(1, false, true), capped_only, server_view(3, false, false)];
+        let paths = [
+            server_view(1, false, true),
+            capped_only,
+            server_view(3, false, false),
+        ];
         srv.set_paths(Some(1), &paths, t0);
-        assert_eq!(srv.bonding_set().iter().map(|&(p, _)| p).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(
+            srv.bonding_set()
+                .iter()
+                .map(|&(p, _)| p)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
         let mut now = t0;
         let mut used = Vec::new();
         for round in 0..2000u32 {
@@ -1700,12 +1841,22 @@ mod tests {
             }
             now += MS;
         }
-        assert!(!used.contains(&Send::One(2)), "a bonded packet on a copies-only path: {used:?}");
-        assert!(used.contains(&Send::One(1)) && used.contains(&Send::One(3)), "{used:?}");
+        assert!(
+            !used.contains(&Send::One(2)),
+            "a bonded packet on a copies-only path: {used:?}"
+        );
+        assert!(
+            used.contains(&Send::One(1)) && used.contains(&Send::One(3)),
+            "{used:?}"
+        );
         // The same load with path 2 an ordinary capped path does overflow onto it: the check
         // above proves something.
         let mut srv = Scheduler::new(true);
-        let paths = [server_view(1, false, true), server_view(2, true, true), server_view(3, false, false)];
+        let paths = [
+            server_view(1, false, true),
+            server_view(2, true, true),
+            server_view(3, false, false),
+        ];
         srv.set_paths(Some(1), &paths, t0);
         let mut now = t0;
         let mut overflow = false;
@@ -1713,7 +1864,9 @@ mod tests {
             for _ in 0..20 {
                 srv.enqueue(packet(1400, round as u8), Flags::BONDED, now);
             }
-            overflow |= drain(&mut srv, now).iter().any(|&(_, _, send)| send == Send::One(2));
+            overflow |= drain(&mut srv, now)
+                .iter()
+                .any(|&(_, _, send)| send == Send::One(2));
             now += MS;
         }
         assert!(overflow, "an ordinary capped path took no overflow");
@@ -1733,6 +1886,149 @@ mod tests {
             rate(&mut s, 3),
             Some(crate::multipath::rate::START_RATE_BPS)
         );
+    }
+
+    // ---- The delay limit (the server with the PC's priority on) ----
+
+    /// A report of `bytes` in 100 ms with this delay rise.
+    fn delivered(bytes: u64, owd_rise_us: u32) -> ReportInterval {
+        ReportInterval {
+            bytes,
+            packets: u32::try_from(bytes / 1400).expect("fits"),
+            lost: 0,
+            owd_rise_us,
+        }
+    }
+
+    /// One path as the server keeps it for the limit alone: alive, no bonding, no copies.
+    fn limit_view(path: u8) -> PathView {
+        PathView {
+            extra_ok: false,
+            copies_only: true,
+            ..server_view(path, false, false)
+        }
+    }
+
+    /// 300 Mbit/s of plain packets sent outside the queues for 100 ms, then a report with
+    /// `rise_us`. Returns the time of the report.
+    fn plain_interval(s: &mut Scheduler, path: u8, t: Instant, rise_us: u32) -> Instant {
+        for i in 0..100u32 {
+            for _ in 0..27 {
+                s.charge_plain(path, 1400, t + MS * i);
+            }
+        }
+        let at = t + 100 * MS;
+        s.on_report(path, &delivered(3_750_000, rise_us), at);
+        at
+    }
+
+    #[test]
+    fn without_limits_plain_packets_change_nothing() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        let mut t = t0;
+        for _ in 0..5 {
+            t = plain_interval(&mut s, 1, t, 30_000);
+        }
+        // Not counted: the rate saw no send, and there is no limit.
+        let rate = s.rate_mut(1).map(|r| r.rate_bps());
+        assert_eq!(rate, Some(crate::multipath::rate::START_RATE_BPS));
+        assert_eq!(s.limit_bps(1), None);
+        for class in [Class::Bulk, Class::Interactive] {
+            assert_eq!(s.plain_ready_at(1, 1400, class, t), t);
+        }
+        // Queued plain packets go at once, as before.
+        for i in 0..500 {
+            assert!(s.enqueue(packet(1400, i as u8), Flags::NONE, t));
+        }
+        assert_eq!(drain(&mut s, t).len(), 500);
+    }
+
+    #[test]
+    fn with_limits_no_rise_means_no_limit_but_plain_packets_count() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        let mut t = t0;
+        for _ in 0..5 {
+            t = plain_interval(&mut s, 1, t, 0);
+        }
+        assert_eq!(s.limit_bps(1), None);
+        assert_eq!(s.plain_ready_at(1, 1400, Class::Bulk, t), t);
+        // The rate saw the busy path: it rose.
+        let rate = s.rate_mut(1).map(|r| r.rate_bps()).expect("a path");
+        assert!(rate > crate::multipath::rate::START_RATE_BPS, "{rate}");
+    }
+
+    #[test]
+    fn with_limits_a_rise_holds_bulk_but_not_interactive_packets() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        let mut t = plain_interval(&mut s, 1, t0, 0);
+        t = plain_interval(&mut s, 1, t, 8_000);
+        // 0.9 times the 300 Mbit/s delivered.
+        assert_eq!(s.limit_bps(1), Some(270_000_000));
+        // Plain packets outside the queues: the bucket's 5 ms, then bulk waits.
+        let mut bulk = 0;
+        while s.plain_ready_at(1, 1400, Class::Bulk, t) <= t {
+            s.charge_plain(1, 1400, t);
+            bulk += 1;
+        }
+        assert_eq!(bulk, 120, "5 ms at 270 Mbit/s");
+        assert!(s.plain_ready_at(1, 1400, Class::Bulk, t) > t);
+        assert_eq!(s.plain_ready_at(1, 60, Class::Interactive, t), t);
+        // Queued: the bulk waits, the interactive packet goes first and at once.
+        for i in 0..10 {
+            assert!(s.enqueue(packet(1400, i), Flags::NONE, t));
+        }
+        assert!(s.enqueue(packet(60, 99), Flags::NONE, t));
+        let out = drain(&mut s, t);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, packet(60, 99));
+        let next = s.next_ready().expect("bulk waits");
+        assert!(next > t && next <= t + MS, "{:?}", next - t);
+        // A bonded packet on the only path waits for the limit too.
+        assert!(s.enqueue(packet(1400, 50), Flags::BONDED, t));
+        let mut sent = 0;
+        let end = t + 10 * MS;
+        while let Some(at) = s.next_ready().filter(|&at| at <= end) {
+            sent += drain(&mut s, at).len();
+        }
+        // As the tokens come, the 10 bulk packets and the bonded one go (10 ms at 270 Mbit/s
+        // is room for about 240).
+        assert_eq!(sent, 11);
+        assert_eq!(s.next_ready(), None);
+        // The delay falls: the limit climbs back.
+        let mut t = end;
+        for _ in 0..3 {
+            t = plain_interval(&mut s, 1, t, 0);
+        }
+        assert!(
+            s.limit_bps(1).is_some_and(|l| l > 270_000_000),
+            "{:?}",
+            s.limit_bps(1)
+        );
+    }
+
+    #[test]
+    fn turning_limits_off_forgets_them() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        let t = plain_interval(&mut s, 1, t0, 0);
+        let t = plain_interval(&mut s, 1, t, 8_000);
+        assert!(s.limit_bps(1).is_some());
+        s.set_limits(false);
+        assert_eq!(s.limit_bps(1), None);
+        assert_eq!(s.plain_ready_at(1, 1400, Class::Bulk, t), t);
+        // A path not in the plan has no limit.
+        s.set_limits(true);
+        assert_eq!(s.plain_ready_at(7, 1400, Class::Bulk, t), t);
     }
 
     proptest::proptest! {

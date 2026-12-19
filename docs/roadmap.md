@@ -408,6 +408,10 @@ download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, th
 - Find what stops the tunnel at about 300 Mbit/s. The VM's CPU is one limit. In a later test, a
   direct download from a distant server reached about the same speed, so the way there may be
   another.
+- Put plain uploads in order too. Today small packets and games pass only bonded uploads.
+- Check a phone with a cap less often while it carries no overflow: 10 checks a second use about
+  5 MB an hour.
+- A larger log of sent packets, for fast lines to distant servers.
 
 ## 1.0: polish
 

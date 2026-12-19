@@ -653,7 +653,8 @@ These are left out until they recover:
 *Settings → Daily data caps* (off by default). Even then it carries bonded traffic only while the
 links without a cap are full, and it stops when its cap is used up. A web page doesn't count as
 full; a large download does, after a moment. While bonded traffic flows, the tunnel also checks
-such a phone 10 times a second with very small packets, which count toward the cap. Without a
+such a phone 10 times a second with very small packets. They count toward the cap: about 5 MB for
+each hour of bonded traffic, also when the phone carries nothing else. Without a
 usable link that has no cap there is no bonding: the tunnel then works as it does without it.
 
 **Limits:**
@@ -662,6 +663,8 @@ usable link that has no cap there is no bonding: the tunnel then works as it doe
 - Packets that arrive early wait for the ones before them, at most 0.1 seconds. That suits
   downloads and uploads better than calls: for calls, use *Only listed apps*. Listed
   [games](#games) are never bonded.
+- With *Only listed apps*, other big downloads through the tunnel may wait behind the bonded
+  ones, up to about 0.3 seconds.
 - If your only line without a cap is slower than about 2 Mbit/s, a phone with a cap adds almost
   nothing.
 - IPv4 and whole-system mode only, like the tunnel.
@@ -671,7 +674,7 @@ usable link that has no cap there is no bonding: the tunnel then works as it doe
 *Settings → Games* lists games by program file name, like `cs2.exe` (at most 64). Each one has a
 route:
 
-| Route | File value | The game's new connections |
+| Route | File value | The game's connections |
 |---|---|---|
 | **Automatic** (default) | `"auto"` | take the faster way, direct or through your server, as measured |
 | **Always direct** | `"direct"` | go direct |
@@ -684,9 +687,12 @@ tunnel (see [Traffic priority](#traffic-priority)).
 **Automatic** goes direct until there is a measurement. While the game runs, LinkFuse pings up to
 three of the addresses it talks to, once a minute: from this PC, and from your server. The other
 route must be at least 3 ms faster to replace the current one. The window shows the result, like
-"through the server: 12 ms faster". Many game servers don't answer ping. Then it says "can't
-measure, going direct". A new route applies to connections the game opens after that; open ones
-stay where they are. LinkFuse remembers the routes in `%APPDATA%\LinkFuse\game-routes.toml`.
+"through the server: 12 ms faster", or "not measured yet, going direct" for a game that hasn't
+run. Many game servers don't answer ping. Then it says "can't measure, going direct". A new
+route never applies in the middle of a match: while the game has a connection open, its new ones
+take the same route. The new route comes once all of them have ended (one without traffic counts
+as ended after a while), at the latest when you close the game. If the tunnel goes down, new
+connections go direct at once. LinkFuse remembers the routes in `%APPDATA%\LinkFuse\game-routes.toml`.
 
 **Send twice** (one switch for all listed games, **off by default**) sends each packet of a game
 over two links at once, and the first copy to arrive is used. So a packet lost on one link
@@ -719,6 +725,9 @@ up. With traffic priority, **on by default**, small packets (160 bytes or less: 
 lookups, most game packets) and the packets of listed [games](#games) go before the rest in the
 tunnel. While a big download comes through it, LinkFuse also tells the server how much the delay
 rose. The server then sends the download just under the line's speed, so the queue stays short.
+On a line whose delay jumps by itself (jitter, as on Wi-Fi or mobile data), the server learns the
+jitter and doesn't take it for a queue. With much jitter it can stop holding the download back for
+up to 30 seconds, so the download keeps its speed but pings rise.
 This needs a [0.8 server](docs/server.md#update).
 
 **Limits:**
@@ -726,8 +735,9 @@ This needs a [0.8 server](docs/server.md#update).
 - It works only on traffic in the tunnel. Another download on the same line that goes direct, or
   comes from another device, fills the same queue. Then the server may slow the tunnel's
   download for nothing, or stop holding it back, and pings rise again.
-- It is mainly for downloads. Uploads are never held back, and are put in order only while packets
-  wait in LinkFuse itself, as with bonding. A full upload can still make pings slower.
+- It is mainly for downloads. Uploads are never held back. Only bonded uploads are put in order,
+  as they wait in LinkFuse itself; other uploads leave in the order they arrive. A full upload can
+  still make pings slower.
 - The server never holds a download below 2 Mbit/s. On a slower line, it can't keep the queue
   short.
 
@@ -848,6 +858,10 @@ way. Its config file has its own pairing record.
   `snow` library, with new keys every 2 minutes and a check against replayed packets. No
   cryptography of our own. Each side keeps only the other's public key; the PC's private key is
   encrypted for your Windows user (see [The key](#the-key)).
+- **What someone on the way can see.** Each tunnel packet starts with a small header. It is
+  authenticated, so nobody can change it, but not encrypted. It says if a packet is bonded, sent
+  twice or goes first. So someone on the way (your ISP, for example) can see that a packet belongs
+  to a listed game, as well as its size and time, but not its content or where it goes.
 - **What the server can send to this PC.** Only replies on connections that went through the
   tunnel reach Windows, and ICMP errors about them (such as "fragmentation needed"). LinkFuse
   drops everything else that comes out of the tunnel: new connections from outside, IPv6,
@@ -877,8 +891,8 @@ way. Its config file has its own pairing record.
   scan sees nothing, and only the one paired PC can finish a handshake. It never forwards to
   local, private or special addresses (such as the cloud's metadata service), and runs as its
   own user with only the right to use that port. Its only traffic of its own is the ping to a
-  listed game's server, when the paired PC asks: at most 4 a second, and never to those
-  addresses. See [docs/server.md](docs/server.md).
+  listed game's server, when the paired PC asks: at most 4 measurements a second, three pings
+  each, and never to those addresses. See [docs/server.md](docs/server.md).
 - Strict input limits: 16 KiB HTTP headers, at most 100 headers, header names must be valid
   tokens, bare CR/LF is rejected (header injection), conflicting `Content-Length` is rejected
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,

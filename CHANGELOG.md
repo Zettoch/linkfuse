@@ -17,12 +17,14 @@ and a benchmark in Docker; tests on real connections are still to come.
   Tunnel* or in the tray menu. In the simulation, one download over two 20 Mbit/s lines ran at 33
   to 34 Mbit/s; one line alone gave 18.
 - **Games**: a list of games, each with a route: *Automatic* (measured while you play),
-  *Always direct* or *Always through the server*. Their packets go first in the tunnel.
+  *Always direct* or *Always through the server*. Their packets go first in the tunnel (mainly
+  downloads, see below). A new route waits until the game has no connection open.
 - **Send twice** for listed games (off by default): each packet goes over two links, and the
   first copy counts. It uses double the data. In the simulation, with 5 % loss each way on one of
   the two lines, no game packet was lost; without it, 9 to 10 % were.
 - **Traffic priority** (on by default): small packets and listed games go first in the tunnel,
-  and the server holds a big download just under the line's speed. In the simulation, a full
+  and the server holds a big download just under the line's speed. It works mainly for downloads:
+  uploads that are not bonded leave in the order they arrive. In the simulation, a full
   download on a 20 Mbit/s line added 8 ms to the ping, not 83 ms, and ran 1 % slower. Turn it off
   with `priority = false` under `[tunnel]`.
 - The Overview shows which connections bonding uses, and each one's share. The window says when

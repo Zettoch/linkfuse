@@ -130,7 +130,8 @@ capped_links = []
 # Listed games (whole-system mode with the tunnel on; with the tunnel off or unavailable they
 # go direct). Their packets go before other traffic in the tunnel. Each has a route:
 #   "auto"   the faster of direct and through the server, as measured while the game runs
-#            (direct until then; a new result applies to the game's next connections);
+#            (direct until then; a new result applies once the game has no open connection,
+#            so never in the middle of a match);
 #   "direct" always direct;
 #   "server" always through the server.
 # For example: apps = [{ name = "cs2.exe", route = "auto" }]. At most 64 games.
@@ -165,7 +166,8 @@ send_twice = false
 # Priority: small and interactive packets (and listed games) go before bulk traffic in the
 # tunnel, so a big download doesn't slow down calls and games. While a download comes, the PC
 # also tells the server how much the delay rose, and a 0.8 server then holds the download just
-# under the line's speed, so the queue in the line stays short. Turn off only to troubleshoot.
+# under the line's speed, so the queue in the line stays short. It works mainly for downloads:
+# uploads that are not bonded leave in the order they arrive. Turn off only to troubleshoot.
 # The window has no switch for it: restart LinkFuse after a change here.
 priority = true
 # Domain names, like "klikbca.com" (that name only), or "*.go.id" (every name below go.id, but

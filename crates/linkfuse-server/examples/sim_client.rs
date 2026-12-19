@@ -1507,7 +1507,8 @@ impl Client {
         let entries = self.plan_now();
         let changed = match &self.plan {
             Some(old) => plan_differs(old, &entries),
-            None => !entries.is_empty(),
+            // The server may still have an older client's plan.
+            None => true,
         };
         let due = self.plan.is_some() && now >= self.plan_sent + PLAN_REPEAT;
         if !changed && !due && self.plan_again == 0 {

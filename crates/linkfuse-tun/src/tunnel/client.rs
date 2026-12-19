@@ -255,8 +255,8 @@ struct Client<N: Net> {
     /// `None` before: then everything works as in 0.7.1.
     features: Option<Features>,
     hello: Option<HelloTry>,
-    /// The Hello after the last full handshake got no answer in any of its tries: the server
-    /// lacks the features (0.7). With `features`, whether the features are known.
+    /// A Hello since the last full handshake got no answer in any of its tries: the server lacks
+    /// the features (0.7). With `features`, whether the features are known.
     hello_unanswered: bool,
     scheduler: Scheduler,
     /// Packets in the scheduler's queues.
@@ -1082,7 +1082,7 @@ impl<N: Net> Client<N> {
             self.send_path_active(a, now);
         }
         // Every new session gets a Hello: the server sends flags only in a session it has one
-        // in. Features already found stay, also if this one is not answered.
+        // in. Features already found stay until every try of this one went unanswered.
         self.hello = Some(HelloTry { sent: 0, next: now });
         self.send_hello(now);
         self.update_paths(now);
@@ -1090,19 +1090,25 @@ impl<N: Net> Client<N> {
     }
 
     /// Sends the `Hello` of this session on the active path, or gives up after
-    /// `HELLO_TRIES` sends.
+    /// `HELLO_TRIES` sends: the features go then, also those found in an earlier session.
     fn send_hello(&mut self, now: Instant) {
         let Some(h) = self.hello.as_mut() else {
             return;
         };
         if h.sent >= HELLO_TRIES {
             self.hello = None;
-            if self.features.is_none() && !self.hello_unanswered {
+            if self.features.take().is_some() {
+                // Found in an earlier session, but not answered in this one: the server came
+                // back as 0.7 just before the rekey. It must not get flags.
+                self.reset_multipath();
+                self.shared.set_features(Features::default());
+            }
+            if !self.hello_unanswered {
                 info!("the tunnel server does not answer Hello: no bonding, send twice or measuring");
                 // Settled: the window may now say that the server lacks the features.
                 self.hello_unanswered = true;
-                self.set_up();
             }
+            self.set_up();
             return;
         }
         h.sent += 1;
@@ -1257,6 +1263,11 @@ impl<N: Net> Client<N> {
         let id = self.paths[i].id;
         self.paths[i].health.on_valid();
         self.last_valid = Some(now);
+        if opened.flags != Flags::NONE && opened.session == sending {
+            // The server sends flags only in a session it has a Hello in. So it has this one,
+            // also when every answer was lost.
+            self.hello = None;
+        }
         let spread = opened.flags.contains(Flags::BONDED)
             || opened.flags.contains(Flags::COPY)
             || opened.flags.contains(Flags::TWICE);
@@ -1691,12 +1702,14 @@ impl<N: Net> Client<N> {
     }
 
     /// Sends the plan when it changed, on the next `PLAN_AGAIN` ticks after a change (a lost
-    /// datagram must not keep the old plan for 5 s), and every 5 s while traffic flows.
+    /// datagram must not keep the old plan for 5 s), and every 5 s while traffic flows. The
+    /// first one always goes, also when it is empty: the server may still have the plan of the
+    /// client before this one (LinkFuse was restarted), or of before a full handshake.
     fn send_plan(&mut self, now: Instant) {
         let entries = self.plan_now();
         let changed = match &self.plan {
             Some(old) => plan_differs(old, &entries),
-            None => !entries.is_empty(),
+            None => true,
         };
         let due = self.plan.is_some() && now >= self.plan_sent + PLAN_REPEAT;
         if !changed && !due && self.plan_again == 0 {

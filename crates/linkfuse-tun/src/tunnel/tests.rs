@@ -2841,3 +2841,143 @@ async fn a_restarted_server_brings_no_false_download_rise() {
     assert!(entries.len() >= 15, "{} reports", entries.len());
     assert!(entries.iter().all(|e| e.owd_rise_us <= 10_000), "{entries:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// A new client, or a new client state on the server, and the plan from before (R16).
+// ---------------------------------------------------------------------------------------------
+
+impl Rig {
+    /// LinkFuse restarts: the client ends, and a new one starts with the same key and links.
+    /// The server keeps its session and the plan.
+    fn restart_client(&mut self, options: ClientOptions) {
+        self.client.take().expect("client").stop();
+        let params = TunnelParams {
+            server: self.addr,
+            server_key: self.server_key.public,
+            keypair: copy_key(&self.client_key),
+        };
+        let (to_adapter, adapter) = mpsc::channel(1024);
+        self.adapter = adapter;
+        self.client = Some(TunnelClient::start_with_options(
+            self.net.clone(),
+            params,
+            self._table.clone(),
+            to_adapter,
+            Arc::default(),
+            options,
+        ));
+    }
+
+    /// `n` bonded packets each way, one each 10 ms. Returns how many downloads arrived.
+    async fn bonded_both_ways(&mut self, from: u32, n: u32) -> usize {
+        self.adapter_packets();
+        let mut down = 0;
+        for seq in from..from + n {
+            let _ = self.client().send(&flow_up(seq, 64), BONDED);
+            self.server.dev.inject(&flow_down(seq, 64)).await.expect("inject");
+            self.step(Duration::from_millis(10)).await;
+            self.device_packets().await;
+            down += self.adapter_packets().len();
+        }
+        for _ in 0..30 {
+            self.step(Duration::from_millis(10)).await;
+            self.device_packets().await;
+            down += self.adapter_packets().len();
+        }
+        down
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_client_replaces_the_plan_of_the_one_before() {
+    // The phone has a cap and is not listed, so the plan names only home.
+    let mut r = Rig::new().await;
+    r.ready().await;
+    assert!(r.bonded_both_ways(0, 100).await >= 95, "bonded downloads work");
+    assert!(r.plans().last().is_some_and(|p| p.len() == 1), "{:?}", r.plans());
+    // Home's line dies, and LinkFuse is restarted while the server keeps the session. The new
+    // plan is empty, and it must replace the one that names home.
+    r.net.drop_link(HOME, true);
+    r.restart_client(ClientOptions::default());
+    r.wait_up_on("phone", 20 * SEC).await;
+    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    let down = r.bonded_both_ways(1000, 1000).await;
+    assert!(down >= 950, "{down} of 1,000 bonded downloads arrived; plans {:?}", r.plans());
+    assert_eq!(r.plans().first(), Some(&Vec::new()), "the first plan is sent though it is empty");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_handshake_sends_the_plan_again_also_when_it_is_empty() {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    assert!(r.bonded_both_ways(0, 100).await >= 95, "bonded downloads work");
+    // No path answers (the server keeps running), so the next handshake is a full one and the
+    // client forgets what it sent. Only the phone comes back, with that handshake.
+    let session = r.net.last_transport_session();
+    let before = r.plans().len();
+    r.net.drop_link(HOME, true);
+    r.net.lose_kind_on(PHONE, Kind::Keepalive, true);
+    r.wait_until(60 * SEC, |r| r.net.last_transport_session() != session).await.expect("a new session");
+    r.net.lose_kind_on(PHONE, Kind::Keepalive, false);
+    r.wait_up_on("phone", 5 * SEC).await;
+    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    let down = r.bonded_both_ways(1000, 1000).await;
+    assert!(down >= 950, "{down} of 1,000 bonded downloads arrived; plans {:?}", &r.plans()[before..]);
+    assert_eq!(r.plans().get(before), Some(&Vec::new()), "the first plan is sent though it is empty");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_first_plan_never_goes_to_a_server_without_hello() {
+    let mut r = Rig::build_with(true, ClientOptions::default(), true).await;
+    r.wait_up_on("home", 3 * SEC).await;
+    r.bonded_load(8 * SEC, 1, 200).await;
+    assert!(r.plans().is_empty(), "{:?}", r.plans());
+    assert_eq!(r.net.sent(HOME, Kind::Control), 5, "the tries of Hello only");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A rekey whose Hello gets no answer.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_server_back_as_0_7_just_before_a_rekey_turns_features_off() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    // The server restarts as 0.7 in the second before the rekey, so the paths never look dead
+    // and the next handshake is a rekey, not a full one.
+    let handshakes = r.net.handshakes();
+    r.run_for(Duration::from_millis(117_500), Duration::from_millis(50)).await;
+    assert_eq!(r.net.handshakes(), handshakes, "no rekey yet");
+    r.restart_server().await;
+    r.net.lose_kind(Kind::Control);
+    r.wait_until(5 * SEC, |r| r.net.handshakes() > handshakes).await.expect("a rekey");
+    r.step(Duration::from_millis(50)).await;
+    assert_eq!(r.features(), Some(Features::ALL_08), "a rekey keeps them while the Hello is asked");
+    r.wait_until(8 * SEC, |r| r.features() == Some(Features(0))).await.expect("features off");
+    assert_eq!(r.features_known(), Some(true), "settled: the window says the server lacks them");
+    let from = Instant::now();
+    r.device_packets().await;
+    for seq in 0..20 {
+        let _ = r.client().send(&flow_up(seq, 64), BONDED);
+        r.step(Duration::from_millis(10)).await;
+    }
+    r.run_for(SEC, Duration::from_millis(10)).await;
+    assert_eq!(r.device_packets().await.len(), 20);
+    assert!(r.net.log().iter().filter(|s| s.at >= from).all(|s| s.flags == 0), "flags to a 0.7 server");
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_answers_at_a_rekey_do_not_switch_the_features_off() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    let handshakes = r.net.handshakes();
+    // Four of the five tries are lost.
+    r.net.lose_kind_on(HOME, Kind::Control, true);
+    r.wait_until(125 * SEC, |r| r.net.handshakes() > handshakes).await.expect("a rekey");
+    r.run_for(Duration::from_millis(3500), Duration::from_millis(50)).await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+    r.net.lose_kind_on(HOME, Kind::Control, false);
+    r.run_for(10 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.features(), Some(Features::ALL_08), "the last try was answered");
+    assert!(r.bonded_both_ways(0, 100).await >= 95);
+}

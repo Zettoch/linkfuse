@@ -28,6 +28,7 @@ ROOT="${TEMP}/root"
 # The blocks and the constants they use, with every absolute path moved under ROOT. The group
 # linkfuse is 990 here.
 block="$(sed -n '/^buffer_lines=""$/,/^# Loaded by the service/p' "${SCRIPT}")"
+# shellcheck disable=SC2016 # sed looks for this text in the script
 ping_block="$(sed -n '/^ping_low=""$/,/^fi$/p; /^if \[ "${ping_low}" -gt /,/^fi$/p' "${SCRIPT}")"
 names="$(grep -E '^readonly (BUFFER_SYSCTL_FILE|PING_SYSCTL_FILE|SOCKET_BUFFER)=' "${SCRIPT}")"
 case "${block}" in

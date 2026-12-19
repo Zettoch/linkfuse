@@ -2421,10 +2421,17 @@ async fn a_dying_path_flushes_the_reorder() {
     assert!(bonded(HOME) > 20 && bonded(PHONE) > 20, "home {} phone {}", bonded(HOME), bonded(PHONE));
     let seqs: Vec<u32> = got.iter().map(|g| g.0).collect();
     // Nothing waits for the phone's very first packet: until it came, home carried the data
-    // alone. From then on everything is in order.
-    let joined = got.partition_point(|g| g.1 <= Duration::from_millis(100));
-    assert!(joined < 50, "{joined} packets in the first 0.1 s");
-    assert!(seqs[joined..].is_sorted(), "delivered in order");
+    // alone. So a few packets may come late in the first 0.1 s, and none after that.
+    let mut newest = 0;
+    let mut late: Vec<(u32, Duration)> = Vec::new();
+    for &(seq, at) in &got {
+        if seq < newest {
+            late.push((seq, at));
+        }
+        newest = newest.max(seq);
+    }
+    let joined = |l: &(u32, Duration)| l.1 <= Duration::from_millis(100);
+    assert!(late.len() <= 3 && late.iter().all(joined), "out of order: {late:?}");
     let gap = got.windows(2).map(|w| w[1].1 - w[0].1).max().expect("arrivals");
     assert!(gap < SEC / 2, "the download stopped for {gap:?}");
     // Once the plan has dropped the dead phone, nothing is lost.

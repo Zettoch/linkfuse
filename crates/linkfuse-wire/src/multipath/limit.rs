@@ -19,8 +19,10 @@
 //! - A busy report without a rise raises the limit by 6 %. So the limit climbs back when the
 //!   delay falls, and swings just around the line's speed.
 //! - Busy: the sender sent at least half of what the limit allowed (half of the delivered peak
-//!   before there is a limit). A report of a quiet interval changes nothing, so the tail of a
-//!   download, or a pause, never drags the limit down. Loss alone changes nothing either.
+//!   before there is a limit). With a rise, half of the delivered peak is enough too: the limit
+//!   may have climbed far above the line's speed, and a full line must still count. A report of a
+//!   quiet interval doesn't change the limit, so the tail of a download, or a pause, never drags
+//!   it down. Loss alone changes nothing either.
 //!
 //! The limit fails open:
 //! - Three cuts in a row while the rise does not fall: the queue is not ours (someone else's
@@ -30,10 +32,10 @@
 //! - No report for a second while the path sends (the receiver stopped reporting), or a pause
 //!   of a second in sending: the limit goes. A new download starts without one.
 //!
-//! Jitter is not a queue. While there is a limit, a late report between two reports that are not
-//! late is the line's jitter: a queue would not come and go like that. The highest such rise
-//! of the last minute (50 ms at most) then counts as no rise, and a cut is only as deep as the
-//! rise above it.
+//! Jitter is not a queue. While there is a limit, a single late report (the ones right before and
+//! after it are busy and not late) may be the line's jitter, or a short burst of other traffic.
+//! Two of them within 3 s are jitter, of the lower of the two rises. The highest such rise of the last
+//! minute (50 ms at most) then counts as no rise, and a cut is only as deep as the rise above it.
 //!
 //! The limit is a token bucket of 5 ms. Bulk packets wait for its tokens. Interactive packets
 //! never wait for them while they stay within their own share: they take what they need and may
@@ -106,6 +108,9 @@ const HELPS_AFTER: Duration = Duration::from_secs(10);
 /// The line's jitter is learned again after this long without a higher late report.
 const JITTER_WINDOW: Duration = Duration::from_secs(60);
 
+/// Two single late reports within this long show the line's jitter.
+const JITTER_PAIR: Duration = Duration::from_secs(3);
+
 /// The most that counts as jitter, in microseconds.
 const MAX_JITTER_US: u32 = 50_000;
 
@@ -118,14 +123,14 @@ const MAX_DEBT: Duration = Duration::from_millis(100);
 /// Far above any line. It only keeps the arithmetic in range.
 const MAX_LIMIT_BPS: u64 = 100_000_000_000;
 
-/// What the last busy report showed.
+/// What the last report showed.
 #[derive(Debug, Clone, Copy, Default)]
 enum LastReport {
     /// No rise.
     Quiet,
     /// A rise (in microseconds) right after a quiet report.
     Late(u32),
-    /// A rise after another one, or nothing yet.
+    /// A rise after another one, an interval that was not busy, or nothing yet.
     #[default]
     Rising,
 }
@@ -164,6 +169,8 @@ pub struct DelayLimit {
     /// When the limit came, while there is one.
     limited_since: Option<Instant>,
     last: LastReport,
+    /// The last single late report: its rise in microseconds, and when it was known to be one.
+    single: Option<(u32, Instant)>,
     /// The line's jitter in microseconds, and when it was measured.
     jitter: Option<(u32, Instant)>,
 }
@@ -223,23 +230,24 @@ impl DelayLimit {
         let secs = interval.max(MIN_INTERVAL).as_secs_f64();
         let peak = self.note_delivered(r.bytes as f64 * 8.0 / secs, now);
         let sent_bps = sent as f64 * 8.0 / secs;
-        let busy = match self.limit {
+        let jitter = self.jitter_us(now);
+        let late = r.owd_rise_us > jitter.max(LIMIT_RISE_US);
+        let busy = match self.limit.map(|limit| limit as f64) {
             None => peak > 0.0 && sent_bps >= BUSY_SHARE * peak,
-            Some(limit) => sent_bps >= BUSY_SHARE * limit as f64,
+            Some(limit) if late => peak > 0.0 && sent_bps >= BUSY_SHARE * limit.min(peak),
+            Some(limit) => sent_bps >= BUSY_SHARE * limit,
         };
         if !busy {
+            self.last = LastReport::Rising;
             return;
         }
-        let jitter = self.jitter_us(now);
-        if r.owd_rise_us <= jitter.max(LIMIT_RISE_US) {
+        if !late {
             let last = std::mem::replace(&mut self.last, LastReport::Quiet);
             self.rising = false;
             self.cuts = 0;
             if let Some(limit) = self.limit {
-                if let LastReport::Late(rise) = last
-                    && rise > jitter
-                {
-                    self.jitter = Some((rise.min(MAX_JITTER_US), now));
+                if let LastReport::Late(rise) = last {
+                    self.note_single(rise, now);
                 }
                 let helps = |t| now.saturating_duration_since(t) >= HELPS_AFTER;
                 if self.limited_since.is_some_and(helps) {
@@ -308,6 +316,21 @@ impl DelayLimit {
             && self
                 .last_report
                 .is_none_or(|t| now.saturating_duration_since(t) > NO_REPORT)
+    }
+
+    /// Takes a single late report with a rise of `rise_us`, known to be one at `now`. The second
+    /// within `JITTER_PAIR` sets the line's jitter to the lower of the two.
+    fn note_single(&mut self, rise_us: u32, now: Instant) {
+        let before = self
+            .single
+            .filter(|&(_, at)| now.saturating_duration_since(at) <= JITTER_PAIR);
+        self.single = Some((rise_us, now));
+        if let Some((other, _)) = before {
+            let both = rise_us.min(other).min(MAX_JITTER_US);
+            if both > self.jitter_us(now) {
+                self.jitter = Some((both, now));
+            }
+        }
     }
 
     /// The line's jitter, as far as it is known at `now`.
@@ -878,8 +901,8 @@ mod tests {
         let mut l = DelayLimit::new();
         let mut now = limited(&mut l, Instant::now());
         let busy = |l: &DelayLimit| l.limit_bps().map_or(per_step(300_000_000), per_step);
-        // A late report between two that are not: jitter of 20 ms.
-        for rise in [0, 20_000, 0] {
+        // Two single late reports: jitter of 20 ms, the lower one.
+        for rise in [0, 20_000, 0, 35_000, 0] {
             let bytes = busy(&l);
             now = interval(&mut l, now, bytes, rise);
         }
@@ -904,6 +927,148 @@ mod tests {
                 now = interval(&mut l, now, per_step(300_000_000), 20_000);
             }
             assert_eq!(l.limit_bps().is_some(), limited, "after {pause} s");
+        }
+    }
+
+    #[test]
+    fn a_full_line_is_seen_also_below_half_the_limit() {
+        // A minute-long download at the line's 100 Mbit/s, without a rise: the limit climbs past
+        // twice that.
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        for _ in 0..2 {
+            now = interval(&mut l, now, per_step(100_000_000), 10_000);
+        }
+        for _ in 0..60 {
+            now = interval(&mut l, now, per_step(100_000_000), 0);
+        }
+        let high = l.limit_bps().expect("a limit");
+        assert!(high > 200_000_000, "{high}");
+        // Now the line is full, and the queue is 90 ms long.
+        for _ in 0..4 {
+            now = interval(&mut l, now, per_step(100_000_000), 90_000);
+        }
+        let after = l.limit_bps().expect("a limit");
+        assert!(after < 100_000_000, "{high} to {after}");
+    }
+
+    #[test]
+    fn a_burst_before_a_pause_is_not_jitter() {
+        let mut l = DelayLimit::new();
+        let mut now = limited(&mut l, Instant::now());
+        // Twice: no rise, a burst, four reports that are not busy, then no rise again.
+        for _ in 0..2 {
+            for (share, rise) in [(1, 0), (1, 40_000), (50, 0), (50, 0), (50, 0), (50, 0), (1, 0)] {
+                let bytes = per_step(l.limit_bps().expect("a limit")) / share;
+                now = interval(&mut l, now, bytes, rise);
+            }
+        }
+        // And one burst alone, right between two reports without a rise.
+        now += Duration::from_millis(500);
+        for rise in [0, 40_000, 0] {
+            let bytes = per_step(l.limit_bps().expect("a limit"));
+            now = interval(&mut l, now, bytes, rise);
+        }
+        assert_eq!(l.jitter_us(now), 0);
+        // A queue of 39 ms is a queue.
+        let before = l.limit_bps().expect("a limit");
+        for _ in 0..2 {
+            now = interval(&mut l, now, per_step(before), 39_000);
+        }
+        let after = l.limit_bps().expect("a limit");
+        assert!(after < before, "{before} to {after}");
+    }
+
+    /// A download over a clean line, for a minute, by a sender that grows until the delay
+    /// rises: `growth` times as fast every 100 ms, until what waits (for the limit and in the line) takes
+    /// 90 ms, then a twentieth less. With `bursts`, web pages come too, past the limit: at least
+    /// that long apart (in ms, and up to 4 s more), as much as the line carries in 10 to 20 ms.
+    /// Returns the share of the line's speed
+    /// (pages included) and the mean queue in ms, over the second half, and the highest jitter
+    /// learned.
+    fn growing_download(bps: u64, growth: f64, bursts: Option<u32>, seed: u64) -> (f64, f64, u32) {
+        const PACKET: usize = 1400;
+        const STEPS: u32 = 60_000;
+        let (mut l, mut line) = (DelayLimit::new(), Line::new(bps));
+        let mut noise = Noise(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let t0 = Instant::now();
+        // The sender's speed in bytes per ms.
+        let mut speed = line.speed * 0.9 / 1000.0;
+        let mut waiting = 0.0;
+        let mut was_late = false;
+        let (mut since_report, mut late_bytes, mut late_delay) = (0.0, 0.0, 0.0);
+        let mut next_burst = 1000;
+        let mut learned = 0;
+        for i in 0..STEPS {
+            let now = t0 + MS * i;
+            waiting += speed;
+            let mut sent = 0.0;
+            while waiting >= PACKET as f64 && l.ready_at(PACKET, Class::Bulk, now) <= now {
+                l.on_sent(PACKET, now);
+                waiting -= PACKET as f64;
+                sent += PACKET as f64;
+            }
+            if let Some(apart) = bursts
+                && i == next_burst
+            {
+                let page = line.speed * (0.010 + 0.010 * noise.next());
+                l.on_sent(page as usize, now);
+                sent += page;
+                next_burst += apart + (noise.next() * 4000.0) as u32;
+            }
+            let out = line.step(sent, MS);
+            since_report += out;
+            if i % 100 == 99 {
+                // Once for each time it gets late: what waits needs time to go.
+                let late = (waiting + line.queue) / line.speed > 0.09;
+                speed *= match (late, was_late) {
+                    (true, false) => 0.95,
+                    (true, true) => 1.0,
+                    (false, _) => growth,
+                };
+                was_late = late;
+                l.on_report(&report(since_report as u64, line.delay_us() as u32), now + MS);
+                since_report = 0.0;
+                learned = learned.max(l.jitter_us(now + MS));
+            }
+            if i >= STEPS / 2 {
+                late_bytes += out;
+                late_delay += line.delay_us() / 1000.0;
+            }
+        }
+        let half = f64::from(STEPS) / 2.0;
+        let share = late_bytes / (line.speed * half / 1000.0);
+        let delay_ms = late_delay / half;
+        println!(
+            "growing, {bps} bit/s, by {growth}, bursts {bursts:?}, seed {seed}: {share:.3}, \
+             {delay_ms:.1} ms, jitter {learned} us"
+        );
+        (share, delay_ms, learned)
+    }
+
+    #[test]
+    fn a_long_download_on_a_clean_line_keeps_the_queue_short() {
+        for bps in [100_000_000, 300_000_000] {
+            for growth in [1.002, 1.005, 1.01, 1.02] {
+                let (share, delay_ms, _) = growing_download(bps, growth, None, 1);
+                assert!(delay_ms <= 8.0, "{bps}, by {growth}: mean queue delay {delay_ms} ms");
+                assert!(share >= 0.95, "{bps}, by {growth}: {share} of the line");
+            }
+        }
+    }
+
+    #[test]
+    fn bursts_on_a_clean_line_are_not_jitter() {
+        for bps in [20_000_000, 100_000_000, 300_000_000] {
+            for seed in 1..=4 {
+                let (_, delay_ms, learned) = growing_download(bps, 1.005, Some(3_500), seed);
+                assert_eq!(learned, 0, "{bps}, seed {seed}");
+                assert!(delay_ms <= 8.0, "{bps}, seed {seed}: mean queue delay {delay_ms} ms");
+                // Closer together two bursts can look like jitter, but the lower one counts for
+                // a minute only: the queue stays short all the same.
+                let (_, delay_ms, _) = growing_download(bps, 1.005, Some(1_000), seed);
+                assert!(delay_ms <= 8.0, "{bps}, seed {seed}: mean queue delay {delay_ms} ms");
+            }
         }
     }
 

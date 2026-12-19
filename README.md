@@ -726,8 +726,9 @@ lookups, most game packets) and the packets of listed [games](#games) go before 
 tunnel. While a big download comes through it, LinkFuse also tells the server how much the delay
 rose. The server then sends the download just under the line's speed, so the queue stays short.
 On a line whose delay jumps by itself (jitter, as on Wi-Fi or mobile data), the server learns the
-jitter and doesn't take it for a queue. With much jitter it can stop holding the download back for
-up to 30 seconds, so the download keeps its speed but pings rise.
+jitter and doesn't take it for a queue. That takes a while, and with much jitter (about 20 ms or
+more) the server often stops holding the download back, for up to 30 seconds at a time. The
+download then keeps its speed, but pings rise.
 This needs a [0.8 server](docs/server.md#update).
 
 **Limits:**

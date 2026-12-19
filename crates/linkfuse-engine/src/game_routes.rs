@@ -455,7 +455,7 @@ mod tests {
             fakes.flow("cs2.exe", *a);
             fakes.times(*a, Some(50), Some(20));
         }
-        let riot = Ipv4Addr::new(104, 160, 131, 3);
+        let riot = Ipv4Addr::new(198, 51, 100, 3);
         fakes.flow("valorant.exe", riot);
         fakes.times(riot, Some(30), Some(60));
         assert_eq!(m.round(Instant::now()).await, 2);
@@ -472,7 +472,7 @@ mod tests {
         // Three addresses with only TCP flows (a login, a shop) come first in the list, then the
         // game's UDP server: the UDP one is measured, and the TCP ones fill the rest.
         let (m, fakes) = measuring(rules(false, &[("cs2.exe", GameRouteChoice::Auto)]), None);
-        let tcp: Vec<Ipv4Addr> = (1..=3).map(|i| Ipv4Addr::new(23, 1, 1, i)).collect();
+        let tcp: Vec<Ipv4Addr> = (1..=3).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
         for a in &tcp {
             fakes.tcp_flow("cs2.exe", *a);
             fakes.times(*a, Some(50), Some(20));

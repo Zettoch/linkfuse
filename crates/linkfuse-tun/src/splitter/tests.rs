@@ -2970,7 +2970,7 @@ fn game_destinations_lists_live_game_flows() {
 
     // An address with only TCP flows (a login, a shop) comes after the ones with UDP flows.
     let mut rig = Rig::new(full(TunnelMode::AllExcept, BondingConfig::default(), games(false, &list)));
-    let login = Ipv4Addr::new(23, 1, 1, 1);
+    let login = Ipv4Addr::new(198, 51, 100, 1);
     start_as(&mut rig, &syn(52_001, login, 443), Some("cs2.exe"), now);
     start_as(&mut rig, &udp(52_002, other, 27015), Some("cs2.exe"), now);
     start_as(&mut rig, &syn(52_003, other, 443), Some("cs2.exe"), now); // UDP too: still UDP

@@ -48,6 +48,7 @@ readonly PING_SYSCTL_FILE="/etc/sysctl.d/10-linkfuse-ping.conf"
 readonly BUFFER_SYSCTL_FILE="/etc/sysctl.d/10-linkfuse-buffers.conf"
 # The socket buffers the server asks for (4 MiB): SOCKET_BUFFER in crates/linkfuse-server.
 readonly SOCKET_BUFFER=4194304
+readonly BUFFER_COMMENT="# Written by the LinkFuse install script. Put your own values in another file."
 readonly IP="/usr/sbin/ip"
 readonly NFT="/usr/sbin/nft"
 readonly IPTABLES="/usr/sbin/iptables"
@@ -270,8 +271,16 @@ fi
 # the script leaves them and says so. A key the script set before stays in its file when no
 # other file sets it, and is raised again when it was lowered since. A second run finds them
 # high enough and changes nothing.
+# With any line the script didn't write (or as a link), its file is the administrator's too: the
+# script never removes or rewrites it.
 buffer_lines=""
 raise_keys=""
+skip_file="${BUFFER_SYSCTL_FILE}"
+if [ -L "${BUFFER_SYSCTL_FILE}" ] || { [ -e "${BUFFER_SYSCTL_FILE}" ] \
+    && grep -qvxF -e "${BUFFER_COMMENT}" -e "net.core.rmem_max = ${SOCKET_BUFFER}" \
+        -e "net.core.wmem_max = ${SOCKET_BUFFER}" -- "${BUFFER_SYSCTL_FILE}"; }; then
+    skip_file=""
+fi
 for key in net.core.rmem_max net.core.wmem_max; do
     line="${key} = ${SOCKET_BUFFER}"
     value="$(sysctl -n "${key}" 2>/dev/null || true)"
@@ -286,7 +295,7 @@ for key in net.core.rmem_max net.core.wmem_max; do
     pattern="^[[:space:]]*-?${key//./[./]}[[:space:]]*="
     others="$(grep -lsE -- "${pattern}" /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
         /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf \
-        | grep -vxF -- "${BUFFER_SYSCTL_FILE}" || true)"
+        | grep -vxF -- "${skip_file}" || true)"
     kept=no
     if [ -z "${others}" ] && [ -f "${BUFFER_SYSCTL_FILE}" ] \
         && grep -qxF -- "${line}" "${BUFFER_SYSCTL_FILE}"; then
@@ -310,7 +319,14 @@ for key in net.core.rmem_max net.core.wmem_max; do
         say "packets."
     fi
 done
-if [ -z "${buffer_lines}" ]; then
+[ -z "${buffer_lines}" ] || buffer_lines="${BUFFER_COMMENT}"$'\n'"${buffer_lines}"
+if [ -z "${skip_file}" ]; then
+    say "Note: ${BUFFER_SYSCTL_FILE} was changed by hand, so the script leaves it."
+    say "Better put your own values in another file there, and remove this one."
+    if [ -n "${raise_keys}" ]; then
+        say "Until then, what the script raises now (${raise_keys# }) is lost at a restart."
+    fi
+elif [ -z "${buffer_lines}" ]; then
     rm -f -- "${BUFFER_SYSCTL_FILE}"
 elif ! printf '%s' "${buffer_lines}" | cmp -s - "${BUFFER_SYSCTL_FILE}" 2>/dev/null; then
     printf '%s' "${buffer_lines}" >"${BUFFER_SYSCTL_FILE}"

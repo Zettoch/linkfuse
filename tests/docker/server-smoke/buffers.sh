@@ -18,6 +18,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT="${HERE}/../../../scripts/server-install.sh"
 readonly MIB4=4194304 MIB8=8388608 LOW=212992
 readonly RMEM="net.core.rmem_max = ${MIB4}" WMEM="net.core.wmem_max = ${MIB4}"
+readonly COMMENT="# Written by the LinkFuse install script. Put your own values in another file."
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
 
@@ -30,7 +31,7 @@ ROOT="${TEMP}/root"
 block="$(sed -n '/^buffer_lines=""$/,/^# Loaded by the service/p' "${SCRIPT}")"
 # shellcheck disable=SC2016 # sed looks for this text in the script
 ping_block="$(sed -n '/^ping_low=""$/,/^fi$/p; /^if \[ "${ping_low}" -gt /,/^fi$/p' "${SCRIPT}")"
-names="$(grep -E '^readonly (BUFFER_SYSCTL_FILE|PING_SYSCTL_FILE|SOCKET_BUFFER)=' "${SCRIPT}")"
+names="$(grep -E '^readonly (BUFFER_SYSCTL_FILE|PING_SYSCTL_FILE|SOCKET_BUFFER|BUFFER_COMMENT)=' "${SCRIPT}")"
 case "${block}" in
     *'sysctl -q -w '*'# Loaded by the service'*) ;;
     *) die "could not find the socket buffer block in ${SCRIPT}." ;;
@@ -88,21 +89,25 @@ code=0
 REFUSED=""
 run_block() {
     : >"${TEMP}/writes"
-    [ ! -e "${FILE}" ] || touch -d 2000-01-01 -- "${FILE}"
+    [ -L "${FILE}" ] || [ ! -e "${FILE}" ] || touch -d 2000-01-01 -- "${FILE}"
     code=0
     ROOT="${ROOT}" WRITES="${TEMP}/writes" REFUSED="${REFUSED}" bash "${TEMP}/block.sh" >"${TEMP}/out" 2>&1 || code=$?
 }
 
 failed=0
 # check <what> <limits after> <keys set> <the file's lines> <keys with a note>: all after the last
-# run. The lists are separated by commas; an empty one is none.
+# run. The lists are separated by commas; an empty one is none. The file must also start with the
+# script's comment, unless HAND=yes (a file changed by hand). The note about such a file is "file".
+HAND=""
 check() {
-    local got want
+    local got want file="$4"
+    [ -z "${file}" ] || [ -n "${HAND}" ] || file="${COMMENT},${file}"
     got="exit ${code}; limits $(cat "${CORE}/rmem_max")/$(cat "${CORE}/wmem_max")"
     got+="; set: $(cut -d= -f1 "${TEMP}/writes" | paste -sd, -)"
     got+="; file: $({ cat "${FILE}" 2>/dev/null || true; } | paste -sd, -)"
-    got+="; notes: $(sed -nE 's/^Note: ([a-z0-9._]+) (is|can.t) .*/\1/p' "${TEMP}/out" | paste -sd, -)"
-    want="exit 0; limits $2; set: $3; file: $4; notes: $5"
+    got+="; notes: $(sed -nE -e 's/^Note: ([a-z0-9._]+) (is|can.t) .*/\1/p' \
+        -e 's#^Note: .*/10-linkfuse-buffers[.]conf was changed by hand.*#file#p' "${TEMP}/out" | paste -sd, -)"
+    want="exit 0; limits $2; set: $3; file: ${file}; notes: $5"
     if [ "${got}" = "${want}" ]; then
         printf 'PASS %s: %s\n' "$1" "${got}"
     else
@@ -154,6 +159,46 @@ check "no key left: the script's file goes" "${MIB8}/${MIB8}" "" "" ""
 if [ -e "${FILE}" ]; then
     echo "FAIL the empty file is still there"
     failed=1
+fi
+
+# The script's own file, changed by hand: it stays as it is.
+machine "${LOW}" "${LOW}"
+run_block
+HAND=yes
+limits "${MIB8}" "${MIB8}"
+raised="net.core.rmem_max = ${MIB8},net.core.wmem_max = ${MIB8}"
+printf '%s\n' "${raised/,/$'\n'}" >"${FILE}"
+run_block
+check "values raised by hand in the script's file stay" "${MIB8}/${MIB8}" "" "${raised}" file
+unchanged "a file changed by hand is not written"
+limits "${LOW}" "${LOW}"
+printf '%s\n' "net.core.rmem_max = ${MIB8}" >"${FILE}"
+run_block
+check "a limit missing in a file changed by hand is raised, but not written" "${LOW}/${MIB4}" \
+    net.core.wmem_max "net.core.rmem_max = ${MIB8}" net.core.rmem_max,file
+limits "${MIB4}" "${MIB4}"
+printf '%s\n' "${COMMENT}" "${RMEM}" "${WMEM}" "vm.swappiness = 10" >"${FILE}"
+admin "$(printf '%s\n%s' "${RMEM}" "${WMEM}")"
+run_block
+check "a line of another setting in the script's file stays" "${MIB4}/${MIB4}" "" \
+    "${COMMENT},${RMEM},${WMEM},vm.swappiness = 10" file
+HAND=""
+
+# A file of an earlier version, without the comment, is the script's own.
+machine "${MIB4}" "${MIB4}"
+printf '%s\n' "${RMEM}" "${WMEM}" >"${FILE}"
+run_block
+check "a file without the comment gets it" "${MIB4}/${MIB4}" "" "${RMEM},${WMEM}" ""
+
+# An administrator can switch the file off with a link to /dev/null.
+machine "${MIB8}" "${MIB8}"
+ln -s /dev/null "${FILE}" 2>/dev/null || true
+if [ -L "${FILE}" ]; then
+    run_block
+    check "a link in place of the script's file stays" "${MIB8}/${MIB8}" "" "" file
+    [ -L "${FILE}" ] || { echo "FAIL the link is gone"; failed=1; }
+else
+    echo "SKIP a link in place of the script's file: no links here"
 fi
 
 machine "${LOW}" "${LOW}"

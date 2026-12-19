@@ -643,8 +643,9 @@ if [ "${buffers_seen}" = yes ]; then
 r="$(sysctl -n net.core.rmem_max)"; w="$(sysctl -n net.core.wmem_max)"
 f="$(cat /etc/sysctl.d/10-linkfuse-buffers.conf 2>/dev/null || echo none)"
 m="$(stat -c "%U:%G %a" /etc/sysctl.d/10-linkfuse-buffers.conf 2>/dev/null || echo none)"
-# The rmem_max line, and the wmem_max line when install 1 wrote it: it stays.
-want="net.core.rmem_max = 4194304"
+# The comment, the rmem_max line, and the wmem_max line when install 1 wrote it: it stays.
+want="# Written by the LinkFuse install script. Put your own values in another file.
+net.core.rmem_max = 4194304"
 [ "${both}" = yes ] && want="${want}
 net.core.wmem_max = 4194304"
 echo "limits before install 1: ${before}; after the run: rmem_max ${r}, wmem_max ${w};" \

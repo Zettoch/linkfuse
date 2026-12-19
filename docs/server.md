@@ -115,7 +115,8 @@ The script also does this:
   the script says so. A limit it raised before stays in its file, and a new run raises it again
   if it was lowered since. When another sysctl file of yours sets a limit, the script takes it
   out of its own file, so yours counts at the next start too, and removes its file when nothing
-  is left in it. If the limits are lower, the server's log says so when it starts;
+  is left in it. Put your own values in another file: when the script's file was changed by hand,
+  the script leaves it as it is and says so. If the limits are lower, the server's log says so when it starts;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;

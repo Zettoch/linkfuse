@@ -658,6 +658,14 @@ impl Default for DownReorder {
 }
 
 impl DownReorder {
+    /// Everything held goes out, and the buffer starts over.
+    fn stop(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.buf.flush(out);
+        self.buf.reset();
+        self.session = None;
+        self.fresh = false;
+    }
+
     fn enter(&mut self, session: u32, out: &mut Vec<Vec<u8>>) {
         if self.session != Some(session) {
             self.buf.flush(out);
@@ -1117,13 +1125,18 @@ impl Client {
     // Hello.
     // ---------------------------------------------------------------------------------------
 
+    /// Sends the `Hello` of this session, or gives up after `HELLO_TRIES` sends: the features go
+    /// then, also those found before (client.rs `send_hello`).
     fn send_hello(&mut self, now: Instant) {
         let Some(h) = self.hello.as_mut() else {
             return;
         };
         if h.sent >= HELLO_TRIES {
             self.hello = None;
-            if self.features.is_none() {
+            if self.features.take().is_some() {
+                self.reset_multipath();
+            }
+            if !self.hello_unanswered {
                 self.hello_unanswered = true;
                 say("INFO the server does not answer Hello: no 0.8 features");
             }
@@ -1140,6 +1153,27 @@ impl Client {
             Features::ALL_08
         } else {
             Features::ALL_08.without(Features::PRIORITY)
+        }
+    }
+
+    /// Forgets the multipath state (client.rs `reset_multipath`). Held downloads go out; queued
+    /// uploads are dropped.
+    fn reset_multipath(&mut self) {
+        self.reorder.stop(&mut self.delivered);
+        self.deliver();
+        self.scheduler = Scheduler::new(self.behaviour.priority);
+        self.queued = 0;
+        self.sent_log = SentLog::new();
+        self.down = DownCounts::default();
+        self.flowing_until = None;
+        self.downloading_until = None;
+        self.download_window.1 = 0;
+        self.plan = None;
+        self.plan_again = 0;
+        self.bonding_ids.clear();
+        self.copies.clear();
+        for p in &mut self.paths {
+            p.owds = OneWaySamples::default();
         }
     }
 
@@ -1196,6 +1230,10 @@ impl Client {
         let sending = self.sessions.sending().id();
         let id = self.paths[i].id;
         self.paths[i].health.on_valid();
+        if opened.flags != Flags::NONE && opened.session == sending {
+            // The server sends flags only in a session it has a Hello in: it has this one.
+            self.hello = None;
+        }
         let spread = opened.flags.contains(Flags::BONDED)
             || opened.flags.contains(Flags::COPY)
             || opened.flags.contains(Flags::TWICE);
@@ -2193,6 +2231,7 @@ mod tests {
     use super::*;
     use linkfuse_server::testing::{FakeDeviceHandle, fake_device};
     use linkfuse_server::{DEFAULT_CLIENT_INNER, ServerConfig};
+    use linkfuse_wire::session::Responder;
 
     const CLIENT: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
     const PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 20);
@@ -2334,6 +2373,56 @@ mod tests {
         assert_eq!(treatment(&other, twice), Treatment::default());
         let bond = Behaviour { bond: true, ..none };
         assert!(treatment(&tcp, bond).bonded && treatment(&echo, bond).bonded);
+    }
+
+    /// A client with one path whose features are known and whose `Hello` was sent `sent` times,
+    /// and the server's end of its session.
+    async fn asking(sent: u8) -> (Client, Session, mpsc::Receiver<Vec<u8>>) {
+        let (pc, server) = (StaticKeypair::generate(), StaticKeypair::generate());
+        let now = Instant::now();
+        let (mut init, msg) = Initiator::new(&pc, &server.public, now).expect("init");
+        let (far, resp) = Responder::new()
+            .respond(&server, &pc.public, &msg, now)
+            .expect("answer");
+        let session = init.try_finish(&resp).expect("session");
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        sock.connect(sock.local_addr().expect("address"))
+            .await
+            .expect("connect");
+        let behaviour = Behaviour {
+            priority: true,
+            bond: true,
+            twice: false,
+        };
+        let (to_tun, tun) = mpsc::channel(8);
+        let mut c = Client::new(vec![Arc::new(sock)], session, behaviour, to_tun, now, now);
+        c.features = Some(Features::ALL_08);
+        c.hello = Some(HelloTry { sent, next: now });
+        (c, far, tun)
+    }
+
+    #[tokio::test]
+    async fn the_features_go_when_no_try_of_a_hello_is_answered() {
+        let (mut c, _far, _tun) = asking(HELLO_TRIES).await;
+        c.plan = Some(Vec::new());
+        c.send_hello(Instant::now());
+        assert!(c.hello.is_none() && c.hello_unanswered);
+        assert!(c.features.is_none() && c.plan.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_datagram_with_flags_answers_the_hello() {
+        for (flags, asked) in [(Flags::NONE, true), (Flags::BONDED, false)] {
+            let (mut c, far, _tun) = asking(1).await;
+            let mut datagram = Vec::new();
+            let packet = udp_packet(PEER, CLIENT, 7, 7, b"x");
+            far.sealer()
+                .seal_flagged(Kind::Data, 0, flags, &packet, &mut datagram)
+                .expect("seal");
+            c.on_transport(0, &datagram, Instant::now());
+            assert_eq!(c.hello.is_some(), asked, "{flags:?}");
+            assert!(c.features.is_some());
+        }
     }
 
     /// R6: copies outside the bonding set are copies only; a bonded path never has share 0.

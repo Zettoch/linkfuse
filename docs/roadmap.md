@@ -412,6 +412,10 @@ download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, th
 - Check a phone with a cap less often while it carries no overflow: 10 checks a second use about
   5 MB an hour.
 - A larger log of sent packets, for fast lines to distant servers.
+- Ask the server for its features again after 30 seconds when it didn't answer. Today the new
+  features then stay off until the next full connect.
+- A game's long TCP connection should hold the game's route only while the game also has UDP
+  traffic. Today one such connection can keep an *Automatic* game from changing its route.
 
 ## 1.0: polish
 

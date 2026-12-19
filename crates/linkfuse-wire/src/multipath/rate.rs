@@ -9,11 +9,28 @@
 //! paced below its speed after one report, and a path that is not full any more gets its
 //! speed back: a rate never stays down for good. It never goes below `MIN_RATE_BPS`.
 //!
+//! Some lines are policed: they keep no queue, let a burst through, and then drop what is over
+//! their speed. The rate can climb far over such a line before the first loss. After that what
+//! is sent stays under half of the rate, so the rules above would never lower it. A report with
+//! more than 1 % and at least `POLICED_LOST` datagrams lost, and no delay rise over 5 ms, is a
+//! policed one. It counts also when the path was not busy:
+//!
+//! - What arrived over the last `RECENT` is the line's speed, its top, if the path was busy or
+//!   if it is near the best of the last `BEST_FOR`. The rate goes down to just below it.
+//! - A loss burst in a trickle says little about the line. It takes at most 30 % off the rate.
+//! - While there is a top, the rate first holds (`HOLD`), then rises by only 2 % per busy
+//!   report. A cut at about the same speed doubles the next hold, up to `MAX_HOLD`. When more
+//!   than 1.05 times the top arrives, the line is faster: the top goes.
+//! - A queue (delay) or a full report under the normal rule drops the top too.
+//! - Loss that goes on through more than `MAX_CUTS` cuts within a hold does not come from our
+//!   speed, as on a weak radio link. Then only the normal rules count for `GIVE_UP_FOR`.
+//!
 //! `owd_rise_us` in a report: the lowest one-way delay of the datagrams received on the path
 //! in the interval, minus the path's base delay (the lowest one-way delay seen on it
 //! recently). This is the queue the path has kept for the whole interval. Taking the lowest
 //! delay leaves out jitter: a few late datagrams do not make a path full.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// What a path delivered in one report interval, as the sender works it out from the
@@ -65,6 +82,56 @@ const BUSY_SHARE: f64 = 0.5;
 /// data on a capped link is better than no help for a slow line.
 const FOUND_SHARE: f64 = 0.25;
 
+/// A policed report has at least this many datagrams lost. Fewer say too little.
+const POLICED_LOST: u32 = 10;
+
+/// The delivered speed of a policed line is measured over the reports of this long, because
+/// they arrive unevenly.
+const RECENT: Duration = Duration::from_millis(300);
+
+/// Reports over less time than this give no speed.
+const MIN_RECENT: Duration = Duration::from_millis(100);
+
+/// The most reports kept for `RECENT`. They come about every 100 ms.
+const MAX_REPORTS: usize = 64;
+
+/// How long a delivered speed counts as the path's best.
+const BEST_FOR: Duration = Duration::from_secs(10);
+
+/// The best speeds kept are at least this far apart, so there are at most 101.
+const BEST_STEP: Duration = Duration::from_millis(100);
+
+/// A policed report below half of the rate still shows the line's speed when at least this
+/// share of the best speed arrived.
+const NEAR_BEST: f64 = 0.7;
+
+/// A policed line's new rate, as a share of what arrived.
+const TOP_FACTOR: f64 = 0.97;
+
+/// A loss burst in a trickle lowers the rate to this share of itself at most.
+const TRICKLE_FACTOR: f64 = 0.7;
+
+/// How long the rate does not rise after a policed cut.
+const HOLD: Duration = Duration::from_secs(3);
+
+/// The longest hold.
+const MAX_HOLD: Duration = Duration::from_secs(24);
+
+/// How much the rate rises per report after the hold, while there is a top.
+const PROBE_FACTOR: f64 = 1.02;
+
+/// More than this many times the top arrived: the line is faster than the top.
+const FASTER: f64 = 1.05;
+
+/// A cut below this many times the last top is at the same speed: the hold doubles.
+const SAME_SPEED: f64 = 1.1;
+
+/// The most further cuts in a row within a hold. With one more, the loss is not from our speed.
+const MAX_CUTS: u8 = 4;
+
+/// How long policed reports are then taken as any other full report.
+const GIVE_UP_FOR: Duration = Duration::from_secs(10);
+
 /// A pause in sending longer than this ends the measurement. It starts again at the next send.
 const IDLE: Duration = Duration::from_secs(1);
 
@@ -82,6 +149,72 @@ pub struct PathRate {
     /// Bytes sent since `start`.
     sent: u64,
     last_sent: Option<Instant>,
+    delivered: Delivered,
+    /// The speed of a policed line, while the rate follows it.
+    top: Option<Top>,
+    /// The speed at the last policed cut. It stays when the top goes.
+    last_top: Option<f64>,
+    /// How long the rate holds after a policed cut.
+    hold: Duration,
+    /// When the loss was last found not to come from our speed.
+    gave_up: Option<Instant>,
+}
+
+/// The speed at which a policed line last dropped packets.
+#[derive(Debug, Clone, Copy)]
+struct Top {
+    bps: f64,
+    /// When the rate was cut to it. The hold starts here.
+    since: Instant,
+    /// How many cuts within a hold came right before this one.
+    cuts: u8,
+}
+
+/// The speed at which the path delivered, from its reports. Bounded.
+#[derive(Debug, Clone, Default)]
+struct Delivered {
+    /// The reports of the last `RECENT`: when each came, and its bytes. The first one only
+    /// marks where the time starts.
+    reports: VecDeque<(Instant, u64)>,
+    /// The best speeds of the last `BEST_FOR`, falling, the best first.
+    best: VecDeque<(Instant, f64)>,
+}
+
+impl Delivered {
+    /// Takes a report of `bytes` that came at `now`.
+    fn add(&mut self, bytes: u64, now: Instant) {
+        self.reports.push_back((now, bytes));
+        let age = |t: Instant| now.saturating_duration_since(t);
+        while self.reports.len() > MAX_REPORTS
+            || self.reports.front().is_some_and(|r| age(r.0) > RECENT)
+        {
+            self.reports.pop_front();
+        }
+        while self.best.front().is_some_and(|b| age(b.0) > BEST_FOR) {
+            self.best.pop_front();
+        }
+        let Some(bps) = self.recent() else { return };
+        while self.best.back().is_some_and(|b| b.1 <= bps) {
+            self.best.pop_back();
+        }
+        if self.best.back().is_none_or(|b| age(b.0) >= BEST_STEP) {
+            self.best.push_back((now, bps));
+        }
+    }
+
+    /// The speed over the last `RECENT`, in bits per second. `None` when the reports cover
+    /// less than `MIN_RECENT`.
+    fn recent(&self) -> Option<f64> {
+        let (start, end) = (self.reports.front()?.0, self.reports.back()?.0);
+        let time = end.saturating_duration_since(start);
+        let bytes: f64 = self.reports.iter().skip(1).map(|r| r.1 as f64).sum();
+        (time >= MIN_RECENT).then(|| bytes * 8.0 / time.as_secs_f64())
+    }
+
+    /// The best speed of the last `BEST_FOR`.
+    fn best(&self) -> Option<f64> {
+        self.best.front().map(|b| b.1)
+    }
 }
 
 impl Default for PathRate {
@@ -100,6 +233,11 @@ impl PathRate {
             start: None,
             sent: 0,
             last_sent: None,
+            delivered: Delivered::default(),
+            top: None,
+            last_top: None,
+            hold: HOLD,
+            gave_up: None,
         }
     }
 
@@ -133,29 +271,113 @@ impl PathRate {
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
         let sent = std::mem::take(&mut self.sent);
         self.start = Some(now);
+        self.delivered.add(r.bytes, now);
         if interval.is_zero() {
             return;
         }
         let secs = interval.as_secs_f64();
         let datagrams = u64::from(r.packets) + u64::from(r.lost);
         let lossy = r.lost > 0 && r.lost as f64 > FULL_LOSS * datagrams as f64;
-        self.full = lossy || r.owd_rise_us > FULL_OWD_RISE_US;
+        let queued = r.owd_rise_us > FULL_OWD_RISE_US;
+        self.full = lossy || queued;
         let sent_bits = sent as f64 * 8.0;
         let allowed_bps = limit_bps.map_or(self.rate, |limit| limit.min(self.rate));
         self.found |= self.full && sent_bits >= FOUND_SHARE * allowed_bps as f64 * secs;
-        // An interval the sender did not fill says nothing about the path's speed.
         let busy = sent_bits >= BUSY_SHARE * self.rate as f64 * secs;
+        let delivered = r.bytes as f64 * 8.0 / secs;
+        if queued {
+            // This line has a queue: the delay shows its speed.
+            self.top = None;
+        }
+        let policed = lossy && !queued && r.lost >= POLICED_LOST;
+        if policed && self.on_policed(busy, delivered, now) {
+            return;
+        }
+        // Otherwise an interval the sender did not fill says nothing about the path's speed.
         if !busy {
             return;
         }
         if self.full {
+            self.top = None;
             // Only ever lower: reports that arrive bunched make the interval look short and
             // the delivered rate high.
-            let delivered = r.bytes as f64 * 8.0 / secs;
             self.rate = clamp(delivered * FULL_FACTOR).min(self.rate);
         } else {
-            self.rate = clamp(self.rate as f64 * RISE_FACTOR);
+            self.rise(now);
         }
+    }
+
+    /// A policed report: `delivered` is the speed of this one alone, for when the reports
+    /// before it give none. Returns false when the loss does not come from our speed: then the
+    /// normal rules apply.
+    fn on_policed(&mut self, busy: bool, delivered: f64, now: Instant) -> bool {
+        let gave_up = self
+            .gave_up
+            .is_some_and(|t| now.saturating_duration_since(t) < GIVE_UP_FOR);
+        if gave_up {
+            return false;
+        }
+        let bps = self.delivered.recent().unwrap_or(delivered);
+        let near_best = self
+            .delivered
+            .best()
+            .is_some_and(|best| bps >= NEAR_BEST * best);
+        if !busy && !near_best {
+            let lowest = self.rate as f64 * TRICKLE_FACTOR;
+            self.rate = clamp(lowest.max(bps * TOP_FACTOR)).min(self.rate);
+            return true;
+        }
+        let rate = clamp(bps * TOP_FACTOR).min(self.rate);
+        let held = self.top.filter(|&top| self.holds(top, now));
+        // Reports that come right after a cut still tell of the time before it. Only those that
+        // lower the rate again count.
+        let cuts = held.map_or(0, |top| top.cuts + u8::from(rate < self.rate));
+        if cuts > MAX_CUTS {
+            self.top = None;
+            self.gave_up = Some(now);
+            return false;
+        }
+        if held.is_none() {
+            let same = self.last_top.is_some_and(|last| bps < SAME_SPEED * last);
+            self.hold = if same {
+                self.hold.saturating_mul(2).min(MAX_HOLD)
+            } else {
+                HOLD
+            };
+        }
+        self.last_top = Some(bps);
+        self.top = Some(Top {
+            bps,
+            since: now,
+            cuts,
+        });
+        self.rate = rate;
+        true
+    }
+
+    /// True while the rate may not rise after the cut to `top`.
+    fn holds(&self, top: Top, now: Instant) -> bool {
+        now.saturating_duration_since(top.since) < self.hold
+    }
+
+    /// A busy report of a path that is not full.
+    fn rise(&mut self, now: Instant) {
+        let factor = match self.top {
+            Some(top) if self.holds(top, now) => return,
+            Some(top)
+                if self
+                    .delivered
+                    .recent()
+                    .is_none_or(|bps| bps <= FASTER * top.bps) =>
+            {
+                PROBE_FACTOR
+            }
+            _ => {
+                self.top = None;
+                RISE_FACTOR
+            }
+        };
+        self.rate = clamp(self.rate as f64 * factor);
     }
 
     /// The rate, in bits per second.
@@ -545,5 +767,307 @@ mod tests {
         r.on_report(&report(50_000, 40, 0, 6_000), later + 100 * MS);
         // 50,000 bytes in 100 ms: 4 Mbit/s, full: 3.6 Mbit/s (not 50,000 bytes over 5.1 s).
         assert_eq!(r.rate_bps(), 3_600_000);
+    }
+
+    /// Downloads on a policed line of `LINE` bit/s with a 20 MB bucket and no queue. The
+    /// receiver reports every 100 ms, and the reports arrive up to 20 ms late.
+    struct Policer {
+        rate: PathRate,
+        t0: Instant,
+        /// The time so far, in steps of 10 ms.
+        steps: u32,
+        bucket: f64,
+        /// What arrived (bytes) and what was lost (datagrams) since the last report.
+        got: (f64, f64),
+        /// Reports on their way: the step in which they arrive, and what they say.
+        coming: VecDeque<(u32, ReportInterval)>,
+        /// Datagrams sent and lost so far.
+        sent: f64,
+        lost: f64,
+    }
+
+    impl Policer {
+        const LINE: f64 = 310e6;
+        const BUCKET: f64 = 20e6;
+        const PACKET: f64 = 1250.0;
+
+        fn new() -> Policer {
+            Policer {
+                rate: PathRate::new(),
+                t0: Instant::now(),
+                steps: 0,
+                bucket: Policer::BUCKET,
+                got: (0.0, 0.0),
+                coming: VecDeque::new(),
+                sent: 0.0,
+                lost: 0.0,
+            }
+        }
+
+        /// 10 ms in which the apps offer `offered` bit/s.
+        fn step(&mut self, offered: f64) {
+            const LATE: [u32; 6] = [0, 1, 0, 2, 1, 1];
+            let bytes = offered.min(self.rate.rate_bps() as f64) / 8.0 * 0.01;
+            self.rate
+                .on_sent(bytes as usize, self.t0 + 10 * MS * self.steps);
+            let refill = Policer::LINE / 8.0 * 0.01;
+            self.bucket = (self.bucket + refill).min(Policer::BUCKET);
+            let through = bytes.min(self.bucket);
+            self.bucket -= through;
+            let lost = (bytes - through) / Policer::PACKET;
+            self.got.0 += through;
+            self.got.1 += lost;
+            self.sent += bytes / Policer::PACKET;
+            self.lost += lost;
+            self.steps += 1;
+            if self.steps.is_multiple_of(10) {
+                let (bytes, lost) = std::mem::take(&mut self.got);
+                let packets = (bytes / Policer::PACKET) as u32;
+                // The delay varies by 0.4 ms. There is no queue.
+                let r = report(bytes as u64, packets, lost as u32, 400);
+                let late = LATE[(self.steps / 10) as usize % LATE.len()];
+                self.coming.push_back((self.steps + late, r));
+            }
+            let now = self.t0 + 10 * MS * self.steps;
+            while let Some((_, r)) = self.coming.pop_front_if(|c| c.0 <= self.steps) {
+                self.rate.on_report(&r, now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_policed_line_is_found_after_the_climb() {
+        let mut line = Policer::new();
+        // The bucket lets the rate climb far over the line before the first loss.
+        while line.lost == 0.0 {
+            line.step(f64::MAX);
+            assert!(line.steps < 1_000, "no loss");
+        }
+        let top = line.rate.rate_bps() as f64;
+        assert!(top > 2.0 * Policer::LINE, "climbed to {top}");
+        // Then 10 s of downloads that offer 10 % more than the line carries.
+        for i in 0..1_000 {
+            if i == 500 {
+                (line.sent, line.lost) = (0.0, 0.0);
+            }
+            line.step(1.1 * Policer::LINE);
+        }
+        let share = line.rate.rate_bps() as f64 / Policer::LINE;
+        let loss = line.lost / line.sent;
+        assert!(
+            (0.9..=1.1).contains(&share) && loss < 0.005,
+            "rate {share} of the line, {loss} lost in the last 5 s"
+        );
+    }
+
+    /// A path that gets one report every 100 ms.
+    struct Reported {
+        rate: PathRate,
+        now: Instant,
+    }
+
+    impl Reported {
+        /// A path that got 150 Mbit/s through, and whose rate climbed past 200 Mbit/s.
+        fn climbed() -> Reported {
+            let mut p = Reported {
+                rate: PathRate::new(),
+                now: Instant::now(),
+            };
+            while p.rate.rate_bps() < 200_000_000 {
+                p.report((p.rate.rate_bps() / 1_000_000).min(150), 0, 0);
+            }
+            p
+        }
+
+        /// The next 100 ms: `mbit` Mbit/s arrived and `lost` datagrams did not. Returns the
+        /// rate after the report.
+        fn report(&mut self, mbit: u64, lost: u32, owd_rise_us: u32) -> u64 {
+            let bytes = mbit * 12_500;
+            let sent = bytes + u64::from(lost) * 1250;
+            self.rate.on_sent(sent as usize, self.now);
+            self.now += 100 * MS;
+            let r = report(bytes, (bytes / 1250) as u32, lost, owd_rise_us);
+            self.rate.on_report(&r, self.now);
+            self.rate.rate_bps()
+        }
+
+        /// `mbit` arrives for 0.3 s, and in the last 0.1 s the line drops datagrams without a
+        /// queue. Returns the rate after that.
+        fn policed(&mut self, mbit: u64) -> u64 {
+            self.report(mbit, 0, 0);
+            self.report(mbit, 0, 0);
+            self.report(mbit, 100, 0)
+        }
+
+        /// How many busy clean reports of `mbit` leave the rate as it is, before one that
+        /// changes it.
+        fn held_for(&mut self, mbit: u64) -> u32 {
+            let rate = self.rate.rate_bps();
+            let mut reports = 0;
+            while self.report(mbit, 0, 0) == rate {
+                reports += 1;
+                assert!(reports < 1_000, "held for ever");
+            }
+            reports
+        }
+    }
+
+    /// `bps` times `factor`, as the rate rounds it.
+    fn times(bps: u64, factor: f64) -> u64 {
+        (bps as f64 * factor).round() as u64
+    }
+
+    #[test]
+    fn policed_loss_sets_the_rate_just_below_what_arrived() {
+        let mut p = Reported::climbed();
+        assert_eq!(p.policed(150), 145_500_000);
+        assert!(p.rate.is_full() && p.rate.is_found());
+    }
+
+    #[test]
+    fn policed_loss_counts_far_below_the_rate_too() {
+        let mut p = Reported::climbed();
+        while p.rate.rate_bps() < 400_000_000 {
+            p.report(p.rate.rate_bps() / 2_000_000 + 1, 0, 0);
+        }
+        // Less than half of the rate, so the path is not busy. But it is about as much as the
+        // line ever carried.
+        for _ in 0..2 {
+            p.report(180, 0, 0);
+        }
+        assert_eq!(p.report(180, 100, 0), 174_600_000);
+    }
+
+    #[test]
+    fn a_loss_burst_in_a_trickle_does_not_throw_the_path_down() {
+        let mut p = Reported::climbed();
+        let before = p.rate.rate_bps();
+        for _ in 0..3 {
+            assert_eq!(p.report(5, 0, 0), before);
+        }
+        let after = p.report(5, 30, 0);
+        assert_eq!(after, times(before, 0.7));
+        // No top: the next busy report raises the rate by 10 %.
+        assert_eq!(p.report(140, 0, 0), times(after, 1.1));
+    }
+
+    #[test]
+    fn after_a_policed_cut_the_rate_holds_then_probes_slowly() {
+        let mut p = Reported::climbed();
+        p.policed(150);
+        // 3 s without a rise, then 2 % per report.
+        assert_eq!(p.held_for(145), 29);
+        assert_eq!(p.rate.rate_bps(), 148_410_000);
+        assert_eq!(p.report(148, 0, 0), 151_378_200);
+        // Not busy: no rise.
+        assert_eq!(p.report(20, 0, 0), 151_378_200);
+    }
+
+    #[test]
+    fn a_faster_line_gets_the_normal_rise_back() {
+        let mut p = Reported::climbed();
+        p.policed(150);
+        p.held_for(145);
+        // 160 arrives for 0.3 s: more than 1.05 times the 150 of the cut.
+        for _ in 0..3 {
+            p.report(160, 0, 0);
+        }
+        let before = p.rate.rate_bps();
+        assert_eq!(p.report(160, 0, 0), times(before, 1.1));
+    }
+
+    #[test]
+    fn the_hold_doubles_at_the_same_speed_up_to_24_s() {
+        let mut p = Reported::climbed();
+        for seconds in [3, 6, 12, 24, 24] {
+            p.policed(150);
+            assert_eq!(p.held_for(145), seconds * 10 - 1);
+        }
+        // Just below 1.1 times the last cut: still the same speed.
+        while p.rate.rate_bps() < 200_000_000 {
+            p.report(164, 0, 0);
+        }
+        p.policed(164);
+        assert_eq!(p.held_for(145), 239);
+        // At a higher speed it is 3 s again.
+        while p.rate.rate_bps() < 250_000_000 {
+            p.report(200, 0, 0);
+        }
+        p.policed(200);
+        assert_eq!(p.held_for(190), 29);
+    }
+
+    #[test]
+    fn loss_that_does_not_stop_is_not_taken_for_a_policer() {
+        let mut p = Reported::climbed();
+        // A radio link that loses datagrams at any speed: a cut, then four more in its hold.
+        p.policed(150);
+        for mbit in [142, 134, 127, 120] {
+            let before = p.rate.rate_bps();
+            assert!(p.report(mbit, 80, 0) < before);
+        }
+        // The next one counts as any full report: 0.9 times what it delivered, and no hold.
+        assert_eq!(p.report(100, 80, 0), 90_000_000);
+        assert_eq!(p.report(90, 0, 0), 99_000_000);
+        // So for 10 s.
+        for _ in 0..97 {
+            p.report(40, 0, 0);
+        }
+        assert_eq!(p.report(90, 100, 0), 81_000_000);
+        // Then policed loss counts again: 0.97 times the 73.3 Mbit/s of the last 0.3 s.
+        assert_eq!(p.report(90, 100, 0), 71_133_333);
+    }
+
+    #[test]
+    fn loss_from_before_a_cut_does_not_count_as_a_further_cut() {
+        let mut p = Reported::climbed();
+        p.policed(150);
+        // Datagrams sent at the old rate: they lower the rate no more, but restart the hold.
+        for _ in 0..8 {
+            assert_eq!(p.report(150, 100, 0), 145_500_000);
+        }
+        assert_eq!(p.held_for(145), 29);
+    }
+
+    #[test]
+    fn a_queue_drops_the_top() {
+        let mut p = Reported::climbed();
+        p.policed(150);
+        // Full by delay in light traffic: the rate stays, but the hold is over.
+        assert_eq!(p.report(20, 0, 6_000), 145_500_000);
+        assert_eq!(p.report(145, 0, 0), 160_050_000);
+        // Under load, with loss too: 0.9 times what arrived, and no hold.
+        let mut p = Reported::climbed();
+        p.policed(150);
+        assert_eq!(p.report(140, 50, 6_000), 126_000_000);
+        assert_eq!(p.report(120, 0, 0), 138_600_000);
+    }
+
+    #[test]
+    fn fewer_than_ten_lost_datagrams_keep_the_normal_rule() {
+        let t0 = Instant::now();
+        let mut r = PathRate::new();
+        r.on_sent(125_000, t0);
+        // 9 of 100 lost, 9.1 Mbit/s delivered.
+        r.on_report(&report(113_750, 91, 9, 0), t0 + 100 * MS);
+        assert_eq!(r.rate_bps(), 8_190_000);
+        // And no hold.
+        r.on_sent(100_000, t0 + 100 * MS);
+        r.on_report(&report(100_000, 80, 0, 0), t0 + 200 * MS);
+        assert_eq!(r.rate_bps(), 9_009_000);
+    }
+
+    #[test]
+    fn what_is_kept_of_the_reports_is_bounded() {
+        let t0 = Instant::now();
+        let mut r = PathRate::new();
+        // 20 s of reports 1 ms apart, ever slower: the most that could pile up.
+        for i in 0..20_000u64 {
+            let now = t0 + MS * i as u32;
+            r.on_sent(1_000, now);
+            r.on_report(&report(40_000 - i, 10, 0, 0), now + MS);
+        }
+        assert!(r.delivered.reports.len() <= MAX_REPORTS);
+        assert!(r.delivered.best.len() <= 101, "{}", r.delivered.best.len());
     }
 }

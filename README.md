@@ -652,7 +652,9 @@ These are left out until they recover:
 **A phone with a daily cap** takes part only if you switch on *Use for bonding* under its cap in
 *Settings → Daily data caps* (off by default). Even then it carries bonded traffic only while the
 links without a cap are full, and it stops when its cap is used up. A web page doesn't count as
-full; a large download does, after a moment. While bonded traffic flows, the tunnel also checks
+full. One single download seldom uses the phone: on a fast main line, that line can carry it
+alone. The phone helps when the main line is full, for example with several big downloads at once,
+or with one download on a slow line. While bonded traffic flows, the tunnel also checks
 such a phone 10 times a second with very small packets. They count toward the cap: about 5 MB for
 each hour of bonded traffic, also when the phone carries nothing else. Without a
 usable link that has no cap there is no bonding: the tunnel then works as it does without it.

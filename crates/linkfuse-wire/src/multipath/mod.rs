@@ -2,6 +2,8 @@
 //! No I/O and no clock: callers pass the time in.
 
 pub mod limit;
+#[cfg(test)]
+mod model_tests;
 pub mod rate;
 mod reorder;
 pub mod scheduler;

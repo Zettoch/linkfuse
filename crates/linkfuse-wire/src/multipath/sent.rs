@@ -447,6 +447,6 @@ mod tests {
         assert_eq!(got, interval(112_500, 90, 10));
         rate.on_report(&got, t0 + Duration::from_millis(100));
         assert!(rate.is_full());
-        assert_eq!(rate.rate_bps(), 8_100_000);
+        assert_eq!(rate.rate_bps(), 8_730_000);
     }
 }

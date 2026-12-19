@@ -3110,7 +3110,7 @@ fn the_game_destinations_follow_the_splitter_and_never_keep_it_alive() {
     let destinations = game_destinations_of(&s);
     let now = Instant::now();
     assert!(destinations(now).is_empty(), "no flows yet");
-    let game = Ipv4Addr::new(155, 133, 248, 10);
+    let game = Ipv4Addr::new(203, 0, 113, 20);
     let pkt = udp_from(SocketAddrV4::new(APP_IP, 51_000), SocketAddrV4::new(game, 27015), &[1]);
     let Verdict::NeedApp(key) = lock(&s).route(&pkt, now) else { panic!("a listed game needs its program") };
     assert!(lock(&s).resolve_app(key, Some("cs2.exe"), now).is_some());

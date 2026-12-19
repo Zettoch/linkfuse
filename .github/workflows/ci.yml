@@ -5,8 +5,9 @@
 #   linkfuse-server (its examples too) and linkfuse-wire, which cover file modes and owners, link
 #   refusal and the daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
 #   dependencies; bash -n and shellcheck on scripts/server-install.sh, and shellcheck on the
-#   scripts of the smoke test and the multipath simulation (not their runs). No test there
-#   needs root: all run as the runner's user.
+#   scripts of the smoke test and the multipath simulation (not their runs); the test of the
+#   install script's sysctl steps (buffers.sh). No test there needs root: all run as the
+#   runner's user.
 #
 # Kept small on purpose, because a private repository has a monthly allowance of Actions
 # minutes (Windows minutes count double, Linux minutes once): it runs only for pull requests and
@@ -122,6 +123,10 @@ jobs:
 
       - name: Install script syntax
         run: bash -n scripts/server-install.sh
+
+      - name: The install script's sysctl steps (fake sysctl)
+        # No Docker and no root: it works in a temp folder.
+        run: bash tests/docker/server-smoke/buffers.sh
 
       - name: Shell scripts (shellcheck)
         # shellcheck comes with the ubuntu-24.04 runner image.

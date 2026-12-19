@@ -2875,7 +2875,7 @@ fn in_mode_off_tcp_without_a_flow_is_never_stored() {
 
 // ---- 0.8: bonding and listed games ----
 
-const GAME: Ipv4Addr = Ipv4Addr::new(155, 133, 248, 10);
+const GAME: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 20);
 
 fn full(mode: TunnelMode, bonding: BondingConfig, games: GamesConfig) -> TunnelRules {
     TunnelRules::new(&TunnelConfig { mode, ..TunnelConfig::default() }, &bonding, &games)
@@ -2955,7 +2955,7 @@ fn game_destinations_lists_live_game_flows() {
     let list = [("cs2.exe", Auto), ("valorant.exe", Server)];
     let mut rig = Rig::new(full(TunnelMode::AllExcept, BondingConfig::default(), games(false, &list)));
     let now = Instant::now();
-    let other = Ipv4Addr::new(155, 133, 248, 11);
+    let other = Ipv4Addr::new(203, 0, 113, 21);
     start_as(&mut rig, &udp(51_001, GAME, 27015), Some("cs2.exe"), now);
     start_as(&mut rig, &udp(51_002, GAME, 27016), Some("cs2.exe"), now); // same address: once
     start_as(&mut rig, &udp(51_003, other, 27015), Some("cs2.exe"), now);
@@ -3091,21 +3091,24 @@ fn game_goes_direct_when_tunnel_off_or_down() {
 #[test]
 fn route_never_changes_mid_flow() {
     use GameRouteChoice::*;
-    let list = [("cs2.exe", Auto)];
+    let list = [("cs2.exe", Auto), ("dota2.exe", Direct)];
     let mut rig = Rig::new(full(TunnelMode::All, BondingConfig::default(), games(false, &list)));
     let now = Instant::now();
     // Auto, never measured: direct.
     let running = udp(56_001, GAME, 27015);
     assert_eq!(start_as(&mut rig, &running, Some("cs2.exe"), now), DIRECT);
-    // A measurement finds the server faster: the running flow stays direct, a new one uses it.
+    // A measurement finds the server faster: the running flow stays direct. Once it has ended,
+    // a new one uses the server.
     rig.routes.write().expect("lock").record("cs2.exe", Duration::from_millis(70), Duration::from_millis(30));
     assert_eq!(rig.route(&running, now), Verdict::Stack);
+    let now = now + UDP_IDLE;
     let next = udp(56_002, GAME, 27015);
     assert_eq!(start_as(&mut rig, &next, Some("cs2.exe"), now), (Route::Tunnel, treated(false, false, true)));
     // And back: the flow through the server stays there.
     rig.routes.write().expect("lock").record("cs2.exe", Duration::from_millis(20), Duration::from_millis(30));
     assert_eq!(rig.route(&next, now), Verdict::Tunnel(treated(false, false, true)));
-    assert_eq!(rig.route(&running, now), Verdict::Stack);
+    let running = udp(56_005, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &running, Some("dota2.exe"), now), DIRECT);
     // A settings change (send twice on, bonding on) changes new flows only.
     rig.rules.replace(full(TunnelMode::All, bonded(true, BondingScope::All, &[]), games(true, &list)));
     assert_eq!(rig.route(&next, now), Verdict::Tunnel(treated(false, false, true)), "not sent twice mid-flow");
@@ -3117,4 +3120,308 @@ fn route_never_changes_mid_flow() {
     // Bonding off again: the bonded connection stays bonded.
     rig.rules.replace(full(TunnelMode::All, BondingConfig::default(), games(true, &list)));
     assert_eq!(rig.route(&ack(56_004, SITE, 443), now), Verdict::Tunnel(treated(true, false, false)));
+}
+
+// ---- 0.8: a game set to Automatic keeps one route during a match (R17) ----
+
+const CS2: Option<&str> = Some("cs2.exe");
+const GAME_TUNNEL: (Route, Treatment) = (Route::Tunnel, Treatment { bonded: false, twice: false, game: true });
+
+/// cs2.exe set to `choice`, in mode All.
+fn cs2_rules(choice: GameRouteChoice) -> TunnelRules {
+    full(TunnelMode::All, BondingConfig::default(), games(false, &[("cs2.exe", choice)]))
+}
+
+impl Rig {
+    /// A measurement for cs2.exe that makes `route` the learned one.
+    fn learn_cs2(&self, route: Learned) {
+        let (direct, via) = match route {
+            Learned::Server => (70, 30),
+            Learned::Direct => (30, 70),
+        };
+        let ms = Duration::from_millis;
+        self.routes.write().expect("lock").record("cs2.exe", ms(direct), ms(via));
+        assert_eq!(self.routes.read().expect("lock").route("cs2.exe"), route);
+    }
+
+    /// How many live flows the table counts for `game`.
+    fn counted(&self, game: &str) -> usize {
+        self.splitter.flows.games.by_game.get(game).map_or(0, BTreeMap::len)
+    }
+}
+
+#[test]
+fn a_route_flip_during_a_match_waits_until_the_match_is_over() {
+    for (first, second) in [(Learned::Direct, Learned::Server), (Learned::Server, Learned::Direct)] {
+        let way = |l| if l == Learned::Server { GAME_TUNNEL } else { DIRECT };
+        let mut rig = Rig::new(cs2_rules(GameRouteChoice::Auto));
+        rig.learn_cs2(first);
+        let t0 = Instant::now();
+        let play = udp(57_001, GAME, 27015);
+        assert_eq!(start_as(&mut rig, &play, CS2, t0), way(first));
+        // The other route is faster now. The match goes on: its new flows keep its route, to
+        // whatever address, over UDP and TCP.
+        rig.learn_cs2(second);
+        for i in 1..40u16 {
+            let now = t0 + Duration::from_secs(u64::from(i));
+            assert_ne!(rig.route(&play, now), Verdict::Drop);
+            assert_eq!(start_as(&mut rig, &udp(57_100 + i, SITE, 27015), CS2, now), way(first), "{first:?} {i}");
+        }
+        let mid = t0 + Duration::from_secs(40);
+        let voice = syn(57_002, GAME, 443);
+        assert_eq!(start_as(&mut rig, &voice, CS2, mid), way(first));
+        rig.splitter.note_reply(&reply_to(&voice, |b| b.syn().ack(1)), mid);
+        // The UDP flows end, the TCP connection still runs.
+        let late = mid + 2 * UDP_IDLE;
+        assert_eq!(start_as(&mut rig, &udp(57_003, GAME, 27015), CS2, late), way(first), "TCP holds the route");
+        // It closes, and the last UDP flow goes idle. No sweep ran since: the learned route
+        // applies right then.
+        let _ = rig.route(&tcp_with(57_002, GAME, 443, |b| b.fin().ack(1)), late);
+        let almost = late + UDP_IDLE - Duration::from_millis(1);
+        assert_eq!(rig.splitter.flows.game_route("cs2.exe", almost), Some(way(first).0));
+        let over = late + UDP_IDLE;
+        assert_eq!(start_as(&mut rig, &udp(57_004, GAME, 27015), CS2, over), way(second), "the next match");
+        assert_eq!(rig.counted("cs2.exe"), 1);
+    }
+}
+
+#[test]
+fn a_tunnel_that_fails_during_a_match_still_fails_open() {
+    let mut rig = Rig::new(cs2_rules(GameRouteChoice::Auto));
+    rig.learn_cs2(Learned::Server);
+    let t0 = Instant::now();
+    let play = udp(57_201, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &play, CS2, t0), GAME_TUNNEL);
+    rig.splitter.note_reply(&reply_to_udp(&play), t0);
+    // The tunnel goes down: the running flow waits for it, new flows go direct at once.
+    rig.up.store(false, Ordering::Relaxed);
+    let down = t0 + Duration::from_secs(5);
+    assert_eq!(rig.splitter.tunnel_refused(&play, down), Verdict::Drop);
+    assert_eq!(rig.route(&udp(57_202, GAME, 27015), down), Verdict::Stack);
+    // Back within the grace: the match goes on through the server, its new flows too.
+    rig.up.store(true, Ordering::Relaxed);
+    rig.learn_cs2(Learned::Direct);
+    let back = down + Duration::from_secs(5);
+    assert_eq!(rig.route(&play, back), Verdict::Tunnel(GAME_TUNNEL.1));
+    assert_eq!(start_as(&mut rig, &udp(57_203, GAME, 27015), CS2, back), GAME_TUNNEL);
+    // Down past the grace: the tunnel's flows are forgotten, and none is counted any more.
+    rig.up.store(false, Ordering::Relaxed);
+    let gone = back + Duration::from_secs(1);
+    rig.splitter.watch_tunnel(gone);
+    assert_eq!(rig.splitter.watch_tunnel(gone + TUNNEL_DOWN_GRACE), Some(2));
+    assert_eq!(rig.counted("cs2.exe"), 0);
+    assert_eq!(rig.route(&play, gone + TUNNEL_DOWN_GRACE), Verdict::Stack);
+    rig.up.store(true, Ordering::Relaxed);
+    let after = gone + TUNNEL_DOWN_GRACE + Duration::from_secs(1);
+    assert_eq!(start_as(&mut rig, &udp(57_204, GAME, 27015), CS2, after), DIRECT, "the learned route");
+}
+
+#[test]
+fn a_fixed_route_does_not_follow_the_live_flows() {
+    use GameRouteChoice::*;
+    let now = Instant::now();
+    for (choice, want) in [(Server, GAME_TUNNEL), (Direct, DIRECT)] {
+        // A match runs the other way when the route is fixed: new flows take the fixed one.
+        let mut rig = Rig::new(cs2_rules(Auto));
+        rig.learn_cs2(if choice == Server { Learned::Direct } else { Learned::Server });
+        assert_ne!(start_as(&mut rig, &udp(57_301, GAME, 27015), CS2, now), want);
+        rig.rules.replace(cs2_rules(choice));
+        assert_eq!(start_as(&mut rig, &udp(57_302, GAME, 27015), CS2, now), want, "{choice:?}");
+        // Automatic again: the newest live flow's route holds.
+        rig.rules.replace(cs2_rules(Auto));
+        assert_eq!(start_as(&mut rig, &udp(57_303, GAME, 27015), CS2, now), want);
+    }
+}
+
+/// The reply to a UDP packet.
+fn reply_to_udp(pkt: &[u8]) -> Vec<u8> {
+    let key = key_of(pkt);
+    let mut v = Vec::new();
+    PacketBuilder::ipv4(key.dst.ip().octets(), key.src.ip().octets(), 64)
+        .udp(key.dst.port(), key.src.port())
+        .write(&mut v, &[7; 20])
+        .expect("build");
+    v
+}
+
+#[test]
+fn every_way_a_flow_ends_lets_go_of_the_games_route() {
+    let t0 = Instant::now();
+    let secs = Duration::from_secs;
+    // A TCP connection of the game through the server, answered; then the learned route flips.
+    let start = || {
+        let mut rig = Rig::new(cs2_rules(GameRouteChoice::Auto));
+        rig.learn_cs2(Learned::Server);
+        let open = syn(57_401, GAME, 443);
+        assert_eq!(start_as(&mut rig, &open, CS2, t0), GAME_TUNNEL);
+        rig.splitter.note_reply(&reply_to(&open, |b| b.syn().ack(1)), t0);
+        rig.learn_cs2(Learned::Direct);
+        assert_eq!(rig.counted("cs2.exe"), 1);
+        rig
+    };
+    type End = fn(&mut Rig, Instant);
+    let ends: [(&str, End, Duration); 10] = [
+        (
+            "the program closes",
+            |r, t| {
+                let _ = r.route(&tcp_with(57_401, GAME, 443, |b| b.fin().ack(1)), t);
+            },
+            secs(1),
+        ),
+        (
+            "the program resets",
+            |r, t| {
+                let _ = r.route(&tcp_with(57_401, GAME, 443, |b| b.rst()), t);
+            },
+            secs(1),
+        ),
+        (
+            "the game's server closes",
+            |r, t| r.splitter.note_reply(&reply_to(&syn(57_401, GAME, 443), |b| b.fin().ack(1)), t),
+            secs(1),
+        ),
+        (
+            "the game's server resets",
+            |r, t| r.splitter.note_reply(&reply_to(&syn(57_401, GAME, 443), |b| b.rst()), t),
+            secs(1),
+        ),
+        ("idle for a day, seen by a sweep", |r, t| r.splitter.sweep(t), TCP_IDLE),
+        (
+            "idle for a day, seen by its next packet",
+            |r, t| {
+                let _ = r.route(&ack(57_401, GAME, 443), t);
+            },
+            TCP_IDLE,
+        ),
+        (
+            "the tunnel client stops",
+            |r, t| {
+                r.splitter.forget_flows_of_stopped_client(t);
+            },
+            secs(1),
+        ),
+        ("the program dials again on its ports", |r, _| r.splitter.flows.remove(&key_of(&syn(57_401, GAME, 443))), secs(1)),
+        (
+            "evicted from a full table",
+            |r, t| {
+                r.splitter.flows.max = 1;
+                r.splitter.flows.insert(key_of(&udp(57_499, SITE, 9)), Route::Direct, TcpFlags::default(), t);
+            },
+            secs(1),
+        ),
+        (
+            "refused by the tunnel after the grace",
+            |r, t| {
+                r.splitter.note_tunnel(false, t);
+                r.splitter.tunnel_refused(&ack(57_401, GAME, 443), t + TUNNEL_DOWN_GRACE);
+                r.splitter.note_tunnel(true, t);
+            },
+            secs(1),
+        ),
+    ];
+    for (what, end, after) in ends {
+        let mut rig = start();
+        end(&mut rig, t0 + after);
+        assert_eq!(rig.counted("cs2.exe"), 0, "{what}");
+        assert!(rig.splitter.flows.games.by_game.is_empty(), "{what}: nothing stays behind");
+        // The learned route applies to the next flow.
+        assert_eq!(start_as(&mut rig, &udp(57_402, GAME, 27015), CS2, t0 + after + secs(40)), DIRECT, "{what}");
+    }
+
+    // A connection through the tunnel that never had an answer stays in the table for a day,
+    // but lets go of the route after 30 s.
+    let mut rig = Rig::new(cs2_rules(GameRouteChoice::Auto));
+    rig.learn_cs2(Learned::Server);
+    assert_eq!(start_as(&mut rig, &syn(57_403, GAME, 443), CS2, t0), GAME_TUNNEL);
+    rig.learn_cs2(Learned::Direct);
+    assert_eq!(start_as(&mut rig, &udp(57_404, GAME, 27015), CS2, t0 + TCP_UNANSWERED_IDLE), DIRECT);
+}
+
+#[test]
+fn a_game_taken_off_the_list_or_renamed_leaves_no_count_behind() {
+    let t0 = Instant::now();
+    let mut rig = Rig::new(cs2_rules(GameRouteChoice::Auto));
+    rig.learn_cs2(Learned::Server);
+    let play = udp(57_501, GAME, 27015);
+    assert_eq!(start_as(&mut rig, &play, CS2, t0), GAME_TUNNEL);
+    // Another game takes its place in the list: cs2.exe is an ordinary program now.
+    let other = games(false, &[("cs2_beta.exe", GameRouteChoice::Auto)]);
+    rig.rules.replace(full(TunnelMode::All, BondingConfig::default(), other));
+    assert_eq!(rig.route(&play, t0), Verdict::Tunnel(GAME_TUNNEL.1), "the running flow stays as it is");
+    assert_eq!(start_as(&mut rig, &udp(57_502, GAME, 27015), CS2, t0), PLAIN_TUNNEL);
+    assert_eq!(start_as(&mut rig, &udp(57_503, GAME, 27015), Some("cs2_beta.exe"), t0), DIRECT, "its own route");
+    assert_eq!((rig.counted("cs2.exe"), rig.counted("cs2_beta.exe")), (1, 1));
+    // Back on the list in the middle of the match: the match's route still holds.
+    rig.learn_cs2(Learned::Direct);
+    rig.rules.replace(cs2_rules(GameRouteChoice::Auto));
+    assert_eq!(start_as(&mut rig, &udp(57_504, GAME, 27015), CS2, t0), GAME_TUNNEL);
+    // Off the list for good, and the flows end: no count stays.
+    rig.rules.replace(full(TunnelMode::All, BondingConfig::default(), GamesConfig::default()));
+    rig.splitter.sweep(t0 + UDP_IDLE);
+    assert!(rig.splitter.flows.games.by_game.is_empty());
+    assert!(rig.splitter.flows.is_empty());
+}
+
+// The counted flows against the table itself: whatever happens, `game_route` is the route of the
+// newest live flow of the game, and exactly the flows that say so are counted.
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2000, rng_seed: proptest::test_runner::RngSeed::Fixed(43), ..ProptestConfig::default() })]
+
+    #[test]
+    fn the_games_route_matches_a_look_at_the_whole_table(ops in proptest::collection::vec((0u8..14, 0u16..12, 0u16..70), 1..120)) {
+        let names: [Option<Arc<str>>; 3] = [Some(Arc::from("a.exe")), Some(Arc::from("b.exe")), None];
+        let mut t = FlowTable::with_max(8, UDP_IDLE);
+        let mut now = Instant::now();
+        for (kind, port, secs) in ops {
+            let tcp = port % 2 == 0;
+            let open = if tcp { syn(port, SITE, 443) } else { udp(port, SITE, 443) };
+            let key = key_of(&open);
+            let flags = |f: TcpFlags| if tcp { f } else { TcpFlags::default() };
+            let none = TcpFlags::default();
+            match kind {
+                0..=3 => {
+                    let game = names[usize::from(port) % 3].clone();
+                    let route = if kind % 2 == 0 { Route::Tunnel } else { Route::Direct };
+                    let decision = Decision { route, treatment: Treatment::default(), game };
+                    t.insert_decision(key, decision, flags(TcpFlags { syn: true, ..none }), now);
+                }
+                4 | 5 => drop(t.outbound(key, flags(TcpFlags { ack: true, ..none }), now)),
+                6 => drop(t.outbound(key, flags(TcpFlags { fin: true, ack: true, ..none }), now)),
+                7 => drop(t.outbound(key, flags(TcpFlags { rst: true, ..none }), now)),
+                8 | 9 => t.note_reply(key.reversed(), flags(TcpFlags { ack: true, ..none }), now),
+                10 => t.note_reply(key.reversed(), flags(TcpFlags { fin: true, ..none }), now),
+                11 => t.forget(key, now),
+                12 => drop(t.forget_flows(port % 3 == 0, now)),
+                _ => t.sweep(now),
+            }
+            now += Duration::from_secs(u64::from(secs));
+            for game in ["a.exe", "b.exe"] {
+                let want = t
+                    .flows
+                    .iter()
+                    .filter(|(k, f)| f.game.as_deref() == Some(game) && f.holds_game_route(k.proto, UDP_IDLE, now))
+                    .filter(|(_, f)| f.game_seq.is_some())
+                    .max_by_key(|(_, f)| f.game_seq)
+                    .map(|(_, f)| f.route);
+                prop_assert_eq!(t.game_route(game, now), want);
+            }
+            // Every counted flow is in the table and says so, and the other way round.
+            let counted: usize = t.games.by_game.values().map(BTreeMap::len).sum();
+            prop_assert_eq!(counted, t.flows.values().filter(|f| f.game_seq.is_some()).count());
+            prop_assert!(t.games.by_game.values().all(|f| !f.is_empty()));
+            for (game, flows) in &t.games.by_game {
+                for (seq, key) in flows {
+                    let f = t.flows.get(key);
+                    prop_assert!(f.is_some_and(|f| f.game_seq == Some(*seq) && f.game.as_ref() == Some(game)));
+                }
+            }
+            // A flow of a game that would hold its route is counted, but for a connection
+            // answered only after it was given up.
+            for (key, f) in &t.flows {
+                if f.game.is_some() && f.game_seq.is_none() && f.holds_game_route(key.proto, UDP_IDLE, now) {
+                    prop_assert!(key.proto == TCP && (f.replied || !f.syn_only));
+                }
+            }
+        }
+    }
 }

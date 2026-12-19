@@ -17,6 +17,11 @@
 //! too. Each tunnel flow also gets its [`Treatment`] (bonded, sent twice, a game), kept with its
 //! route: a flow's route and treatment never change once decided.
 //!
+//! A game set to "auto" never uses two routes in the middle of a match: while it has a live
+//! flow, its new flows take that flow's route ([`FlowTable::game_route`]). The learned route
+//! applies once none is left. Fail-open still comes first: while the tunnel is down, new flows
+//! go direct.
+//!
 //! Only packets from the adapter's own addresses can use the tunnel (the server accepts only
 //! those as the inner source); any other source goes direct.
 //!
@@ -391,12 +396,12 @@ impl Decision {
 /// [`decide`] with the listed games and the treatment: the built-in direct list, fail-open
 /// while the tunnel is not up and mode Off come first (all direct). Then a listed game takes
 /// its route: through the server with send twice on, or when set to "server", or set to
-/// "auto" and `learned` says so; else direct. Any other flow is decided by [`decide`]. A flow
+/// "auto" and `learned` says so (asked only then); else direct. Any other flow is decided by [`decide`]. A flow
 /// through the tunnel gets the rules' [`TunnelRules::treatment`] for `app`.
 #[expect(clippy::too_many_arguments)]
 pub fn decide_flow(
     rules: &TunnelRules,
-    learned: impl Fn(&str) -> Learned,
+    learned: impl FnOnce(&str) -> Learned,
     dst: Ipv4Addr,
     app: Option<&str>,
     names: &[Arc<str>],
@@ -483,6 +488,11 @@ impl TcpEnd {
     fn ended(&self) -> bool {
         self.closed() || self.rst_in
     }
+
+    /// Either side began to close it, or reset it.
+    fn any(&self) -> bool {
+        self.fin_out || self.fin_in || self.rst_out || self.rst_in
+    }
 }
 
 #[derive(Debug)]
@@ -492,6 +502,8 @@ struct Flow {
     treatment: Treatment,
     /// The listed game it belongs to.
     game: Option<Arc<str>>,
+    /// Its key in `GameFlows` while it counts as a live flow of `game`.
+    game_seq: Option<u64>,
     last_seen: Instant,
     /// Its key in `FlowTable::lru`.
     seq: u64,
@@ -517,6 +529,58 @@ impl Flow {
 
     fn expired(&self, proto: u8, udp_idle: Duration, now: Instant) -> bool {
         now.saturating_duration_since(self.last_seen) >= self.idle_limit(proto, udp_idle)
+    }
+
+    /// Whether the flow holds its game's route: neither side closed or reset it, it has not
+    /// expired, and it is not a TCP connection that never had an answer. Stricter than
+    /// "known": the table keeps a TCP flow with one FIN, or an unanswered one in the tunnel,
+    /// for a day, and no match runs in those.
+    fn holds_game_route(&self, proto: u8, udp_idle: Duration, now: Instant) -> bool {
+        let unanswered = proto == TCP
+            && self.syn_only
+            && !self.replied
+            && now.saturating_duration_since(self.last_seen) >= TCP_UNANSWERED_IDLE;
+        !self.end.any() && !unanswered && !self.expired(proto, udp_idle, now)
+    }
+}
+
+/// The live flows of each listed game, so a new flow finds its game's route without a look at
+/// the whole table. A flow leaves when it ends: closed or reset by either side, expired,
+/// forgotten or evicted. A game without a live flow has no entry, so nothing stays behind when
+/// a game is taken off the list. It holds flows of the table only, so it is bounded like it.
+#[derive(Debug, Default)]
+struct GameFlows {
+    /// Per game: the flows by when they started, newest last.
+    by_game: HashMap<Arc<str>, BTreeMap<u64, FlowKey>>,
+}
+
+impl GameFlows {
+    fn join(&mut self, seq: u64, key: FlowKey, flow: &mut Flow) {
+        if let Some(game) = &flow.game {
+            self.by_game.entry(Arc::clone(game)).or_default().insert(seq, key);
+            flow.game_seq = Some(seq);
+        }
+    }
+
+    /// `flow` ended. Nothing to do for one that has left already, or has no game.
+    fn leave(&mut self, flow: &mut Flow) {
+        if let (Some(seq), Some(game)) = (flow.game_seq.take(), &flow.game) {
+            self.drop_seq(game, seq);
+        }
+    }
+
+    fn drop_seq(&mut self, game: &str, seq: u64) {
+        if let Some(flows) = self.by_game.get_mut(game) {
+            flows.remove(&seq);
+            if flows.is_empty() {
+                self.by_game.remove(game);
+            }
+        }
+    }
+
+    /// The newest flow of `game` that has not left.
+    fn newest(&self, game: &str) -> Option<(u64, FlowKey)> {
+        self.by_game.get(game)?.last_key_value().map(|(seq, key)| (*seq, *key))
     }
 }
 
@@ -547,6 +611,8 @@ pub struct FlowTable {
     forgotten: Recent<FlowKey, ()>,
     /// How many `forgotten` holds, for readers without the splitter's lock.
     forgotten_count: Arc<AtomicUsize>,
+    /// The live flows of each listed game.
+    games: GameFlows,
 }
 
 /// Remembers `key` in `forgotten` if its flow, now forgotten, is an open TCP connection of the
@@ -586,6 +652,7 @@ impl FlowTable {
             last_sweep: None,
             forgotten: Recent::new(FORGOTTEN_TCP_TTL, max),
             forgotten_count: Arc::default(),
+            games: GameFlows::default(),
         }
     }
 
@@ -603,8 +670,9 @@ impl FlowTable {
     }
 
     fn remove(&mut self, key: &FlowKey) {
-        if let Some(flow) = self.flows.remove(key) {
+        if let Some(mut flow) = self.flows.remove(key) {
             self.lru.remove(&flow.seq);
+            self.games.leave(&mut flow);
         }
     }
 
@@ -621,15 +689,16 @@ impl FlowTable {
         let flow = self.flows.get_mut(&key)?;
         let reused = key.proto == TCP && flow.end.ended() && flags.syn && !flags.ack;
         if reused || flow.expired(key.proto, udp_idle, now) {
-            let seq = flow.seq;
-            self.flows.remove(&key);
-            self.lru.remove(&seq);
+            self.remove(&key);
             return None;
         }
         if key.proto == TCP {
             flow.end.fin_out |= flags.fin;
             flow.end.rst_out |= flags.rst;
             flow.syn_only &= flags.opens();
+            if flow.end.any() {
+                self.games.leave(flow);
+            }
         }
         let found = (flow.route, flow.treatment);
         seen(&mut self.lru, &mut self.next, key, flow, now);
@@ -653,7 +722,8 @@ impl FlowTable {
             }
             while self.flows.len() >= self.max {
                 let Some((_, oldest)) = self.lru.pop_first() else { break };
-                if let Some(flow) = self.flows.remove(&oldest) {
+                if let Some(mut flow) = self.flows.remove(&oldest) {
+                    self.games.leave(&mut flow);
                     note_forgotten(&mut self.forgotten, oldest, &flow, now);
                 }
             }
@@ -663,9 +733,39 @@ impl FlowTable {
         self.next += 1;
         let end = TcpEnd { fin_out: flags.fin, rst_out: flags.rst, ..TcpEnd::default() };
         let syn_only = key.proto == TCP && flags.opens();
-        let flow = Flow { route, treatment, game, last_seen: now, seq, sequenced: now, end, replied: false, syn_only };
+        let mut flow = Flow {
+            route,
+            treatment,
+            game,
+            game_seq: None,
+            last_seen: now,
+            seq,
+            sequenced: now,
+            end,
+            replied: false,
+            syn_only,
+        };
+        if !end.any() {
+            self.games.join(seq, key, &mut flow);
+        }
         self.flows.insert(key, flow);
         self.lru.insert(seq, key);
+    }
+
+    /// The route of the newest live flow of the listed game `game`; `None` when it has none. A
+    /// flow that went idle is taken out here, not only at the next [`FlowTable::sweep`]: each
+    /// one once, so a new flow never looks at the whole table.
+    pub fn game_route(&mut self, game: &str, now: Instant) -> Option<Route> {
+        while let Some((seq, key)) = self.games.newest(game) {
+            if let Some(flow) = self.flows.get_mut(&key).filter(|f| f.game_seq == Some(seq)) {
+                if flow.holds_game_route(key.proto, self.udp_idle, now) {
+                    return Some(flow.route);
+                }
+                flow.game_seq = None;
+            }
+            self.games.drop_seq(game, seq);
+        }
+        None
     }
 
     /// The listed games of the live flows, with each remote address they talk to: every
@@ -699,6 +799,9 @@ impl FlowTable {
         if key.proto == TCP {
             flow.end.fin_in |= flags.fin;
             flow.end.rst_in |= flags.rst;
+            if flow.end.any() {
+                self.games.leave(flow);
+            }
         }
         flow.replied = true;
         seen(&mut self.lru, &mut self.next, key, flow, now);
@@ -748,8 +851,9 @@ impl FlowTable {
 
     /// Forgets the flow `key`, remembering it if it is an open TCP connection of the tunnel.
     fn forget(&mut self, key: FlowKey, now: Instant) {
-        if let Some(flow) = self.flows.remove(&key) {
+        if let Some(mut flow) = self.flows.remove(&key) {
             self.lru.remove(&flow.seq);
+            self.games.leave(&mut flow);
             note_forgotten(&mut self.forgotten, key, &flow, now);
             self.count_forgotten();
         }
@@ -772,12 +876,13 @@ impl FlowTable {
 
     fn forget_flows(&mut self, direct_tcp: bool, now: Instant) -> usize {
         let mut tunnel = 0;
-        let (lru, forgotten) = (&mut self.lru, &mut self.forgotten);
+        let (lru, forgotten, games) = (&mut self.lru, &mut self.forgotten, &mut self.games);
         self.flows.retain(|key, flow| {
             let is_tunnel = flow.route == Route::Tunnel;
             let keep = !is_tunnel && !(direct_tcp && key.proto == TCP);
             if !keep {
                 lru.remove(&flow.seq);
+                games.leave(flow);
             }
             if is_tunnel {
                 note_forgotten(forgotten, *key, flow, now);
@@ -792,11 +897,12 @@ impl FlowTable {
     /// Forgets every expired flow and forgotten connection (looks at all of them).
     pub fn sweep(&mut self, now: Instant) {
         let udp_idle = self.udp_idle;
-        let lru = &mut self.lru;
+        let (lru, games) = (&mut self.lru, &mut self.games);
         self.flows.retain(|key, flow| {
             let keep = !flow.expired(key.proto, udp_idle, now);
             if !keep {
                 lru.remove(&flow.seq);
+                games.leave(flow);
             }
             keep
         });
@@ -1005,7 +1111,8 @@ impl Splitter {
     }
 
     /// Reads the routes learned for games set to "auto" from `routes` (without it, such a game
-    /// goes direct). Whoever measures them records them there; new flows see them at once.
+    /// goes direct). Whoever measures them records them there; a game's new flows see them once
+    /// it has no live flow.
     pub fn with_game_routes(mut self, routes: SharedGameRoutes) -> Self {
         self.game_routes = routes;
         self
@@ -1083,15 +1190,29 @@ impl Splitter {
     }
 
     /// How `key` goes by the current state: direct for a source outside the adapter's own
-    /// subnet, else [`decide_flow`].
-    fn choose(&self, rules: &TunnelRules, key: FlowKey, app: Option<&str>, names: &[Arc<str>], up: bool) -> Decision {
+    /// subnet, else [`decide_flow`]. A game set to "auto" stays on the route of its live flows;
+    /// without one it takes the learned route.
+    fn choose(
+        &mut self,
+        rules: &TunnelRules,
+        key: FlowKey,
+        app: Option<&str>,
+        names: &[Arc<str>],
+        up: bool,
+        now: Instant,
+    ) -> Decision {
         let SplitterConfig { server, own_net, .. } = self.config;
         if !in_net(*key.src.ip(), own_net.0, own_net.1) {
             return Decision::direct(None);
         }
-        let learned = |game: &str| match self.game_routes.read() {
-            Ok(routes) => routes.route(game),
-            Err(poisoned) => poisoned.into_inner().route(game),
+        let (flows, routes) = (&mut self.flows, &self.game_routes);
+        let learned = |game: &str| match flows.game_route(game, now) {
+            Some(Route::Tunnel) => Learned::Server,
+            Some(Route::Direct) => Learned::Direct,
+            None => match routes.read() {
+                Ok(routes) => routes.route(game),
+                Err(poisoned) => poisoned.into_inner().route(game),
+            },
         };
         decide_flow(rules, learned, *key.dst.ip(), app, names, up, server, own_net)
     }
@@ -1147,7 +1268,7 @@ impl Splitter {
             self.pending.insert(key, Pending { since: now, packets: vec![pkt.to_vec()], bytes: pkt.len() });
             return Verdict::NeedApp(key);
         }
-        let decision = self.choose(&rules, key, None, &names, up);
+        let decision = self.choose(&rules, key, None, &names, up, now);
         let (route, treatment) = (decision.route, decision.treatment);
         self.flows.insert_decision(key, decision, flags, now);
         verdict(route, treatment)
@@ -1191,7 +1312,7 @@ impl Splitter {
         let rules = self.rules.get();
         let up = self.tunnel_is_up(now);
         let names = if up { (self.names_of)(*key.dst.ip()) } else { Vec::new() };
-        let decision = self.choose(&rules, key, app, &names, up);
+        let decision = self.choose(&rules, key, app, &names, up, now);
         let (route, treatment) = (decision.route, decision.treatment);
         let mut decision = Some(decision);
         for pkt in &pending.packets {

@@ -16,8 +16,8 @@ What it does and does not do:
 - It runs as the user `linkfuse`, with only the right to use port 443. systemd makes its
   network device before it starts, so the server cannot change the network settings.
 - When the PC asks, it measures its own round-trip time to a game server with ping, so
-  LinkFuse can pick the faster route for the game. It does this at most 4 times a second, and
-  never to local, private or special addresses. Many game servers don't answer ping; then the
+  LinkFuse can pick the faster route for the game. It takes at most 4 measurements a second, three
+  pings each, and never to local, private or special addresses. Many game servers don't answer ping; then the
   PC sends the game direct. The ping follows the machine's own routes, which may differ from
   the tunnel's, as tunnel traffic only goes out of the internet interface.
 - It sends small packets (160 bytes or less) and listed games' packets to the PC before bulk
@@ -103,16 +103,19 @@ The script also does this:
   group may use them yet. Then it sets the range to that one group, in
   `/etc/sysctl.d/10-linkfuse-ping.conf`. On Ubuntu every group may already use them, so it
   writes nothing. A range that leaves the group out is kept as it is; the script says so, and
-  the server can't measure for the PC until you add the group yourself. The server's log says
-  so too, once;
+  the server can't measure for the PC until you add the group yourself: put a range that holds
+  both, for example `net.ipv4.ping_group_range = 0 2147483647` (every group), in the sysctl file
+  that sets it, and run `sudo sysctl --system`. The server's log says so too, once. The server
+  also runs without it: if the machine refuses the setting, the script says so and goes on;
 - raises the socket buffer limits `net.core.rmem_max` and `wmem_max` to 4 MiB when they are
   lower, in `/etc/sysctl.d/10-linkfuse-buffers.conf`. The server asks for 4 MiB buffers on its
   socket: with the kernel's default (about 208 KiB) a fast upload lost packets before the
   server could read them. A higher limit is kept. So is one that another sysctl file of yours
-  sets, and one the machine doesn't let it change (in a container): the script then says so.
-  A limit it raised before stays in its file, and a new run raises it again if it was lowered
-  since, unless another sysctl file of yours sets it. If the limits are lower, the server's log
-  says so when it starts;
+  sets, and one the machine doesn't let it change (in a container): when such a limit is lower,
+  the script says so. A limit it raised before stays in its file, and a new run raises it again
+  if it was lowered since. When another sysctl file of yours sets a limit, the script takes it
+  out of its own file, so yours counts at the next start too, and removes its file when nothing
+  is left in it. If the limits are lower, the server's log says so when it starts;
 - writes the NAT, TCP MSS and filter rules to `/etc/linkfuse/nftables.conf`. Only traffic
   from the tunnel is sent on, only to the internet interface and never to local or private
   addresses, and only answers come back;

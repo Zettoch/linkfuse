@@ -250,7 +250,10 @@ if [ "${ping_low}" -gt "${ping_high}" ]; then
     printf 'net.ipv4.ping_group_range = %s %s\n' "${SERVICE_GID}" "${SERVICE_GID}" \
         >"${PING_SYSCTL_FILE}"
     chmod 0644 -- "${PING_SYSCTL_FILE}"
-    sysctl -q -p "${PING_SYSCTL_FILE}"
+    if ! sysctl -q -p "${PING_SYSCTL_FILE}"; then
+        say "Note: net.ipv4.ping_group_range can't be changed here, so the server can't measure"
+        say "round-trip times for the PC. Everything else works."
+    fi
 elif [ "${SERVICE_GID}" -lt "${ping_low}" ] || [ "${SERVICE_GID}" -gt "${ping_high}" ]; then
     say "Note: net.ipv4.ping_group_range is ${ping_low} ${ping_high}, without the group"
     say "${SERVICE_USER} (${SERVICE_GID}). The script leaves it as it is, so the server can't measure"
@@ -260,11 +263,12 @@ fi
 # The server asks for 4 MiB socket buffers: with the kernel's default a fast upload lost
 # datagrams before the server could read them. The kernel gives at most net.core.rmem_max and
 # wmem_max. The script raises a lower one to 4 MiB and never lowers one: it sets each low key
-# alone, never the whole file. Its file has a low number, so an administrator's own file comes
-# after it and wins. A key that another sysctl file sets is the administrator's: the script
-# leaves it, also when the script set that key before. A container can't change them (they
-# belong to the host): there the script leaves them and says so. A key the script set before
-# stays in its file, and is raised again when it was lowered since. A second run finds them
+# alone, never the whole file. A key that another sysctl file sets is the administrator's: the
+# script leaves it, and leaves it out of its own file, also when the script set that key before.
+# Otherwise the file with the higher number would win at the next start. Without a key left the
+# script removes its file. A container can't change the limits (they belong to the host): there
+# the script leaves them and says so. A key the script set before stays in its file when no
+# other file sets it, and is raised again when it was lowered since. A second run finds them
 # high enough and changes nothing.
 buffer_lines=""
 raise_keys=""
@@ -278,8 +282,14 @@ for key in net.core.rmem_max net.core.wmem_max; do
     # The key's file: net.core.rmem_max is /proc/sys/net/core/rmem_max.
     writable=no
     [ -w "/proc/sys/${key//.//}" ] && writable=yes
+    # The key as a pattern: net.core.rmem_max, or net/core/rmem_max, at the start of a line.
+    pattern="^[[:space:]]*-?${key//./[./]}[[:space:]]*="
+    others="$(grep -lsE -- "${pattern}" /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
+        /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf \
+        | grep -vxF -- "${BUFFER_SYSCTL_FILE}" || true)"
     kept=no
-    if [ -f "${BUFFER_SYSCTL_FILE}" ] && grep -qxF -- "${line}" "${BUFFER_SYSCTL_FILE}"; then
+    if [ -z "${others}" ] && [ -f "${BUFFER_SYSCTL_FILE}" ] \
+        && grep -qxF -- "${line}" "${BUFFER_SYSCTL_FILE}"; then
         kept=yes
         buffer_lines+="${line}"$'\n'
     fi
@@ -287,11 +297,6 @@ for key in net.core.rmem_max net.core.wmem_max; do
     if [ "${low}" = no ] && { [ "${kept}" = yes ] || [[ "${value}" =~ ^[0-9]+$ ]]; }; then
         continue
     fi
-    # The key as a pattern: net.core.rmem_max, or net/core/rmem_max, at the start of a line.
-    pattern="^[[:space:]]*-?${key//./[./]}[[:space:]]*="
-    others="$(grep -lsE -- "${pattern}" /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
-        /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf \
-        | grep -vxF -- "${BUFFER_SYSCTL_FILE}" || true)"
     if [ -n "${others}" ]; then
         say "Note: ${key} is ${value:-unknown}, set in $(printf '%s' "${others}" | head -n 1)."
         say "The script leaves it. The server works with smaller socket buffers, but a fast"
@@ -305,13 +310,17 @@ for key in net.core.rmem_max net.core.wmem_max; do
         say "packets."
     fi
 done
-if [ -n "${buffer_lines}" ] \
-    && ! printf '%s' "${buffer_lines}" | cmp -s - "${BUFFER_SYSCTL_FILE}" 2>/dev/null; then
+if [ -z "${buffer_lines}" ]; then
+    rm -f -- "${BUFFER_SYSCTL_FILE}"
+elif ! printf '%s' "${buffer_lines}" | cmp -s - "${BUFFER_SYSCTL_FILE}" 2>/dev/null; then
     printf '%s' "${buffer_lines}" >"${BUFFER_SYSCTL_FILE}"
     chmod 0644 -- "${BUFFER_SYSCTL_FILE}"
 fi
 for key in ${raise_keys}; do
-    sysctl -q -w "${key}=${SOCKET_BUFFER}"
+    if ! sysctl -q -w "${key}=${SOCKET_BUFFER}"; then
+        say "Note: ${key} can't be changed here. The server works with smaller socket buffers,"
+        say "but a fast upload may lose a few packets."
+    fi
 done
 
 # Loaded by the service before it starts (ExecStartPre) and removed when it stops.

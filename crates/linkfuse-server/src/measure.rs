@@ -362,8 +362,8 @@ mod icmp {
             warn!(
                 error = %e,
                 "could not open a ping socket, so round-trip times for the PC are not \
-                 measured. The server's group must be in net.ipv4.ping_group_range: run \
-                 scripts/server-install.sh again"
+                 measured. The server's group must be in net.ipv4.ping_group_range. The install \
+                 script sets only an empty range: widen another one yourself, as docs/server.md says"
             );
             true
         }

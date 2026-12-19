@@ -7,8 +7,9 @@
 //!
 //! The table is bounded: at most `MAX_FLOWS` flows. A UDP flow is forgotten after
 //! `UDP_IDLE` without an upload, a TCP flow after `TCP_IDLE`; other protocols count as UDP.
-//! When the table is full, the flows that are idle too long go first, then the one used
-//! least recently.
+//! When the table is full, the flows that are idle too long go first, then an eighth of the
+//! table: the ones used least recently. So a full table is looked through once for many new
+//! flows, not for each one.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -20,6 +21,9 @@ use linkfuse_wire::frame::Flags;
 
 /// The most flows the table holds.
 pub(crate) const MAX_FLOWS: usize = 4096;
+
+/// How many flows a full table without idle ones drops at once.
+const EVICT: usize = MAX_FLOWS / 8;
 
 /// A UDP flow (or one of another protocol) is forgotten after this long without an upload.
 pub(crate) const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -62,6 +66,9 @@ impl Entry {
 #[derive(Debug, Default)]
 pub(crate) struct FlowTable {
     flows: HashMap<FlowKey, Entry>,
+    /// How often the whole table was looked through.
+    #[cfg(test)]
+    looks: usize,
 }
 
 impl FlowTable {
@@ -118,20 +125,30 @@ impl FlowTable {
         self.flows.len()
     }
 
-    /// Drops the idle flows, and when none was idle, the one used least recently.
+    /// Drops the idle flows. When that leaves less than `EVICT` free, the ones used least
+    /// recently go too, until that much is free: the next look at the whole table comes only
+    /// after `EVICT` new flows.
     fn make_room(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.looks += 1;
+        }
         self.flows
             .retain(|key, entry| !entry.is_idle(key.proto, now));
-        if self.flows.len() < MAX_FLOWS {
+        let drop = (self.flows.len() + EVICT).saturating_sub(MAX_FLOWS);
+        if drop == 0 {
             return;
         }
-        let oldest = self
+        let mut oldest: Vec<(Instant, FlowKey)> = self
             .flows
             .iter()
-            .min_by_key(|(_, entry)| entry.last)
-            .map(|(key, _)| *key);
-        if let Some(oldest) = oldest {
-            self.flows.remove(&oldest);
+            .map(|(key, entry)| (entry.last, *key))
+            .collect();
+        if drop < oldest.len() {
+            oldest.select_nth_unstable_by_key(drop, |&(last, _)| last);
+        }
+        for (_, key) in oldest.iter().take(drop) {
+            self.flows.remove(key);
         }
     }
 }
@@ -298,6 +315,42 @@ mod tests {
     }
 
     #[test]
+    fn a_full_table_is_not_looked_through_for_every_new_flow() {
+        let t0 = Instant::now();
+        let us = Duration::from_micros(1);
+        let mut t = FlowTable::new();
+        // Four times as many new flows as fit, none idle (a scan, or a busy file sharing app).
+        let flow = |i: u32| up(UDP, 1 + (i % 60_000) as u16, 443);
+        for i in 0..4 * MAX_FLOWS as u32 {
+            t.learn(&flow(i), Flags::BONDED, t0 + us * i);
+            assert!(t.len() <= MAX_FLOWS);
+        }
+        let expected = 3 * MAX_FLOWS / EVICT;
+        assert!(t.looks <= expected, "{} looks at the table, want {expected}", t.looks);
+        // What stays are the ones used last, without a gap.
+        let now = t0 + us * (4 * MAX_FLOWS as u32);
+        let kept = (0..4 * MAX_FLOWS as u32)
+            .filter(|&i| t.flows.contains_key(&upload_key(&flow(i)).expect("a flow")))
+            .collect::<Vec<_>>();
+        assert!(kept.len() >= MAX_FLOWS - EVICT, "{} kept", kept.len());
+        assert_eq!(kept.last(), Some(&(4 * MAX_FLOWS as u32 - 1)));
+        assert!(kept.windows(2).all(|w| w[1] == w[0] + 1));
+        // A flow in use stays, however old it is.
+        t.learn(&up(TCP, 9, 80), Flags::BONDED, now);
+        for i in 0..2 * MAX_FLOWS as u32 {
+            let at = now + us * i;
+            t.learn(&flow(i), Flags::BONDED, at);
+            if i % 1000 == 0 {
+                t.learn(&up(TCP, 9, 80), Flags::BONDED, at);
+            }
+        }
+        assert_eq!(
+            t.treatment(&down(TCP, 80, 9), now + us * (2 * MAX_FLOWS as u32)),
+            Flags::BONDED
+        );
+    }
+
+    #[test]
     fn flow_table_is_bounded_and_expires() {
         let t0 = Instant::now();
         let mut t = FlowTable::new();
@@ -312,7 +365,7 @@ mod tests {
             t.learn(&packet(UDP, CLIENT, port, host, 443), Flags::BONDED, now);
             assert!(t.len() <= MAX_FLOWS);
         }
-        assert_eq!(t.len(), MAX_FLOWS);
+        assert!(t.len() > MAX_FLOWS - EVICT, "{}", t.len());
         let end = t0 + ms * (MAX_FLOWS as u32 + 100);
         // The least recently used went first: the two first flows and the first new ones.
         assert_eq!(t.treatment(&down(TCP, 80, 1), end), Flags::NONE);

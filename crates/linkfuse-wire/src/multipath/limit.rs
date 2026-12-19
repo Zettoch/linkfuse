@@ -24,9 +24,16 @@
 //!
 //! The limit fails open:
 //! - Three cuts in a row while the rise does not fall: the queue is not ours (someone else's
-//!   traffic on the line). The limit goes, and no new one comes for a second.
+//!   traffic on the line, or jitter). The limit goes, and no new one comes for a second. Each
+//!   time that happens again the wait doubles, up to 30 s. It starts at a second again once a
+//!   limit has stayed for 10 s: then the cuts do help.
 //! - No report for a second while the path sends (the receiver stopped reporting), or a pause
 //!   of a second in sending: the limit goes. A new download starts without one.
+//!
+//! Jitter is not a queue. While there is a limit, a late report between two reports that are not
+//! late is the line's jitter: a queue would not come and go like that. The highest such rise
+//! of the last minute (50 ms at most) then counts as no rise, and a cut is only as deep as the
+//! rise above it.
 //!
 //! The limit is a token bucket of 5 ms. Bulk packets wait for its tokens. Interactive packets
 //! never wait for them while they stay within their own share: they take what they need and may
@@ -86,8 +93,21 @@ const NO_REPORT: Duration = Duration::from_secs(1);
 /// This many cuts in a row while the rise does not fall: the queue is not ours.
 const NO_EFFECT_CUTS: u8 = 3;
 
-/// After a limit went because the queue was not ours, no new one comes for this long.
+/// After a limit went because the queue was not ours, no new one comes for this long. It
+/// doubles with each such release, up to `MAX_RELEASE_HOLD`.
 const RELEASE_HOLD: Duration = Duration::from_secs(1);
+
+/// The longest time without a new limit after a release.
+const MAX_RELEASE_HOLD: Duration = Duration::from_secs(30);
+
+/// A limit that stayed this long helps: the next release holds for `RELEASE_HOLD` again.
+const HELPS_AFTER: Duration = Duration::from_secs(10);
+
+/// The line's jitter is learned again after this long without a higher late report.
+const JITTER_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most that counts as jitter, in microseconds.
+const MAX_JITTER_US: u32 = 50_000;
 
 /// The bucket holds this much of the limit.
 const BURST: Duration = Duration::from_millis(5);
@@ -97,6 +117,18 @@ const MAX_DEBT: Duration = Duration::from_millis(100);
 
 /// Far above any line. It only keeps the arithmetic in range.
 const MAX_LIMIT_BPS: u64 = 100_000_000_000;
+
+/// What the last busy report showed.
+#[derive(Debug, Clone, Copy, Default)]
+enum LastReport {
+    /// No rise.
+    Quiet,
+    /// A rise (in microseconds) right after a quiet report.
+    Late(u32),
+    /// A rise after another one, or nothing yet.
+    #[default]
+    Rising,
+}
 
 /// The delay limit of one path. Feed it every packet sent on the path (`on_sent`) and every
 /// report about the path (`on_report`); ask it when a packet may go (`ready_at`).
@@ -126,6 +158,14 @@ pub struct DelayLimit {
     first_cut_rise: u32,
     /// No new limit before this (`RELEASE_HOLD`).
     hold_until: Option<Instant>,
+    /// How long the last release held new limits off. `None`: the next one holds for
+    /// `RELEASE_HOLD`.
+    hold: Option<Duration>,
+    /// When the limit came, while there is one.
+    limited_since: Option<Instant>,
+    last: LastReport,
+    /// The line's jitter in microseconds, and when it was measured.
+    jitter: Option<(u32, Instant)>,
 }
 
 impl DelayLimit {
@@ -190,14 +230,29 @@ impl DelayLimit {
         if !busy {
             return;
         }
-        if r.owd_rise_us <= LIMIT_RISE_US {
+        let jitter = self.jitter_us(now);
+        if r.owd_rise_us <= jitter.max(LIMIT_RISE_US) {
+            let last = std::mem::replace(&mut self.last, LastReport::Quiet);
             self.rising = false;
             self.cuts = 0;
             if let Some(limit) = self.limit {
+                if let LastReport::Late(rise) = last
+                    && rise > jitter
+                {
+                    self.jitter = Some((rise.min(MAX_JITTER_US), now));
+                }
+                let helps = |t| now.saturating_duration_since(t) >= HELPS_AFTER;
+                if self.limited_since.is_some_and(helps) {
+                    self.hold = None;
+                }
                 self.set_limit(clamp(limit as f64 * RISE), now);
             }
             return;
         }
+        self.last = match self.last {
+            LastReport::Quiet => LastReport::Late(r.owd_rise_us),
+            LastReport::Late(_) | LastReport::Rising => LastReport::Rising,
+        };
         // Only the second rise in a row cuts: one late sample is not a queue.
         if !std::mem::replace(&mut self.rising, true) {
             return;
@@ -212,11 +267,15 @@ impl DelayLimit {
         if self.cuts >= NO_EFFECT_CUTS && r.owd_rise_us >= self.first_cut_rise {
             // The cuts did not shorten the queue: it is someone else's.
             self.forget();
-            self.hold_until = now.checked_add(RELEASE_HOLD);
+            let hold = self
+                .hold
+                .map_or(RELEASE_HOLD, |h| (h * 2).min(MAX_RELEASE_HOLD));
+            self.hold = Some(hold);
+            self.hold_until = now.checked_add(hold);
             return;
         }
         let from = self.limit.map_or(peak, |limit| (limit as f64).min(peak));
-        let new = clamp(from * cut(r.owd_rise_us, secs)).max(self.floor_bps(now));
+        let new = clamp(from * cut(r.owd_rise_us - jitter, secs)).max(self.floor_bps(now));
         self.set_limit(new, now);
         // The next cut needs two rising reports again: the samples lag the cut.
         self.rising = false;
@@ -251,9 +310,18 @@ impl DelayLimit {
                 .is_none_or(|t| now.saturating_duration_since(t) > NO_REPORT)
     }
 
-    /// Drops the limit and what led to it. The delivered rates stay: they are measurements.
+    /// The line's jitter, as far as it is known at `now`.
+    fn jitter_us(&self, now: Instant) -> u32 {
+        self.jitter
+            .filter(|&(_, at)| now.saturating_duration_since(at) < JITTER_WINDOW)
+            .map_or(0, |(us, _)| us)
+    }
+
+    /// Drops the limit and what led to it. The delivered rates and the jitter stay: they are
+    /// measurements.
     fn forget(&mut self) {
         self.limit = None;
+        self.limited_since = None;
         self.tokens = 0.0;
         self.filled = None;
         self.rising = false;
@@ -327,6 +395,7 @@ impl DelayLimit {
         } else {
             self.tokens = f64::MAX;
             self.filled = Some(now);
+            self.limited_since = Some(now);
         }
         self.limit = Some(limit);
         let speed = limit as f64 / 8.0;
@@ -636,6 +705,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Where `download` starts its noise. Each test runs on a thread of its own.
+        static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) };
+    }
+
     /// A small random number source for the tests (xorshift).
     struct Noise(u64);
 
@@ -666,7 +740,7 @@ mod tests {
         const PACKET: usize = 1400;
         let steps = secs * 1000;
         let cpu_per_ms = cpu as f64 / 8.0 / 1000.0;
-        let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
+        let mut noise = Noise(SEED.get());
         let mut since_report = 0.0;
         let (mut late_bytes, mut late_delay, mut late_steps) = (0.0, 0.0, 0u64);
         let mut lowest: Option<u64> = None;
@@ -737,9 +811,140 @@ mod tests {
         let mut l = DelayLimit::new();
         let mut line = Line::new(LINE);
         let (rate, delay_ms, _) =
-            download(&mut l, &mut line, Instant::now(), 2 * LINE, 10, 10_000.0);
+            download(&mut l, &mut line, Instant::now(), 2 * LINE, 60, 10_000.0);
         assert!(rate >= LINE as f64 * 0.9, "delivered {rate} bit/s");
         assert!(delay_ms <= 30.0, "mean queue delay {delay_ms} ms");
+    }
+
+    /// A minute of download with jitter, on lines of 30, 100 and 300 Mbit/s: at least `share`
+    /// of the line. The sender is faster than the line, so the queue is our own too. Returns
+    /// the highest mean queue delay, in ms. `seeds` runs with different noise per line.
+    fn jitter_costs_little(jitter_ms: f64, share: f64, seeds: u64) -> f64 {
+        let mut worst = 0.0_f64;
+        for bps in [30_000_000, 100_000_000, 300_000_000] {
+            for seed in 1..=seeds {
+                SEED.set(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let (mut l, mut line) = (DelayLimit::new(), Line::new(bps));
+                let t0 = Instant::now();
+                let (rate, delay_ms, _) =
+                    download(&mut l, &mut line, t0, 2 * bps, 60, jitter_ms * 1000.0);
+                let got = rate / bps as f64;
+                println!("0-{jitter_ms} ms, {bps} bit/s, seed {seed}: {got:.3}, {delay_ms:.1} ms");
+                assert!(
+                    got >= share,
+                    "0-{jitter_ms} ms at {bps} bit/s, seed {seed}: {got:.3} of the line"
+                );
+                worst = worst.max(delay_ms);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn jitter_up_to_10_ms_costs_at_most_a_tenth() {
+        let delay_ms = jitter_costs_little(10.0, 0.9, 4);
+        assert!(delay_ms <= 30.0, "mean queue delay {delay_ms} ms");
+    }
+
+    #[test]
+    fn jitter_up_to_20_ms_costs_little_and_our_own_queue_stays_short() {
+        let delay_ms = jitter_costs_little(20.0, 0.85, 4);
+        assert!(delay_ms <= 30.0, "mean queue delay {delay_ms} ms");
+    }
+
+    /// With more jitter the limit may go for up to 30 s at a time, and our own queue with it:
+    /// the speed comes first.
+    #[test]
+    fn jitter_up_to_30_and_50_ms_costs_little_speed() {
+        jitter_costs_little(30.0, 0.85, 4);
+        jitter_costs_little(50.0, 0.85, 4);
+    }
+
+    #[test]
+    fn jitter_on_a_path_that_is_not_full_costs_little() {
+        // The line could take 300 Mbit/s; the server sends only 150. The jitter is all there is.
+        for jitter_ms in [10.0, 20.0, 30.0, 50.0] {
+            let (mut l, mut line) = (DelayLimit::new(), Line::new(300_000_000));
+            let t0 = Instant::now();
+            let (rate, _, _) =
+                download(&mut l, &mut line, t0, 150_000_000, 60, jitter_ms * 1000.0);
+            println!("0-{jitter_ms} ms: {:.3} of the sender's speed", rate / 150e6);
+            assert!(rate >= 0.85 * 150e6, "0-{jitter_ms} ms: {rate} bit/s");
+        }
+    }
+
+    #[test]
+    fn the_jitter_is_forgotten_after_a_minute() {
+        let mut l = DelayLimit::new();
+        let mut now = limited(&mut l, Instant::now());
+        let busy = |l: &DelayLimit| l.limit_bps().map_or(per_step(300_000_000), per_step);
+        // A late report between two that are not: jitter of 20 ms.
+        for rise in [0, 20_000, 0] {
+            let bytes = busy(&l);
+            now = interval(&mut l, now, bytes, rise);
+        }
+        // So 20 ms no longer counts as a rise, and the limit goes up.
+        let before = l.limit_bps();
+        for _ in 0..4 {
+            let bytes = busy(&l);
+            now = interval(&mut l, now, bytes, 20_000);
+        }
+        assert!(l.limit_bps() > before);
+        // A cut is as deep as the rise above the jitter: 30 ms cuts 10 %.
+        let before = l.limit_bps().expect("a limit");
+        for _ in 0..2 {
+            now = interval(&mut l, now, per_step(before), 30_000);
+        }
+        let after = l.limit_bps().expect("a limit");
+        assert!((after as f64 / before as f64 - 0.9).abs() < 0.01, "{before} to {after}");
+        // The next download knows it, but not the one after a minute: 20 ms is a rise again.
+        for (pause, limited) in [(2, false), (61, true)] {
+            now += Duration::from_secs(pause);
+            for _ in 0..4 {
+                now = interval(&mut l, now, per_step(300_000_000), 20_000);
+            }
+            assert_eq!(l.limit_bps().is_some(), limited, "after {pause} s");
+        }
+    }
+
+    #[test]
+    fn the_wait_after_a_release_doubles_until_a_limit_helps() {
+        /// Reports with a steady rise until a limit came and went. Returns the time from the
+        /// start to the new limit, in reports, and the end.
+        fn until_released(l: &mut DelayLimit, mut now: Instant) -> (u32, Instant) {
+            let mut waited = 0;
+            while l.limit_bps().is_none() {
+                now = interval(l, now, per_step(100_000_000), 80_000);
+                waited += 1;
+                assert!(waited < 1000, "no limit came");
+            }
+            while let Some(limit) = l.limit_bps() {
+                now = interval(l, now, per_step(limit), 80_000);
+            }
+            (waited, now)
+        }
+        let mut l = DelayLimit::new();
+        let (_, mut now) = until_released(&mut l, Instant::now());
+        // In reports, every 100 ms.
+        for expected in [10, 20, 40, 80, 160, 300, 300] {
+            let (waited, end) = until_released(&mut l, now);
+            assert!(waited.abs_diff(expected) <= 1, "{waited}, want {expected}");
+            now = end;
+        }
+        // A new limit stays for 10 s, as the rise falls again and again: it helps.
+        while l.limit_bps().is_none() {
+            now = interval(&mut l, now, per_step(100_000_000), 80_000);
+        }
+        for i in 0..105 {
+            let limit = l.limit_bps().expect("a limit");
+            let rise = if i % 3 == 0 { 0 } else { 10_000 };
+            now = interval(&mut l, now, per_step(limit), rise);
+        }
+        while let Some(limit) = l.limit_bps() {
+            now = interval(&mut l, now, per_step(limit), 80_000);
+        }
+        let (waited, _) = until_released(&mut l, now);
+        assert!(waited.abs_diff(10) <= 1, "{waited}");
     }
 
     #[test]

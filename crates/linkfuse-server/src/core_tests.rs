@@ -219,6 +219,12 @@ fn ipv4(tag: u8) -> Vec<u8> {
     ipv4_from(CLIENT_IP, 28, tag)
 }
 
+/// A packet from the client's inner address, too big to be interactive: it may wait in the
+/// reorder buffer.
+fn big(tag: u8) -> Vec<u8> {
+    ipv4_from(CLIENT_IP, 200, tag)
+}
+
 /// Waits until the server handled everything sent before on `sock`: a keepalive comes back.
 /// Datagrams and device packets reach the server by different ways, so their order is not
 /// fixed without this.
@@ -3285,6 +3291,15 @@ mod features {
             (action, written)
         }
 
+        /// Bonded data comes on two paths, path 0 (A) and path 1 (B). Only then may a bonded
+        /// upload wait for a lower counter.
+        fn bond_two_paths(&mut self) {
+            for (path, from) in [(0, A), (1, B)] {
+                let d = self.data(path, Flags::BONDED, &big(0));
+                assert_eq!(self.feed(&d, from), (Action::Nothing, vec![big(0)]));
+            }
+        }
+
         /// The timer, as the loop runs it: where a report goes, and the packets for the device.
         fn timer(&mut self) -> (Option<SocketAddr>, Vec<Vec<u8>>) {
             let to = self.server.on_timer(self.now());
@@ -3558,23 +3573,45 @@ mod features {
     fn bonded_uploads_are_reordered_before_the_device() {
         let mut b = Bare::new();
         b.hello(A, 0);
-        let [d1, d2, d3] = [1, 2, 3].map(|t| b.data(0, Flags::BONDED, &ipv4(t)));
+        b.bond_two_paths();
+        let [d1, d2, d3] = [1, 2, 3].map(|t| b.data(0, Flags::BONDED, &big(t)));
         assert_eq!(b.feed(&d3, A), (Action::Nothing, vec![]));
-        assert_eq!(b.feed(&d1, A), (Action::Nothing, vec![ipv4(1)]));
-        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![ipv4(2), ipv4(3)]));
+        assert_eq!(b.feed(&d1, A), (Action::Nothing, vec![big(1)]));
+        assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![big(2), big(3)]));
         // A gap that is never filled: the packet above it waits 50 ms, then goes.
-        let _lost = b.data(0, Flags::BONDED, &ipv4(4));
-        let d5 = b.data(0, Flags::BONDED, &ipv4(5));
+        let _lost = b.data(0, Flags::BONDED, &big(4));
+        let d5 = b.data(0, Flags::BONDED, &big(5));
         assert_eq!(b.feed(&d5, A), (Action::Nothing, vec![]));
         assert_eq!(b.server.next_wake(), Some(b.start + ms(50)));
         b.at(49);
         assert_eq!(b.timer(), (None, vec![]));
         b.at(50);
-        assert_eq!(b.timer(), (None, vec![ipv4(5)]));
-        // An upload without BONDED is never held, even above a gap.
-        let _lost = b.data(0, Flags::BONDED, &ipv4(6));
-        let d7 = b.data(0, Flags::NONE, &ipv4(7));
-        assert_eq!(b.feed(&d7, A), (Action::Device, vec![ipv4(7)]));
+        assert_eq!(b.timer(), (None, vec![big(5)]));
+        // An upload without BONDED is never held, even above a gap, nor is a small bonded one.
+        let _lost = b.data(0, Flags::BONDED, &big(6));
+        let d7 = b.data(0, Flags::NONE, &big(7));
+        assert_eq!(b.feed(&d7, A), (Action::Device, vec![big(7)]));
+        let d8 = b.data(0, Flags::BONDED, &ipv4(8));
+        assert_eq!(b.feed(&d8, A), (Action::Nothing, vec![ipv4(8)]));
+    }
+
+    /// A path check on the slower path (B) is still on its way. It has a lower counter than the
+    /// bonded packets sent after it on path 0, and they do not wait for it.
+    #[test]
+    fn bonded_uploads_on_one_path_do_not_wait_for_a_path_check_on_another() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        let check = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k");
+        assert_eq!(b.feed(&check, B), (Action::Send(B), vec![]));
+        let first = b.data(0, Flags::BONDED, &big(1));
+        assert_eq!(b.feed(&first, A), (Action::Nothing, vec![big(1)]));
+        let check = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k");
+        let ping = b.data(0, Flags::BONDED, &ipv4(2));
+        let bulk = b.data(0, Flags::BONDED, &big(3));
+        assert_eq!(b.feed(&ping, A), (Action::Nothing, vec![ipv4(2)]));
+        assert_eq!(b.feed(&bulk, A), (Action::Nothing, vec![big(3)]));
+        assert_eq!(b.server.uploads.reorder.next_deadline(), None);
+        assert_eq!(b.feed(&check, B), (Action::Send(B), vec![]));
     }
 
     /// Datagrams that carry no data packet (keepalives, control messages) fill their gap.
@@ -3582,10 +3619,11 @@ mod features {
     fn a_keepalive_fills_its_gap_in_the_order() {
         let mut b = Bare::new();
         b.hello(A, 0);
+        b.bond_two_paths();
         let k = b.seal(Kind::Keepalive, 0, Flags::NONE, b"k");
-        let d = b.data(0, Flags::BONDED, &ipv4(1));
+        let d = b.data(0, Flags::BONDED, &big(1));
         assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
-        assert_eq!(b.feed(&k, A), (Action::Send(A), vec![ipv4(1)]));
+        assert_eq!(b.feed(&k, A), (Action::Send(A), vec![big(1)]));
     }
 
     /// A rekey while bonded uploads are held (Review Focus 2): the old session's held packets
@@ -3595,22 +3633,24 @@ mod features {
     fn a_new_session_resets_the_reorder() {
         let mut b = Bare::new();
         b.hello(A, 0);
-        let d1 = b.data(0, Flags::BONDED, &ipv4(1));
-        let d2 = b.data(0, Flags::BONDED, &ipv4(2));
+        b.bond_two_paths();
+        let d1 = b.data(0, Flags::BONDED, &big(1));
+        let d2 = b.data(0, Flags::BONDED, &big(2));
         assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
         // The client rekeys and uses the new session at once; its counters start at 0 again.
         let now = b.now();
         b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
-        let [e0, e1, e2] = [10, 11, 12].map(|t| b.data(0, Flags::BONDED, &ipv4(t)));
+        let [e0, e1, e2] =
+            [(0, 10), (0, 11), (1, 12)].map(|(path, t)| b.data(path, Flags::BONDED, &big(t)));
         assert_eq!(counter_of(&e0), 0);
-        assert_eq!(b.feed(&e0, A), (Action::Nothing, vec![ipv4(2), ipv4(10)]));
+        assert_eq!(b.feed(&e0, A), (Action::Nothing, vec![big(2), big(10)]));
         assert_eq!(b.server.uploads.reorder.next_deadline(), None);
         // The old session is gone: its late packet and a copy of the held one are refused.
         assert_eq!(b.feed(&d1, A), (Action::Nothing, vec![]));
         assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
         // The new session is put in order by its own counters.
-        assert_eq!(b.feed(&e2, A), (Action::Nothing, vec![]));
-        assert_eq!(b.feed(&e1, A), (Action::Nothing, vec![ipv4(11), ipv4(12)]));
+        assert_eq!(b.feed(&e2, B), (Action::Nothing, vec![]));
+        assert_eq!(b.feed(&e1, A), (Action::Nothing, vec![big(11), big(12)]));
         assert_eq!(b.server.features, Some(Features::ALL_08));
     }
 
@@ -3619,12 +3659,13 @@ mod features {
     fn held_uploads_are_delivered_when_the_session_expires() {
         let mut b = Bare::new();
         b.hello(A, 0);
-        let _lost = b.data(0, Flags::BONDED, &ipv4(1));
-        let d2 = b.data(0, Flags::BONDED, &ipv4(2));
+        b.bond_two_paths();
+        let _lost = b.data(0, Flags::BONDED, &big(1));
+        let d2 = b.data(0, Flags::BONDED, &big(2));
         assert_eq!(b.feed(&d2, A), (Action::Nothing, vec![]));
         b.at(180_000);
         b.server.drop_expired(b.now());
-        assert_eq!(std::mem::take(&mut b.server.released), vec![ipv4(2)]);
+        assert_eq!(std::mem::take(&mut b.server.released), vec![big(2)]);
         assert_eq!(b.server.next_wake(), None);
     }
 
@@ -3824,16 +3865,20 @@ mod features {
                 features: Features::ALL_08
             })
         );
-        let mut lost = Vec::new();
-        s.sealer()
-            .seal_flagged(Kind::Data, 0, Flags::BONDED, &ipv4(1), &mut lost)
-            .expect("seal");
-        let mut d = Vec::new();
-        s.sealer()
-            .seal_flagged(Kind::Data, 0, Flags::BONDED, &ipv4(2), &mut d)
-            .expect("seal");
-        sock.send_to(&d, h.addr).await.expect("send");
-        assert_eq!(h.dev.next_written(ARRIVE).await, Some(ipv4(2)));
+        // Bonded data on two paths. Then one datagram is lost: the next one waits for it.
+        let phone = h.socket().await;
+        for (path, tag) in [(1, 1), (0, 2), (0, 3), (0, 4)] {
+            let mut d = Vec::new();
+            s.sealer()
+                .seal_flagged(Kind::Data, path, Flags::BONDED, &big(tag), &mut d)
+                .expect("seal");
+            if tag == 3 {
+                continue;
+            }
+            let from = if path == 1 { &phone } else { &sock };
+            from.send_to(&d, h.addr).await.expect("send");
+            assert_eq!(h.dev.next_written(ARRIVE).await, Some(big(tag)));
+        }
         let mut reports = 0;
         while let Some(d) = recv_within(&sock, ms(500)).await {
             let o = s.open_flagged(&d, &mut plain, true).expect("it opens");

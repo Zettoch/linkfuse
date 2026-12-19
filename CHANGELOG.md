@@ -15,8 +15,9 @@ and a benchmark in Docker; tests on real connections are still to come.
   than the best one are left out. A link with a daily cap takes part only with *Use for bonding*
   on, and carries bonded traffic only while the others are full. One single download seldom uses
   it when the main line can carry that download alone. Lines that drop packets over their speed
-  instead of queueing them count as full too. Switch it on in *Settings → Tunnel* or in the tray
-  menu. In the simulation, one download over two 20 Mbit/s lines ran at 33
+  instead of queueing them count as full too. Packets wait to be put in order only while more
+  than one link carries bonded data, and small packets never do. Switch it on in *Settings →
+  Tunnel* or in the tray menu. In the simulation, one download over two 20 Mbit/s lines ran at 33
   to 34 Mbit/s; one line alone gave 18.
 - **Games**: a list of games, each with a route: *Automatic* (measured while you play),
   *Always direct* or *Always through the server*. Their packets go first in the tunnel (mainly

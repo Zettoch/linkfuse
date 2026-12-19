@@ -1338,7 +1338,7 @@ impl Server {
         }
 
         let action = match opened.kind {
-            Kind::Data => self.on_data(&opened, now),
+            Kind::Data => self.on_data(&opened, arrived, now),
             Kind::Keepalive => {
                 self.note(opened.counter, now);
                 // With `PRIORITY` the answer carries our send time too: the PC times the
@@ -1393,9 +1393,9 @@ impl Server {
         action
     }
 
-    /// A data packet that authenticated: to the device if its addresses are allowed. A bonded
-    /// one waits in the reorder buffer; it goes out in `released`.
-    fn on_data(&mut self, opened: &Opened, now: Instant) -> Action {
+    /// A data packet that authenticated and came on path `arrived`: to the device if its
+    /// addresses are allowed. A bonded one goes through the reorder buffer, out in `released`.
+    fn on_data(&mut self, opened: &Opened, arrived: Option<u8>, now: Instant) -> Action {
         let allowed = match ipv4_addresses(&self.plain) {
             Some((src, _)) if !self.client_inner.contains(src) => {
                 debug!("dropped a data packet: its source is not the client's address");
@@ -1429,9 +1429,16 @@ impl Server {
                 .pop()
                 .unwrap_or_else(|| Vec::with_capacity(MAX_DATAGRAM));
             let packet = std::mem::replace(&mut self.plain, spare);
-            self.uploads
-                .reorder
-                .push(opened.counter, true, packet, now, &mut self.released);
+            // Only a copy can come from an address that is no path: then the path it names.
+            let path = arrived.unwrap_or(opened.path);
+            self.uploads.reorder.push(
+                opened.counter,
+                path,
+                opened.flags,
+                packet,
+                now,
+                &mut self.released,
+            );
             Action::Nothing
         } else {
             self.note(opened.counter, now);

@@ -54,7 +54,9 @@ use linkfuse_wire::keepalive;
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::multipath::scheduler::{PathView, Send as Route};
 use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer, Scheduler, SentLog};
-use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, Session, SessionError, TAG_LEN};
+use linkfuse_wire::session::{
+    Initiator, MAX_INNER, Opened, Rotating, Session, SessionError, TAG_LEN,
+};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -684,16 +686,16 @@ impl DownReorder {
 
     fn push(
         &mut self,
-        session: u32,
-        counter: u64,
-        bonded: bool,
+        opened: &Opened,
+        path: u8,
         packet: Vec<u8>,
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
         self.expire(now);
-        self.enter(session, out);
-        self.buf.push(counter, bonded, packet, now, out);
+        self.enter(opened.session, out);
+        self.buf
+            .push(opened.counter, path, opened.flags, packet, now, out);
         self.settle(out);
     }
 
@@ -1256,16 +1258,9 @@ impl Client {
                     self.need_path_active(now);
                 }
                 if flags_ok {
-                    let bonded = opened.flags.contains(Flags::BONDED);
                     let packet = self.plain.clone();
-                    self.reorder.push(
-                        opened.session,
-                        opened.counter,
-                        bonded,
-                        packet,
-                        now,
-                        &mut self.delivered,
-                    );
+                    self.reorder
+                        .push(&opened, id, packet, now, &mut self.delivered);
                 } else {
                     self.delivered.push(self.plain.clone());
                 }
@@ -2602,9 +2597,11 @@ mod tests {
         want.sort();
         assert_eq!(written, want, "each once, the copy dropped");
 
-        // Down: the replies. The bonded flow's go over both paths and come out in order.
+        // Down: the replies. The bonded flow's go over both paths and come out in order, once
+        // each path has carried some: nothing waits for the first packet on the second path.
         let echo_reply = udp_packet(PEER, CLIENT, ECHO_PORT, 5001, b"pong");
         lb.device.inject(&echo_reply).await.expect("inject");
+        const FIRST: usize = 20;
         let replies: Vec<Vec<u8>> = (0..200u16)
             .map(|i| {
                 udp_packet(
@@ -2620,7 +2617,13 @@ mod tests {
         let mut next = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
         while got.len() < replies.len() + 1 && Instant::now() < deadline {
-            while next < replies.len() && lb.device.pending() < 64 {
+            // The others follow when the first ones and the echo have arrived.
+            let end = if got.len() > FIRST {
+                replies.len()
+            } else {
+                FIRST
+            };
+            while next < end && lb.device.pending() < 64 {
                 lb.device.inject(&replies[next]).await.expect("inject");
                 next += 1;
             }
@@ -2642,8 +2645,10 @@ mod tests {
             1,
             "the echo once"
         );
-        let bonded_got: Vec<Vec<u8>> = got.into_iter().filter(|p| *p != echo_reply).collect();
-        assert_eq!(bonded_got, replies, "all, in order");
+        let mut bonded_got: Vec<Vec<u8>> = got.into_iter().filter(|p| *p != echo_reply).collect();
+        assert_eq!(bonded_got.len(), replies.len(), "all");
+        bonded_got[..FIRST].sort();
+        assert!(bonded_got == replies, "in order once both paths carry data");
         assert!(
             c.paths.iter().all(|p| p.received_bytes > 100_000),
             "both paths carried the download: {:?}",

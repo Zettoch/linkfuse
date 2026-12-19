@@ -2,13 +2,20 @@
 //!
 //! Bonded packets of one session travel over several paths with different delays, so they
 //! arrive out of order. The receiver puts them back in order by the session's counter before
-//! it delivers them. A packet that is not bonded is never held.
+//! it delivers them. These packets are never held:
 //!
-//! A bonded packet waits until every lower counter since the last release has been seen (as a
-//! packet or as a note), or until it has waited the hold. Then it goes out, and with it every
-//! held packet below it, in counter order. The gaps below it are given up: a packet that fills
-//! one later is late and goes out at once. The replay window has accepted it, so it is never
-//! dropped, and no packet comes out twice.
+//! - One that is not bonded.
+//! - An interactive one (`scheduler::classify`): it matters more that it is early than that it
+//!   is in order.
+//! - Any packet while bonded data comes on one path only (`SPREAD_FOR`). That path keeps its
+//!   order. Path checks and control messages take counters of the same session and may go over a
+//!   slower path, but nothing has to wait for them.
+//!
+//! Any other bonded packet waits until every lower counter since the last release has been seen
+//! (as a packet or as a note), or until it has waited the hold. Then it goes out, and with it
+//! every held packet below it, in counter order. The gaps below it are given up: a packet that
+//! fills one later is late and goes out at once. The replay window has accepted it, so it is
+//! never dropped, and no packet comes out twice.
 //!
 //! Memory is bounded: at most `max_packets` held packets (over it, the oldest go out), and the
 //! buffer spans at most `replay::WINDOW` counters. A counter more than that below the newest one
@@ -17,10 +24,15 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use super::scheduler::{Class, classify};
+use crate::frame::Flags;
 use crate::replay::WINDOW;
 
 /// The most counters the buffer spans, from the lowest gap to the newest counter.
 const SPAN: u64 = WINDOW;
+
+/// A bonded packet waits only if bonded data also came on another path within this long.
+const SPREAD_FOR: Duration = Duration::from_secs(1);
 
 /// What the buffer knows about one counter above the last release.
 enum Slot {
@@ -48,6 +60,8 @@ pub struct ReorderBuffer {
     order: VecDeque<(Instant, u64)>,
     /// How many `Slot::Held` the ring has.
     held: usize,
+    /// The two paths that bonded data came on last, and when. The last one is first.
+    paths: [Option<(u8, Instant)>; 2],
 }
 
 impl std::fmt::Debug for ReorderBuffer {
@@ -73,6 +87,7 @@ impl ReorderBuffer {
             ring: VecDeque::new(),
             order: VecDeque::new(),
             held: 0,
+            paths: [None; 2],
         }
     }
 
@@ -82,17 +97,22 @@ impl ReorderBuffer {
         self.hold = hold.min(self.max_hold);
     }
 
-    /// Takes the packet with `counter`, after the replay window accepted it. Puts in `out`
-    /// what can be delivered now: the packet itself unless it is bonded and waits for a gap,
-    /// the held packets it frees, and those whose hold ran out by `now`.
+    /// Takes the packet with `counter` and `flags` that came on `path`, after the replay window
+    /// accepted it. Puts in `out` what can be delivered now: the packet itself unless it must
+    /// wait for a gap (see the module text), the held packets it frees, and those whose hold ran
+    /// out by `now`.
     pub fn push(
         &mut self,
         counter: u64,
-        bonded: bool,
+        path: u8,
+        flags: Flags,
         packet: Vec<u8>,
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
+        let may_wait = flags.contains(Flags::BONDED)
+            && self.data_is_spread(path, now)
+            && classify(&packet, flags) == Class::Bulk;
         match self.index(counter, out) {
             // Late: its counter was released or given up already.
             None => out.push(packet),
@@ -101,7 +121,7 @@ impl ReorderBuffer {
                 let missing = matches!(slot, Slot::Missing);
                 // A counter seen before is never held. The replay window stops such a
                 // duplicate; if one comes anyway, it is delivered like a late packet.
-                let wait = bonded && i > 0 && missing;
+                let wait = may_wait && i > 0 && missing;
                 if wait {
                     *slot = Slot::Held(packet);
                     self.held += 1;
@@ -173,8 +193,8 @@ impl ReorderBuffer {
         self.order.clear();
     }
 
-    /// Forgets every counter, for a new session: its counters start again at 0. When the
-    /// session changes, callers must call `flush` first, so no held packet is lost. A debug
+    /// Forgets every counter and path, for a new session: its counters start again at 0. When
+    /// the session changes, callers must call `flush` first, so no held packet is lost. A debug
     /// build panics if packets are still held.
     pub fn reset(&mut self) {
         debug_assert!(self.held == 0, "flush before reset");
@@ -182,6 +202,17 @@ impl ReorderBuffer {
         self.ring.clear();
         self.order.clear();
         self.held = 0;
+        self.paths = [None; 2];
+    }
+
+    /// Notes bonded data that came on `path` at `now`. True when bonded data also came on
+    /// another path within the last `SPREAD_FOR`.
+    fn data_is_spread(&mut self, path: u8, now: Instant) -> bool {
+        let last = self.paths[0].replace((path, now));
+        if last.is_some_and(|(p, _)| p != path) {
+            self.paths[1] = last;
+        }
+        self.paths[1].is_some_and(|(_, at)| now.saturating_duration_since(at) <= SPREAD_FOR)
     }
 
     /// The ring index of `counter`, or `None` when it is late. Gives up the gaps a counter
@@ -318,9 +349,29 @@ mod tests {
         ReorderBuffer::new(MAX_HOLD, MAX_HELD)
     }
 
+    /// A buffer that gets bonded data on two paths at `now`, so a bonded packet on any path may
+    /// wait for the next second.
+    fn spread_buffer(now: Instant) -> ReorderBuffer {
+        let mut b = buffer();
+        spread(&mut b, now);
+        b
+    }
+
+    fn spread(b: &mut ReorderBuffer, now: Instant) {
+        b.data_is_spread(8, now);
+        b.data_is_spread(9, now);
+    }
+
     /// A packet whose bytes are its counter, so tests can read back what came out.
     fn pkt(counter: u64) -> Vec<u8> {
         counter.to_be_bytes().to_vec()
+    }
+
+    /// A small IPv4 packet, as a ping: interactive.
+    fn ping() -> Vec<u8> {
+        let mut p = vec![0; 60];
+        p[0] = 0x45;
+        p
     }
 
     /// The counters of the packets in `out`, and `out` emptied.
@@ -333,10 +384,10 @@ mod tests {
     #[test]
     fn in_order_passes_straight_through() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
         for c in 0..10 {
-            b.push(c, true, pkt(c), t0, &mut out);
+            b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
             assert_eq!(take(&mut out), vec![c]);
             assert_eq!(b.next_deadline(), None);
         }
@@ -345,30 +396,30 @@ mod tests {
     #[test]
     fn a_gap_holds_until_filled() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
         for c in [3, 1, 2] {
-            b.push(c, true, pkt(c), t0, &mut out);
+            b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
         }
         assert!(out.is_empty(), "held behind the gap at 0");
         assert_eq!(b.next_deadline(), Some(t0 + MAX_HOLD));
-        b.push(0, true, pkt(0), t0 + MS, &mut out);
+        b.push(0, 0, Flags::BONDED, pkt(0), t0 + MS, &mut out);
         assert_eq!(take(&mut out), vec![0, 1, 2, 3]);
         assert_eq!(b.next_deadline(), None);
-        b.push(4, true, pkt(4), t0 + MS, &mut out);
+        b.push(4, 0, Flags::BONDED, pkt(4), t0 + MS, &mut out);
         assert_eq!(take(&mut out), vec![4]);
     }
 
     #[test]
     fn a_gap_is_given_up_after_hold() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         b.set_hold(30 * MS);
         let mut out = Vec::new();
-        b.push(1, true, pkt(1), t0, &mut out);
-        b.push(2, true, pkt(2), t0 + 10 * MS, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
+        b.push(2, 0, Flags::BONDED, pkt(2), t0 + 10 * MS, &mut out);
         // A second gap at 4.
-        b.push(5, true, pkt(5), t0 + 20 * MS, &mut out);
+        b.push(5, 0, Flags::BONDED, pkt(5), t0 + 20 * MS, &mut out);
         assert_eq!(b.next_deadline(), Some(t0 + 30 * MS));
         b.poll(t0 + 29 * MS, &mut out);
         assert!(out.is_empty(), "not before 30 ms");
@@ -380,7 +431,7 @@ mod tests {
         );
         // 5 still waits for 3 and 4, until 30 ms after it came.
         assert_eq!(b.next_deadline(), Some(t0 + 50 * MS));
-        b.push(3, true, pkt(3), t0 + 40 * MS, &mut out);
+        b.push(3, 0, Flags::BONDED, pkt(3), t0 + 40 * MS, &mut out);
         assert_eq!(take(&mut out), vec![3]);
         b.poll(t0 + 49 * MS, &mut out);
         assert!(out.is_empty());
@@ -388,9 +439,9 @@ mod tests {
         assert_eq!(take(&mut out), vec![5]);
         assert_eq!(b.next_deadline(), None);
         // A late packet is delivered at once, never dropped.
-        b.push(0, true, pkt(0), t0 + 60 * MS, &mut out);
+        b.push(0, 0, Flags::BONDED, pkt(0), t0 + 60 * MS, &mut out);
         assert_eq!(take(&mut out), vec![0]);
-        b.push(4, true, pkt(4), t0 + 60 * MS, &mut out);
+        b.push(4, 0, Flags::BONDED, pkt(4), t0 + 60 * MS, &mut out);
         assert_eq!(take(&mut out), vec![4]);
     }
 
@@ -399,18 +450,19 @@ mod tests {
         let t0 = Instant::now();
         let mut b = ReorderBuffer::new(40 * MS, MAX_HELD);
         b.set_hold(Duration::from_secs(5));
+        spread(&mut b, t0);
         let mut out = Vec::new();
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         assert_eq!(b.next_deadline(), Some(t0 + 40 * MS));
     }
 
     #[test]
     fn zero_hold_never_holds() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         b.set_hold(Duration::ZERO);
         let mut out = Vec::new();
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         assert_eq!(take(&mut out), vec![1]);
         assert_eq!(b.next_deadline(), None);
     }
@@ -418,31 +470,118 @@ mod tests {
     #[test]
     fn non_bonded_never_waits() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
-        b.push(3, false, pkt(3), t0, &mut out);
+        b.push(3, 0, Flags::NONE, pkt(3), t0, &mut out);
         assert_eq!(take(&mut out), vec![3], "out at once, despite the gaps");
         assert_eq!(b.next_deadline(), None, "nothing held");
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         assert!(out.is_empty(), "bonded 1 waits for 0");
-        b.push(0, false, pkt(0), t0, &mut out);
+        b.push(0, 0, Flags::NONE, pkt(0), t0, &mut out);
         assert_eq!(
             take(&mut out),
             vec![0, 1],
             "plain 0 fills the gap and frees 1"
         );
-        b.push(2, true, pkt(2), t0, &mut out);
+        b.push(2, 0, Flags::BONDED, pkt(2), t0, &mut out);
         assert_eq!(take(&mut out), vec![2], "3 was seen, so nothing waits");
-        b.push(4, true, pkt(4), t0, &mut out);
+        b.push(4, 0, Flags::BONDED, pkt(4), t0, &mut out);
         assert_eq!(take(&mut out), vec![4]);
+    }
+
+    #[test]
+    fn data_on_one_path_never_waits() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        // Home (0) carries the data. Counter 1 is a path check on the phone (1), still on its
+        // way, and 4 is lost.
+        for c in [0, 2, 3, 5, 6] {
+            b.push(c, 0, Flags::BONDED, pkt(c), t0 + MS * c as u32, &mut out);
+            assert_eq!(take(&mut out), vec![c], "at once");
+            assert_eq!(b.next_deadline(), None);
+        }
+        b.note(1, t0 + 30 * MS, &mut out);
+        assert!(out.is_empty());
+        // Plain data on the phone changes nothing.
+        b.push(7, 1, Flags::NONE, pkt(7), t0 + 31 * MS, &mut out);
+        b.push(9, 0, Flags::BONDED, pkt(9), t0 + 32 * MS, &mut out);
+        assert_eq!(take(&mut out), vec![7, 9]);
+    }
+
+    #[test]
+    fn data_on_two_paths_waits_until_one_is_silent_for_a_second() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        b.push(0, 0, Flags::BONDED, pkt(0), t0, &mut out);
+        b.push(1, 1, Flags::BONDED, pkt(1), t0, &mut out);
+        assert_eq!(take(&mut out), vec![0, 1]);
+        // 2 is missing: held on either path, as long as the other one had data.
+        b.push(3, 0, Flags::BONDED, pkt(3), t0 + MS, &mut out);
+        b.push(4, 1, Flags::BONDED, pkt(4), t0 + 2 * MS, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(b.next_deadline(), Some(t0 + MS + MAX_HOLD));
+        b.push(2, 1, Flags::BONDED, pkt(2), t0 + 10 * MS, &mut out);
+        assert_eq!(take(&mut out), vec![2, 3, 4]);
+        // The last data on path 1 is 1 s old: it still counts. A moment later it does not, but
+        // what is held keeps waiting.
+        let t = t0 + 1010 * MS;
+        b.push(6, 0, Flags::BONDED, pkt(6), t, &mut out);
+        assert!(out.is_empty());
+        b.push(8, 0, Flags::BONDED, pkt(8), t + MS, &mut out);
+        assert_eq!(take(&mut out), vec![8]);
+        assert_eq!(b.next_deadline(), Some(t + MAX_HOLD));
+        b.push(5, 0, Flags::BONDED, pkt(5), t + 2 * MS, &mut out);
+        assert_eq!(take(&mut out), vec![5, 6]);
+    }
+
+    #[test]
+    fn interactive_packets_never_wait() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        b.push(0, 0, Flags::BONDED, pkt(0), t0, &mut out);
+        b.push(1, 1, Flags::BONDED, pkt(1), t0, &mut out);
+        out.clear();
+        // 2 is missing. A small packet, and a big one of a listed game.
+        b.push(3, 0, Flags::BONDED, ping(), t0, &mut out);
+        assert_eq!(std::mem::take(&mut out), vec![ping()]);
+        let game = Flags::BONDED.union(Flags::INTERACTIVE);
+        b.push(4, 0, game, pkt(4), t0, &mut out);
+        assert_eq!(take(&mut out), vec![4]);
+        assert_eq!(b.next_deadline(), None);
+        // Their counters are seen: 5 waits for 2 alone.
+        b.push(5, 0, Flags::BONDED, pkt(5), t0, &mut out);
+        assert!(out.is_empty());
+        b.note(2, t0, &mut out);
+        assert_eq!(take(&mut out), vec![5]);
+    }
+
+    #[test]
+    fn reset_forgets_the_paths_and_flush_does_not() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        b.push(0, 0, Flags::BONDED, pkt(0), t0, &mut out);
+        b.push(1, 1, Flags::BONDED, pkt(1), t0, &mut out);
+        b.flush(&mut out);
+        out.clear();
+        b.push(3, 0, Flags::BONDED, pkt(3), t0, &mut out);
+        assert!(out.is_empty(), "path 1 still counts");
+        b.flush(&mut out);
+        b.reset();
+        out.clear();
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
+        assert_eq!(take(&mut out), vec![1], "no other path yet");
     }
 
     #[test]
     fn notes_fill_gaps() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
-        b.push(2, true, pkt(2), t0, &mut out);
+        b.push(2, 0, Flags::BONDED, pkt(2), t0, &mut out);
         b.note(0, t0, &mut out);
         assert!(out.is_empty(), "1 is still missing");
         b.note(1, t0, &mut out);
@@ -452,9 +591,9 @@ mod tests {
         assert!(out.is_empty());
         // A note ahead counts as seen.
         b.note(4, t0, &mut out);
-        b.push(3, true, pkt(3), t0, &mut out);
+        b.push(3, 0, Flags::BONDED, pkt(3), t0, &mut out);
         assert_eq!(take(&mut out), vec![3]);
-        b.push(5, true, pkt(5), t0, &mut out);
+        b.push(5, 0, Flags::BONDED, pkt(5), t0, &mut out);
         assert_eq!(take(&mut out), vec![5]);
         assert_eq!(b.next_deadline(), None);
     }
@@ -462,15 +601,15 @@ mod tests {
     #[test]
     fn memory_bound_releases_the_oldest() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
         // Gaps at 0 and 2: 1 and 3..=1025 are held, 1,024 packets.
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         for c in 3..=1025 {
-            b.push(c, true, pkt(c), t0, &mut out);
+            b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
         }
         assert!(out.is_empty(), "1,024 packets fit");
-        b.push(1026, true, pkt(1026), t0, &mut out);
+        b.push(1026, 0, Flags::BONDED, pkt(1026), t0, &mut out);
         assert_eq!(take(&mut out), vec![1], "the 1,025th releases the oldest");
         b.note(2, t0, &mut out);
         assert_eq!(take(&mut out), (3..=1026).collect::<Vec<_>>());
@@ -479,11 +618,11 @@ mod tests {
     #[test]
     fn counters_the_replay_window_would_refuse_are_not_waited_for() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         let far = crate::replay::WINDOW;
-        b.push(far, true, pkt(far), t0, &mut out);
+        b.push(far, 0, Flags::BONDED, pkt(far), t0, &mut out);
         // 0 is now more than a window below the newest counter: it can never come.
         assert_eq!(take(&mut out), vec![1]);
         b.flush(&mut out);
@@ -493,21 +632,21 @@ mod tests {
     #[test]
     fn flush_releases_everything_in_order() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
         for c in [5, 2, 9, 7] {
-            b.push(c, true, pkt(c), t0, &mut out);
+            b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
         }
-        b.push(3, false, pkt(3), t0, &mut out);
+        b.push(3, 0, Flags::NONE, pkt(3), t0, &mut out);
         assert_eq!(take(&mut out), vec![3]);
         // A path died: what is held goes out at once, in counter order.
         b.flush(&mut out);
         assert_eq!(take(&mut out), vec![2, 5, 7, 9]);
         assert_eq!(b.next_deadline(), None);
         // The gaps are given up: newer packets do not wait for them.
-        b.push(10, true, pkt(10), t0, &mut out);
+        b.push(10, 0, Flags::BONDED, pkt(10), t0, &mut out);
         assert_eq!(take(&mut out), vec![10]);
-        b.push(4, true, pkt(4), t0, &mut out);
+        b.push(4, 0, Flags::BONDED, pkt(4), t0, &mut out);
         assert_eq!(take(&mut out), vec![4], "late, delivered at once");
         b.poll(t0 + Duration::from_secs(1), &mut out);
         assert!(out.is_empty());
@@ -516,12 +655,12 @@ mod tests {
     #[test]
     fn reset_forgets_old_counters() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
         for c in 0..5 {
-            b.push(c, true, pkt(c), t0, &mut out);
+            b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
         }
-        b.push(7, true, pkt(7), t0, &mut out);
+        b.push(7, 0, Flags::BONDED, pkt(7), t0, &mut out);
         assert_eq!(take(&mut out), vec![0, 1, 2, 3, 4]);
         // A new session: the old one's held packets go out first, then its counters are
         // forgotten. The new session's counters start again at 0.
@@ -531,12 +670,14 @@ mod tests {
         assert_eq!(b.next_deadline(), None);
         b.poll(t0 + Duration::from_secs(1), &mut out);
         assert!(out.is_empty(), "nothing of the old session comes out later");
-        b.push(1, true, pkt(1), t0 + Duration::from_secs(1), &mut out);
+        let t1 = t0 + Duration::from_secs(1);
+        spread(&mut b, t1);
+        b.push(1, 0, Flags::BONDED, pkt(1), t1, &mut out);
         assert!(
             out.is_empty(),
             "1 is new and waits for 0, it is not a late packet"
         );
-        b.push(0, true, pkt(0), t0 + Duration::from_secs(1), &mut out);
+        b.push(0, 0, Flags::BONDED, pkt(0), t1, &mut out);
         assert_eq!(take(&mut out), vec![0, 1]);
         b.poll(t0 + Duration::from_secs(2), &mut out);
         assert!(out.is_empty(), "nothing else comes out");
@@ -548,30 +689,51 @@ mod tests {
     #[should_panic(expected = "flush before reset")]
     fn reset_with_held_packets_panics_in_debug_builds() {
         let t0 = Instant::now();
-        let mut b = buffer();
+        let mut b = spread_buffer(t0);
         let mut out = Vec::new();
-        b.push(1, true, pkt(1), t0, &mut out);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
         b.reset();
     }
 
-    /// One step of a random run: a packet, a note or nothing for a counter, after some time.
+    /// One step of a random run: a packet or a note for a counter, after some time.
     #[derive(Debug, Clone)]
     struct Step {
         counter: u64,
+        /// 0 and 1: a bonded packet, 2: a plain one, 3: a note.
         kind: u8,
+        path: u8,
+        /// The packet's size. Up to 160 bytes it is interactive.
+        len: usize,
         after_ms: u64,
         poll: bool,
     }
 
     fn step() -> impl Strategy<Value = Step> {
-        (0u64..3000, 0u8..3, 0u64..40, any::<bool>()).prop_map(|(counter, kind, after_ms, poll)| {
-            Step {
+        // Mostly short times, and now and then one around the second a path's data counts.
+        let after_ms = prop_oneof![30 => 0u64..40, 1 => 900u64..1100];
+        let len = prop_oneof![1 => 20usize..=160, 3 => 161usize..1400];
+        (0u64..3000, 0u8..4, 0u8..4, len, after_ms, any::<bool>()).prop_map(
+            |(counter, kind, path, len, after_ms, poll)| Step {
                 counter,
                 kind,
+                path,
+                len,
                 after_ms,
                 poll,
-            }
-        })
+            },
+        )
+    }
+
+    /// An IPv4 packet of `len` bytes that carries `number`.
+    fn numbered(number: u64, len: usize) -> Vec<u8> {
+        let mut p = vec![0; len];
+        p[0] = 0x45;
+        p[1..9].copy_from_slice(&number.to_be_bytes());
+        p
+    }
+
+    fn number_of(packet: &[u8]) -> u64 {
+        u64::from_be_bytes(packet[1..9].try_into().expect("a numbered packet"))
     }
 
     proptest! {
@@ -581,7 +743,7 @@ mod tests {
             notes in proptest::collection::vec(any::<bool>(), 400),
         ) {
             let t0 = Instant::now();
-            let mut b = buffer();
+            let mut b = spread_buffer(t0);
             let mut out = Vec::new();
             let mut pushed = Vec::new();
             for &c in &order {
@@ -589,7 +751,7 @@ mod tests {
                 if notes.get(c as usize).copied().unwrap_or(false) {
                     b.note(c, t0, &mut out);
                 } else {
-                    b.push(c, true, pkt(c), t0, &mut out);
+                    b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
                     pushed.push(c);
                 }
             }
@@ -610,18 +772,33 @@ mod tests {
             let mut now = t0;
             let mut b = ReorderBuffer::new(MAX_HOLD, max_packets);
             b.set_hold(Duration::from_millis(hold_ms));
+            let mut got: Vec<u64> = Vec::new();
             let mut out = Vec::new();
             let mut pushed = 0u64;
+            // When bonded data last came on each path.
+            let mut data: [Option<Instant>; 4] = [None; 4];
             for s in &steps {
                 now += Duration::from_millis(s.after_ms);
-                match s.kind {
+                if s.kind == 3 {
+                    b.note(s.counter, now, &mut out);
+                } else {
+                    let bonded = s.kind < 2;
+                    let flags = if bonded { Flags::BONDED } else { Flags::NONE };
                     // Packets carry their push number, so duplicates of a counter differ.
-                    0 | 1 => {
-                        b.push(s.counter, s.kind == 0, pkt(pushed), now, &mut out);
-                        pushed += 1;
+                    b.push(s.counter, s.path, flags, numbered(pushed, s.len), now, &mut out);
+                    let other = (0u8..).zip(&data).any(|(path, at)| {
+                        path != s.path && at.is_some_and(|at| now - at <= Duration::from_secs(1))
+                    });
+                    if !(bonded && other && s.len > 160) {
+                        let at_once = out.iter().any(|p| number_of(p) == pushed);
+                        prop_assert!(at_once, "{:?} was held", s);
                     }
-                    _ => b.note(s.counter, now, &mut out),
+                    if bonded {
+                        data[usize::from(s.path)] = Some(now);
+                    }
+                    pushed += 1;
                 }
+                got.extend(out.drain(..).map(|p| number_of(&p)));
                 if s.poll {
                     b.poll(now, &mut out);
                 }
@@ -632,7 +809,7 @@ mod tests {
                 }
             }
             b.flush(&mut out);
-            let mut got = take(&mut out);
+            got.extend(out.drain(..).map(|p| number_of(&p)));
             got.sort_unstable();
             prop_assert_eq!(got, (0..pushed).collect::<Vec<_>>());
             prop_assert_eq!(b.next_deadline(), None);

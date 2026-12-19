@@ -662,8 +662,9 @@ usable link that has no cap there is no bonding: the tunnel then works as it doe
 **Limits:**
 
 - The total can't go above what your server can carry (see *Speed* above).
-- Packets that arrive early wait for the ones before them, at most 0.1 seconds. That suits
-  downloads and uploads better than calls: for calls, use *Only listed apps*. Listed
+- While more than one link carries bonded data, packets that arrive early wait for the ones before
+  them, at most 0.1 seconds. Small packets (up to 160 bytes, such as a ping) never wait. That
+  suits downloads and uploads better than calls: for calls, use *Only listed apps*. Listed
   [games](#games) are never bonded.
 - With *Only listed apps*, other big downloads through the tunnel may wait behind the bonded
   ones, up to about 0.3 seconds.

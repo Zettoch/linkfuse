@@ -1294,10 +1294,8 @@ impl<N: Net> Client<N> {
                 // Counted here: these bytes crossed the wire, even if the queue below drops them.
                 self.shared.bytes.add_down(self.plain.len() as u64);
                 if flags_ok {
-                    let bonded = opened.flags.contains(Flags::BONDED);
                     let packet = self.plain.clone();
-                    let at = now.into_std();
-                    self.reorder.push(opened.session, opened.counter, bonded, packet, at, &mut self.delivered);
+                    self.reorder.push(&opened, id, packet, now.into_std(), &mut self.delivered);
                 } else if self.to_adapter.try_send(self.plain.clone()).is_err() {
                     // A full or closed adapter queue drops the packet, like a full link.
                     debug!("dropped a packet from the tunnel: the adapter queue is full");

@@ -2391,7 +2391,8 @@ async fn a_game_that_never_pauses_still_gets_copies_when_the_first_keepalive_was
 
 #[tokio::test(start_paused = true)]
 async fn a_dying_path_flushes_the_reorder() {
-    // Review Focus 1: a bonded download over both links; the phone dies in the middle.
+    // Review Focus 1: a bonded download over both links; the phone dies in the middle. Its
+    // packets are over 160 bytes: smaller ones never wait.
     let mut r = Rig::build(false).await;
     r.ready().await;
     r.adapter_packets();
@@ -2408,7 +2409,7 @@ async fn a_dying_path_flushes_the_reorder() {
         // Bonded uploads teach the server the flow, so its replies come bonded.
         let _ = r.client().send(&flow_up(next, 64), BONDED);
         for _ in 0..4 {
-            r.server.dev.inject(&flow_down(next, 64)).await.expect("inject");
+            r.server.dev.inject(&flow_down(next, 200)).await.expect("inject");
             injected_at.push(start.elapsed());
             next += 1;
         }
@@ -2419,7 +2420,11 @@ async fn a_dying_path_flushes_the_reorder() {
     let bonded = |ip| r.net.arrived(ip, Kind::Data).iter().filter(|&&f| f & Flags::BONDED.0 != 0).count();
     assert!(bonded(HOME) > 20 && bonded(PHONE) > 20, "home {} phone {}", bonded(HOME), bonded(PHONE));
     let seqs: Vec<u32> = got.iter().map(|g| g.0).collect();
-    assert!(seqs.is_sorted(), "delivered in order");
+    // Nothing waits for the phone's very first packet: until it came, home carried the data
+    // alone. From then on everything is in order.
+    let joined = got.partition_point(|g| g.1 <= Duration::from_millis(100));
+    assert!(joined < 50, "{joined} packets in the first 0.1 s");
+    assert!(seqs[joined..].is_sorted(), "delivered in order");
     let gap = got.windows(2).map(|w| w[1].1 - w[0].1).max().expect("arrivals");
     assert!(gap < SEC / 2, "the download stopped for {gap:?}");
     // Once the plan has dropped the dead phone, nothing is lost.
@@ -2443,7 +2448,7 @@ async fn a_socket_failure_flushes_the_reorder_at_once() {
     for _ in 0..50 {
         let _ = r.client().send(&flow_up(seq, 64), BONDED);
         for _ in 0..4 {
-            r.server.dev.inject(&flow_down(seq, 64)).await.expect("inject");
+            r.server.dev.inject(&flow_down(seq, 200)).await.expect("inject");
             seq += 1;
         }
         r.step(Duration::from_millis(10)).await;
@@ -2461,7 +2466,7 @@ async fn a_socket_failure_flushes_the_reorder_at_once() {
     let home_before = bonded(&r, HOME);
     let first = seq;
     for _ in 0..40 {
-        r.server.dev.inject(&flow_down(seq, 64)).await.expect("inject");
+        r.server.dev.inject(&flow_down(seq, 200)).await.expect("inject");
         seq += 1;
     }
     let mut got = Vec::new();

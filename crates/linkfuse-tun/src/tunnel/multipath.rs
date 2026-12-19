@@ -13,7 +13,7 @@ use linkfuse_wire::MAX_PATHS;
 use linkfuse_wire::control::{PlanEntry, ReportEntry};
 use linkfuse_wire::frame::HEADER_LEN;
 use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer};
-use linkfuse_wire::session::TAG_LEN;
+use linkfuse_wire::session::{Opened, TAG_LEN};
 
 /// The base of a path's queue time: its lowest round-trip time over this long.
 pub(crate) const RTT_BASE: Duration = Duration::from_secs(10);
@@ -301,20 +301,19 @@ impl DownReorder {
         }
     }
 
-    /// A data packet of `session`: in `out` it goes, with what it frees, unless it is bonded
-    /// and waits for a lower counter.
+    /// A data packet, `opened` from a datagram that came on `path`: in `out` it goes, with what
+    /// it frees, unless it is bonded and waits for a lower counter.
     pub(crate) fn push(
         &mut self,
-        session: u32,
-        counter: u64,
-        bonded: bool,
+        opened: &Opened,
+        path: u8,
         packet: Vec<u8>,
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
         self.expire(now);
-        self.enter(session, out);
-        self.buf.push(counter, bonded, packet, now, out);
+        self.enter(opened.session, out);
+        self.buf.push(opened.counter, path, opened.flags, packet, now, out);
         self.settle(out);
     }
 
@@ -451,6 +450,7 @@ pub(crate) fn plan_differs(old: &[PlanEntry], new: &[PlanEntry]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use linkfuse_wire::frame::{Flags, Kind};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -585,18 +585,37 @@ mod tests {
         assert_eq!(packets, vec![(0, 1), (1, 1)]);
     }
 
+    /// What the header of a bonded data packet says.
+    fn bonded(session: u32, counter: u64) -> Opened {
+        Opened { kind: Kind::Data, path: 0, flags: Flags::BONDED, counter, session }
+    }
+
+    #[test]
+    fn a_path_check_on_the_phone_holds_up_no_data_on_home() {
+        let mut r = DownReorder::default();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        r.push(&bonded(5, 0), 0, vec![0], t0, &mut out);
+        // Counter 1 is a path check, still on its way over the phone (path 1).
+        r.push(&bonded(5, 2), 0, vec![2], t0 + MS, &mut out);
+        assert_eq!(out, vec![vec![0], vec![2]]);
+        assert_eq!(r.next_deadline(), None);
+        r.note(5, 1, t0 + 20 * MS, &mut out);
+        assert_eq!(out.len(), 2);
+    }
+
     #[test]
     fn reorder_releases_held_packets_when_a_path_dies() {
         let mut r = DownReorder::default();
         let t0 = Instant::now();
         r.set_hold(MAX_HOLD, false, t0);
         let mut out = Vec::new();
-        r.push(5, 0, true, vec![0], t0, &mut out);
+        r.push(&bonded(5, 0), 0, vec![0], t0, &mut out);
         assert_eq!(out, vec![vec![0]]);
         out.clear();
-        // Counter 1 went on the path that dies; 2 and 3 wait for it.
-        r.push(5, 2, true, vec![2], t0, &mut out);
-        r.push(5, 3, true, vec![3], t0, &mut out);
+        // Counter 1 went on path 0, which dies; 2 and 3 on path 1 wait for it.
+        r.push(&bonded(5, 2), 1, vec![2], t0, &mut out);
+        r.push(&bonded(5, 3), 1, vec![3], t0, &mut out);
         assert!(out.is_empty(), "held");
         assert_eq!(r.next_deadline(), Some(t0 + MAX_HOLD));
         r.flush(&mut out);
@@ -604,7 +623,7 @@ mod tests {
         assert_eq!(r.next_deadline(), None);
         // A late packet goes out at once.
         out.clear();
-        r.push(5, 1, true, vec![1], t0, &mut out);
+        r.push(&bonded(5, 1), 0, vec![1], t0, &mut out);
         assert_eq!(out, vec![vec![1]]);
     }
 
@@ -613,7 +632,9 @@ mod tests {
         let t0 = Instant::now();
         let held = |r: &mut DownReorder, counter: u64, at: Instant| {
             let mut out = Vec::new();
-            r.push(5, counter, true, vec![counter as u8], at, &mut out);
+            // The first packet goes on path 0, the others on path 1: data on two paths.
+            let path = u8::from(counter > 0);
+            r.push(&bonded(5, counter), path, vec![counter as u8], at, &mut out);
             out.is_empty()
         };
         let released = |r: &mut DownReorder, at: Instant| {
@@ -678,14 +699,14 @@ mod tests {
         let mut r = DownReorder::default();
         let t0 = Instant::now();
         let mut out = Vec::new();
-        r.push(1, 0, true, vec![0], t0, &mut out);
-        r.push(1, 2, true, vec![2], t0, &mut out);
+        r.push(&bonded(1, 0), 0, vec![0], t0, &mut out);
+        r.push(&bonded(1, 2), 1, vec![2], t0, &mut out);
         assert_eq!(out, vec![vec![0]]);
         // The new session's counters start at 0 again; its first packet is not held.
-        r.push(2, 4, true, vec![10], t0, &mut out);
+        r.push(&bonded(2, 4), 0, vec![10], t0, &mut out);
         assert_eq!(out, vec![vec![0], vec![2], vec![10]]);
         r.note(2, 5, t0, &mut out);
-        r.push(2, 7, true, vec![11], t0, &mut out);
+        r.push(&bonded(2, 7), 1, vec![11], t0, &mut out);
         assert_eq!(out.len(), 3, "7 waits for 6");
         r.stop(&mut out);
         assert_eq!(out.last(), Some(&vec![11]));

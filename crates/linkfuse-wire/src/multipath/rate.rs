@@ -19,12 +19,14 @@
 //! - What arrived over the last `RECENT` is the line's speed, its top, if the path was busy or
 //!   if it is near the best of the last `BEST_FOR`. The rate goes down to just below it.
 //! - Loss in light traffic (the path not busy, and what arrived under `LIGHT_SHARE` of the rate
-//!   or far from that best) says little about the line. Each such report takes at most 30 % off
-//!   the rate, and sets no top.
+//!   or far from that best) says little about the line. A report that has `POLICED_LOST` lost
+//!   datagrams itself takes at most 30 % off the rate, and sets no top. One with fewer changes
+//!   nothing: steady random loss is not a burst.
 //! - While there is a top, the rate first holds (`HOLD`), then rises by only 2 % per busy
 //!   report. When more than 1.05 times the top arrives, the line is faster: the top goes.
 //! - A cut at about the same speed as the last one doubles the next hold, up to `MAX_HOLD`. But
-//!   a cut far below the best of the last `BEST_FOR` was an outage: the hold stays short.
+//!   a cut far below the best of the last `BEST_FOR` was an outage: the hold is short again,
+//!   also when a long one runs.
 //! - A queue (delay) or a full report under the normal rule drops the top too.
 //! - Loss that goes on through more than `MAX_CUTS` cuts within a hold does not come from our
 //!   speed, as on a weak radio link. Then only the normal rules count for `GIVE_UP_FOR`.
@@ -339,7 +341,7 @@ impl PathRate {
         let recent = self.delivered.over(RECENT).unwrap_or(alone);
         let lost = self.delivered.over(LOST_OVER).unwrap_or(alone).lost;
         let dropped = r.lost > 0 && recent.is_lossy() && lost >= POLICED_LOST;
-        if dropped && !queued && self.on_policed(busy, recent.bps, now) {
+        if dropped && !queued && self.on_policed(busy, r.lost, recent.bps, now) {
             return;
         }
         // Otherwise an interval the sender did not fill says nothing about the path's speed.
@@ -356,9 +358,9 @@ impl PathRate {
         }
     }
 
-    /// A policed report: `bps` arrived lately. Returns false when the loss does not come from
-    /// our speed: then the normal rules apply.
-    fn on_policed(&mut self, busy: bool, bps: f64, now: Instant) -> bool {
+    /// A policed report that has `lost` lost datagrams itself: `bps` arrived lately. Returns
+    /// false when the loss does not come from our speed: then the normal rules apply.
+    fn on_policed(&mut self, busy: bool, lost: u32, bps: f64, now: Instant) -> bool {
         let gave_up = self
             .gave_up
             .is_some_and(|t| now.saturating_duration_since(t) < GIVE_UP_FOR);
@@ -371,6 +373,10 @@ impl PathRate {
             .is_some_and(|best| bps >= NEAR_BEST * best);
         let light = bps < LIGHT_SHARE * self.rate as f64;
         if !busy && (light || !near_best) {
+            if u64::from(lost) < POLICED_LOST {
+                // Steady random loss, not a burst.
+                return false;
+            }
             let lowest = self.rate as f64 * TRICKLE_FACTOR;
             self.rate = clamp(lowest.max(bps * TOP_FACTOR)).min(self.rate);
             return true;
@@ -385,8 +391,10 @@ impl PathRate {
             self.gave_up = Some(now);
             return false;
         }
-        if held.is_none() {
-            let same = near_best && self.last_top.is_some_and(|last| bps < SAME_SPEED * last);
+        if !near_best {
+            self.hold = HOLD;
+        } else if held.is_none() {
+            let same = self.last_top.is_some_and(|last| bps < SAME_SPEED * last);
             self.hold = if same {
                 self.hold.saturating_mul(2).min(MAX_HOLD)
             } else {
@@ -820,6 +828,7 @@ mod tests {
     /// Downloads on a policed line of `line` bit/s with a full bucket of `size` bytes and no
     /// queue. The receiver reports every 100 ms, and the reports arrive `late` (in steps of
     /// 10 ms, in turn).
+    #[derive(Clone)]
     struct Policer {
         line: f64,
         size: f64,
@@ -835,6 +844,10 @@ mod tests {
         rest: (f64, f64),
         /// Reports on their way: the step in which they arrive, and what they say.
         coming: VecDeque<(u32, ReportInterval)>,
+        /// The line loses everything now.
+        down: bool,
+        /// Datagrams lost in an outage. The receiver misses them when something arrives again.
+        missing: f64,
         /// Datagrams sent and lost so far.
         sent: f64,
         lost: f64,
@@ -862,6 +875,8 @@ mod tests {
                 got: (0.0, 0.0),
                 rest: (0.0, 0.0),
                 coming: VecDeque::new(),
+                down: false,
+                missing: 0.0,
                 sent: 0.0,
                 lost: 0.0,
             }
@@ -874,11 +889,18 @@ mod tests {
                 .on_sent(bytes as usize, self.t0 + 10 * MS * self.steps);
             let refill = self.line / 8.0 * 0.01;
             self.bucket = (self.bucket + refill).min(self.size);
-            let through = bytes.min(self.bucket);
+            let through = if self.down {
+                0.0
+            } else {
+                bytes.min(self.bucket)
+            };
             self.bucket -= through;
             let lost = (bytes - through) / Policer::PACKET;
+            self.missing += lost;
             self.got.0 += through;
-            self.got.1 += lost;
+            if !self.down {
+                self.got.1 += std::mem::take(&mut self.missing);
+            }
             self.sent += bytes / Policer::PACKET;
             self.lost += lost;
             self.steps += 1;
@@ -929,19 +951,44 @@ mod tests {
         // 3 % over 10 Mbit/s: three datagrams lost per report.
         const LINE: f64 = 10e6;
         let mut line = Policer::of(LINE, 650e3, [0; 6]);
-        let mut found = None;
+        let mut rates = 0.0;
         for i in 0..6_000 {
+            if i == 5_000 {
+                (line.sent, line.lost) = (0.0, 0.0);
+            }
             line.step(1.03 * LINE);
-            if line.lost > 0.0 && (line.rate.rate_bps() as f64) < 1.3 * LINE {
-                found = Some(i);
-                break;
+            if i >= 5_000 {
+                rates += line.rate.rate_bps() as f64 / LINE;
             }
         }
+        // The bucket takes a little too much for a while, so the rate goes up and down.
+        let (mean, loss) = (rates / 1_000.0, line.lost / line.sent);
         assert!(
-            found.is_some(),
-            "after 60 s the rate is {} Mbit/s",
-            line.rate.rate_bps() / 1_000_000
+            mean <= 1.3 && loss <= 0.015,
+            "in the last 10 s of 60: {mean} times the line, {loss} lost"
         );
+    }
+
+    #[test]
+    fn an_outage_ends_a_long_hold() {
+        let mut line = Policer::new();
+        while line.rate.hold < MAX_HOLD {
+            line.step(1.1 * Policer::LINE);
+            assert!(line.steps < 12_000, "the hold is {:?}", line.rate.hold);
+        }
+        // One outage of 200 ms early in that hold, at every moment between two reports.
+        for phase in 0..10 {
+            let mut line = line.clone();
+            let (mut low, mut longest) = (0, 0);
+            for i in 0..4_000 {
+                line.down = (100 + phase..120 + phase).contains(&i);
+                line.step(1.1 * Policer::LINE);
+                let slow = (line.rate.rate_bps() as f64) < 0.5 * Policer::LINE;
+                low = if slow { low + 1 } else { 0 };
+                longest = longest.max(low);
+            }
+            assert!(longest <= 600, "phase {phase}: {longest} steps below half");
+        }
     }
 
     #[test]
@@ -1050,11 +1097,15 @@ mod tests {
         /// The next 100 ms: `mbit` Mbit/s arrived and `lost` datagrams did not. Returns the
         /// rate after the report.
         fn report(&mut self, mbit: u64, lost: u32, owd_rise_us: u32) -> u64 {
-            let bytes = mbit * 12_500;
-            let sent = bytes + u64::from(lost) * 1250;
+            self.datagrams(mbit * 10, lost, owd_rise_us)
+        }
+
+        /// The same with `arrived` datagrams of 1,250 bytes.
+        fn datagrams(&mut self, arrived: u64, lost: u32, owd_rise_us: u32) -> u64 {
+            let sent = (arrived + u64::from(lost)) * 1250;
             self.rate.on_sent(sent as usize, self.now);
             self.now += 100 * MS;
-            let r = report(bytes, (bytes / 1250) as u32, lost, owd_rise_us);
+            let r = report(arrived * 1250, arrived as u32, lost, owd_rise_us);
             self.rate.on_report(&r, self.now);
             self.rate.rate_bps()
         }
@@ -1134,6 +1185,35 @@ mod tests {
         assert!(after >= times(before, 0.65), "{before} to {after}");
         // No top: the next busy report raises the rate by 10 %.
         assert_eq!(p.report(200, 0, 0), times(after, 1.1));
+    }
+
+    #[test]
+    fn steady_random_loss_in_light_traffic_does_not_throw_the_path_down() {
+        // With 2 % this fails: now and then a report loses ten datagrams itself, like a burst.
+        const LOSS: f64 = 0.01;
+        for seed in 1..=10 {
+            let mut p = Reported::climbed();
+            while p.rate.rate_bps() < 309_000_000 {
+                p.report(160, 0, 0);
+            }
+            let mut random = seed;
+            let (mut arrived, mut lowest) = (0, u64::MAX);
+            // 60 s of 25 Mbit/s: 250 datagrams per report.
+            for _ in 0..600 {
+                let sent = (p.rate.rate_bps() / 10_000).min(2_500) / 10;
+                let lost = (0..sent)
+                    .filter(|_| FakeLine::noise(&mut random) < LOSS * 20_000.0)
+                    .count() as u64;
+                p.datagrams(sent - lost, lost as u32, 0);
+                arrived += sent - lost;
+                lowest = lowest.min(p.rate.rate_bps());
+            }
+            let carried = arrived as f64 / (600.0 * 250.0);
+            assert!(
+                carried >= 0.95 && lowest >= 50_000_000,
+                "seed {seed}: {carried} carried, the lowest rate {lowest}"
+            );
+        }
     }
 
     #[test]

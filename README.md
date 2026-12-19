@@ -670,6 +670,7 @@ usable link that has no cap there is no bonding: the tunnel then works as it doe
   ones, up to about 0.3 seconds.
 - If your only line without a cap is slower than about 2 Mbit/s, a phone with a cap adds almost
   nothing.
+- A line that steadily loses 1 % or more of its packets carries little bonded traffic.
 - IPv4 and whole-system mode only, like the tunnel.
 
 ### Games

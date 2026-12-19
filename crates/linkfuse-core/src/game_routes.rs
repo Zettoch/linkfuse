@@ -2,7 +2,8 @@
 //!
 //! LinkFuse measures both routes to the addresses a game talks to while it runs (the direct
 //! round-trip time, and the tunnel's plus the server's own), and [`GameRoutes::record`] keeps
-//! the result. The better route applies to the game's next flows, never to a running one. A
+//! the result. The better route applies once the game has no live flow: while it has one, its new
+//! flows take that flow's route (the splitter sees to that), so a match never uses two routes. A
 //! route changes only when the other one is at least [`DECIDES_BY`] faster, so it doesn't flip
 //! on noise. A game never measured goes direct.
 //!
@@ -57,6 +58,9 @@ pub struct GameRoute {
 pub struct GameRoutes {
     /// Least recently recorded first.
     games: Vec<GameRoute>,
+    /// Games that ran, but no address of theirs could be measured (see [`GameRoutes::unanswered`]).
+    /// At most [`MAX_GAMES`], not saved.
+    unanswered: Vec<String>,
 }
 
 /// The learned routes, shared by the splitter (which reads them for new flows) and the part
@@ -155,9 +159,29 @@ impl GameRoutes {
     }
 
     /// Whether `game` (its file name, any case) was ever measured. A game never measured goes
-    /// direct; the window can say why ("can't measure, going direct").
+    /// direct; the window can say why ("not measured yet, going direct").
     pub fn measured(&self, game: &str) -> bool {
         self.get(game).is_some()
+    }
+
+    /// Whether `game` (its file name, any case) ran since LinkFuse started, but could not be
+    /// measured then or before. The window says "can't measure, going direct".
+    pub fn unanswered(&self, game: &str) -> bool {
+        let key = game.to_lowercase();
+        self.unanswered.contains(&key)
+    }
+
+    /// Notes that `game` (its file name, any case) ran, but none of its addresses could be
+    /// measured. Nothing for a game measured before: its result stays.
+    pub fn note_unanswered(&mut self, game: &str) {
+        let Ok(key) = crate::tunnel_rules::normalize_app(game) else { return };
+        if self.measured(&key) || self.unanswered.contains(&key) {
+            return;
+        }
+        while self.unanswered.len() >= MAX_GAMES {
+            self.unanswered.remove(0);
+        }
+        self.unanswered.push(key);
     }
 
     /// Records a measurement for `game` (its file name, any case): the direct round-trip time,
@@ -178,6 +202,7 @@ impl GameRoutes {
         while self.games.len() >= MAX_GAMES {
             self.games.remove(0);
         }
+        self.unanswered.retain(|g| *g != key);
         self.games.push(GameRoute { game: key, route, direct, via });
     }
 
@@ -210,13 +235,33 @@ fn from_file(file: File) -> Option<GameRoutes> {
         }
         games.push(GameRoute { game: stored, route: e.route, direct, via });
     }
-    Some(GameRoutes { games })
+    Some(GameRoutes { games, unanswered: Vec::new() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_game_that_ran_without_an_answer_is_told_from_one_that_never_ran() {
+        let ms = Duration::from_millis;
+        let mut r = GameRoutes::default();
+        assert!(!r.unanswered("cs2.exe"), "it never ran");
+        r.note_unanswered("CS2.exe");
+        assert!(r.unanswered("cs2.EXE"));
+        assert_eq!((r.route("cs2.exe"), r.measured("cs2.exe")), (Learned::Direct, false));
+        // Measured: no longer, and a later round without an answer keeps the result.
+        r.record("cs2.exe", ms(50), ms(20));
+        r.note_unanswered("cs2.exe");
+        assert!(!r.unanswered("cs2.exe"));
+        assert_eq!(r.route("cs2.exe"), Learned::Server);
+        // Bounded.
+        for i in 0..2 * MAX_GAMES {
+            r.note_unanswered(&format!("g{i}.exe"));
+        }
+        assert_eq!(r.unanswered.len(), MAX_GAMES);
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

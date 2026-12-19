@@ -250,6 +250,8 @@ pub(super) struct TunnelLive {
     pub(super) state: Option<TunnelState>,
     /// What was learned for the Automatic games (see `Shared::game_routes`).
     pub(super) game_routes: Vec<GameRoute>,
+    /// The Automatic games that ran but could not be measured (see `Shared::unanswered_games`).
+    pub(super) unanswered_games: Vec<String>,
 }
 
 impl TunnelLive {
@@ -258,6 +260,7 @@ impl TunnelLive {
         Self {
             state: s.status.as_ref().and_then(|st| st.tunnel.as_ref()).and_then(|t| t.state.clone()),
             game_routes: s.game_routes.clone(),
+            unanswered_games: s.unanswered_games.clone(),
         }
     }
 }
@@ -279,13 +282,16 @@ pub(super) fn server_notice(state: Option<&TunnelState>) -> Option<&'static str>
     }
 }
 
-/// The note next to a listed game: for an Automatic one, the last result, or that it can't be
-/// measured yet. `None` for a fixed route.
-pub(super) fn game_note(choice: GameRouteChoice, learned: Option<&GameRoute>) -> Option<String> {
+/// The note next to a listed game: for an Automatic one, the last result, or why there is none.
+/// `unanswered`: it ran, but could not be measured. `None` for a fixed route.
+pub(super) fn game_note(choice: GameRouteChoice, learned: Option<&GameRoute>, unanswered: bool) -> Option<String> {
     if choice != GameRouteChoice::Auto {
         return None;
     }
-    let Some(r) = learned else { return Some("can't measure, going direct".into()) };
+    let Some(r) = learned else {
+        let why = if unanswered { "can't measure" } else { "not measured yet" };
+        return Some(format!("{why}, going direct"));
+    };
     let (name, chosen, other) = match r.route {
         Learned::Server => ("through the server", r.via, r.direct),
         Learned::Direct => ("direct", r.direct, r.via),
@@ -1136,7 +1142,8 @@ pub(super) fn games_card(ui: &mut Ui, form: &mut SettingsForm, system: bool, liv
             });
             widgets::segmented(ui, Id::unique(("game-route", game.name.as_str())), &GAME_ROUTES, &mut game.route, true);
             let learned = live.game_routes.iter().find(|r| r.game == game.name);
-            if let Some(note) = game_note(game.route, learned) {
+            let unanswered = live.unanswered_games.contains(&game.name);
+            if let Some(note) = game_note(game.route, learned, unanswered) {
                 ui.label(RichText::new(note).small().color(TEXT_DIM));
             }
         }
@@ -1560,6 +1567,7 @@ mod tests {
             saved: saved.clone(),
             message: None,
             message_at: std::time::Instant::now(),
+            pairing_message: None,
             adapters: Vec::new(),
             include: Vec::new(),
             suggest: Vec::new(),
@@ -1641,6 +1649,7 @@ mod tests {
             saved: s,
             message: None,
             message_at: std::time::Instant::now(),
+            pairing_message: None,
             adapters: Vec::new(),
             include: Vec::new(),
             suggest: Vec::new(),
@@ -2609,8 +2618,9 @@ mod tests {
     #[test]
     fn each_automatic_game_says_its_last_result() {
         let auto = GameRouteChoice::Auto;
-        let note = |r: Learned, direct: u64, via: u64| game_note(auto, Some(&learned(r, direct, via)));
-        assert_eq!(game_note(auto, None).as_deref(), Some("can't measure, going direct"));
+        let note = |r: Learned, direct: u64, via: u64| game_note(auto, Some(&learned(r, direct, via)), false);
+        assert_eq!(game_note(auto, None, false).as_deref(), Some("not measured yet, going direct"));
+        assert_eq!(game_note(auto, None, true).as_deref(), Some("can't measure, going direct"));
         assert_eq!(note(Learned::Server, 50, 38).as_deref(), Some("through the server: 12 ms faster"));
         assert_eq!(note(Learned::Direct, 20, 45).as_deref(), Some("direct: 25 ms faster"));
         // Within the margin the route stays as it was: no "faster" for the slower one.
@@ -2618,8 +2628,8 @@ mod tests {
         assert_eq!(note(Learned::Direct, 30, 30).as_deref(), Some("direct: about the same"));
         // A fixed route says nothing more.
         for fixed in [GameRouteChoice::Direct, GameRouteChoice::Server] {
-            assert_eq!(game_note(fixed, None), None);
-            assert_eq!(game_note(fixed, Some(&learned(Learned::Server, 50, 38))), None);
+            assert_eq!(game_note(fixed, None, true), None);
+            assert_eq!(game_note(fixed, Some(&learned(Learned::Server, 50, 38)), false), None);
         }
     }
 
@@ -2689,8 +2699,16 @@ mod tests {
     fn the_bonding_block_and_the_games_card_draw_in_every_state_and_change_nothing_by_themselves() {
         let lives = [
             TunnelLive::default(),
-            TunnelLive { state: Some(up(Features(0), true)), game_routes: Vec::new() },
-            TunnelLive { state: Some(up(Features::ALL_08, true)), game_routes: vec![learned(Learned::Server, 50, 38)] },
+            TunnelLive {
+                state: Some(up(Features(0), true)),
+                game_routes: Vec::new(),
+                unanswered_games: vec!["cs2.exe".into()],
+            },
+            TunnelLive {
+                state: Some(up(Features::ALL_08, true)),
+                game_routes: vec![learned(Learned::Server, 50, 38)],
+                unanswered_games: Vec::new(),
+            },
         ];
         for live in &lives {
             for settings in [unpaired(), paired(TunnelMode::Off), paired(TunnelMode::All)] {

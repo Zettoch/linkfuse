@@ -345,6 +345,13 @@ impl Engine {
         routes.get(game).cloned()
     }
 
+    /// Whether the listed game `game` (its file name, any case) ran since the start, but could
+    /// not be measured: its servers don't answer ping, or the server can't measure.
+    pub fn game_unanswered(&self, game: &str) -> bool {
+        let Some(traffic) = self.tunnel.traffic.as_ref() else { return false };
+        traffic.game_routes.read().unwrap_or_else(std::sync::PoisonError::into_inner).unanswered(game)
+    }
+
     /// Tunnel mode or list edits, applied to new connections at once (see the module notes).
     /// Also keeps `cfg` as the engine's tunnel config. A `tunnel.priority` change starts a new
     /// client (a running one keeps the priority it started with): the connections through the

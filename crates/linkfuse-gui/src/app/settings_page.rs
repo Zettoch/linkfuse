@@ -162,9 +162,7 @@ impl LinkFuseApp {
                     widgets::banner(ui, Tone::Error, &super::apply_error_text(why), 1.0);
                     ui.add_space(GAP);
                 }
-                if super::save_message_shown(apply_error.is_some(), form.message.as_ref()) {
-                    message(ui, form);
-                }
+                message(ui, form, apply_error.is_some());
                 connections_card(ui, form);
                 ui.add_space(GAP);
                 traffic_card(ui, form);
@@ -217,8 +215,8 @@ pub(super) fn fade(ok: bool, age: f32) -> f32 {
 }
 
 /// The last save's result: success fades away, an error stays.
-fn message(ui: &mut Ui, form: &mut SettingsForm) {
-    let Some((ok, text)) = form.message.clone() else { return };
+fn message(ui: &mut Ui, form: &mut SettingsForm, apply_error: bool) {
+    let Some((ok, text)) = super::shown_message(apply_error, form) else { return };
     let opacity = fade(ok, form.message_at.elapsed().as_secs_f32());
     if opacity <= 0.0 {
         form.message = None;

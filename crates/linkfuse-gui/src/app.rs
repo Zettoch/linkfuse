@@ -58,6 +58,8 @@ struct SettingsForm {
     /// The result of the last save (ok, text) and when it came.
     message: Option<(bool, String)>,
     message_at: Instant,
+    /// What the last save's message says about a pairing changed outside the window, alone.
+    pairing_message: Option<String>,
     /// Connections Windows has now that could carry internet traffic.
     adapters: Vec<String>,
     /// `links.include` from the file: when set, only these adapters can be used.
@@ -103,10 +105,19 @@ fn apply_error_text(why: &str) -> String {
     format!("Saved, but not applied: {}", tunnel_card::sentence(why))
 }
 
-/// Whether the last save's message shows next to an apply error: "Not saved" does, but "Saved"
-/// would contradict it.
-fn save_message_shown(apply_error: bool, message: Option<&(bool, String)>) -> bool {
-    !apply_error || message.is_some_and(|(ok, _)| !ok)
+/// What shows of the last save's message (ok, text). Next to an apply error "Saved" would
+/// contradict it, so only a failed save shows then, and what the message says about a changed
+/// pairing.
+fn shown_message(apply_error: bool, form: &SettingsForm) -> Option<(bool, String)> {
+    let (ok, text) = form.message.clone()?;
+    if apply_error && ok { form.pairing_message.clone().map(|m| (true, m)) } else { Some((ok, text)) }
+}
+
+/// The command that gives a running LinkFuse the bonding and games settings just read from the
+/// file, when it refused the ones before (`apply_error`): the file may have been fixed by hand.
+/// The error goes when they work.
+fn apply_again(apply_error: bool, cfg: &Config) -> Option<Command> {
+    apply_error.then(|| Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() })
 }
 
 /// [`save_form_checked`] when every pairing has its record (for tests).
@@ -134,6 +145,7 @@ fn save_form_checked(
     record: &dyn Fn(&TunnelConfig) -> tunnel_card::RecordState,
 ) -> Vec<Command> {
     form.message_at = Instant::now();
+    form.pairing_message = None;
     // Text typed in the Apps or Sites field but not added: add it now, or save nothing.
     if !form.add_pending_entries() {
         form.message = Some((false, NOT_ADDED_TEXT.into()));
@@ -206,7 +218,11 @@ fn save_form_checked(
                 "Saved."
             };
             match changed {
-                Some(c) => (true, format!("{text} {}", c.message)),
+                Some(c) => {
+                    let message = format!("{text} {}", c.message);
+                    form.pairing_message = Some(c.message);
+                    (true, message)
+                }
                 None => (true, text.into()),
             }
         }
@@ -667,6 +683,10 @@ impl LinkFuseApp {
         let (elevated, checking) = (self.user.elevated(), self.user.asking());
         match load_config(None) {
             Ok((cfg, source, _)) => {
+                let refused = lock(&self.shared).apply_error.is_some();
+                if let Some(command) = apply_again(refused, &cfg) {
+                    let _ = self.commands.send(command);
+                }
                 let s = Settings::from_config(&cfg);
                 // Every connection that could be used (switched off ones included), by name.
                 let adapters = iface::list()
@@ -688,6 +708,7 @@ impl LinkFuseApp {
                     saved: s,
                     message: None,
                     message_at: Instant::now(),
+                    pairing_message: None,
                     adapters,
                     include: cfg.links.include.clone(),
                     suggest: Vec::new(),
@@ -1291,6 +1312,7 @@ mod tests {
             edit,
             message: None,
             message_at: Instant::now(),
+            pairing_message: None,
             adapters: Vec::new(),
             include: Vec::new(),
             suggest: Vec::new(),
@@ -2511,9 +2533,38 @@ mod tests {
         let text = apply_error_text("bonding.apps: \"x\" must be a program file name");
         assert_eq!(text, "Saved, but not applied: Bonding.apps: \"x\" must be a program file name.");
         let (saved, failed) = ((true, "Saved.".to_string()), (false, "Not saved: no".to_string()));
-        assert!(save_message_shown(false, Some(&saved)));
-        assert!(!save_message_shown(true, Some(&saved)), "it was not applied");
-        assert!(save_message_shown(true, Some(&failed)), "a failed save still shows");
-        assert!(!save_message_shown(true, None));
+        let mut f = form(s());
+        assert_eq!(shown_message(true, &f), None);
+        f.message = Some(saved.clone());
+        assert_eq!(shown_message(false, &f), Some(saved));
+        assert_eq!(shown_message(true, &f), None, "it was not applied");
+        f.message = Some(failed.clone());
+        assert_eq!(shown_message(true, &f), Some(failed), "a failed save still shows");
+    }
+
+    #[test]
+    fn an_apply_error_never_hides_that_the_pairing_changed() {
+        let (dir, path, mut f) = saved_form("apply-error-pairing", paired_settings(TunnelMode::All));
+        let other: std::net::SocketAddr = "198.51.100.5:8443".parse().expect("addr");
+        settings::save_pairing(&path, other, OTHER_KEY).expect("paired again");
+        f.edit.bonding.enabled = true;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        let (ok, text) = shown_message(true, &f).expect("the pairing change shows");
+        assert!(ok && text.starts_with("The pairing in the settings file changed to 198.51.100.5:8443"), "{text}");
+        let (_, all) = shown_message(false, &f).expect("message");
+        assert!(all.starts_with("Saved.") && all.ends_with(&text), "{all}");
+        // The next save has nothing to say about the pairing.
+        f.edit.bonding.enabled = false;
+        let _ = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(shown_message(true, &f), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_the_file_applies_it_again_after_an_apply_error() {
+        let cfg = Config::from_toml("[bonding]\nenabled = true\n").expect("valid");
+        assert!(apply_again(false, &cfg).is_none(), "nothing was refused");
+        let cmds: Vec<Command> = apply_again(true, &cfg).into_iter().collect();
+        assert_eq!(bonding_commands(&cmds), [(cfg.bonding.clone(), cfg.games.clone())]);
     }
 }

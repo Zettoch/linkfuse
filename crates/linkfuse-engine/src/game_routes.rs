@@ -14,9 +14,10 @@
 //!   `linkfuse_core::iface::ping_from`.
 //!
 //! The server is asked first. Without its answer nothing is pinged and nothing is recorded: a
-//! game never measured goes direct. With both answers for at least one address, the averages are
-//! recorded and the routes saved. Send twice sends the listed games through the server anyway,
-//! so nothing is measured while it is on. A game that doesn't run is not measured.
+//! game never measured goes direct, and the window says that it can't be measured. With both
+//! answers for at least one address, the averages are recorded and the routes saved. Send twice
+//! sends the listed games through the server anyway, so nothing is measured while it is on. A game
+//! that doesn't run is not measured.
 //!
 //! The routes are recorded under the write lock for a moment, then copied: the copy is saved
 //! off the runtime's threads, so the lock is never held while the file is written (the splitter
@@ -99,6 +100,7 @@ impl Measuring {
             return 0;
         };
         let mut results = Vec::new();
+        let mut unanswered = Vec::new();
         let mut first = true;
         for (game, addrs) in games {
             let mut pairs = Vec::new();
@@ -112,6 +114,14 @@ impl Measuring {
             }
             if let Some((direct, via)) = average(&pairs) {
                 results.push((game, direct, via));
+            } else {
+                unanswered.push(game);
+            }
+        }
+        if !unanswered.is_empty() {
+            let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
+            for game in &unanswered {
+                routes.note_unanswered(game);
             }
         }
         self.record(&results).await;
@@ -151,7 +161,7 @@ impl Measuring {
                     tracing::info!(
                         game = %game,
                         route = ?after,
-                        "a game's faster route is learned; it applies to its next connections"
+                        "a game's faster route is learned; it applies once the game has no open connection"
                     );
                 }
             }
@@ -250,7 +260,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const LINK: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
-    const GAME: Ipv4Addr = Ipv4Addr::new(155, 133, 248, 10);
+    const GAME: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 20);
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -361,7 +371,7 @@ mod tests {
         assert_eq!(GameRoutes::load(&path).route("cs2.exe"), Learned::Direct);
 
         // Two addresses: their averages are recorded.
-        let other = Ipv4Addr::new(155, 133, 248, 11);
+        let other = Ipv4Addr::new(203, 0, 113, 21);
         fakes.flow("cs2.exe", other);
         fakes.times(GAME, Some(40), Some(30));
         fakes.times(other, Some(60), Some(10));
@@ -375,7 +385,7 @@ mod tests {
     async fn no_measure_feature_records_nothing() {
         // The server can't measure (a 0.7 server, or one without the feature), or the tunnel
         // is down: no answer through the server. Nothing is pinged and nothing is recorded: the
-        // game goes direct, and the window can say it was never measured.
+        // game goes direct, and the window can say that it can't be measured.
         let dir = tmp_dir("no-feature");
         let path = dir.join("game-routes.toml");
         let (m, fakes) = measuring(rules(false, &[("cs2.exe", GameRouteChoice::Auto)]), Some(path.clone()));
@@ -385,6 +395,7 @@ mod tests {
         assert_eq!(fakes.measured(), vec![GAME], "asked");
         assert!(fakes.pinged().is_empty(), "no direct ping without the other half");
         assert!(!learned(&m).measured("cs2.exe"));
+        assert!(learned(&m).unanswered("cs2.exe"), "it ran: the window says it can't be measured");
         assert!(!path.exists(), "nothing saved");
 
         // The server answers, but the direct ping doesn't: nothing either.
@@ -439,7 +450,7 @@ mod tests {
     async fn at_most_three_addresses() {
         use GameRouteChoice::*;
         let (m, fakes) = measuring(rules(false, &[("cs2.exe", Auto), ("valorant.exe", Auto)]), None);
-        let addrs: Vec<Ipv4Addr> = (1..=5).map(|i| Ipv4Addr::new(155, 133, 248, i)).collect();
+        let addrs: Vec<Ipv4Addr> = (1..=5).map(|i| Ipv4Addr::new(203, 0, 113, 30 + i)).collect();
         for a in &addrs {
             fakes.flow("cs2.exe", *a);
             fakes.times(*a, Some(50), Some(20));

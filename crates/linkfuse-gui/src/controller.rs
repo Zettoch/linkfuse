@@ -55,12 +55,15 @@ pub struct Shared {
     /// that works, and at each stop; replaced at each start.
     pub tunnel_problem: Option<String>,
     /// Why the last bonding and games change was not applied (the settings were saved). The
-    /// Settings screen shows it. Cleared by the next change that works, and at each stop (the
-    /// next start reads the file).
+    /// Settings screen shows it. Cleared by the next change that works (the screen also sends
+    /// the file's settings again when it reads the file), and at each stop (the next start
+    /// reads the file).
     pub apply_error: Option<String>,
     /// What was learned for the listed games set to Automatic (none for a game never
     /// measured), from the running engine.
     pub game_routes: Vec<GameRoute>,
+    /// The listed games set to Automatic that ran but could not be measured.
+    pub unanswered_games: Vec<String>,
 }
 
 impl Shared {
@@ -87,6 +90,7 @@ impl Default for Shared {
             tunnel_problem: None,
             apply_error: None,
             game_routes: Vec::new(),
+            unanswered_games: Vec::new(),
         }
     }
 }
@@ -237,7 +241,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     let now = Instant::now();
                     let moves = e.take_cap_moves();
                     let episodes = e.take_backup_events();
-                    let game_routes = learned_routes(e);
+                    let (game_routes, unanswered_games) = (learned_routes(e), unanswered_games(e));
                     if notify {
                         watcher.set_backup_home(status.backup.as_ref().map(|b| b.home.clone()));
                         for (title, text) in watcher.observe(&status.links, now) {
@@ -267,6 +271,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     s.history.push(&status.links, now);
                     s.status = Some(status);
                     s.game_routes = game_routes;
+                    s.unanswered_games = unanswered_games;
                     drop(s);
                     repaint();
                 }
@@ -376,16 +381,20 @@ fn change_bonding_and_games(
     }
 }
 
+/// The names of the running settings' Automatic games, in their order.
+fn automatic_games(e: &Engine) -> impl Iterator<Item = &str> {
+    use linkfuse_core::config::GameRouteChoice;
+    e.config().games.apps.iter().filter(|g| g.route == GameRouteChoice::Auto).map(|g| g.name.as_str())
+}
+
 /// What the engine learned for the running settings' Automatic games, in their order.
 fn learned_routes(e: &Engine) -> Vec<GameRoute> {
-    use linkfuse_core::config::GameRouteChoice;
-    e.config()
-        .games
-        .apps
-        .iter()
-        .filter(|g| g.route == GameRouteChoice::Auto)
-        .filter_map(|g| e.game_route(&g.name))
-        .collect()
+    automatic_games(e).filter_map(|g| e.game_route(g)).collect()
+}
+
+/// The running settings' Automatic games that ran but could not be measured.
+fn unanswered_games(e: &Engine) -> Vec<String> {
+    automatic_games(e).filter(|g| e.game_unanswered(g)).map(str::to_string).collect()
 }
 
 /// Puts the engine's tunnel status into the window's status, leaving the rest for the next

@@ -142,7 +142,7 @@ EOF
     steady)
         # Without this, a `vary` that never ran, or ended early, would look like a good one.
         [ -e "${VARY}" ] || fail "vary did not run"
-        pgrep -f "init.sh vary" >/dev/null || fail "vary ended early"
+        pgrep -f "init.sh vary" >/dev/null || fail "vary ended early: $(head -n 3 /tmp/vary.log)"
         rm -f "${VARY}"
         for _ in $(seq 1 50); do
             pgrep -f "init.sh vary" >/dev/null || exit 0

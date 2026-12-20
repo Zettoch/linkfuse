@@ -14,8 +14,9 @@
 //! and in the last `QUEUE_REPORTS` at least. One such report is only jitter.
 //!
 //! A path that is alone is not paced, so far more than the rate may go over it. When more than
-//! `CATCH_UP` times the rate arrived over the last `RECENT`, the line carries that: the rate
-//! goes up to just below it at once, whether the path was busy, full or neither.
+//! `CATCH_UP` times the rate arrived over the last `RECENT`, and was sent in that time, the line
+//! carries that: the rate goes up to just below it at once, whether the path was busy, full or
+//! neither.
 //!
 //! Some lines are policed: they keep no queue, let a burst through, and then drop what is over
 //! their speed. The rate can climb far over such a line before the first loss. After that what
@@ -429,8 +430,8 @@ impl PathRate {
 
     /// Takes the rate up to what arrived lately, if that is more than the rate allows: the line
     /// carries it. So it was while nothing paced the path. But never over what was sent in that
-    /// time: reports held up on the way come together and look like far more. Returns true when
-    /// the rate rose.
+    /// time: reports held up on the way come together and look like far more. Plain
+    /// packets that are not counted (no limits) do not help here. Returns true when the rate rose.
     fn catch_up(&mut self) -> bool {
         let Some(recent) = self.delivered.over(RECENT) else {
             return false;

@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Installs or updates the LinkFuse tunnel server on Linux (Ubuntu, Oracle Cloud A1 tested in
-# design). Run it from a copy of the LinkFuse source:
+# design). It works in two places:
 #
-#   sudo bash scripts/server-install.sh
+# - in an unpacked server package (a download), where the ready-made program linkfuse-server is
+#   next to this script:   sudo bash server-install.sh
+# - in a copy of the LinkFuse source, where it builds the program first:
+#                          sudo bash scripts/server-install.sh
 #
 # What it does:
-# - installs the packages it needs (compiler, nftables, iproute2, iptables) when they are
-#   missing;
-# - installs Rust with the official rustup installer when it is missing (downloaded over HTTPS,
+# - installs the packages it needs (nftables, iproute2, iptables, and a compiler to build) when
+#   they are missing;
+# - from a package: checks that its program runs on this machine, and installs it;
+# - from the source: installs Rust with the official rustup installer when it is missing (downloaded over HTTPS,
 #   checked, then run), then builds linkfuse-server from this source with stable Rust;
 # - creates the system user "linkfuse" and /etc/linkfuse;
 # - makes the server's key and config on the first run (never replaces them later);
@@ -20,7 +24,8 @@
 #   socket buffers;
 # - installs and enables the systemd service, and starts it once the PC's key is set.
 #
-# Running it again updates the server in place: it rebuilds, reinstalls and restarts.
+# Running it again updates the server in place: it reinstalls (from the source, it rebuilds
+# first) and restarts.
 # See docs/server.md.
 
 set -euo pipefail
@@ -71,15 +76,26 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-if [ ! -f "${REPO_DIR}/crates/linkfuse-server/Cargo.toml" ]; then
-    fail "run this script from the LinkFuse source folder (sudo bash scripts/server-install.sh)."
+# From a package or from the source? SOURCE_DIR is the folder of the one that is used.
+if [ -e "${SCRIPT_DIR}/linkfuse-server" ]; then
+    PACKAGED=1
+    SOURCE_DIR="${SCRIPT_DIR}"
+    SERVER_PROGRAM="${SCRIPT_DIR}/linkfuse-server"
+elif [ -f "${REPO_DIR}/crates/linkfuse-server/Cargo.toml" ]; then
+    PACKAGED=0
+    SOURCE_DIR="${REPO_DIR}"
+    SERVER_PROGRAM="${REPO_DIR}/target/release/linkfuse-server"
+else
+    fail "run this script from an unpacked server package (sudo bash server-install.sh) or from the LinkFuse source folder (sudo bash scripts/server-install.sh)."
 fi
 
 # --- Packages ------------------------------------------------------------------------------
 
 missing=()
-command -v cc >/dev/null 2>&1 || missing+=("build-essential")
-command -v curl >/dev/null 2>&1 || missing+=("curl" "ca-certificates")
+if [ "${PACKAGED}" = 0 ]; then
+    command -v cc >/dev/null 2>&1 || missing+=("build-essential")
+    command -v curl >/dev/null 2>&1 || missing+=("curl" "ca-certificates")
+fi
 [ -x "${NFT}" ] || missing+=("nftables")
 [ -x "${IP}" ] || missing+=("iproute2")
 [ -x "${IPTABLES}" ] || missing+=("iptables")
@@ -92,17 +108,19 @@ for tool in "${IP}" "${NFT}" "${IPTABLES}"; do
     [ -x "${tool}" ] || fail "${tool} is missing. Install it (iproute2, nftables, iptables) and run this script again."
 done
 
-# --- Build ---------------------------------------------------------------------------------
+# --- Program -------------------------------------------------------------------------------
 
-# Build as the owner of the source folder, never as root unless root owns it. Root later runs
-# what that user built, so the owner must be the user who ran sudo (or root).
-BUILD_USER="$(stat -c '%U' -- "${REPO_DIR}")"
+# Build (or try the package's program) as the owner of the folder, never as root unless root
+# owns it. Root later runs that program, so the owner must be the user who ran sudo (or root).
+BUILD_USER="$(stat -c '%U' -- "${SOURCE_DIR}")"
 if [ "${BUILD_USER}" != "root" ] && [ "${BUILD_USER}" != "${SUDO_USER:-}" ]; then
-    fail "${REPO_DIR} belongs to ${BUILD_USER}, not to you (${SUDO_USER:-root}). Run the script from your own copy of the source."
+    fail "${SOURCE_DIR} belongs to ${BUILD_USER}, not to you (${SUDO_USER:-root}). Run the script from your own copy."
 fi
 BUILD_HOME="$(getent passwd "${BUILD_USER}" | cut -d: -f6 || true)"
-if [ -z "${BUILD_HOME}" ] || [ ! -d "${BUILD_HOME}" ]; then
-    fail "the owner of ${REPO_DIR} (${BUILD_USER}) has no home folder."
+if [ "${PACKAGED}" = 1 ]; then
+    BUILD_HOME="${BUILD_HOME:-/}"
+elif [ -z "${BUILD_HOME}" ] || [ ! -d "${BUILD_HOME}" ]; then
+    fail "the owner of ${SOURCE_DIR} (${BUILD_USER}) has no home folder."
 fi
 CARGO_BIN="${BUILD_HOME}/.cargo/bin"
 
@@ -113,36 +131,59 @@ as_builder() {
         "$@"
 }
 
-if [ ! -x "${CARGO_BIN}/rustup" ]; then
-    say "Installing Rust for ${BUILD_USER} with the official installer (rustup.rs)..."
-    # Download the official installer over HTTPS to a file, check that the whole download
-    # worked and that it is a shell script, then run it.
-    # shellcheck disable=SC2016 # the inner bash expands these, not this script
-    as_builder bash -c '
-        set -euo pipefail
-        dir="$(mktemp -d)"
-        cleanup() { rm -rf -- "${dir}"; }
-        trap cleanup EXIT
-        curl --proto "=https" --tlsv1.2 -sSf -o "${dir}/rustup-init.sh" https://sh.rustup.rs
-        if [ "$(head -c 2 -- "${dir}/rustup-init.sh")" != "#!" ]; then
-            echo "Error: the Rust installer download is not a script." >&2
-            exit 1
-        fi
-        sh "${dir}/rustup-init.sh" -y --profile minimal --default-toolchain stable --no-modify-path
-    '
+build_from_source() {
+    if [ ! -x "${CARGO_BIN}/rustup" ]; then
+        say "Installing Rust for ${BUILD_USER} with the official installer (rustup.rs)..."
+        # Download the official installer over HTTPS to a file, check that the whole download
+        # worked and that it is a shell script, then run it.
+        # shellcheck disable=SC2016 # the inner bash expands these, not this script
+        as_builder bash -c '
+            set -euo pipefail
+            dir="$(mktemp -d)"
+            cleanup() { rm -rf -- "${dir}"; }
+            trap cleanup EXIT
+            curl --proto "=https" --tlsv1.2 -sSf -o "${dir}/rustup-init.sh" https://sh.rustup.rs
+            if [ "$(head -c 2 -- "${dir}/rustup-init.sh")" != "#!" ]; then
+                echo "Error: the Rust installer download is not a script." >&2
+                exit 1
+            fi
+            sh "${dir}/rustup-init.sh" -y --profile minimal --default-toolchain stable --no-modify-path
+        '
+    else
+        say "Updating Rust..."
+        as_builder "${CARGO_BIN}/rustup" toolchain install stable --profile minimal --no-self-update
+    fi
+
+    say "Building linkfuse-server (this takes a few minutes the first time)..."
+    # "+stable": stable Rust even if the user set another default toolchain.
+    # shellcheck disable=SC2016 # $1 is the inner bash's argument (the source folder)
+    as_builder bash -c 'cd -- "$1" && cargo +stable build --release --locked -p linkfuse-server' \
+        _ "${REPO_DIR}"
+}
+
+# Tries the package's program before anything is replaced: a package for another processor (or
+# an older system) stops here, and the installed server keeps running.
+check_package() {
+    local version
+    if [ -L "${SERVER_PROGRAM}" ] || [ ! -f "${SERVER_PROGRAM}" ]; then
+        fail "${SERVER_PROGRAM} is not a regular file."
+    fi
+    # What the system says about a failure (wrong format, missing library) is shown as it is.
+    version="$(as_builder "${SERVER_PROGRAM}" version)" ||
+        fail "this package does not run on this machine ($(uname -m)). Download the one for your processor: x86_64 or aarch64."
+    [[ "${version}" =~ ^linkfuse-server\ [0-9A-Za-z.+-]{1,40}$ ]] ||
+        fail "${SERVER_PROGRAM} is not the LinkFuse server."
+    say "Installing ${version} from this package."
+}
+
+if [ "${PACKAGED}" = 1 ]; then
+    check_package
 else
-    say "Updating Rust..."
-    as_builder "${CARGO_BIN}/rustup" toolchain install stable --profile minimal --no-self-update
+    build_from_source
 fi
 
-say "Building linkfuse-server (this takes a few minutes the first time)..."
-# "+stable": stable Rust even if the user set another default toolchain.
-# shellcheck disable=SC2016 # $1 is the inner bash's argument (the source folder)
-as_builder bash -c 'cd -- "$1" && cargo +stable build --release --locked -p linkfuse-server' \
-    _ "${REPO_DIR}"
-
-# Copies a file from the source folder to a root-owned place. It is read with the builder's
-# rights, so a link in the source folder cannot make root copy a file the builder cannot read.
+# Copies a file from that folder to a root-owned place. It is read with the owner's rights, so
+# a link in the folder cannot make root copy a file the owner cannot read.
 copy_from_source() {
     local src="$1" dest="$2" mode="$3" tmp
     if [ -L "${src}" ] || [ ! -f "${src}" ]; then
@@ -158,7 +199,7 @@ copy_from_source() {
     mv -f -- "${tmp}" "${dest}"
 }
 
-copy_from_source "${REPO_DIR}/target/release/linkfuse-server" "${BIN}" 0755
+copy_from_source "${SERVER_PROGRAM}" "${BIN}" 0755
 
 # --- User, folder, key and config --------------------------------------------------------
 

@@ -70,6 +70,10 @@ pub fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        Command::Version => {
+            println!("linkfuse-server {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Command::Init { config, force } => init(&config, force),
         Command::PublicKey { config } => public_key(&config),
         Command::CheckConfig { config } => check_config(&config),

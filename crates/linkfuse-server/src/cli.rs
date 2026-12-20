@@ -19,6 +19,8 @@ Usage:
       Checks the config file and prints the settings in effect (not the keys).
   linkfuse-server run [--config <path>] [--debug]
       Runs the server (systemd starts this).
+  linkfuse-server version
+      Prints the version.
 
 The config file is /etc/linkfuse/server.toml unless --config says otherwise.";
 
@@ -29,6 +31,7 @@ pub enum Command {
     CheckConfig { config: PathBuf },
     SetClient { config: PathBuf, key: PublicKey },
     Run { config: PathBuf, debug: bool },
+    Version,
     Help,
 }
 
@@ -87,6 +90,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
             no_more(&positional)?;
             Ok(Command::Run { config, debug })
         }
+        "version" | "--version" | "-V" => {
+            no_more(&positional)?;
+            Ok(Command::Version)
+        }
         "help" | "--help" | "-h" => Ok(Command::Help),
         other => Err(format!("unknown command {}", shorten(other))),
     }
@@ -106,6 +113,14 @@ mod tests {
     }
 
     const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    #[test]
+    fn version_parses() {
+        for a in ["version", "--version", "-V"] {
+            assert_eq!(p(&[a]), Ok(Command::Version));
+        }
+        assert!(p(&["version", "extra"]).is_err());
+    }
 
     #[test]
     fn commands_parse() {

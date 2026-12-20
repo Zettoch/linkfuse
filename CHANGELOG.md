@@ -17,8 +17,8 @@ and a benchmark in Docker, unless they say otherwise.
   it when the main line can carry that download alone. Lines that drop packets over their speed
   instead of queueing them count as full too. Packets wait to be put in order only while more
   than one link carries bonded data, and small packets never do. Switch it on in *Settings →
-  Tunnel* or in the tray menu. In the simulation, one download over two 20 Mbit/s lines ran at 33
-  to 34 Mbit/s; one line alone gave 18.
+  Tunnel* or in the tray menu. In the simulation, one download over two 20 Mbit/s lines ran at
+  about 33 Mbit/s; one line alone gave 18.
 - **Games**: a list of games, each with a route: *Automatic* (measured while you play),
   *Always direct* or *Always through the server*. Their packets go first in the tunnel (mainly
   downloads, see below). A new route waits until the game has no connection open.
@@ -53,7 +53,7 @@ Found on a fiber line of about 310 Mbit/s and a phone, or in a model of them:
   could read them.
 - The install script lets the server use ping sockets, to measure the way to a game server.
 - The cost of the new work per packet, against 0.7.1 in the loopback benchmark with priority on:
-  a download or an upload alone is within 1 %. A download during a full upload is 2.6 % slower.
+  a download or an upload alone is within 1 %. A download during a full upload is 2.8 % slower.
 
 ### Known limits
 

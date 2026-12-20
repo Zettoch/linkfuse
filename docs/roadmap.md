@@ -392,8 +392,8 @@ Windows app. Three rounds, all checks passed:
 | Speed of that download | 18.05 Mbit/s (priority off: 18.24) |
 
 Cost of the new work per packet, in the loopback benchmark against 0.7.1 with priority on: a
-download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, the download is
-2.6 % slower and the upload 0.5 % faster.
+download alone 0.6 % slower, an upload alone 0.5 % slower. With both at once, the download is
+2.8 % slower and the upload 0.3 % faster.
 
 ### Results on real lines (2026-12-19 and 2026-12-20)
 
@@ -423,7 +423,7 @@ measured route changes.
 
 ## 0.9: a faster tunnel
 
-- Less work per packet, in the app and on the server (see the 2.6 % above).
+- Less work per packet, in the app and on the server (see the 2.8 % above).
 - A better measure of a line's speed, so that bonding also helps on a fast line that drops what is
   over its speed, and on a line that steadily loses packets.
 - Find what stops the tunnel at about 300 Mbit/s. The VM's CPU is one limit. In a later test, a

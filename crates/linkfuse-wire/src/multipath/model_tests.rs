@@ -356,10 +356,34 @@ fn run(mut load: Load, phone: &Phone, warm_up: f64, seconds: f64) -> Carried {
     }
 }
 
+/// What 12 runs of 8 downloads carried on average, each measured from 10 s on until `seconds`.
+/// One run says little: how it starts changes how much the phone gets. `phone` gives the phone
+/// of run 0 to 11.
+fn mean_of_starts(phone: impl Fn(usize) -> Phone + Sync, seconds: f64) -> Carried {
+    let one = |i| {
+        let flows = (0..8).map(|_| Cubic::new()).collect();
+        run(Load::Downloads(flows), &phone(i), 10.0, seconds)
+    };
+    let all: Vec<Carried> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..12).map(|i| s.spawn(move || one(i))).collect();
+        runs.into_iter().map(|r| r.join().expect("a run")).collect()
+    });
+    eprintln!("{all:?}");
+    let mean = |of: fn(&Carried) -> f64| all.iter().map(of).sum::<f64>() / all.len() as f64;
+    Carried {
+        home: mean(|c| c.home),
+        phone: mean(|c| c.phone),
+    }
+}
+
 #[test]
 fn a_full_policed_line_overflows_to_the_phone() {
-    let flows = (0..8).map(|_| Cubic::new()).collect();
-    let got = run(Load::Downloads(flows), &QUIET, 10.0, 25.0);
+    // The phone joins at 0 to 1.1 s.
+    let phone = |i| Phone {
+        joins: i as f64 * 0.1,
+        ..QUIET
+    };
+    let got = mean_of_starts(phone, 25.0);
     assert!(got.home >= 0.95 * HOME, "{got:?}");
     assert!(got.phone >= 10.0, "{got:?}");
 }
@@ -373,22 +397,12 @@ fn a_policed_line_that_is_not_full_keeps_the_phone_out() {
 
 #[test]
 fn a_phone_with_jitter_still_takes_what_the_home_line_cannot() {
-    // One run says little: where the jitter starts changes how much the phone gets.
-    let one = |from| {
-        let flows = (0..8).map(|_| Cubic::new()).collect();
-        let phone = Phone { from, ..JITTERY };
-        run(Load::Downloads(flows), &phone, 10.0, 40.0)
+    // The jitter starts at another place each time.
+    let phone = |i| Phone {
+        from: i * 10,
+        ..JITTERY
     };
-    let all: Vec<Carried> = std::thread::scope(|s| {
-        let runs: Vec<_> = (0..120)
-            .step_by(10)
-            .map(|from| s.spawn(move || one(from)))
-            .collect();
-        runs.into_iter().map(|r| r.join().expect("a run")).collect()
-    });
-    let mean = |of: fn(&Carried) -> f64| all.iter().map(of).sum::<f64>() / all.len() as f64;
-    let (home, phone) = (mean(|c| c.home), mean(|c| c.phone));
-    eprintln!("JITTER home {home:.1}, phone {phone:.1}");
-    assert!(home >= 0.95 * HOME, "{home}: {all:?}");
-    assert!(phone >= 10.0, "{phone}: {all:?}");
+    let got = mean_of_starts(phone, 40.0);
+    assert!(got.home >= 0.95 * HOME, "{got:?}");
+    assert!(got.phone >= 10.0, "{got:?}");
 }

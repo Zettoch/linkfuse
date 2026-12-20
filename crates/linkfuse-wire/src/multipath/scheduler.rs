@@ -38,7 +38,11 @@
 //! The delay limit (`set_limits`, the server with the PC's priority on): each path also has a
 //! `DelayLimit`, which the receiver's reports set. Then every packet waits for its path's
 //! limit as well: a bulk packet for its tokens, an interactive one only past its own share.
-//! Copies (`TWICE`) count against it but never wait for it. The server's plain downloads leave
+//! Copies (`TWICE`) count against it but never wait for it. A capped path that is not the
+//! active one has no limit: it carries only overflow, and pings go on the active path, so a
+//! short queue there is no use. On mobile data the delay varies without a queue, and a limit
+//! would only slow the path. Its rate still paces it. The limit starts new when the path
+//! becomes the active one. The server's plain downloads leave
 //! from the device's queues, not from these: `plain_ready_at` says when one may go and
 //! `charge_plain` counts it. Without limits, those two change nothing, as in 0.7.
 
@@ -173,8 +177,10 @@ struct PathState {
     filled: Instant,
     /// The smooth weighted round robin's current weight.
     current: i128,
-    /// The delay limit. Used only with `Scheduler::limits`.
-    limit: DelayLimit,
+    /// The delay limit. Only for `limit` and `limit_mut`, which say when it counts.
+    delay_limit: DelayLimit,
+    /// The path has a cap and was not the active path at the last `set_paths`.
+    overflow_only: bool,
     /// The path was bondable at the last `set_paths`.
     bonded: bool,
 }
@@ -187,11 +193,24 @@ impl PathState {
             tokens: 0.0,
             filled: now,
             current: 0,
-            limit: DelayLimit::new(),
+            delay_limit: DelayLimit::new(),
+            overflow_only: false,
             bonded: false,
         };
         state.tokens = state.burst();
         state
+    }
+
+    /// The delay limit, with limits on (`limits`). `None` for a path that carries only
+    /// overflow: see the module text. Everything that asks for the limit goes through here or
+    /// `limit_mut`, so `dequeue` and `next_ready` always agree.
+    fn limit(&self, limits: bool) -> Option<&DelayLimit> {
+        (limits && !self.overflow_only).then_some(&self.delay_limit)
+    }
+
+    /// Like `limit`, to feed it.
+    fn limit_mut(&mut self, limits: bool) -> Option<&mut DelayLimit> {
+        (limits && !self.overflow_only).then_some(&mut self.delay_limit)
     }
 
     /// The path's rate in bytes per second.
@@ -340,6 +359,13 @@ impl Scheduler {
             self.paths.push(state);
         }
         self.active = active;
+        for s in &mut self.paths {
+            s.overflow_only = s.view.capped && active != Some(s.view.path);
+            if s.overflow_only {
+                // Nothing from before counts when the path becomes the active one.
+                s.delay_limit = DelayLimit::new();
+            }
+        }
 
         // Without any srtt (the server), every alive extra_ok path counts, in the given order.
         let no_rtts = self.paths.iter().all(|s| s.view.srtt.is_none());
@@ -400,28 +426,28 @@ impl Scheduler {
     pub fn set_limits(&mut self, on: bool) {
         if self.limits && !on {
             for s in &mut self.paths {
-                s.limit = DelayLimit::new();
+                s.delay_limit = DelayLimit::new();
             }
         }
         self.limits = on;
     }
 
     /// Takes the receiver's report about `path`, received at `now`: it sets the path's rate,
-    /// and with limits on its limit. A path not in the last `set_paths` is left out.
+    /// and its limit if it has one. A path not in the last `set_paths` is left out.
     pub fn on_report(&mut self, path: u8, r: &ReportInterval, now: Instant) {
         let limits = self.limits;
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             // The limit that held while the packets of this report went out.
-            let held = s.limit.limit_bps().filter(|_| limits);
+            let held = s.limit(limits).and_then(DelayLimit::limit_bps);
             s.rate.on_report_limited(r, held, now);
-            if limits {
-                s.limit.on_report(r, now);
+            if let Some(limit) = s.limit_mut(limits) {
+                limit.on_report(r, now);
             }
         }
     }
 
-    /// The limit of `path` in bits per second. `None`: no limit (or limits off, or no such
-    /// path).
+    /// The limit of `path` in bits per second. `None`: no limit (or limits off, a path that
+    /// carries only overflow, or no such path).
     pub fn limit_bps(&self, path: u8) -> Option<u64> {
         self.limit_of(path).and_then(DelayLimit::limit_bps)
     }
@@ -450,19 +476,18 @@ impl Scheduler {
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             s.fill(now);
             s.charge(len, now);
-            s.limit.on_sent(len, now);
+            if let Some(limit) = s.limit_mut(true) {
+                limit.on_sent(len, now);
+            }
         }
     }
 
-    /// The limit of `path`, with limits on.
+    /// The limit of `path`, if it has one (`PathState::limit`).
     fn limit_of(&self, path: u8) -> Option<&DelayLimit> {
-        if !self.limits {
-            return None;
-        }
         self.paths
             .iter()
             .find(|s| s.view.path == path)
-            .map(|s| &s.limit)
+            .and_then(|s| s.limit(self.limits))
     }
 
     /// When a queued packet of `len` bytes and `class` may go on `path` as its limit allows:
@@ -867,7 +892,9 @@ impl Scheduler {
             let mut best: Option<(usize, i128)> = None;
             for &i in &self.bondable {
                 let s = &mut self.paths[i];
-                let limited = limits && s.limit.ready_at(len, class, now) > now;
+                let limited = s
+                    .limit(limits)
+                    .is_some_and(|limit| limit.ready_at(len, class, now) > now);
                 if s.view.capped != capped || s.tokens < s.need(len) || limited {
                     continue;
                 }
@@ -888,13 +915,13 @@ impl Scheduler {
     }
 
     /// Counts a packet of `len` bytes sent on `path` (`tick` ran): against its rate and
-    /// bucket, and with limits on its limit.
+    /// bucket, and its limit if it has one.
     fn charge(&mut self, path: u8, len: usize, now: Instant) {
         let limits = self.limits;
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             s.charge(len, now);
-            if limits {
-                s.limit.on_sent(len, now);
+            if let Some(limit) = s.limit_mut(limits) {
+                limit.on_sent(len, now);
             }
         }
     }
@@ -2273,6 +2300,155 @@ mod tests {
         // A path not in the plan has no limit.
         s.set_limits(true);
         assert_eq!(s.plain_ready_at(7, 1400, Class::Bulk, t), t);
+    }
+
+    // ---- No delay limit on a path that carries only overflow ----
+
+    /// The rises of a phone's reports: two late ones in a row, then none. That sets a delay
+    /// limit, but it is no queue for the rate (`rate.rs` wants three).
+    const LATE: [u32; 3] = [6_000, 9_000, 0];
+
+    /// A home line (path 1, active) and a phone with a cap (path 2), as the server sees them, at
+    /// 20 Mbit/s each.
+    fn home_and_phone(limits: bool, t0: Instant) -> Scheduler {
+        let mut s = Scheduler::new(true);
+        s.set_limits(limits);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+        set_rate(&mut s, 1, 20 * MBIT, t0);
+        set_rate(&mut s, 2, 20 * MBIT, t0);
+        s
+    }
+
+    #[test]
+    fn late_reports_do_not_slow_a_path_that_carries_only_overflow() {
+        let t0 = Instant::now();
+        let on_phone = [false, true].map(|limits| {
+            let mut s = home_and_phone(limits, t0);
+            let mut sent = 0;
+            for i in 0..30u32 {
+                let now = t0 + Duration::from_secs(1) + 100 * MS * i;
+                let got = run(&mut s, now, 100 * MS, 100 * MBIT, 1400, Flags::BONDED)[2];
+                let at = now + 100 * MS;
+                s.on_report(2, &delivered(got, LATE[i as usize % 3]), at);
+                assert_eq!(s.limit_bps(2), None, "report {i}");
+                assert!(!s.limit_binds(2, at));
+                assert_eq!(s.plain_ready_at(2, 1400, Class::Bulk, at), at);
+                sent += got;
+            }
+            sent
+        });
+        assert!(on_phone[0] > 20 * MBIT / 8 * 3, "{on_phone:?}");
+        assert_eq!(on_phone[0], on_phone[1], "bytes on the phone, limits off and on");
+    }
+
+    #[test]
+    fn the_rate_still_paces_a_path_that_carries_only_overflow() {
+        let t0 = Instant::now();
+        let mut s = home_and_phone(true, t0);
+        let start = t0 + Duration::from_secs(1);
+        // No reports: the rate stays. 100 Mbit/s offered, 20 of it fit.
+        run(&mut s, start, Duration::from_secs(1), 100 * MBIT, 1400, Flags::BONDED);
+        let time = Duration::from_secs(2);
+        let sent = run(&mut s, start + Duration::from_secs(1), time, 100 * MBIT, 1400, Flags::BONDED);
+        let mbit = sent[2] as f64 * 8.0 / 2.0 / MBIT as f64;
+        assert!((19.0..=20.5).contains(&mbit), "{mbit} Mbit/s on the phone");
+    }
+
+    #[test]
+    fn a_capped_active_path_has_a_limit() {
+        // Home is gone: the phone is the active path, and the pings go there.
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_paths(Some(2), &[server_view(2, true, false)], t0);
+        let t = plain_interval(&mut s, 2, t0, 10_000);
+        assert_eq!(s.limit_bps(2), None, "one late report is not enough");
+        let t = plain_interval(&mut s, 2, t, 10_000);
+        assert_eq!(s.limit_bps(2), Some(270_000_000));
+        assert!(s.limit_binds(2, t));
+        s.charge_plain(2, 1_000_000, t);
+        assert!(s.plain_ready_at(2, 1400, Class::Bulk, t) > t);
+    }
+
+    #[test]
+    fn the_limit_starts_clean_when_the_phone_becomes_the_active_path() {
+        let both = [server_view(1, false, false), server_view(2, true, false)];
+        // The plan may still call the phone a capped path, or leave it out (`limit_view`).
+        for alone in [server_view(2, true, false), limit_view(2)] {
+            let mut t = Instant::now();
+            let mut s = Scheduler::new(true);
+            s.set_limits(true);
+            s.set_paths(Some(1), &both, t);
+            for round in 0..2 {
+                // Overflow only: late reports set no limit.
+                for _ in 0..4 {
+                    t = plain_interval(&mut s, 2, t, 10_000);
+                    assert_eq!(s.limit_bps(2), None, "round {round}");
+                }
+                // Home goes down. Nothing from before counts: two late reports, as ever.
+                s.set_paths(Some(2), &[alone], t);
+                assert_eq!(s.limit_bps(2), None, "round {round}");
+                t = plain_interval(&mut s, 2, t, 10_000);
+                assert_eq!(s.limit_bps(2), None, "round {round}");
+                t = plain_interval(&mut s, 2, t, 10_000);
+                assert_eq!(s.limit_bps(2), Some(270_000_000), "round {round}");
+                // Home is back: no limit at once.
+                s.set_paths(Some(1), &both, t);
+                assert_eq!(s.limit_bps(2), None, "round {round}");
+                assert!(!s.limit_binds(2, t));
+                assert_eq!(s.plain_ready_at(2, 1400, Class::Bulk, t), t);
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncapped_second_path_keeps_its_limit() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t0);
+        let t = plain_interval(&mut s, 2, t0, 10_000);
+        plain_interval(&mut s, 2, t, 10_000);
+        assert_eq!(s.limit_bps(2), Some(270_000_000));
+        assert_eq!(s.limit_bps(1), None);
+    }
+
+    #[test]
+    fn next_ready_is_when_a_packet_goes_with_late_reports_on_both_paths() {
+        // Home has a limit, the phone has late reports but none. At `next_ready` a packet goes,
+        // and not before: no busy loop, no late wake-up.
+        let t0 = Instant::now();
+        let mut s = home_and_phone(true, t0);
+        let mut now = t0 + Duration::from_secs(1);
+        let (mut went, mut limited) = ([0u32; 3], false);
+        for i in 0..20usize {
+            let end = now + 100 * MS;
+            let mut bytes = [0u64; 3];
+            for _ in 0..1_000 {
+                s.enqueue(packet(1400, 0), Flags::BONDED, now);
+            }
+            while let Some(at) = s.next_ready().filter(|&at| at < end) {
+                if at > now + Duration::from_micros(2) {
+                    let before = at - Duration::from_micros(1);
+                    assert!(s.dequeue(before).is_none(), "a packet goes before next_ready");
+                }
+                now = now.max(at);
+                let Some((p, _, Send::One(path))) = s.dequeue(now) else {
+                    panic!("nothing goes at next_ready");
+                };
+                went[usize::from(path)] += 1;
+                bytes[usize::from(path)] += p.len() as u64;
+            }
+            now = end;
+            for path in [1u8, 2] {
+                let report = delivered(bytes[usize::from(path)], LATE[i % 3]);
+                s.on_report(path, &report, now);
+            }
+            limited |= s.limit_bps(1).is_some();
+            assert_eq!(s.limit_bps(2), None);
+        }
+        assert!(limited, "home never had a limit");
+        assert!(went[1] > 500 && went[2] > 500, "packets per path: {went:?}");
     }
 
     proptest::proptest! {

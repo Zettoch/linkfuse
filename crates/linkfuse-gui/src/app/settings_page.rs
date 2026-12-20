@@ -292,6 +292,10 @@ fn traffic_card(ui: &mut Ui, form: &mut SettingsForm) {
     });
 }
 
+/// Under "Use for bonding": the "Mobile data" choice doesn't decide about it.
+const BONDING_HELP: &str = "Works separately from Mobile data: when on, this connection carries bonded traffic even \
+                            with Backup only, but only while the others are full.";
+
 fn caps_card(ui: &mut Ui, form: &mut SettingsForm, seen: &[String]) {
     widgets::card(ui, Id::unique("set-caps"), |ui| {
         widgets::section_label(ui, "Daily data caps");
@@ -334,7 +338,11 @@ fn caps_card(ui: &mut Ui, form: &mut SettingsForm, seen: &[String]) {
                     if widgets::toggle(ui, &mut on, true, &format!("Use {name} for bonding")).changed() {
                         tunnel_card::set_bonding_link(links, &name, on);
                     }
-                    ui.label(RichText::new("Use for bonding").small().color(TEXT_DIM));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Use for bonding").small().color(TEXT_DIM));
+                        ui.add_space(-4.0);
+                        ui.label(RichText::new(BONDING_HELP).small().color(TEXT_FAINT));
+                    });
                 });
             }
             ui.add_space(6.0);
@@ -375,11 +383,54 @@ pub(super) fn startup_row(ui: &mut Ui, status: Option<&autostart::Status>, busy:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
+    use linkfuse_engine::settings::Settings;
 
     #[test]
     fn suggestion_text_names_the_reason() {
         assert_eq!(suggestion_text(CapReason::Metered), "Windows marks this connection as metered.");
         assert_eq!(suggestion_text(CapReason::Phone), "Looks like phone USB tethering.");
+    }
+
+    #[test]
+    fn the_bonding_help_fits_the_card_at_the_smallest_window() {
+        // The window is at least 640 wide (main.rs); the page leaves 24 free on each side.
+        const WIDTH: f32 = 640.0 - 2.0 * 24.0;
+        let capped = |cap: bool| {
+            let mut s = Settings::from_config(&linkfuse_core::config::Config::default());
+            if cap {
+                s.data_caps.insert("Ethernet 3".into(), 1024);
+            }
+            let mut form = tunnel_card::tests::blank_form(s);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut found = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH, 900.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| caps_card(ui, &mut form, &["Ethernet 3".into()]));
+                out.textures_delta.clear();
+                found = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == BONDING_HELP => {
+                            Some((t.visual_bounding_rect(), t.galley.rows.len()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            found
+        };
+        let found = capped(true);
+        assert_eq!(found.len(), 1, "once, for the connection with a cap");
+        let (rect, rows) = found[0];
+        assert!(rect.left() >= 16.0 && rect.right() <= WIDTH - 16.0, "{rect:?}");
+        assert!(rows <= 2, "{rows} lines");
+        assert!(capped(false).is_empty(), "not without a cap");
     }
 
     #[test]

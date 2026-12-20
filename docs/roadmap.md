@@ -1,9 +1,8 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.7.1 are released. 0.8 is built and tested in a simulation, but not released yet; tests
-on real connections come first. Developing and testing needs Smart App Control off: with it on,
-newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
-them.
+0.3.0 to 0.7.1 are released. 0.8 is built, and tested in a simulation and on a real line, but not
+released yet. Developing and testing needs Smart App Control off: with it on, newly built programs
+(and often the compiler's own helpers) are blocked until Microsoft clears them.
 
 ## 0.3: reliability (released 2026-11-12)
 
@@ -401,10 +400,15 @@ download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, th
 - On a home line below about 2 Mbit/s, a phone with a cap adds almost nothing: 2 Mbit/s is the
   lowest speed the server holds a download to.
 - Traffic on the same line outside the tunnel can't be held back, and makes the ping worse.
+- On a fast line that drops what is over its speed (many fiber plans), a phone adds little or
+  nothing to bonding. In the live test (about 310 Mbit/s and a phone) the total was no higher than
+  the line alone.
 
 ## 0.9: a faster tunnel
 
 - Less work per packet, in the app and on the server (see the 2.6 % above).
+- A better measure of a line's speed, so that bonding also helps on a fast line that drops what is
+  over its speed, and on a line that steadily loses packets.
 - Find what stops the tunnel at about 300 Mbit/s. The VM's CPU is one limit. In a later test, a
   direct download from a distant server reached about the same speed, so the way there may be
   another.

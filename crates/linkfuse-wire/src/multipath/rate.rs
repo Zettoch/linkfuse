@@ -29,7 +29,7 @@
 //! - Loss in light traffic (the path not busy, and what arrived under `LIGHT_SHARE` of the rate
 //!   or far from that best) says little about the line. A report that has `POLICED_LOST` lost
 //!   datagrams itself takes at most 30 % off the rate, and sets no top. One with fewer changes
-//!   nothing: steady random loss is not a burst.
+//!   nothing: steady random loss is usually not a burst. By chance it can look like one.
 //! - While there is a top, the rate first holds (`HOLD`), then rises by only 2 % per busy
 //!   report. When more than 1.05 times the top arrives, the line is faster: the top goes.
 //! - A cut at about the same speed as the last one doubles the next hold, up to `MAX_HOLD`. But
@@ -436,7 +436,7 @@ impl PathRate {
         let light = bps < LIGHT_SHARE * self.rate as f64;
         if !busy && (light || !near_best) {
             if u64::from(lost) < POLICED_LOST {
-                // Steady random loss, not a burst.
+                // Usually steady random loss, not a burst.
                 return false;
             }
             let lowest = self.rate as f64 * TRICKLE_FACTOR;

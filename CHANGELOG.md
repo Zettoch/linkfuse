@@ -6,7 +6,7 @@ The tunnel can use several connections at once, games get a route of their own, 
 download slows pings less. All of it goes through your own server: update it too (see
 [docs/server.md](docs/server.md#update)). A 0.8 PC works with a 0.7 server and the other way
 round, as 0.7 did. You don't pair again. The speed and ping numbers below come from a simulation
-and a benchmark in Docker; tests on real connections are still to come.
+and a benchmark in Docker, unless they say otherwise.
 
 ### Added
 
@@ -35,6 +35,17 @@ and a benchmark in Docker; tests on real connections are still to come.
 - New settings: `[bonding]` (`enabled`, `scope`, `apps`, `capped_links`), `[games]` (`apps`,
   `send_twice`) and `priority` under `[tunnel]`. See `linkfuse.example.toml`.
 
+### Fixed in tests on real connections
+
+On a fiber line of about 310 Mbit/s and a phone:
+
+- A full line that drops packets instead of queueing them did not count as full, so the phone got
+  nothing. Now it takes part of what is over (see *Known limits*).
+- A short loss of packets or a short outage no longer keeps a fast line slow for long.
+- Pings and other small packets no longer wait for bonded data.
+- The delay of mobile data goes up and down by itself. That is no longer taken for a full line,
+  which kept the phone slow.
+
 ### Changed
 
 - The server asks for 4 MiB socket buffers, and the install script raises the system's limits for
@@ -52,6 +63,10 @@ and a benchmark in Docker; tests on real connections are still to come.
   first, so a game's first packets can come late or get lost.
 - Changing `priority` closes the connections in the tunnel; their apps reconnect.
 - With a home line below about 2 Mbit/s, a phone with a cap adds almost nothing to bonding.
+- On a fast line that drops what is over its speed (many fiber plans), a phone adds little or
+  nothing to bonding, but still uses mobile data. Leave *Use for bonding* off there.
+- A line that steadily loses 1 % or more of its packets carries little bonded traffic. A phone
+  that may be used for bonding then carries the rest, up to its cap.
 - Other downloads on the same line, outside the tunnel, make the ping under load worse again.
 - To go back to 0.7, first remove `[bonding]`, `[games]` and `priority` from `linkfuse.toml`: 0.7
   refuses settings it doesn't know.

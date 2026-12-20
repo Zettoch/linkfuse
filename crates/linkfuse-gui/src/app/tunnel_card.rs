@@ -1449,7 +1449,7 @@ fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut S
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use linkfuse_engine::pairing::{check_server_address, check_server_key};
 
@@ -1643,7 +1643,7 @@ mod tests {
         dir
     }
 
-    fn blank_form(s: Settings) -> SettingsForm {
+    pub(in crate::app) fn blank_form(s: Settings) -> SettingsForm {
         SettingsForm {
             edit: s.clone(),
             saved: s,

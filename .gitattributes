@@ -13,3 +13,5 @@ assets/icons/*.ico binary
 *.service text eol=lf
 # The Docker smoke test's files are read inside Linux containers.
 tests/docker/** text=auto eol=lf
+# The README in the Windows zip: people open it in Notepad.
+scripts/README-windows.txt text eol=crlf

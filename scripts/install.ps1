@@ -359,11 +359,16 @@ try {
         'wintun.dll'         = @('wintun.dll', '..\third_party\wintun\wintun.dll')
         'WINTUN-LICENSE.txt' = @('WINTUN-LICENSE.txt', '..\third_party\wintun\LICENSE.txt')
         'linkfuse.png'       = @('linkfuse.png', '..\assets\icons\linkfuse-256.png')
+        'LICENSE-MIT'        = @('LICENSE-MIT', '..\LICENSE-MIT')
+        'LICENSE-APACHE'     = @('LICENSE-APACHE', '..\LICENSE-APACHE')
+        # Only a download has this one.
+        'THIRD-PARTY-LICENSES.txt' = @('THIRD-PARTY-LICENSES.txt')
     }
+    $optional = @('linkfuse.png', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.txt')
     $files = [ordered]@{}
     foreach ($name in $wanted.Keys) {
         $found = Find-File $wanted[$name]
-        if (-not $found -and $name -ne 'linkfuse.png') {
+        if (-not $found -and $name -notin $optional) {
             throw "$name was not found next to this script or in the LinkFuse folder. For wintun.dll and its licence, download wintun-0.14.1.zip from https://www.wintun.net and put wintun\bin\amd64\wintun.dll (and LICENSE.txt, as WINTUN-LICENSE.txt) next to this script."
         }
         if ($found) { $files[$name] = $found }

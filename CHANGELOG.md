@@ -35,9 +35,9 @@ and a benchmark in Docker, unless they say otherwise.
 - New settings: `[bonding]` (`enabled`, `scope`, `apps`, `capped_links`), `[games]` (`apps`,
   `send_twice`) and `priority` under `[tunnel]`. See `linkfuse.example.toml`.
 
-### Fixed in tests on real connections
+### Fixed during the live tests
 
-On a fiber line of about 310 Mbit/s and a phone:
+Found on a fiber line of about 310 Mbit/s and a phone, or in a model of them:
 
 - A full line that drops packets instead of queueing them did not count as full, so the phone got
   nothing. Now it takes part of what is over (see *Known limits*).

@@ -672,9 +672,9 @@ usable link that has no cap there is no bonding: the tunnel then works as it doe
   nothing.
 - A line that steadily loses 1 % or more of its packets carries little bonded traffic. A phone
   that may be used for bonding then carries the rest, up to its cap.
-- Some fast lines don't queue what is over their speed, but drop it. Many fiber plans do
-  (measured at about 310 Mbit/s). There a phone adds little or nothing, but still uses mobile
-  data: leave *Use for bonding* off. Bonding helps most when the main line is slow.
+- Some fast lines, such as many fiber plans, don't queue what is over their speed, but drop it
+  (measured on one line, at about 310 Mbit/s). There a phone adds little or nothing, but still
+  uses mobile data: leave *Use for bonding* off. Bonding helps most when the main line is slow.
 - IPv4 and whole-system mode only, like the tunnel.
 
 ### Games
@@ -750,7 +750,8 @@ This needs a [0.8 server](docs/server.md#update).
 - The server never holds a download below 2 Mbit/s. On a slower line, it can't keep the queue
   short.
 - While a phone with a cap only helps out in [bonding](#bonding), the server doesn't keep the
-  queue on it short. Pings and other traffic that isn't bonded don't go there.
+  queue on it short. Traffic that isn't bonded doesn't go there. Small packets of bonded apps can,
+  and then their pings rise.
 
 To turn it off, for example to find a problem, set `priority = false` under `[tunnel]` in
 `linkfuse.toml` and restart LinkFuse. There is no switch in the window. Until you restart, a

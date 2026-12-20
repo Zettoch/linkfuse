@@ -298,7 +298,7 @@ vary_b() {
 steady_b() {
     local side
     for side in "${CLIENT}" "${SERVER}"; do
-        docker exec "${side}" sh /init.sh steady
+        docker exec "${side}" sh /init.sh steady || die "line B's delay did not change all the time."
         [ -z "$(docker exec "${side}" cat /tmp/vary.log)" ] ||
             die "line B's delay did not change: $(docker exec "${side}" head -n 3 /tmp/vary.log)"
     done

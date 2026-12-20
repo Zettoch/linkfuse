@@ -39,10 +39,10 @@
 //! `DelayLimit`, which the receiver's reports set. Then every packet waits for its path's
 //! limit as well: a bulk packet for its tokens, an interactive one only past its own share.
 //! Copies (`TWICE`) count against it but never wait for it. A capped path that is not the
-//! active one has no limit: it carries only overflow, and pings go on the active path, so a
-//! short queue there is no use. On mobile data the delay varies without a queue, and a limit
-//! would only slow the path. Its rate still paces it. The limit starts new when the path
-//! becomes the active one. The server's plain downloads leave
+//! active one has no limit: it carries only overflow, and plain pings go on the active path. On
+//! mobile data the delay varies without a queue, and a limit would only slow the path. Its rate
+//! still paces it. The price: a bonded interactive packet that overflows can meet a queue there.
+//! The limit starts new when the path becomes the active one. The server's plain downloads leave
 //! from the device's queues, not from these: `plain_ready_at` says when one may go and
 //! `charge_plain` counts it. Without limits, those two change nothing, as in 0.7.
 

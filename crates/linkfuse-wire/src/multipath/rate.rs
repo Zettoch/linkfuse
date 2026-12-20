@@ -100,8 +100,8 @@ const BUSY_SHARE: f64 = 0.5;
 /// late interval of light traffic says nothing about the line's speed. Lower than `BUSY_SHARE`:
 /// a paced upload may stay under that on a full line.
 ///
-/// Accepted: late reports also set the delay limit. So with limits on, three or more of them in
-/// a row during light traffic can count as found. The line did show a queue then, and a little
+/// Accepted: late reports also set the delay limit. So with limits on, one of them during light
+/// traffic can count as found. The line did show a queue then, and a little
 /// data on a capped link is better than no help for a slow line.
 const FOUND_SHARE: f64 = 0.25;
 

@@ -353,7 +353,7 @@ unchanged.
 - IPv6 that has only a private (ULA) address, as with NAT66, doesn't count as internet IPv6:
   LinkFuse doesn't take IPv6 then, and it can bypass LinkFuse. This is rare.
 
-## 0.8: bonding, games and priority (not released yet)
+## 0.8: bonding, games and priority (released 2026-12-20)
 
 Goal: one download over several connections at once, the faster way for each game, and a low
 ping during a big download. All of it goes through the user's own server, and works with a 0.7

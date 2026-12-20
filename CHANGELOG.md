@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (unreleased)
+## 0.8.0 (2026-12-20)
 
 The tunnel can use several connections at once, games get a route of their own, and a big
 download slows pings less. All of it goes through your own server: update it too (see

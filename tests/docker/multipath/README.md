@@ -14,18 +14,22 @@ after a run".
 You need Docker (Docker Desktop on Windows works). From the source folder:
 
 ```bash
-bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep] [--out <folder>]
+bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--only <case>] [--fresh] [--keep]
+     [--out <folder>]
 ```
 
 On Windows, run it in Git Bash. The first run builds the server and the client in release mode
-(a few minutes). Then each round takes about 6 minutes; the default is 3 rounds. At the end it
-prints a PASS, FAIL or INFO line for each check and the folder with the logs. The exit code is 0
+(a few minutes). Then each round takes about 7 minutes; the default is 3 rounds. At the end it
+prints a PASS, FAIL or INFO line for each check and the folder with the logs. 7 gated checks run
+once and 7 in each round, so a full run gives 28 PASS. The exit code is 0
 when every gated check passed, 1 when one failed, and 2 when the test could not run.
 
 - `--rounds <n>` runs every check `n` times (default 3, at most 10). Every round is reported,
   not only the best.
 - `--seconds <n>` is how long each download is measured (default 20, 5 to 60), after 2 seconds
   of warm-up that are not counted.
+- `--only <case>` runs one case in each round: `B0`, `C1`, `U1`, `C4`, `C2`, `C6`, `C3` or `C5`
+  (and `B0` when the case compares with it). The checks before the rounds always run.
 - `--fresh` deletes the cache volumes first (`linkfuse-mpsim-cargo`, `linkfuse-mpsim-target`).
 - `--keep` leaves the containers running, to look inside.
 - `--out <folder>` puts the logs and results there.
@@ -69,12 +73,21 @@ on the server's side (downloads), with the same values:
   5 Mbit/s and 20 ms). netem's default of 1,000 packets would be 600 ms at 20 Mbit/s, far
   more than a real line buffers.
 
-A transfer without a result (iperf3 failed) is shown as `none` and fails its gate. C1, C2 and U1
+In C6, line B is a phone on mobile data with a daily cap. Its delay goes up and down all the time,
+without a queue. `init.sh vary` gives `netem` a new delay every 100 ms: 15 ms each way plus 0 to
+15 ms. The values are 120 in a row, measured on a real phone (higher ones are cut to 15 ms).
+`netem`'s own jitter is random for each packet, so the lowest delay of 100 ms would hardly change.
+And it would let packets pass each other. Here `netem` also has a rate (1 Gbit/s, far above the
+line's), and then it keeps packets in order when the delay falls. Measured on this line: none of
+49,997 UDP packets was out of order, and 38 % of the reports about the idle phone rose by more
+than 5 ms (32 % on the real one). The queue has room for the extra 15 ms (650 packets).
+
+A transfer without a result (iperf3 failed) is shown as `none` and fails its gate. C1, C2, C6 and U1
 also show how often and how long line B was left out of bonding.
 
 Each measurement starts a fresh server and a fresh client, so nothing carries over from the one
-before. Downloads are one TCP stream: `iperf3 --reverse`, measured for `--seconds` after
-2 seconds of warm-up. The echo stream is game-like: 64 UDP packets a second of 100 to 200
+before. Downloads are one TCP stream (C6: also four): `iperf3 --reverse`, measured for
+`--seconds` after 2 seconds of warm-up. The echo stream is game-like: 64 UDP packets a second of 100 to 200
 bytes, each answered by the target; a packet counts as lost when its answer never comes (so a
 loss either way counts).
 
@@ -100,6 +113,10 @@ that limit, so C1 also shows that a queue on it does not put it out. With 10 and
   line B carries less than 1 % of the bytes (keep-alives only).
 - **C2** (gate, goal 1) bonding on, line B at 5 Mbit/s: the download is at least B0's (bonding
   never makes a download slower than the best line).
+- **C6** (gate) bonding on, line B a phone with 60 Mbit/s and 30 ms that takes only overflow (see
+  above): four TCP downloads of at least 40 Mbit/s in all. One TCP download is recorded next to it.
+  With a delay limit on the phone (the server had one there until 2026-12-20) the four ran at 60 to
+  63 Mbit/s, without it at 65 to 68. So the gate finds a phone that hardly helps, not a small loss.
 - **C3** (gate, goal 2) send twice for the echo stream, 5 % loss each way on line A: the
   stream loses less than 0.1 % of its packets over 30 seconds (1,920 packets: one lost packet
   passes, two fail). Its median round trip (p50) is at most 12 ms: line A's 10 ms plus 2. Every
@@ -126,9 +143,9 @@ that limit, so C1 also shows that a queue on it does not put it out. With 10 and
 ## What it cannot check
 
 - The Windows app: the client is `sim_client`, which follows the PC's code
-  (`crates/linkfuse-tun/src/tunnel/`) but is not it. Links, caps, the phone, failover between
+  (`crates/linkfuse-tun/src/tunnel/`) but is not it. Links, the counting of caps, failover between
   sessions, rekeys (a run lasts at most 110 seconds), games, app lists and DNS are left out.
-- Real lines: their delay varies, their queues differ, and loss comes in bursts.
+- Real lines: their delay varies (here only in C6), their queues differ, and loss comes in bursts.
 - ARM: Docker runs amd64. The server's systemd unit and its hardening (the smoke test checks
   those).
 

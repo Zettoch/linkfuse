@@ -6,7 +6,7 @@
 //! a TUN device: the handshake, `PathActive`, keep-alives, `Hello`, the path plan, the download
 //! reports, the path scheduler for uploads and the reorder buffer for downloads. All of that is
 //! built from `linkfuse-wire` alone. Some small parts of the PC client that wire does not export
-//! are copied here; each one names its source. Left out: links and their caps, the phone,
+//! are copied here; each one names its source. Left out: links and the counting of their caps,
 //! failover between sessions, rekeys (a run lasts at most `MAX_SECONDS`), games, app lists,
 //! DNS and measuring.
 //!
@@ -14,7 +14,7 @@
 //! sim_client genkey <key file>
 //! sim_client self-test <tunnel options> [--priority on|off]
 //! sim_client run <tunnel options> --tun <device> --seconds <n> [--bond] [--twice]
-//!            [--priority on|off] [--stats]
+//!            [--capped <path>] [--priority on|off] [--stats]
 //! sim_client echo --target <ip:port> --seconds <n> [--rate <packets/s>]
 //! sim_client echo-server --port <port>
 //! ```
@@ -27,7 +27,8 @@
 //! - `run` attaches to a TUN device that already exists (init.sh makes it) and moves its
 //!   packets through the tunnel for `--seconds`. `--bond`: every packet is bonded (a bonded app
 //!   list of all apps). `--twice`: UDP packets to port 7 are sent twice and are a game (the
-//!   echo stream). It prints `INFO READY` once the server answered `Hello`, `INFO` lines with
+//!   echo stream). `--capped`: the path with this number (the first one is 0) is a phone with a
+//!   daily cap and *Use for bonding* on: it takes only overflow. It prints `INFO READY` once the server answered `Hello`, `INFO` lines with
 //!   `--stats`, and per path at the end `INFO LEFTOUT` (how often and how long it
 //!   was left out of bonding while traffic flowed) and `INFO TOTAL` (its bytes).
 //! - `echo` sends a game-like UDP stream (100 to 200 bytes, `--rate` packets per second,
@@ -106,9 +107,10 @@ const MIN_REPORT_GAP: Duration = Duration::from_millis(50);
 /// A bonded download waits for a lower counter the paths' round-trip spread plus this.
 const HOLD_MARGIN: Duration = Duration::from_millis(10);
 /// Keep-alive intervals (paths.rs): the active path while nothing comes on it, a standby path
-/// without a cap, and a path of the bonding set while traffic flows.
+/// without and with a cap, and a path of the bonding set while traffic flows.
 const KEEPALIVE_ACTIVE: Duration = Duration::from_millis(250);
 const KEEPALIVE_STANDBY: Duration = Duration::from_secs(1);
+const KEEPALIVE_STANDBY_CAPPED: Duration = Duration::from_secs(5);
 const KEEPALIVE_BONDING: Duration = Duration::from_millis(100);
 /// A path is dead once this long passed since the first unanswered datagram sent on it.
 const DEAD_AFTER: Duration = Duration::from_secs(1);
@@ -211,6 +213,9 @@ struct Behaviour {
     bond: bool,
     /// UDP packets to `ECHO_PORT` are sent twice, as a game.
     twice: bool,
+    /// The path with a daily cap, if any. It is under its cap, and the user listed it in
+    /// `[bonding] capped_links`.
+    capped: Option<u8>,
 }
 
 struct Options {
@@ -236,6 +241,7 @@ impl Options {
             priority: true,
             bond: false,
             twice: false,
+            capped: None,
         };
         let mut tun = None;
         let mut seconds = None;
@@ -262,6 +268,10 @@ impl Options {
                                 _ => return Err("--priority must be on or off".into()),
                             }
                         }
+                        "--capped" if run => {
+                            behaviour.capped =
+                                Some(value.parse().map_err(|_| format!("bad path {value}"))?);
+                        }
                         "--tun" if run => tun = Some(value.clone()),
                         "--seconds" if run => {
                             let n = value.parse::<u64>().map_err(|e| e.to_string())?;
@@ -277,6 +287,9 @@ impl Options {
         }
         if paths.is_empty() || paths.len() > MAX_PATHS {
             return Err(format!("give 1 to {MAX_PATHS} --path options"));
+        }
+        if behaviour.capped.is_some_and(|p| usize::from(p) >= paths.len()) {
+            return Err("--capped is the number of a --path, from 0".into());
         }
         let key_file = key_file.ok_or("--key-file is missing")?;
         let text = std::fs::read_to_string(&key_file).map_err(|e| format!("{key_file}: {e}"))?;
@@ -358,11 +371,11 @@ fn treatment(packet: &[u8], b: Behaviour) -> Treatment {
 // multipath.rs (`RttSamples`, `OneWaySamples`, `DownCounts`, `DownReorder`, `plan_differs`).
 // -------------------------------------------------------------------------------------------
 
-/// What a path is used for now (paths.rs `Role`, without caps).
+/// What a path is used for now (paths.rs `Role`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Active,
-    Standby,
+    Standby { capped: bool },
     Bonding,
 }
 
@@ -370,7 +383,8 @@ impl Role {
     fn interval(self) -> Duration {
         match self {
             Role::Active => KEEPALIVE_ACTIVE,
-            Role::Standby => KEEPALIVE_STANDBY,
+            Role::Standby { capped: true } => KEEPALIVE_STANDBY_CAPPED,
+            Role::Standby { capped: false } => KEEPALIVE_STANDBY,
             Role::Bonding => KEEPALIVE_BONDING,
         }
     }
@@ -420,7 +434,7 @@ impl Health {
         let by_interval = self.last_keepalive.map(|t| t + role.interval());
         match role {
             Role::Active => by_interval.max(self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE)),
-            Role::Standby | Role::Bonding => by_interval,
+            Role::Standby { .. } | Role::Bonding => by_interval,
         }
     }
 
@@ -910,6 +924,11 @@ impl Client {
         self.paths.iter().position(|p| p.id == id)
     }
 
+    /// Whether path `id` has a daily cap (client.rs: `link.data_cap()`).
+    fn capped(&self, id: u8) -> bool {
+        self.behaviour.capped == Some(id)
+    }
+
     fn usable(&self, i: usize, now: Instant) -> bool {
         !self.paths[i].health.is_dead(now)
     }
@@ -1024,7 +1043,9 @@ impl Client {
         } else if active {
             Role::Active
         } else {
-            Role::Standby
+            Role::Standby {
+                capped: self.capped(p.id),
+            }
         }
     }
 
@@ -1475,7 +1496,7 @@ impl Client {
                 alive: self.usable(i, now),
                 srtt: self.paths[i].health.srtt,
                 base_rtt: self.paths[i].rtts.lowest(now),
-                capped: false,
+                capped: self.capped(self.paths[i].id),
                 extra_ok: true,
                 copies: false,
                 copies_only: false,
@@ -1531,9 +1552,11 @@ impl Client {
         self.reorder.set_hold(spread + HOLD_MARGIN, left, now);
     }
 
-    /// The plan (client.rs `plan_now`; no path here has a cap).
+    /// The plan (client.rs `plan_now`).
     fn plan_now(&self) -> Vec<PlanEntry> {
-        plan_entries(&self.scheduler.bonding_set(), &self.copies)
+        plan_entries(&self.scheduler.bonding_set(), &self.copies, |id| {
+            self.capped(id)
+        })
     }
 
     fn send_plan(&mut self, now: Instant) {
@@ -1621,22 +1644,32 @@ impl Client {
     }
 }
 
-/// The plan for the server's downloads (client.rs `plan_now`, for paths without caps): the
-/// bonding set, and the copy paths outside it as copies only (share 0, no overflow). A path of
-/// the bonding set never has share 0: it would read as copies only.
-fn plan_entries(bonding_set: &[(u8, u16)], copies: &[u8]) -> Vec<PlanEntry> {
+/// The plan for the server's downloads (client.rs `plan_now`): the bonding set, and the copy
+/// paths outside it as copies only (share 0, no overflow). A `capped` path of the bonding set
+/// takes only overflow. An uncapped one never has share 0: it would read as copies only.
+fn plan_entries(
+    bonding_set: &[(u8, u16)],
+    copies: &[u8],
+    capped: impl Fn(u8) -> bool,
+) -> Vec<PlanEntry> {
     let mut entries: Vec<PlanEntry> = bonding_set
         .iter()
         .map(|&(path, share)| PlanEntry {
             path,
             share,
-            overflow: false,
+            overflow: capped(path),
             copies: copies.contains(&path),
         })
         .collect();
-    let raised = entries.iter().filter(|e| e.share == 0).count();
+    let raised = entries
+        .iter()
+        .filter(|e| e.share == 0 && !e.overflow)
+        .count();
     if raised > 0 {
-        for e in entries.iter_mut().filter(|e| e.share == 0) {
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.share == 0 && !e.overflow)
+        {
             e.share = 1;
         }
         if let Some(largest) = entries.iter_mut().max_by_key(|e| e.share) {
@@ -2294,7 +2327,8 @@ mod tests {
             Behaviour {
                 priority: true,
                 bond: false,
-                twice: false
+                twice: false,
+                capped: None
             }
         );
         let mut run = base.to_vec();
@@ -2307,6 +2341,8 @@ mod tests {
             "--twice",
             "--priority",
             "off",
+            "--capped",
+            "1",
         ]);
         let o = Options::parse(&args(&run), true).expect("run options");
         assert_eq!((o.tun.as_str(), o.seconds, o.stats), ("lfsim", 30, false));
@@ -2315,9 +2351,12 @@ mod tests {
             Behaviour {
                 priority: false,
                 bond: true,
-                twice: true
+                twice: true,
+                capped: Some(1)
             }
         );
+        *run.last_mut().expect("the path's number") = "2";
+        assert!(Options::parse(&args(&run), true).is_err(), "no path 2");
         // `run` needs its own options; `self-test` refuses them.
         assert!(Options::parse(&args(&base), true).is_err());
         assert!(Options::parse(&args(&run), false).is_err());
@@ -2353,6 +2392,7 @@ mod tests {
             priority: true,
             bond: false,
             twice: false,
+            capped: None,
         };
         assert_eq!(treatment(&echo, none), Treatment::default());
         let twice = Behaviour {
@@ -2388,6 +2428,7 @@ mod tests {
             priority: true,
             bond: true,
             twice: false,
+            capped: None,
         };
         let (to_tun, tun) = mpsc::channel(8);
         let mut c = Client::new(vec![Arc::new(sock)], session, behaviour, to_tun, now, now);
@@ -2430,19 +2471,28 @@ mod tests {
             copies,
         };
         assert_eq!(
-            plan_entries(&[(0, 600), (1, 400)], &[0, 1]),
+            plan_entries(&[(0, 600), (1, 400)], &[0, 1], |_| false),
             vec![e(0, 600, true), e(1, 400, true)]
         );
         // Only path 0 bonds; path 1 carries copies only.
         assert_eq!(
-            plan_entries(&[(0, 1000)], &[0, 1]),
+            plan_entries(&[(0, 1000)], &[0, 1], |_| false),
             vec![e(0, 1000, true), e(1, 0, true)]
         );
         assert_eq!(
-            plan_entries(&[(0, 1000), (1, 0)], &[]),
+            plan_entries(&[(0, 1000), (1, 0)], &[], |_| false),
             vec![e(0, 999, false), e(1, 1, false)]
         );
-        assert!(plan_entries(&[], &[]).is_empty());
+        // A capped path takes only overflow: its share stays 0.
+        let phone = PlanEntry {
+            overflow: true,
+            ..e(1, 0, false)
+        };
+        assert_eq!(
+            plan_entries(&[(0, 1000), (1, 0)], &[], |id| id == 1),
+            vec![e(0, 1000, false), phone]
+        );
+        assert!(plan_entries(&[], &[], |_| false).is_empty());
     }
 
     #[test]
@@ -2522,6 +2572,7 @@ mod tests {
                 priority,
                 bond: false,
                 twice: false,
+                capped: None,
             };
             let found = self_test_on(&lb.specs, &lb.keypair, &lb.server_key, behaviour)
                 .await
@@ -2549,6 +2600,7 @@ mod tests {
             priority: true,
             bond: true,
             twice: true,
+            capped: None,
         };
         let (to_tun, mut from_tunnel) = mpsc::channel(QUEUE);
         let (mut c, mut inbound) =

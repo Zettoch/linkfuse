@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Multipath simulation of LinkFuse 0.8 in Docker. See README.md in this folder.
 #
-#   bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep]
-#        [--out <folder>]
+#   bash tests/docker/multipath/run.sh [--rounds <n>] [--seconds <n>] [--only <case>] [--fresh]
+#        [--keep] [--out <folder>]
 #
 # A server container (the release linkfuse-server on a TUN device), a client container
 # (sim_client: the PC's multipath logic on Linux, with a TUN device and one UDP socket per
 # network) and a target container (iperf3 and a UDP echo). Two networks between client and
-# server are the two lines, each shaped with tc on both sides (rate, delay, loss).
+# server are the two lines, each shaped with tc on both sides (rate, delay, loss). For case C6,
+# line B is a phone on mobile data with a daily cap: its delay changes all the time.
+#
+# 7 gated checks run once, and 7 in each round: 28 PASS with the default 3 rounds.
 #
 # --rounds   how many times every check runs (default 3, 1 to 10).
 # --seconds  how long each download is measured (default 20, 5 to 60), after 2 s of warm-up.
+# --only     runs one case in each round: B0, C1, U1, C4, C2, C6, C3 or C5 (B0 too when the case
+#            compares with it). The checks before the rounds always run.
 # --fresh    deletes the cache volumes first (crates and builds).
 # --keep     leaves the containers running at the end, for a look inside. Remove them with a
 #            second run, or: docker rm -f linkfuse-mpsim-server linkfuse-mpsim-client
@@ -56,11 +61,16 @@ readonly PATH_B="${CLIENT_B},${SERVER_B}:443"
 readonly FAST_KBIT=20000 FAST_RTT=10
 readonly SLOW_KBIT=20000 SLOW_RTT=40
 readonly THIN_KBIT=5000
+# A phone on mobile data. Its delay also rises by 0 to 15 ms each way (init.sh vary).
+readonly MOBILE_KBIT=60000 MOBILE_RTT=30 MOBILE_RISE=15
 readonly LOSS_PCT=5
 readonly BUFFER_MS=100
 
 # The gates (docs/superpowers/specs/2026-12-14-v0.8-design.md, goals 1, 2 and 5).
 readonly BOND_MIN_MBIT=32
+# 20 Mbit/s and a phone with 60: four downloads.
+readonly MOBILE_MIN_MBIT=40
+readonly MOBILE_STREAMS=4
 # Line A alone must reach this: below it, the line or the tunnel is not what the others are
 # compared with.
 readonly SINGLE_MIN_MBIT=17
@@ -77,21 +87,24 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
 
 ROUNDS=3
 MEASURE=20
+ONLY=""
 FRESH=0
 KEEP=0
 OUT=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --rounds | --seconds | --out) [ -n "${2:-}" ] || die "$1 needs a value." ;;
+        --rounds | --seconds | --only | --out) [ -n "${2:-}" ] || die "$1 needs a value." ;;
     esac
     case "$1" in
         --rounds) ROUNDS="$2"; shift ;;
         --seconds) MEASURE="$2"; shift ;;
+        --only) ONLY="$2"; shift ;;
         --fresh) FRESH=1 ;;
         --keep) KEEP=1 ;;
         --out) OUT="$2"; shift ;;
         *)
-            echo "usage: bash run.sh [--rounds <n>] [--seconds <n>] [--fresh] [--keep] [--out <folder>]" >&2
+            echo "usage: bash run.sh [--rounds <n>] [--seconds <n>] [--only <case>] [--fresh] [--keep]" \
+                "[--out <folder>]" >&2
             exit 2
             ;;
     esac
@@ -103,12 +116,26 @@ esac
 if [ "${ROUNDS}" -lt 1 ] || [ "${ROUNDS}" -gt 10 ] || [ "${MEASURE}" -lt 5 ] || [ "${MEASURE}" -gt 60 ]; then
     die "--rounds must be 1 to 10, --seconds 5 to 60."
 fi
+case "${ONLY}" in
+    "" | B0 | C1 | U1 | C4 | C2 | C6 | C3 | C5) ;;
+    *) die "--only takes B0, C1, U1, C4, C2, C6, C3 or C5." ;;
+esac
 if [ -z "${OUT}" ]; then
     OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-mpsim.XXXXXX")" || die "could not make a temp folder."
 fi
 mkdir -p -- "${OUT}" || die "could not make the folder ${OUT}."
 RESULTS="${OUT}/results.tsv"
 : >"${RESULTS}" || die "could not write to ${RESULTS}."
+
+# wants <case...>: true when one of these cases runs.
+wants() {
+    local id
+    [ -n "${ONLY}" ] || return 0
+    for id in "$@"; do
+        [ "${id}" != "${ONLY}" ] || return 0
+    done
+    return 1
+}
 
 # record <id> <PASS|FAIL|INFO> <check> <evidence>
 record() {
@@ -257,6 +284,26 @@ shape() {
         "$(date +%H:%M:%S)" "$1" "$2" "$3" "$4" "${limit}" >>"${OUT}/shaping.log"
 }
 
+# vary_b: line B's delay changes from now on, on both sides. Its queue gets room for the rise.
+vary_b() {
+    local one_way=$((MOBILE_RTT / 2)) limit
+    limit="$(packets "${MOBILE_KBIT}" $((one_way + MOBILE_RISE)))"
+    docker exec -d "${CLIENT}" sh /init.sh vary "${CLIENT_B}" "${one_way}" "${limit}"
+    docker exec -d "${SERVER}" sh /init.sh vary "${SERVER_B}" "${one_way}" "${limit}"
+    printf '%s\tline B: plus 0 to %s ms each way, queue %s packets\n' \
+        "$(date +%H:%M:%S)" "${MOBILE_RISE}" "${limit}" >>"${OUT}/shaping.log"
+}
+
+# steady_b: ends vary_b. Fails when a change of the delay failed.
+steady_b() {
+    local side
+    for side in "${CLIENT}" "${SERVER}"; do
+        docker exec "${side}" sh /init.sh steady
+        [ -z "$(docker exec "${side}" cat /tmp/vary.log)" ] ||
+            die "line B's delay did not change: $(docker exec "${side}" head -n 3 /tmp/vary.log)"
+    done
+}
+
 # start_sim <name> <seconds> <sim_client run options...>: a fresh server, then the client.
 start_sim() {
     local name="$1" seconds="$2"
@@ -306,15 +353,16 @@ mbit_of() {
     calc "${mbit}" + 0
 }
 
-# transfer <name> <down|up> <sim_client run options...>: one TCP stream through the tunnel;
-# prints its Mbit/s after the warm-up, or "none".
+# transfer <name> <down|up> <sim_client run options...>: one TCP stream (or ${STREAMS}) through
+# the tunnel; prints the Mbit/s in all after the warm-up, or "none".
+STREAMS=1
 transfer() {
     local name="$1" code=0 direction=()
     [ "$2" = up ] || direction=(--reverse)
     shift 2
     start_sim "${name}" $((MEASURE + 8)) "$@"
-    cx iperf3 --client "${TARGET_IP}" ${direction[@]+"${direction[@]}"} --time "${MEASURE}" --omit 2 \
-        --json >"${OUT}/${name}.iperf.json" 2>&1 || code=$?
+    cx iperf3 --client "${TARGET_IP}" ${direction[@]+"${direction[@]}"} --parallel "${STREAMS}" \
+        --time "${MEASURE}" --omit 2 --json >"${OUT}/${name}.iperf.json" 2>&1 || code=$?
     end_sim "${name}"
     mbit_of "${name}" "${code}"
 }
@@ -361,77 +409,108 @@ for r in $(seq 1 "${ROUNDS}"); do
     shape A "${FAST_KBIT}" "${FAST_RTT}" 0
     shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
 
-    single="$(transfer "r${r}-single" down --path "${PATH_A}")"
-    is_number "${single}" || die "line A alone gave no result: see ${OUT}/r${r}-single.iperf.json"
-    gate "B0.${r}" "line A alone (20 Mbit/s, 10 ms): one TCP download >= ${SINGLE_MIN_MBIT} Mbit/s" \
-        "$(at_least "${single}" "${SINGLE_MIN_MBIT}")" "${single} Mbit/s"
-
-    bond="$(transfer "r${r}-bond-20-20" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
-    gate "C1.${r}" "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP download >= ${BOND_MIN_MBIT} Mbit/s" \
-        "$(at_least "${bond}" "${BOND_MIN_MBIT}")" \
-        "${bond} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-20" 1)"
-
-    up="$(transfer "r${r}-bond-up" up --path "${PATH_A}" --path "${PATH_B}" --bond)"
-    record "U1.${r}" INFO "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP upload" \
-        "${up} Mbit/s; line B left out $(left_out "r${r}-bond-up" 1)"
-
-    nobond="$(transfer "r${r}-nobond" down --path "${PATH_A}" --path "${PATH_B}")"
-    a="$(received "r${r}-nobond" 0)"
-    b="$(received "r${r}-nobond" 1)"
-    want="$(calc "${single}" "*" "${SAME_SHARE}")"
-    ok=false
-    if [ "$(at_least "${nobond}" "${want}")" = true ] && [ "$(idle_line "${a}" "${b}")" = true ]; then
-        ok=true
+    # C1, C4 and C2 compare with it.
+    if wants B0 C1 C4 C2; then
+        single="$(transfer "r${r}-single" down --path "${PATH_A}")"
+        is_number "${single}" || die "line A alone gave no result: see ${OUT}/r${r}-single.iperf.json"
+        gate "B0.${r}" "line A alone (20 Mbit/s, 10 ms): one TCP download >= ${SINGLE_MIN_MBIT} Mbit/s" \
+            "$(at_least "${single}" "${SINGLE_MIN_MBIT}")" "${single} Mbit/s"
     fi
-    gate "C4.${r}" "bonding off, two lines: the line A speed, line B idle" "${ok}" \
-        "${nobond} Mbit/s (line A alone ${single}, want >= ${want}); bytes received: line A ${a:-none}, \
+
+    if wants C1; then
+        bond="$(transfer "r${r}-bond-20-20" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
+        gate "C1.${r}" "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP download >= ${BOND_MIN_MBIT} Mbit/s" \
+            "$(at_least "${bond}" "${BOND_MIN_MBIT}")" \
+            "${bond} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-20" 1)"
+    fi
+
+    if wants U1; then
+        up="$(transfer "r${r}-bond-up" up --path "${PATH_A}" --path "${PATH_B}" --bond)"
+        record "U1.${r}" INFO "bonding 20 + 20 Mbit/s, 10 / 40 ms: one TCP upload" \
+            "${up} Mbit/s; line B left out $(left_out "r${r}-bond-up" 1)"
+    fi
+
+    if wants C4; then
+        nobond="$(transfer "r${r}-nobond" down --path "${PATH_A}" --path "${PATH_B}")"
+        a="$(received "r${r}-nobond" 0)"
+        b="$(received "r${r}-nobond" 1)"
+        want="$(calc "${single}" "*" "${SAME_SHARE}")"
+        ok=false
+        if [ "$(at_least "${nobond}" "${want}")" = true ] && [ "$(idle_line "${a}" "${b}")" = true ]; then
+            ok=true
+        fi
+        gate "C4.${r}" "bonding off, two lines: the line A speed, line B idle" "${ok}" \
+            "${nobond} Mbit/s (line A alone ${single}, want >= ${want}); bytes received: line A ${a:-none}, \
 line B ${b:-none} (want < ${IDLE_LINE_SHARE} of all)"
+    fi
 
-    shape B "${THIN_KBIT}" "${SLOW_RTT}" 0
-    thin="$(transfer "r${r}-bond-20-5" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
-    gate "C2.${r}" "bonding 20 + 5 Mbit/s: one TCP download >= line A alone" \
-        "$(at_least "${thin}" "${single}")" \
-        "${thin} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-5" 1)"
+    if wants C2; then
+        shape B "${THIN_KBIT}" "${SLOW_RTT}" 0
+        thin="$(transfer "r${r}-bond-20-5" down --path "${PATH_A}" --path "${PATH_B}" --bond)"
+        gate "C2.${r}" "bonding 20 + 5 Mbit/s: one TCP download >= line A alone" \
+            "$(at_least "${thin}" "${single}")" \
+            "${thin} Mbit/s (line A alone ${single}); line B left out $(left_out "r${r}-bond-20-5" 1)"
+    fi
 
-    shape A "${FAST_KBIT}" "${FAST_RTT}" "${LOSS_PCT}"
-    shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
-    start_sim "r${r}-twice" 45 --path "${PATH_A}" --path "${PATH_B}" --twice
-    twice="$(echo_stream 30)"
-    end_sim "r${r}-twice"
-    loss="$(field "${twice}" loss_pct)"
-    gate "C3.${r}" "send twice, ${LOSS_PCT} % loss on line A: echo stream (64/s) loses < ${TWICE_MAX_LOSS_PCT} %" \
-        "$(below "${loss:-100}" "${TWICE_MAX_LOSS_PCT}")" "${twice:-no result}"
-    p50="$(field "${twice}" rtt_ms_p50)"
-    want=$((FAST_RTT + TWICE_DELAY_MARGIN_MS))
-    gate "C3.${r}" "send twice: the echo stream's p50 round trip <= ${want} ms (line A's ${FAST_RTT} ms)" \
-        "$(at_most "${p50}" "${want}")" "p50 ${p50:-none} ms"
-    start_sim "r${r}-once" 45 --path "${PATH_A}" --path "${PATH_B}"
-    once="$(echo_stream 30)"
-    end_sim "r${r}-once"
-    record "C3.${r}" INFO "the same stream without send twice" "${once:-no result}"
+    if wants C6; then
+        shape B "${MOBILE_KBIT}" "${MOBILE_RTT}" 0
+        vary_b
+        mobile=(--path "${PATH_A}" --path "${PATH_B}" --bond --capped 1)
+        four="$(STREAMS="${MOBILE_STREAMS}" transfer "r${r}-mobile-4" down "${mobile[@]}")"
+        gate "C6.${r}" "bonding 20 Mbit/s + a phone with 60 (overflow only): ${MOBILE_STREAMS} TCP downloads >= \
+${MOBILE_MIN_MBIT} Mbit/s" "$(at_least "${four}" "${MOBILE_MIN_MBIT}")" \
+            "${four} Mbit/s; bytes received: line A $(received "r${r}-mobile-4" 0), line B \
+$(received "r${r}-mobile-4" 1); line B left out $(left_out "r${r}-mobile-4" 1)"
+        one="$(transfer "r${r}-mobile-1" down "${mobile[@]}")"
+        record "C6.${r}" INFO "the same with one TCP download" \
+            "${one} Mbit/s; bytes received: line A $(received "r${r}-mobile-1" 0), line B \
+$(received "r${r}-mobile-1" 1); line B left out $(left_out "r${r}-mobile-1" 1)"
+        steady_b
+    fi
 
-    shape A "${FAST_KBIT}" "${FAST_RTT}" 0
-    for priority in on off; do
-        name="r${r}-priority-${priority}"
-        start_sim "${name}" 50 --path "${PATH_A}" --priority "${priority}"
-        idle="$(echo_stream 8)"
-        cx iperf3 --client "${TARGET_IP}" --reverse --time 25 --json >"${OUT}/${name}.iperf.json" 2>&1 &
-        iperf=$!
-        sleep 5
-        loaded="$(echo_stream 15)"
-        code=0
-        wait "${iperf}" || code=$?
-        end_sim "${name}"
-        mbit="$(mbit_of "${name}" "${code}")"
-        # A stream with no answers has no times: "none", and the run goes on.
-        before="$(field "${idle}" rtt_ms_p50)"
-        p50="$(field "${loaded}" rtt_ms_p50)"
-        rise="$(calc "${p50}" - "${before}")"
-        record "C5.${r}" INFO "priority ${priority}: echo rtt during a full download (line A)" \
-            "idle p50 ${before:-none} ms; loaded p50 ${p50:-none} p95 $(field "${loaded}" rtt_ms_p95) \
+    if wants C3; then
+        shape A "${FAST_KBIT}" "${FAST_RTT}" "${LOSS_PCT}"
+        shape B "${SLOW_KBIT}" "${SLOW_RTT}" 0
+        start_sim "r${r}-twice" 45 --path "${PATH_A}" --path "${PATH_B}" --twice
+        twice="$(echo_stream 30)"
+        end_sim "r${r}-twice"
+        loss="$(field "${twice}" loss_pct)"
+        gate "C3.${r}" "send twice, ${LOSS_PCT} % loss on line A: echo stream (64/s) loses < ${TWICE_MAX_LOSS_PCT} %" \
+            "$(below "${loss:-100}" "${TWICE_MAX_LOSS_PCT}")" "${twice:-no result}"
+        p50="$(field "${twice}" rtt_ms_p50)"
+        want=$((FAST_RTT + TWICE_DELAY_MARGIN_MS))
+        gate "C3.${r}" "send twice: the echo stream's p50 round trip <= ${want} ms (line A's ${FAST_RTT} ms)" \
+            "$(at_most "${p50}" "${want}")" "p50 ${p50:-none} ms"
+        start_sim "r${r}-once" 45 --path "${PATH_A}" --path "${PATH_B}"
+        once="$(echo_stream 30)"
+        end_sim "r${r}-once"
+        record "C3.${r}" INFO "the same stream without send twice" "${once:-no result}"
+    fi
+
+    if wants C5; then
+        shape A "${FAST_KBIT}" "${FAST_RTT}" 0
+        for priority in on off; do
+            name="r${r}-priority-${priority}"
+            start_sim "${name}" 50 --path "${PATH_A}" --priority "${priority}"
+            idle="$(echo_stream 8)"
+            cx iperf3 --client "${TARGET_IP}" --reverse --time 25 --json >"${OUT}/${name}.iperf.json" 2>&1 &
+            iperf=$!
+            sleep 5
+            loaded="$(echo_stream 15)"
+            code=0
+            wait "${iperf}" || code=$?
+            end_sim "${name}"
+            mbit="$(mbit_of "${name}" "${code}")"
+            # A stream with no answers has no times: "none", and the run goes on.
+            before="$(field "${idle}" rtt_ms_p50)"
+            p50="$(field "${loaded}" rtt_ms_p50)"
+            rise="$(calc "${p50}" - "${before}")"
+            record "C5.${r}" INFO "priority ${priority}: echo rtt during a full download (line A)" \
+                "idle p50 ${before:-none} ms; loaded p50 ${p50:-none} p95 $(field "${loaded}" rtt_ms_p95) \
 p99 $(field "${loaded}" rtt_ms_p99) ms (rise ${rise} ms); loaded lost $(field "${loaded}" lost) of \
 $(field "${loaded}" sent); download ${mbit} Mbit/s"
-    done
+        done
+    fi
 done
 
 # ===========================================================================================

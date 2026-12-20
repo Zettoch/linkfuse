@@ -9,6 +9,9 @@
 #   sh /init.sh target                                 iperf3 and the UDP echo
 #   sh /init.sh shape <address> <rate> <delay> <loss> <limit>
 #                                                      shape the line of this address (egress)
+#   sh /init.sh vary <address> <delay ms> <limit>      give that line a mobile line's delay,
+#                                                      which changes all the time, until:
+#   sh /init.sh steady
 #
 # The binaries come from the build volume, mounted at /target.
 set -eu
@@ -17,6 +20,18 @@ readonly SERVER_BIN=/target/release/linkfuse-server
 readonly SIM=/target/release/examples/sim_client
 readonly CONFIG=/etc/linkfuse/server.toml
 readonly KEY=/etc/linkfuse/server.key
+# While this file is there, `vary` runs.
+readonly VARY=/tmp/vary
+# What a phone on mobile data added to the lowest delay of each 100 ms, in microseconds: 120
+# values in a row, measured on a real phone (`PHONE_RISES` in
+# crates/linkfuse-wire/src/multipath/model_tests.rs), at most 15 ms.
+readonly RISES="15000 15000 1966 6289 0 15000 4404 489 13043 11185 10594 13053 15000 15000 6900
+    14663 14587 4768 2553 4542 15000 5141 9370 15000 1124 399 3499 4678 6099 5389 715 2378 3002
+    6793 1027 2782 9392 8207 2372 5167 10088 6634 3616 6331 866 2063 2081 538 5038 813 13727 5830
+    4964 0 10731 4119 3675 1737 11478 2598 11694 2887 2252 349 2345 1296 896 1064 916 1070 1528
+    1103 1171 1005 1330 1144 1103 4161 10952 9392 1096 1685 1068 8488 1214 10035 1733 1334 4852
+    1952 4455 958 8335 1069 9152 1068 1729 15000 4937 1422 170 517 11708 2814 1739 10536 9706
+    1704 5834 11140 606 2313 9859 985 601 5089 210 8190 898 1437"
 
 fail() {
     echo "init.sh: $*" >&2
@@ -105,6 +120,32 @@ EOF
         tc qdisc add dev "${dev}" root handle 1: tbf rate "${rate}" burst 1600 limit 100000
         tc qdisc add dev "${dev}" parent 1:1 handle 10: netem delay "${delay}" loss "${loss}" \
             limit "${limit}"
+        ;;
+    vary)
+        dev="$(device_of "${2:?address}")"
+        delay="${3:?delay in ms}"
+        limit="${4:?limit}"
+        # A new netem delay every 100 ms. netem's own jitter is random for each packet, so the
+        # lowest delay of 100 ms would hardly change. With a rate, netem sends no packet before
+        # the one that came first: the delay falls, but no packet passes another. 1 Gbit/s is
+        # far above the line's rate, which tbf sets.
+        : >"${VARY}"
+        while [ -e "${VARY}" ]; do
+            for rise in ${RISES}; do
+                [ -e "${VARY}" ] || break
+                echo "qdisc change dev ${dev} parent 1:1 handle 10: netem" \
+                    "delay $((delay * 1000 + rise))us limit ${limit} rate 1gbit"
+                sleep 0.1
+            done
+        done | tc -batch - >/tmp/vary.log 2>&1
+        ;;
+    steady)
+        rm -f "${VARY}"
+        for _ in $(seq 1 50); do
+            pgrep -f "init.sh vary" >/dev/null || exit 0
+            sleep 0.1
+        done
+        fail "the line's delay still changes"
         ;;
     *)
         fail "unknown command ${1:-none}"

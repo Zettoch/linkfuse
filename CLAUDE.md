@@ -32,7 +32,7 @@ cargo clippy -p linkfuse-server --all-targets --target aarch64-unknown-linux-gnu
 bash tests/docker/server-smoke/run.sh          # Docker smoke test: server install + a real tunnel (needs Docker Desktop; see its README)
 bash tests/docker/bench/run.sh                 # server throughput benchmark on loopback in Docker (not a test; compare before/after a change; see its README)
 bash tests/docker/server-smoke/buffers.sh      # the install script's ping range and socket buffer steps, with a fake sysctl (no Docker, no root; CI runs it too)
-bash tests/docker/multipath/run.sh             # simulation of two lines in Docker: bonding, send twice, priority (3 rounds, about 6 min each; see its README)
+bash tests/docker/multipath/run.sh             # simulation of two lines in Docker: bonding, send twice, priority (3 rounds, about 7 min each; --only <case> runs one; see its README)
 cargo test -p linkfuse-server --examples       # tests of the benchmark and the Docker tests' clients (a plain cargo test only builds them)
 cargo audit
 cargo run -p linkfuse-icongen                  # regenerate assets/icons after changing the icon code

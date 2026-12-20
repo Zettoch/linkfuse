@@ -27,6 +27,20 @@ const PHONE: f64 = 50.0;
 /// When the reports come, in ms within each 400 ms: about every 100 ms, but unevenly.
 const REPORTS: [f64; 4] = [100.0, 190.0, 310.0, 399.75];
 
+/// The delay of a phone on mobile data above its lowest, in microseconds: 120 reports in a row,
+/// measured on a real phone while it was idle. There was no queue, only jitter.
+pub(super) const PHONE_RISES: [u32; 120] = [
+    22_046, 16_159, 1_966, 6_289, 0, 43_868, 4_404, 489, 13_043, 11_185, 10_594, 13_053, 51_621,
+    38_787, 6_900, 14_663, 14_587, 4_768, 2_553, 4_542, 23_396, 5_141, 9_370, 16_671, 1_124, 399,
+    3_499, 4_678, 6_099, 5_389, 715, 2_378, 3_002, 6_793, 1_027, 2_782, 9_392, 8_207, 2_372, 5_167,
+    10_088, 6_634, 3_616, 6_331, 866, 2_063, 2_081, 538, 5_038, 813, 13_727, 5_830, 4_964, 0,
+    10_731, 4_119, 3_675, 1_737, 11_478, 2_598, 11_694, 2_887, 2_252, 349, 2_345, 1_296, 896,
+    1_064, 916, 1_070, 1_528, 1_103, 1_171, 1_005, 1_330, 1_144, 1_103, 4_161, 10_952, 9_392,
+    1_096, 1_685, 1_068, 8_488, 1_214, 10_035, 1_733, 1_334, 4_852, 1_952, 4_455, 958, 8_335,
+    1_069, 9_152, 1_068, 1_729, 22_845, 4_937, 1_422, 170, 517, 11_708, 2_814, 1_739, 10_536,
+    9_706, 1_704, 5_834, 11_140, 606, 2_313, 9_859, 985, 601, 5_089, 210, 8_190, 898, 1_437,
+];
+
 /// `mbit` Mbit/s in bytes per ms.
 fn bytes_per_ms(mbit: f64) -> f64 {
     mbit * 125.0
@@ -187,8 +201,41 @@ struct Carried {
     phone: f64,
 }
 
+/// The second line: a phone with a data cap.
+struct Phone {
+    /// Mbit/s.
+    speed: f64,
+    /// From the server to the PC without a queue, in ms.
+    one_way: f64,
+    /// What the line adds to the delay of every packet in each report interval, in turn, in
+    /// microseconds.
+    rises: &'static [u32],
+    /// Where in `rises` the run starts.
+    from: usize,
+    /// When the phone joins, in s. Before that the home line runs alone.
+    joins: f64,
+}
+
+/// A phone with a quiet line.
+const QUIET: Phone = Phone {
+    speed: PHONE,
+    one_way: RTT / 2.0,
+    rises: &[0],
+    from: 0,
+    joins: 0.0,
+};
+
+/// A phone as measured. It joins a home line that is already full.
+const JITTERY: Phone = Phone {
+    speed: 30.0,
+    one_way: 15.0,
+    rises: &PHONE_RISES,
+    from: 0,
+    joins: 5.0,
+};
+
 /// Sends `load` for `seconds` over both lines, the limits on, as the server does.
-fn run(mut load: Load, warm_up: f64, seconds: f64) -> Carried {
+fn run(mut load: Load, phone: &Phone, warm_up: f64, seconds: f64) -> Carried {
     let t0 = Instant::now();
     let at = |ms: f64| t0 + Duration::from_nanos((ms * 1e6) as u64);
     let view = |path, capped| PathView {
@@ -203,13 +250,21 @@ fn run(mut load: Load, warm_up: f64, seconds: f64) -> Carried {
     };
     let mut scheduler = Scheduler::new(true);
     scheduler.set_limits(true);
-    scheduler.set_paths(Some(0), &[view(0, false), view(1, true)], t0);
-    let mut lines = [Line::policer(HOME, 20e6), Line::queue(PHONE, 50.0)];
+    scheduler.set_paths(Some(0), &[view(0, false)], t0);
+    let mut joined = false;
+    let mut lines = [Line::policer(HOME, 20e6), Line::queue(phone.speed, 50.0)];
     // Per line, and one for what the server's own queue dropped.
     let mut acks: [Acks; 3] = Default::default();
     // Per line: what is on its way to the PC, and what its next report says.
-    let mut arriving: [VecDeque<Passed>; 2] = Default::default();
+    let mut arriving: [VecDeque<(usize, Passed)>; 2] = Default::default();
     let mut reports = [(0u32, 0u32, f64::MAX); 2];
+    let one_way = [RTT / 2.0, phone.one_way];
+    // The phone's jitter in the report interval that runs, in ms. The measured values are the
+    // lowest delay of each report, so one interval has one value.
+    let rise = |i: usize| f64::from(phone.rises[i % phone.rises.len()]) / 1000.0;
+    let mut interval = phone.from;
+    // Reports on their way back to the server: when they come, the line, what they say.
+    let mut coming: VecDeque<(f64, u8, ReportInterval)> = VecDeque::new();
     let mut carried = [0.0f64; 2];
     for i in 0..(seconds * 1000.0 / STEP) as u64 {
         let now = i as f64 * STEP;
@@ -254,36 +309,45 @@ fn run(mut load: Load, warm_up: f64, seconds: f64) -> Carried {
             if !passed.lost && now >= warm_up * 1000.0 {
                 carried[line] += LEN as f64;
             }
-            let id = usize::from(packet[1]);
-            acks[line].push_back((passed.at + RTT, id, passed.lost, passed.queue));
-            arriving[line].push_back(passed);
+            arriving[line].push_back((usize::from(packet[1]), passed));
+        }
+        if !joined && now >= phone.joins * 1000.0 {
+            joined = true;
+            scheduler.set_paths(Some(0), &[view(0, false), view(1, true)], at(now));
+        }
+        while let Some((_, path, report)) = coming.pop_front_if(|r| r.0 <= now) {
+            scheduler.on_report(path, &report, at(now));
         }
         let report_now = REPORTS.contains(&(now % 400.0));
         for line in 0..2 {
             let (packets, lost, queue) = &mut reports[line];
-            while let Some(p) = arriving[line].pop_front_if(|p| p.at + RTT / 2.0 <= now) {
+            let jitter = if line == 1 { rise(interval) } else { 0.0 };
+            while let Some((id, p)) =
+                arriving[line].pop_front_if(|(_, p)| p.at + one_way[line] + jitter <= now)
+            {
+                let queue_now = p.queue + jitter;
+                acks[line].push_back((now + RTT / 2.0, id, p.lost, queue_now));
                 if p.lost {
                     *lost += 1;
                 } else {
                     *packets += 1;
-                    *queue = queue.min(p.queue);
+                    *queue = queue.min(queue_now);
                 }
             }
-            if report_now && *packets + *lost > 0 {
+            if report_now {
+                // A keep-alive goes over every path all the time.
+                let rise = if *packets > 0 { *queue } else { jitter };
                 let report = ReportInterval {
-                    bytes: u64::from(*packets) * LEN as u64,
-                    packets: *packets,
+                    bytes: u64::from(*packets) * LEN as u64 + 48,
+                    packets: *packets + 1,
                     lost: *lost,
-                    owd_rise_us: if *packets > 0 {
-                        (*queue * 1000.0) as u32
-                    } else {
-                        0
-                    },
+                    owd_rise_us: (rise * 1000.0) as u32,
                 };
-                scheduler.on_report(line as u8, &report, at(now));
+                coming.push_back((now + RTT / 2.0, line as u8, report));
                 reports[line] = (0, 0, f64::MAX);
             }
         }
+        interval += usize::from(report_now);
     }
     let mbit = |bytes: f64| bytes * 8.0 / 1e6 / (seconds - warm_up);
     Carried {
@@ -295,14 +359,36 @@ fn run(mut load: Load, warm_up: f64, seconds: f64) -> Carried {
 #[test]
 fn a_full_policed_line_overflows_to_the_phone() {
     let flows = (0..8).map(|_| Cubic::new()).collect();
-    let got = run(Load::Downloads(flows), 10.0, 25.0);
+    let got = run(Load::Downloads(flows), &QUIET, 10.0, 25.0);
     assert!(got.home >= 0.95 * HOME, "{got:?}");
     assert!(got.phone >= 10.0, "{got:?}");
 }
 
 #[test]
 fn a_policed_line_that_is_not_full_keeps_the_phone_out() {
-    let got = run(Load::Steady(80.0, 0.0), 3.0, 13.0);
+    let got = run(Load::Steady(80.0, 0.0), &QUIET, 3.0, 13.0);
     assert!((79.0..81.0).contains(&got.home), "{got:?}");
     assert_eq!(got.phone, 0.0, "{got:?}");
+}
+
+#[test]
+fn a_phone_with_jitter_still_takes_what_the_home_line_cannot() {
+    // One run says little: where the jitter starts changes how much the phone gets.
+    let one = |from| {
+        let flows = (0..8).map(|_| Cubic::new()).collect();
+        let phone = Phone { from, ..JITTERY };
+        run(Load::Downloads(flows), &phone, 10.0, 40.0)
+    };
+    let all: Vec<Carried> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..120)
+            .step_by(10)
+            .map(|from| s.spawn(move || one(from)))
+            .collect();
+        runs.into_iter().map(|r| r.join().expect("a run")).collect()
+    });
+    let mean = |of: fn(&Carried) -> f64| all.iter().map(of).sum::<f64>() / all.len() as f64;
+    let (home, phone) = (mean(|c| c.home), mean(|c| c.phone));
+    eprintln!("JITTER home {home:.1}, phone {phone:.1}");
+    assert!(home >= 0.95 * HOME, "{home}: {all:?}");
+    assert!(phone >= 10.0, "{phone}: {all:?}");
 }

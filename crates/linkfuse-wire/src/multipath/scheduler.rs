@@ -939,28 +939,30 @@ mod tests {
     }
 
     /// Sets `path`'s rate to about `bps` with busy 100 ms intervals: reports of a path that is
-    /// not full raise the rate to `bps` or more, then one full report sets it.
+    /// not full raise the rate to `bps` or more, then full ones (2 % lost) lower it to `bps`.
     fn set_rate(s: &mut Scheduler, path: u8, bps: u64, t: Instant) {
         let rate = s.rate_mut(path).expect("path is set");
-        let report = |bytes, owd_rise_us| ReportInterval {
+        let report = |bytes, lost| ReportInterval {
             bytes,
-            packets: 100,
-            lost: 0,
-            owd_rise_us,
+            packets: 50,
+            lost,
+            owd_rise_us: 0,
         };
         let mut now = t;
-        loop {
+        let mut full = false;
+        while !full || rate.rate_bps() > bps + 1_000 {
             // All that the rate allows in 100 ms: busy.
             let busy = rate.rate_bps() / 80;
             rate.on_sent(busy as usize, now);
             now += 100 * MS;
-            if rate.rate_bps() >= bps {
+            full |= rate.rate_bps() >= bps;
+            if full {
                 // 0.9 times the delivered rate is `bps`.
                 let bytes = (bps as f64 / 8.0 * 0.1 / 0.9).round() as u64;
-                rate.on_report(&report(bytes, 6_000), now);
-                break;
+                rate.on_report(&report(bytes, 1), now);
+            } else {
+                rate.on_report(&report(busy, 0), now);
             }
-            rate.on_report(&report(busy, 0), now);
         }
         let got = rate.rate_bps();
         assert!(got.abs_diff(bps) < 1_000, "rate {got}, wanted {bps}");

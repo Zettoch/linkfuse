@@ -1,0 +1,17 @@
+LinkFuse contains the open-source software below. Each part keeps its own licence.
+
+The Rust standard library is part of every program here: MIT OR Apache-2.0,
+https://www.rust-lang.org.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

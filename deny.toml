@@ -24,6 +24,7 @@ ignore = [
 [licenses]
 version = 2
 confidence-threshold = 0.9
+# Keep in sync with `accepted` in about.toml (the licence texts in the downloads).
 allow = [
     "MIT",
     "Apache-2.0",

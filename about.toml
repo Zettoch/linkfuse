@@ -1,0 +1,28 @@
+# Settings of `cargo about`, which writes THIRD-PARTY-LICENSES.txt for the downloads: the licence
+# texts of the crates LinkFuse is built from. The release workflow runs it; by hand (<t> is the
+# output file):
+#
+#   Windows programs:
+#     cargo about generate --workspace --locked --fail --target x86_64-pc-windows-msvc \
+#         -o <t> scripts/third-party-licenses.hbs
+#   Server (or x86_64-unknown-linux-gnu):
+#     cargo about generate --manifest-path crates/linkfuse-server/Cargo.toml -c about.toml \
+#         --locked --fail --target aarch64-unknown-linux-gnu -o <t> scripts/third-party-licenses.hbs
+
+# Keep in sync with `allow` under [licenses] in deny.toml. The order matters here: for a crate
+# with a choice, the first one that fits is used.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+# Only what ends up in the programs.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true

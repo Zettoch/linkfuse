@@ -210,16 +210,29 @@ struct Top {
 /// The speed at which the path delivered, from its reports. Bounded.
 #[derive(Debug, Clone, Default)]
 struct Delivered {
-    /// The reports of the last `LOST_OVER`, with the time each came.
-    reports: VecDeque<(Instant, ReportInterval)>,
+    /// The reports of the last `LOST_OVER`.
+    reports: VecDeque<Report>,
     /// The best speeds of the last `BEST_FOR`, falling, the best first.
     best: VecDeque<(Instant, f64)>,
+}
+
+/// A report, with what this side knows about its interval.
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    /// When it came.
+    at: Instant,
+    /// Bytes sent since the report before, counted here.
+    sent: u64,
+    got: ReportInterval,
 }
 
 /// What the reports of some time say together.
 #[derive(Debug, Clone, Copy)]
 struct Span {
+    /// The speed at which data arrived.
     bps: f64,
+    /// The speed at which it was sent, counted on this side.
+    sent_bps: f64,
     /// Datagrams that arrived, and that were lost.
     packets: u64,
     lost: u64,
@@ -227,15 +240,17 @@ struct Span {
 
 impl Span {
     /// What `reports` say, which cover `time` (not zero).
-    fn new<'a>(reports: impl Iterator<Item = &'a ReportInterval>, time: Duration) -> Span {
-        let (mut bytes, mut packets, mut lost) = (0.0, 0, 0);
+    fn new<'a>(reports: impl Iterator<Item = &'a Report>, time: Duration) -> Span {
+        let (mut bytes, mut sent, mut packets, mut lost) = (0.0, 0.0, 0, 0);
         for r in reports {
-            bytes += r.bytes as f64;
-            packets += u64::from(r.packets);
-            lost += u64::from(r.lost);
+            bytes += r.got.bytes as f64;
+            sent += r.sent as f64;
+            packets += u64::from(r.got.packets);
+            lost += u64::from(r.got.lost);
         }
         Span {
             bps: bytes * 8.0 / time.as_secs_f64(),
+            sent_bps: sent * 8.0 / time.as_secs_f64(),
             packets,
             lost,
         }
@@ -248,12 +263,13 @@ impl Span {
 }
 
 impl Delivered {
-    /// Takes the report `r` that came at `now`.
-    fn add(&mut self, r: &ReportInterval, now: Instant) {
-        self.reports.push_back((now, *r));
+    /// Takes the report `r`.
+    fn add(&mut self, r: Report) {
+        let now = r.at;
+        self.reports.push_back(r);
         let age = |t: Instant| now.saturating_duration_since(t);
         while self.reports.len() > MAX_REPORTS
-            || self.reports.front().is_some_and(|r| age(r.0) > LOST_OVER)
+            || self.reports.front().is_some_and(|r| age(r.at) > LOST_OVER)
         {
             self.reports.pop_front();
         }
@@ -273,18 +289,18 @@ impl Delivered {
 
     /// What the reports of the last `time` say. `None` when they cover less than `MIN_RECENT`.
     fn over(&self, time: Duration) -> Option<Span> {
-        let end = self.reports.back()?.0;
+        let end = self.reports.back()?.at;
         let age = |t: Instant| end.saturating_duration_since(t);
-        let mut reports = self.reports.iter().skip_while(|r| age(r.0) > time);
+        let mut reports = self.reports.iter().skip_while(|r| age(r.at) > time);
         // The first one only marks where the time starts.
-        let time = age(reports.next()?.0);
-        (time >= MIN_RECENT).then(|| Span::new(reports.map(|r| &r.1), time))
+        let time = age(reports.next()?.at);
+        (time >= MIN_RECENT).then(|| Span::new(reports, time))
     }
 
     /// True when the delay shows a queue: it rose in every report of the last `RECENT`, and in
     /// the last `QUEUE_REPORTS` at least. A report with no datagrams has no delay.
     fn is_queued(&self) -> bool {
-        let Some(&(end, _)) = self.reports.back() else {
+        let Some(&Report { at: end, .. }) = self.reports.back() else {
             return false;
         };
         let age = |t: Instant| end.saturating_duration_since(t);
@@ -292,13 +308,13 @@ impl Delivered {
             .reports
             .iter()
             .rev()
-            .filter(|r| r.1.packets > 0)
+            .filter(|r| r.got.packets > 0)
             .enumerate()
-            .take_while(|(i, r)| *i < QUEUE_REPORTS || age(r.0) < RECENT);
+            .take_while(|(i, r)| *i < QUEUE_REPORTS || age(r.at) < RECENT);
         let (mut reports, mut lowest) = (0, u32::MAX);
-        for (_, (_, r)) in rises {
+        for (_, r) in rises {
             reports += 1;
-            lowest = lowest.min(r.owd_rise_us);
+            lowest = lowest.min(r.got.owd_rise_us);
         }
         reports >= QUEUE_REPORTS && lowest > FULL_OWD_RISE_US
     }
@@ -363,12 +379,17 @@ impl PathRate {
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
         let sent = std::mem::take(&mut self.sent);
         self.start = Some(now);
-        self.delivered.add(r, now);
+        let report = Report {
+            at: now,
+            sent,
+            got: *r,
+        };
+        self.delivered.add(report);
         if interval.is_zero() {
             return;
         }
         let secs = interval.as_secs_f64();
-        let alone = Span::new(std::iter::once(r), interval);
+        let alone = Span::new(std::iter::once(&report), interval);
         let lossy = alone.is_lossy();
         let queued = self.delivered.is_queued();
         self.full = lossy || queued;
@@ -407,13 +428,16 @@ impl PathRate {
     }
 
     /// Takes the rate up to what arrived lately, if that is more than the rate allows: the line
-    /// carries it. So it was while nothing paced the path. Returns true when the rate rose.
+    /// carries it. So it was while nothing paced the path. But never over what was sent in that
+    /// time: reports held up on the way come together and look like far more. Returns true when
+    /// the rate rose.
     fn catch_up(&mut self) -> bool {
         let Some(recent) = self.delivered.over(RECENT) else {
             return false;
         };
-        let rate = clamp(recent.bps * TOP_FACTOR);
-        let raised = recent.bps > CATCH_UP * self.rate as f64 && rate > self.rate;
+        let bps = recent.bps.min(recent.sent_bps);
+        let rate = clamp(bps * TOP_FACTOR);
+        let raised = bps > CATCH_UP * self.rate as f64 && rate > self.rate;
         if raised {
             self.rate = rate;
         }
@@ -536,6 +560,52 @@ mod tests {
             lost,
             owd_rise_us,
         }
+    }
+
+    /// A path that has sent 60 Mbit/s for a second, with a report every 100 ms that all of it
+    /// arrived. Returns it with the time of the last report.
+    fn steady_60() -> (PathRate, Instant) {
+        let t0 = Instant::now();
+        let mut rate = PathRate::new();
+        rate.rate = 60_000_000;
+        rate.on_sent(0, t0);
+        for i in 1..=10 {
+            let now = t0 + 100 * MS * i;
+            rate.on_sent(750_000, now);
+            rate.on_report(&report(750_000, 535, 0, 0), now);
+        }
+        (rate, t0 + 1_000 * MS)
+    }
+
+    #[test]
+    fn reports_held_up_on_the_way_do_not_raise_the_rate() {
+        // A Wi-Fi stall of half a second: the data went out, its reports come together.
+        let (mut rate, t) = steady_60();
+        let before = rate.rate_bps();
+        for i in 1..=5 {
+            rate.on_sent(750_000, t + 100 * MS * i);
+        }
+        for _ in 0..5 {
+            rate.on_report(&report(750_000, 535, 0, 0), t + 500 * MS);
+        }
+        rate.on_sent(750_000, t + 600 * MS);
+        rate.on_report(&report(750_000, 535, 0, 0), t + 600 * MS);
+        // Two busy reports may raise it by 10 % each. What came together looks like 300 Mbit/s.
+        let after = rate.rate_bps();
+        assert!(after as f64 <= 1.22 * before as f64, "{before} -> {after}");
+    }
+
+    #[test]
+    fn a_report_of_more_than_was_sent_does_not_raise_the_rate() {
+        let (mut rate, t) = steady_60();
+        for i in 1..=20 {
+            let now = t + 100 * MS * i;
+            rate.on_sent(750_000, now);
+            rate.on_report(&report(u64::MAX, 535, 0, 0), now);
+        }
+        // 60 Mbit/s keeps a path busy up to a rate of 120, and the last rise is 10 %.
+        let after = rate.rate_bps();
+        assert!(after <= 132_000_000, "{after}");
     }
 
     /// A line of fixed speed with a queue in front of it, fed in steps.

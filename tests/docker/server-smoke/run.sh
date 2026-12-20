@@ -2,12 +2,14 @@
 # shellcheck disable=SC2016 # the single-quoted check snippets run in the containers' bash
 # Smoke test of the LinkFuse tunnel server in Docker. See README.md in this folder.
 #
-#   bash tests/docker/server-smoke/run.sh [--fresh] [--keep] [--out <folder>]
+#   bash tests/docker/server-smoke/run.sh [--package <tar.gz>] [--fresh] [--keep] [--out <folder>]
 #
 # Layer A installs the server with scripts/server-install.sh in an Ubuntu 26.04 container that
 # runs systemd, and checks the install, the service and the uninstall. Layer B runs a real
 # tunnel from a Linux client container to an "internet" target container through it.
 #
+# --package  installs from this server package (scripts/package-server.sh makes it) instead of
+#          building the source, and checks that no compiler and no Rust is needed.
 # --fresh  deletes the cache volumes first (Rust, crates and builds), so the first install
 #          really installs Rust.
 # --keep   leaves the containers running at the end, for a look inside. Remove them with a
@@ -54,17 +56,23 @@ readonly LEAK_ADDRS=(10.0.0.1 192.168.1.1 169.254.169.254 172.16.0.1 100.64.0.1)
 FRESH=0
 KEEP=0
 OUT=""
+PACKAGE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --fresh) FRESH=1 ;;
         --keep) KEEP=1 ;;
+        --package) PACKAGE="${2:?--package needs a file}"; shift ;;
         --out) OUT="${2:?--out needs a folder}"; shift ;;
-        *) echo "usage: bash run.sh [--fresh] [--keep] [--out <folder>]" >&2; exit 2 ;;
+        *) echo "usage: bash run.sh [--package <tar.gz>] [--fresh] [--keep] [--out <folder>]" >&2; exit 2 ;;
     esac
     shift
 done
 if [ -z "${OUT}" ]; then
     OUT="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-smoke.XXXXXX")"
+fi
+if [ -n "${PACKAGE}" ] && [ ! -f "${PACKAGE}" ]; then
+    echo "Error: ${PACKAGE} is not a file." >&2
+    exit 2
 fi
 mkdir -p -- "${OUT}"
 RESULTS="${OUT}/results.tsv"
@@ -171,13 +179,16 @@ docker network create --subnet "${SUBNET}" --gateway "${GATEWAY}" \
 # otherwise copy the 1 of Docker's own. In the same way no group may use ping sockets at the
 # start (the kernel's default "1 0"; Docker would allow every group): only the install
 # script's 10-linkfuse-ping.conf lets the server measure (B10).
+# With --package the server container gets no cache volumes: it must not have Rust.
+server_volumes=(-v linkfuse-smoke-cargo:/home/ubuntu/.cargo
+    -v linkfuse-smoke-rustup:/home/ubuntu/.rustup
+    -v linkfuse-smoke-target:/home/ubuntu/linkfuse/target)
+[ -z "${PACKAGE}" ] || server_volumes=()
 docker run -d --name "${SERVER}" --hostname "${SERVER}" --privileged --cgroupns=private \
     --sysctl net.ipv4.ip_forward=0 --sysctl "net.ipv4.ping_group_range=1 0" \
     --tmpfs /run --tmpfs /run/lock \
     --network "${NET}" --ip "${SERVER_IP}" \
-    -v linkfuse-smoke-cargo:/home/ubuntu/.cargo \
-    -v linkfuse-smoke-rustup:/home/ubuntu/.rustup \
-    -v linkfuse-smoke-target:/home/ubuntu/linkfuse/target \
+    ${server_volumes[@]+"${server_volumes[@]}"} \
     "${SERVER_IMG}" >/dev/null
 docker run -d --name "${TARGET}" --hostname "${TARGET}" --cap-add NET_ADMIN --cap-add NET_RAW \
     --network "${NET}" --ip "${TARGET_IP}" "${TARGET_IMG}" >/dev/null
@@ -226,9 +237,20 @@ g="$(sysctl -n net.ipv4.ping_group_range | tr "\t" " ")"
 echo "read-only:${ro}; net writable; not as expected:${bad:- none}; ip_forward=${f}; ping_group_range=${g}"
 [ -z "${bad}" ] && [ -n "${ro}" ] && [ "${f}" = 0 ] && [ "${g}" = "1 0" ]'
 
-# The source, as user ubuntu's own folder (the mount points of the cache volumes are root's).
-sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
-source_tar | docker exec -i "${SERVER}" runuser -u ubuntu -- tar -xf - -C /home/ubuntu/linkfuse
+# The package or the source, as user ubuntu's own folder (the mount points of the cache volumes
+# are root's).
+if [ -n "${PACKAGE}" ]; then
+    INSTALL='cd ~/linkfuse && sudo bash server-install.sh'
+    UPDATE_LINE='^Installing linkfuse-server '
+    sx 'install -d -o ubuntu -g ubuntu /home/ubuntu/linkfuse'
+    docker exec -i "${SERVER}" runuser -u ubuntu -- \
+        tar -xzf - --strip-components=1 -C /home/ubuntu/linkfuse <"${PACKAGE}"
+else
+    INSTALL='cd ~/linkfuse && sudo bash scripts/server-install.sh'
+    UPDATE_LINE='^Updating Rust'
+    sx 'chown ubuntu:ubuntu /home/ubuntu/linkfuse /home/ubuntu/linkfuse/target /home/ubuntu/.cargo /home/ubuntu/.rustup'
+    source_tar | docker exec -i "${SERVER}" runuser -u ubuntu -- tar -xf - -C /home/ubuntu/linkfuse
+fi
 stop_timer "setup"
 
 # The client: built in the Rust image, run in a container of the same image.
@@ -257,7 +279,7 @@ fi
 log "Layer A: install."
 start_timer
 set +e
-docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+docker exec "${SERVER}" runuser -l ubuntu -c "${INSTALL}" \
     >"${OUT}/install-1.log" 2>&1
 code=$?
 set -e
@@ -283,6 +305,15 @@ else
     record A1b FAIL "FORWARD warning on an open FORWARD chain" "no warning"
 fi
 SERVER_KEY="$(sx 'linkfuse-server public-key' | tail -n 1)"
+if [ -n "${PACKAGE}" ]; then
+    built="$(grep -c '^Building linkfuse-server' "${OUT}/install-1.log" || true)"
+    expect P1 "a package needs no compiler and no Rust" "built=${built}"'
+v="$(linkfuse-server version)"
+c="$(command -v cc || echo none)"
+r="$(ls -d /home/ubuntu/.cargo /home/ubuntu/.rustup /root/.cargo 2>/dev/null || true)"
+echo "installed: ${v}; cc: ${c}; Rust folders: ${r:-none}; builds in the log: ${built}"
+[ "${c}" = none ] && [ -z "${r}" ] && [ "${built}" = 0 ] && [ -n "${v}" ]'
+fi
 
 expect A2 "/etc/linkfuse and file modes and owners" '
 set -e
@@ -582,7 +613,7 @@ before="$(kept)"
 log "Running the install script a second time."
 start_timer
 set +e
-docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+docker exec "${SERVER}" runuser -l ubuntu -c "${INSTALL}" \
     >"${OUT}/install-2.log" 2>&1
 code=$?
 set -e
@@ -596,9 +627,9 @@ new_bin="$([ "$(printf '%s\n' "${before}" | tail -n 1)" != "$(printf '%s\n' "${a
 active="$(sx 'systemctl is-active linkfuse-server' || true)"
 dups="$(sx 'iptables -S | grep -c "lf0\|dport 443"' || true)"
 if [ "${code}" = 0 ] && grep -q '^The server is running' "${OUT}/install-2.log" &&
-    grep -q '^Updating Rust' "${OUT}/install-2.log" &&
+    grep -q "${UPDATE_LINE}" "${OUT}/install-2.log" &&
     [ "${same_files}" = yes ] && [ "${new_bin}" = yes ] && [ "${active}" = active ] && [ "${dups}" = 3 ]; then
-    record A13 PASS "second install run updates in place" "exit 0, 'Updating Rust', 'The server is running';
+    record A13 PASS "second install run updates in place" "exit 0, '${UPDATE_LINE#^}', 'The server is running';
 key, config and sysctl files unchanged; binary replaced; service ${active}; 3 iptables rules (no duplicates)"
 else
     record A13 FAIL "second install run updates in place" "exit ${code}; key+config+sysctl same=${same_files};
@@ -608,6 +639,32 @@ if grep -q '^Warning: the iptables FORWARD chain' "${OUT}/install-2.log"; then
     record A13b FAIL "no FORWARD warning when FORWARD ends in REJECT" "the script warned"
 else
     record A13b PASS "no FORWARD warning when FORWARD ends in REJECT" "no warning with the Oracle-like rules"
+fi
+
+if [ -n "${PACKAGE}" ]; then
+    # A package that can't run here must change nothing: the installed program and the running
+    # service stay. A text file stands for a program of another processor.
+    expect P2 "a package for another processor changes nothing" '
+d=/home/ubuntu/wrong; cp -a /home/ubuntu/linkfuse "${d}"
+printf "not a program\n" >"${d}/linkfuse-server"
+state() { sha256sum /usr/local/bin/linkfuse-server; systemctl show linkfuse-server -p MainPID,ActiveState; }
+before="$(state)"; code=0
+out="$(runuser -l ubuntu -c "cd ~/wrong && sudo bash server-install.sh" 2>&1)" || code=$?
+rm -rf "${d}"; echo "exit ${code}; ${out}"
+[ "${code}" = 1 ] && grep -q "does not run on this machine" <<<"${out}" && [ "$(state)" = "${before}" ] &&
+    grep -q ActiveState=active <<<"${before}"'
+    expect P3 "a package in another user's folder is refused" '
+d=/home/ubuntu/other; cp -a /home/ubuntu/linkfuse "${d}"; chown -R nobody "${d}"; code=0
+out="$(runuser -l ubuntu -c "cd ~/other && sudo bash server-install.sh" 2>&1)" || code=$?
+rm -rf "${d}"; echo "exit ${code}; ${out}"
+[ "${code}" = 1 ] && grep -q "belongs to nobody, not to you" <<<"${out}"'
+    sx 'mkdir /root/package'
+    docker exec -i "${SERVER}" tar -xzf - --strip-components=1 -C /root/package <"${PACKAGE}"
+    expect P4 "a package unpacked with sudo installs" '
+o="$(stat -c %U:%G /root/package /root/package/linkfuse-server | sort -u | tr "\n" " ")"; code=0
+out="$(runuser -l ubuntu -c "sudo bash /root/package/server-install.sh" 2>&1)" || code=$?
+rm -rf /root/package; echo "owner ${o}; exit ${code}; $(tail -n 4 <<<"${out}")"
+[ "${o}" = "root:root " ] && [ "${code}" = 0 ] && [ "$(systemctl is-active linkfuse-server)" = active ]'
 fi
 
 # A ping range that allows some groups, but not linkfuse's: the script must leave it as it is
@@ -624,7 +681,7 @@ sysctl -q -w net.ipv4.ping_group_range="0 0"'
 log "Running the install script a third time, with ping_group_range 0 0."
 start_timer
 set +e
-docker exec "${SERVER}" runuser -l ubuntu -c 'cd ~/linkfuse && sudo bash scripts/server-install.sh' \
+docker exec "${SERVER}" runuser -l ubuntu -c "${INSTALL}" \
     >"${OUT}/install-3.log" 2>&1
 code=$?
 set -e
@@ -669,8 +726,12 @@ echo "read-only here: rmem_max ${r}, wmem_max ${w}; 10-linkfuse-buffers.conf: ${
 [ "${code}" = 0 ] && [ "${f}" = none ] && [ "${notes}" = "${want}" ]'
 fi
 # The branches that A13d can't reach here: the same block against a fake sysctl, as a normal user.
-expect A13e "the socket buffer block against a fake sysctl (buffers.sh)" \
-    'runuser -u ubuntu -- bash /home/ubuntu/linkfuse/tests/docker/server-smoke/buffers.sh'
+if [ -n "${PACKAGE}" ]; then
+    record A13e SKIP "the socket buffer block against a fake sysctl (buffers.sh)" "a package doesn't hold the tests"
+else
+    expect A13e "the socket buffer block against a fake sysctl (buffers.sh)" \
+        'runuser -u ubuntu -- bash /home/ubuntu/linkfuse/tests/docker/server-smoke/buffers.sh'
+fi
 client_test B1 handshake
 
 log "Reboot: restart the server container."

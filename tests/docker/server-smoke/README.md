@@ -19,6 +19,10 @@ for each check and the folder with the logs. The exit code is 0 when every check
 
 Options:
 
+- `--package <tar.gz>` installs from a server package (made by `scripts/package-server.sh`, or a
+  download) instead of building the source. It then also checks that no compiler and no Rust is
+  needed, that a package for another processor changes nothing, that another user's folder is
+  refused, and that a package unpacked with sudo works.
 - `--fresh` deletes the cache volumes first, so the install really installs Rust.
 - `--keep` leaves the containers running, to look inside.
 - `--out <folder>` puts the logs and results there.

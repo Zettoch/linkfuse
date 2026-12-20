@@ -17,6 +17,8 @@ Optional, since 0.6: an encrypted [tunnel to your own server](#tunnel-to-your-ow
 connections keep running when the line they use drops. New in 0.8, through that tunnel:
 [bonding](#bonding) (a single download over several connections at once), a route for each of
 your [games](#games), and [traffic priority](#traffic-priority) (a big download slows pings less).
+There is no LinkFuse service and no account: everyone who wants the tunnel runs their own server
+([docs/server.md](docs/server.md)). Everything else works without one.
 
 > **Known limits:** in proxy mode UDP is not proxied (use whole-system mode for games, calls and
 > QUIC), and chunked request uploads over plain `http://` are refused (501). HTTPS is unaffected.
@@ -43,6 +45,8 @@ your [games](#games), and [traffic priority](#traffic-priority) (a big download 
 ## Build
 
 ```bash
+git clone https://github.com/Zettoch/linkfuse
+cd linkfuse
 cargo build --release
 ```
 
@@ -779,6 +783,8 @@ way. Its config file has its own pairing record.
 
 ## Security
 
+Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
+
 - **This computer only.** The proxies listen on loopback (the config refuses any other address)
   and also reject any client that isn't on this computer. A proxy login a client sends is never
   passed on to websites.
@@ -969,3 +975,23 @@ combined speed for big files.
 
 More detail on what comes next, and the results of the live tests, is in
 [docs/roadmap.md](docs/roadmap.md).
+
+## Contributing
+
+Bug reports, ideas and changes are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+LinkFuse is licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in LinkFuse by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.
+
+Wintun's `wintun.dll`, which whole-system mode needs, is not part of LinkFuse. It comes under
+its own licence, and you download it yourself from <https://www.wintun.net>.

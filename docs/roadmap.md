@@ -1,8 +1,8 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.7.1 are released. 0.8 is built, and tested in a simulation and on a real line, but not
-released yet. Developing and testing needs Smart App Control off: with it on, newly built programs
-(and often the compiler's own helpers) are blocked until Microsoft clears them.
+0.3.0 to 0.8.0 are released. Developing and testing needs Smart App Control off: with it on,
+newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
+them.
 
 ## 0.3: reliability (released 2026-11-12)
 
@@ -74,8 +74,8 @@ behind to find out why.
 
 ### Deferred
 
-- **Update check**: only useful once there is a public download (a GitHub release). While the
-  repository is private, it is left out. With public releases: a *Check for updates* button
+- **Update check**: only useful once there is a public download (a GitHub release), so it is left
+  out until then. With public releases: a *Check for updates* button
   that asks only when clicked and opens the release page. It never downloads or installs
   anything by itself.
 

@@ -71,11 +71,14 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
       Destination port range: `443`.
    5. Save.
 3. Log in to the VM with SSH.
-4. Put the LinkFuse source on the VM, in a folder that belongs to your own user. Either copy
-   the folder from your PC with `scp`, or clone it with git using a read-only deploy key
-   (the repository is private). Do not put a GitHub token in the clone URL: git stores it in
-   plain text in `.git/config` on a machine that is on the internet. When you are done,
-   remove the deploy key from the VM and from GitHub.
+4. Put the LinkFuse source on the VM, in a folder that belongs to your own user. No key or
+   account is needed:
+
+   ```bash
+   git clone https://github.com/Zettoch/linkfuse
+   ```
+
+   Or copy the folder from your PC with `scp`.
 5. In the source folder, run:
 
    ```bash

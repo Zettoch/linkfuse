@@ -49,9 +49,9 @@ code and tests run nowhere else), the server's aarch64 clippy, the server-only `
 `bash -n` and `shellcheck` on `scripts/server-install.sh` (shellcheck also on the scripts of
 the smoke test and the multipath simulation), and `buffers.sh`. CI never runs the Docker tests themselves.
 The `server-linux` job runs as a normal user, so its tests must pass without root. Actions are
-pinned to commit SHAs and the jobs have read-only permissions. The repo is private, so Actions
-minutes are limited (budgets are $0, so going over stops CI instead of costing money): keep the
-triggers narrow.
+pinned to commit SHAs and the jobs have read-only permissions. Keep it that way: anyone can open a
+pull request, and CI then builds and runs their code. Never add secrets, write access or
+`pull_request_target`. Keep the triggers narrow.
 
 Install with `scripts\install.cmd`; remove with `scripts\uninstall.cmd`. The install
 self-elevates and checks the wintun.dll SHA-256. It checks a `target\release` build against the

@@ -659,6 +659,9 @@ struct DownReorder {
     fresh: bool,
     hold: Duration,
     kept: Option<(Duration, Instant)>,
+    /// A test's own hold, in place of the one from the round-trip times (`fix_hold`).
+    #[cfg(test)]
+    fixed: Option<Duration>,
 }
 
 impl Default for DownReorder {
@@ -669,6 +672,8 @@ impl Default for DownReorder {
             fresh: false,
             hold: MAX_HOLD,
             kept: None,
+            #[cfg(test)]
+            fixed: None,
         }
     }
 }
@@ -741,7 +746,20 @@ impl DownReorder {
         self.buf.set_hold(self.current_hold());
     }
 
+    /// Holds packets this long from now on, whatever the round-trip times say. A test that
+    /// checks the order then doesn't depend on how busy the machine is. Call it before any
+    /// bonded data.
+    #[cfg(test)]
+    fn fix_hold(&mut self, hold: Duration) {
+        self.buf = ReorderBuffer::new(hold, MAX_HELD);
+        self.fixed = Some(hold);
+    }
+
     fn current_hold(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(hold) = self.fixed {
+            return hold;
+        }
         let kept = self.kept.map_or(Duration::ZERO, |(hold, _)| hold);
         self.hold.max(kept).min(MAX_HOLD)
     }
@@ -2607,6 +2625,9 @@ mod tests {
             connect(&lb.specs, &lb.keypair, &lb.server_key, behaviour, to_tun)
                 .await
                 .expect("connect");
+        // On loopback the hold would be about 10 ms: a busy machine stops a path for longer, and
+        // then the packets rightly come out of order. Longer than the test waits for them.
+        c.reorder.fix_hold(Duration::from_secs(30));
         let (up_tx, mut up) = mpsc::channel(QUEUE);
         let start = Instant::now();
         // Until the features and both paths' round-trip times are known.

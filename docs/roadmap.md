@@ -373,7 +373,7 @@ server as 0.7 does.
 - **Server socket buffers** of 4 MiB: with the default size, the server's socket dropped about
   3 % of a fast upload's packets.
 
-### Results in the simulation (2026-12-19)
+### Results in the simulation (2026-12-20)
 
 These are not live results. The simulation (`bash tests/docker/multipath/run.sh`) runs the real
 server in Docker and limits the lines' speed and delay. A test client takes the place of the
@@ -382,17 +382,34 @@ Windows app. Three rounds, all checks passed:
 | Test | Result |
 |---|---|
 | Line A alone (20 Mbit/s), one download | 18.1 to 18.2 Mbit/s |
-| Bonding, 20 + 20 Mbit/s, round trips 10 and 40 ms: one download | 33.2 to 34.4 Mbit/s |
-| The same, one upload | 36.0 to 36.2 Mbit/s |
-| Bonding, 20 + 5 Mbit/s: one download | 20.5 to 21.2 Mbit/s |
+| Bonding, 20 + 20 Mbit/s, round trips 10 and 40 ms: one download | 32.6 to 32.8 Mbit/s |
+| The same, one upload | 33.1 to 34.6 Mbit/s |
+| Bonding, 20 + 5 Mbit/s: one download | 20.2 to 20.3 Mbit/s |
+| Bonding, 20 Mbit/s and a phone with a cap and 60 Mbit/s: four downloads | 65.6 to 67.7 Mbit/s |
 | *Send twice*, 5 % loss each way on one line: game packets lost | 0 of 1,920 |
-| The same without *Send twice* | 8.6 to 10.0 % |
+| The same without *Send twice* | 9.3 to 9.9 % |
 | Ping added by a full download on one 20 Mbit/s line | 8 ms (priority off: 83 ms) |
 | Speed of that download | 18.05 Mbit/s (priority off: 18.24) |
 
 Cost of the new work per packet, in the loopback benchmark against 0.7.1 with priority on: a
 download alone 0.6 % slower, an upload alone 0.8 % slower. With both at once, the download is
 2.6 % slower and the upload 0.5 % faster.
+
+### Results on real lines (2026-12-19 and 2026-12-20)
+
+A fiber line of about 310 Mbit/s, a phone with a daily cap, and the server:
+
+| Test | Result |
+|---|---|
+| Home line unplugged for 30 s during a download at 8 Mbit/s | the same connection went on over the phone after a pause of 1.6 s |
+| Plugged in again | back on the home line, no pause seen |
+| New connections meanwhile, one every 0.15 s | 1 of 396 failed, at the moment of the unplug |
+| Counter-Strike 2, *Automatic* | measured after about 45 s, then every minute: direct 33 to 34 ms, through the server 38 ms, so it went direct |
+| Counter-Strike 2, *Send twice* | the phone carried the same as the home line, about 7 MB a minute |
+| Bonding, several downloads at once | about 305 Mbit/s with and without the phone (see *Known limits*) |
+
+Not tested on real lines: an unplug during a bonded download at full speed, and a game whose
+measured route changes.
 
 ### Known limits
 

@@ -337,6 +337,14 @@ mod tests {
         assert_eq!(update.result, Some(failed("the check stopped")));
     }
 
+    #[test]
+    fn copying_reaches_windows() {
+        // Without this feature egui keeps what is copied to itself, and says nothing.
+        let manifest = include_str!("../Cargo.toml");
+        let eframe = manifest.lines().find(|l| l.starts_with("eframe = ")).expect("eframe's line");
+        assert!(eframe.contains("\"clipboard\""), "{eframe}");
+    }
+
     /// The real request: `cargo test -p linkfuse-gui update -- --ignored`.
     #[test]
     #[ignore = "asks github.com"]

@@ -427,6 +427,12 @@ measured route changes.
 - Next for the downloads: a code signature for the Windows programs (SignPath's free plan for
   open-source projects), and winget. A check for updates in the app came in 0.8.2.
 
+## 0.8.2: check for updates
+
+- *Check for updates* in the window's settings: asks GitHub when clicked, and gives the link.
+- Copy and paste in the window reach Windows' clipboard.
+- The server's install script checks who can change the package and which processor it is for.
+
 ## 0.9: a faster tunnel
 
 - Less work per packet, in the app and on the server (see the 2.8 % above).

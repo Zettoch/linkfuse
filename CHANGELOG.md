@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.2 (not released yet)
+
+Finding out about a new version gets easy, and copy and paste work in the window. A 0.8.2 PC and
+an older 0.8 server work together, and the other way round.
 
 ### Added
 
@@ -15,6 +18,12 @@
   processor from the program itself, so the wrong package also stops on a machine that could run
   it with an emulator. And it checks the same copy that it then installs, one only root can
   change.
+
+### Fixed
+
+- **Copy and paste in the window.** The *Copy* buttons (the log, this PC's key) and Ctrl+C never
+  reached Windows' clipboard, and Ctrl+V pasted nothing from other programs, so the server's key
+  had to be typed. This was so since the first version of the window.
 
 ## 0.8.1 (2026-12-22)
 

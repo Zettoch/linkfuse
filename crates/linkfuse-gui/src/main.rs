@@ -18,6 +18,7 @@ mod notify;
 mod setup;
 mod theme;
 mod tray;
+mod update;
 mod widgets;
 
 use anyhow::{Context, Result};

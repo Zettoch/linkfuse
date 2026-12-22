@@ -61,65 +61,132 @@ pub fn current_user_sid() -> Option<String> {
 /// (which keeps the tunnel off when the pairing record needs the user: fail closed).
 pub const WHOAMI_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often a running `whoami.exe` is checked for having ended.
-#[cfg(windows)]
-const WHOAMI_CHECK_EVERY: Duration = Duration::from_millis(10);
-
 /// The most output of `whoami.exe` that is read. `/groups` lists every group of the user, a
 /// few kilobytes; a `whoami` that writes more never ends in time and counts as failed.
 #[cfg(windows)]
 const MAX_WHOAMI_READ: u64 = 256 * 1024;
 
-/// Runs Windows' own `whoami.exe` with the fixed `args`: by full path from [`system_dir`] (never
-/// from an environment variable), without a console window, input and error output closed.
-/// Its output when it ends well within [`WHOAMI_TIMEOUT`]; else `None`, and one still running
-/// is stopped.
+/// Runs Windows' own `whoami.exe` with the fixed `args` ([`run_system_tool`]). Its output when it
+/// ends well within [`WHOAMI_TIMEOUT`]; else `None`.
 #[cfg(windows)]
 fn whoami(args: &[&str]) -> Option<Vec<u8>> {
-    use std::io::Read;
+    let run = ToolRun { timeout: WHOAMI_TIMEOUT, max_read: MAX_WHOAMI_READ, clean_env: false };
+    let out = run_system_tool("whoami.exe", args, run).ok()?;
+    out.success.then_some(out.stdout)
+}
+
+/// How [`run_system_tool`] runs a tool.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolRun {
+    /// A tool still running after this is stopped.
+    pub timeout: Duration,
+    /// The most that is read of its output, and of its error output.
+    pub max_read: u64,
+    /// The tool gets no environment variable but `SystemRoot`: for tools that take settings
+    /// from variables, which a program running as you can set for elevated programs too.
+    pub clean_env: bool,
+}
+
+/// What a tool that ended wrote.
+#[derive(Debug)]
+pub struct ToolOutput {
+    /// It ended with exit code 0.
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Why a tool gave no output.
+#[derive(Debug)]
+pub enum ToolError {
+    /// Not in the Windows system folder.
+    Missing,
+    /// It could not be started, or its output not read.
+    Start(std::io::Error),
+    /// Still running after the timeout; it was stopped.
+    TooLong,
+}
+
+/// Runs a tool of Windows' own with fixed `args`: by full path from [`system_dir`] (never from an
+/// environment variable), without a console window and without input. Blocks until it ends, at
+/// most [`ToolRun::timeout`].
+#[cfg(windows)]
+pub fn run_system_tool(exe: &str, args: &[&str], run: ToolRun) -> Result<ToolOutput, ToolError> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     /// No console window flashes up for the call.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// How often the running tool is checked for having ended.
+    const CHECK_EVERY: Duration = Duration::from_millis(10);
 
-    let mut child = Command::new(system_dir().join("whoami.exe"))
+    let path = system_dir().join(exe);
+    if !path.is_file() {
+        return Err(ToolError::Missing);
+    }
+    let mut command = Command::new(path);
+    if run.clean_env {
+        command.env_clear().env("SystemRoot", system_root());
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .ok()?;
-    // Read on another thread while this one waits: a full pipe would hold `whoami` up.
-    let reader = child.stdout.take().and_then(|out| {
-        std::thread::Builder::new()
-            .name("whoami-output".into())
-            .spawn(move || {
-                let mut text = Vec::new();
-                out.take(MAX_WHOAMI_READ).read_to_end(&mut text).map(|_| text)
-            })
-            .ok()
-    });
-    let Some(reader) = reader else {
-        child.stop();
-        return None;
+        .map_err(ToolError::Start)?;
+    // Read on other threads while this one waits: a full pipe would hold the tool up.
+    let readers = read_aside(child.stdout.take(), run.max_read)
+        .and_then(|out| Ok((out, read_aside(child.stderr.take(), run.max_read)?)));
+    let (stdout, stderr) = match readers {
+        Ok(readers) => readers,
+        Err(e) => {
+            child.stop();
+            return Err(ToolError::Start(e));
+        }
     };
     let started = std::time::Instant::now();
-    let well = ended_well(
-        &mut child,
-        || started.elapsed() >= WHOAMI_TIMEOUT,
-        || std::thread::sleep(WHOAMI_CHECK_EVERY),
-    );
-    if !well {
-        // Not waited for: if `whoami` couldn't be stopped, its output stays open, and the
-        // reader ends on its own when it does.
-        return None;
-    }
-    // `whoami` has ended, so its output is closed and the reader done.
-    reader.join().ok()?.ok()
+    let ended =
+        wait_until_ended(&mut child, || started.elapsed() >= run.timeout, || std::thread::sleep(CHECK_EVERY));
+    // The readers are not waited for here: if the tool couldn't be stopped, its output stays
+    // open, and they end on their own when it does.
+    let success = ended.ok_or(ToolError::TooLong)?;
+    // The tool has ended, so its output is closed and the readers done.
+    let done = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the reader failed"))).map_err(ToolError::Start)
+    };
+    Ok(ToolOutput { success, stdout: done(stdout)?, stderr: done(stderr)? })
 }
 
-/// A program that was started, as [`ended_well`] waits for it.
+/// There are no Windows tools on other systems.
+#[cfg(not(windows))]
+pub fn run_system_tool(_exe: &str, _args: &[&str], _run: ToolRun) -> Result<ToolOutput, ToolError> {
+    Err(ToolError::Missing)
+}
+
+/// Reads a tool's output, at most `max` bytes, on a thread of its own.
+#[cfg(windows)]
+fn read_aside(
+    from: Option<impl std::io::Read + Send + 'static>,
+    max: u64,
+) -> std::io::Result<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> {
+    use std::io::Read;
+    std::thread::Builder::new().name("tool-output".into()).spawn(move || {
+        let mut read = Vec::new();
+        if let Some(from) = from {
+            from.take(max).read_to_end(&mut read)?;
+        }
+        Ok(read)
+    })
+}
+
+/// The Windows folder (normally `C:\Windows`): the parent of [`system_dir`].
+#[cfg(windows)]
+fn system_root() -> PathBuf {
+    system_dir().parent().map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+}
+
+/// A program that was started, as [`wait_until_ended`] waits for it.
 #[cfg_attr(not(windows), allow(dead_code))]
 trait Running {
     /// `Some(true)` once it ended well, `Some(false)` once it failed, `None` while it runs.
@@ -142,20 +209,23 @@ impl Running for std::process::Child {
 }
 
 /// Waits for `child` to end: `pause` between checks, until `too_long` says so. Whether it ended
-/// well. One still running then, or that can't be checked, is stopped and counts as failed.
+/// well; `None` for one still running then, or that can't be checked: it is stopped.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn ended_well(child: &mut impl Running, mut too_long: impl FnMut() -> bool, mut pause: impl FnMut()) -> bool {
+fn wait_until_ended(
+    child: &mut impl Running,
+    mut too_long: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Option<bool> {
     loop {
         match child.ended() {
-            Ok(Some(well)) => return well,
+            Ok(Some(well)) => return Some(well),
             Ok(None) if !too_long() => pause(),
             Ok(None) | Err(_) => break,
         }
     }
     child.stop();
-    false
+    None
 }
-
 /// The longest output of `whoami /user /fo csv /nh` that is read: a name of up to a few hundred
 /// characters and a SID.
 const MAX_WHOAMI_OUTPUT: usize = 1024;
@@ -309,7 +379,7 @@ mod sid_tests {
 
 #[cfg(test)]
 mod wait_tests {
-    use super::{Running, ended_well};
+    use super::{Running, wait_until_ended};
     use std::cell::Cell;
     use std::io;
 
@@ -344,35 +414,82 @@ mod wait_tests {
         for well in [true, false] {
             let mut child = fake(Some((3, well)));
             let pauses = Cell::new(0);
-            assert_eq!(ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)), well);
+            let ended = wait_until_ended(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1));
+            assert_eq!(ended, Some(well));
             assert_eq!((child.checks, pauses.get(), child.stopped), (3, 2, 0), "never stopped");
         }
         // Done at the first check: no pause at all.
         let mut child = fake(Some((1, true)));
         let pauses = Cell::new(0);
-        assert!(ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        let ended = wait_until_ended(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1));
+        assert_eq!(ended, Some(true));
         assert_eq!((child.checks, pauses.get()), (1, 0));
     }
 
     #[test]
-    fn a_program_that_takes_too_long_is_stopped_and_counts_as_failed() {
+    fn a_program_that_takes_too_long_is_stopped() {
         let mut child = fake(None);
         let pauses = Cell::new(0);
-        assert!(!ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        assert_eq!(wait_until_ended(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)), None);
         assert_eq!(child.stopped, 1, "stopped once");
         assert_eq!(pauses.get(), 5);
         // Ending only after the limit is too late too.
         let mut child = fake(Some((50, true)));
         let pauses = Cell::new(0);
-        assert!(!ended_well(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)));
+        assert_eq!(wait_until_ended(&mut child, || pauses.get() >= 5, || pauses.set(pauses.get() + 1)), None);
         assert_eq!(child.stopped, 1);
     }
 
     #[test]
-    fn a_program_that_cant_be_checked_is_stopped_and_counts_as_failed() {
+    fn a_program_that_cant_be_checked_is_stopped() {
         let mut child = Fake { broken: true, ..fake(Some((1, true))) };
-        assert!(!ended_well(&mut child, || false, || {}));
+        assert_eq!(wait_until_ended(&mut child, || false, || {}), None);
         assert_eq!((child.checks, child.stopped), (1, 1));
+    }
+}
+
+/// Real Windows tools that only print or wait: nothing on the PC changes.
+#[cfg(all(test, windows))]
+mod tool_tests {
+    use super::{ToolError, ToolRun, run_system_tool, system_dir, system_root};
+    use std::time::Duration;
+
+    const RUN: ToolRun = ToolRun { timeout: Duration::from_secs(20), max_read: 64 * 1024, clean_env: false };
+
+    #[test]
+    fn the_system_root_is_the_parent_of_system_dir() {
+        assert_eq!(Some(system_root().as_path()), system_dir().parent());
+    }
+
+    #[test]
+    fn output_errors_and_success_are_told_apart() {
+        let out = run_system_tool("cmd.exe", &["/d", "/c", "echo out& echo err>&2"], RUN).expect("ran");
+        assert!(out.success);
+        assert_eq!((out.stdout.trim_ascii(), out.stderr.trim_ascii()), (&b"out"[..], &b"err"[..]));
+        let out = run_system_tool("cmd.exe", &["/d", "/c", "exit 3"], RUN).expect("ran");
+        assert!(!out.success);
+    }
+
+    #[test]
+    fn a_clean_environment_holds_nothing_of_the_users() {
+        // Cargo sets this one for every test, so an environment that isn't cleared has it.
+        const SET: &str = "CARGO_MANIFEST_DIR=";
+        let vars = |clean_env| {
+            let out = run_system_tool("cmd.exe", &["/d", "/c", "set"], ToolRun { clean_env, ..RUN }).expect("ran");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(vars(false).contains(SET));
+        let clean = vars(true);
+        assert!(!clean.contains(SET), "{clean}");
+        let root = format!("SystemRoot={}", system_root().display());
+        assert!(clean.lines().any(|l| l.eq_ignore_ascii_case(&root)), "{clean}");
+    }
+
+    #[test]
+    fn a_missing_tool_and_a_slow_one_are_named() {
+        assert!(matches!(run_system_tool("no-such-tool.exe", &[], RUN), Err(ToolError::Missing)));
+        let run = ToolRun { timeout: Duration::from_millis(300), ..RUN };
+        assert!(matches!(run_system_tool("ping.exe", &["-n", "30", "127.0.0.1"], run), Err(ToolError::TooLong)));
     }
 }
 

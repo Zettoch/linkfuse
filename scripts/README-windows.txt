@@ -3,8 +3,7 @@ LinkFuse: combine several internet connections on one Windows PC.
 Install
   1. Extract the whole zip (right-click it, Extract All).
   2. Open the new folder, then the folder inside it, and double-click
-     install.cmd. Windows asks for
-     administrator rights.
+     install.cmd. Windows asks for administrator rights.
   3. Open LinkFuse from the desktop or the Start menu.
 
 Update
@@ -14,8 +13,9 @@ Update
 Uninstall
   Quit LinkFuse, then double-click uninstall.cmd.
 
-Windows may warn you: LinkFuse has no code signature yet. How to check that
-your download is the real one, and everything else:
+Windows may warn you: LinkFuse has no code signature yet. SmartScreen says
+"Windows protected your PC"; More info, then Run anyway goes on. How to
+check first that your download is the real one, and everything else:
   https://github.com/Zettoch/linkfuse
 
 Licences: LICENSE-MIT or LICENSE-APACHE for LinkFuse (your choice),

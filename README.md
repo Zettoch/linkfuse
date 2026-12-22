@@ -87,8 +87,9 @@ gh attestation verify linkfuse-0.8.1-windows-x64.zip --repo Zettoch/linkfuse
 
 LinkFuse has no code signature yet.
 
-- SmartScreen may warn about a program that few people have downloaded. Check the file first
-  (above); it is then your choice to run it.
+- When you open `install.cmd`, SmartScreen may say *Windows protected your PC*, because few
+  people have downloaded it yet. Check the file first (above). *More info* shows the file's
+  name, and *Run anyway* runs it; the administrator prompt comes after that.
 - Smart App Control (Windows 11), when it is on, blocks unsigned programs it doesn't know. It
   can't make an exception for one program, so LinkFuse can't be used on that PC for now. A code
   signature is planned (see the [roadmap](#roadmap)).

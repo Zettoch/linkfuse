@@ -71,22 +71,43 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
       Destination port range: `443`.
    5. Save.
 3. Log in to the VM with SSH.
-4. Put the LinkFuse source on the VM, in a folder that belongs to your own user. No key or
-   account is needed:
+4. Install the server, from a download (A) or from the source (B). Either way, work in a
+   folder that belongs to your own user, and at the end the script prints the server's public
+   key.
+
+   **A. From a download** (no Rust needed; Ubuntu 22.04 or newer). Take the package for the VM's
+   processor from the [Releases](https://github.com/Zettoch/linkfuse/releases) page: `uname -m`
+   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.8.1 on ARM:
+
+   ```bash
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.1/linkfuse-server-0.8.1-linux-aarch64.tar.gz
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.1/SHA256SUMS
+   sha256sum --ignore-missing -c SHA256SUMS
+   tar -xzf linkfuse-server-0.8.1-linux-aarch64.tar.gz
+   cd linkfuse-server-0.8.1-linux-aarch64
+   sudo bash server-install.sh
+   ```
+
+   `sha256sum` must say `OK`. To also check that GitHub built the file from this repository, run
+   `gh attestation verify <file> --repo Zettoch/linkfuse` where the
+   [GitHub CLI](https://cli.github.com) is installed. The script first runs the program once: a
+   package for another processor (or an older system) stops with a message and changes nothing.
+   The arm64 package uses the fast NEON code of ChaCha20 (the encryption); the release build
+   checks that.
+
+   **B. From the source.** Put the LinkFuse source on the VM. No key or account is needed:
 
    ```bash
    git clone https://github.com/Zettoch/linkfuse
    ```
 
-   Or copy the folder from your PC with `scp`.
-5. In the source folder, run:
+   Or copy the folder from your PC with `scp`. In the source folder, run:
 
    ```bash
    sudo bash scripts/server-install.sh
    ```
 
-   The first run installs Rust and builds the server. This takes several minutes. At the end
-   the script prints the server's public key.
+   The first run installs Rust and builds the server. This takes several minutes.
 
    On an arm64 server the build uses the NEON code of ChaCha20 (the encryption), which is much
    faster than the plain code. The source turns this on in `.cargo/config.toml`, so run the
@@ -212,14 +233,21 @@ the PC. The old public key no longer works.
 
 ## Update
 
-Get the new source into the same folder (for example `git pull`), then run the script again:
+From a download: unpack the new package and run its script, as in [Install](#install) (A).
+From the source: get the new source into the same folder (for example `git pull`), then run the
+script again:
 
 ```bash
 sudo bash scripts/server-install.sh
 ```
 
-It rebuilds and reinstalls the server and restarts it. The key and the config are kept, so you
+It reinstalls the server (from the source, it rebuilds it first) and restarts it. You can move
+from the source to a package, or back, the same way. Check the version with
+`linkfuse-server version` (0.8.1 and newer). The key and the config are kept, so you
 don't pair the PC again.
+
+**From 0.8.0 to 0.8.1.** Only the way to install is new, and the command `linkfuse-server
+version`. The server needs no update, but a package is the easier way from now on.
 
 **From 0.7 to 0.8.** You can update the PC or the server first: each version works with the other
 as 0.7 did. Bonding, *Send twice*, measuring a game's routes and traffic priority start once both

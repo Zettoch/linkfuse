@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.1 (not released yet)
+
+LinkFuse comes ready to download: no Rust and no build any more, on Windows and on the server.
+Nothing else changes. A 0.8.1 PC and a 0.8.0 server work together, and the other way round.
+
+### Added
+
+- **Downloads** on the [Releases](https://github.com/Zettoch/linkfuse/releases) page: a zip for
+  Windows (the two programs, `wintun.dll` and the install scripts) and a server package for Linux
+  on x86_64 and on arm64. GitHub's machines build them from the tagged source. `SHA256SUMS` and
+  GitHub's attestations (`gh attestation verify`) show that a file is the one built there. See
+  [Download](README.md#download).
+- **The server installs from its package**: unpack it and run `sudo bash server-install.sh`. No
+  compiler and no Rust are needed. The script first runs the program once: a package for another
+  processor stops with a message, and the installed server keeps running. Installing from the
+  source works as before. See [docs/server.md](docs/server.md#install).
+- `linkfuse-server version` prints the server's version.
+- Each download holds the licence texts of the Rust crates LinkFuse is built from
+  (`THIRD-PARTY-LICENSES.txt`). The install copies it, with LinkFuse's own licences, to
+  `C:\Program Files\LinkFuse`.
+
+### Changed
+
+- `install.cmd` and `uninstall.cmd`, started inside the zip (not extracted), say to extract the
+  whole zip first, instead of failing.
+
 ## 0.8.0 (2026-12-20)
 
 The tunnel can use several connections at once, games get a route of their own, and a big

@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.8.0 are released. Developing and testing needs Smart App Control off: with it on,
+0.3.0 to 0.8.1 are released. Developing and testing needs Smart App Control off: with it on,
 newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
 them.
 
@@ -420,6 +420,14 @@ measured route changes.
 - On a fast line that drops what is over its speed (many fiber plans), a phone adds little or
   nothing to bonding. In the live test (about 310 Mbit/s and a phone) the total was no higher than
   the line alone.
+
+## 0.8.1: ready-made downloads
+
+- A zip for Windows and a server package for Linux (x86_64 and arm64), built by GitHub for each
+  tag, with `SHA256SUMS`, attestations and the licence texts of the crates. The server installs
+  from its package without Rust.
+- Next for the downloads: a code signature for the Windows programs (SignPath's free plan for
+  open-source projects), a check for updates in the app, and winget.
 
 ## 0.9: a faster tunnel
 

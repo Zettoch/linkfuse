@@ -1,6 +1,8 @@
 # Release checklist
 
-Everything to do before a version goes into everyday use. While Smart App Control is on, a newly
+Everything to do before a version goes into everyday use. The downloads are built only by
+GitHub (`.github/workflows/release.yml`), never on a PC of ours: a program built here holds the
+Windows user's folder name hundreds of times. While Smart App Control is on, a newly
 built program can't run (and builds often fail) until Microsoft has cleared it, so steps 1–4 need
 Smart App Control off.
 
@@ -98,6 +100,35 @@ developer, product *Smart App Control*, *Incorrectly detected as malware/malicio
 App Control off until Microsoft has cleared both; then switch it on and check that LinkFuse
 still opens.
 
-## 6. Commit and tag
+## 6. Trial run of the release workflow
 
-Add the date to `CHANGELOG.md`, commit, merge into `master`, tag `vX.Y.Z` and push.
+After the merge into `master` (it runs only from there), with the version's section in
+`CHANGELOG.md` still "(not released yet)":
+
+```powershell
+gh workflow run release.yml --ref master
+gh run watch
+gh run download --dir $env:TEMP\linkfuse-trial
+```
+
+Expected: every job green; the three archives in the artifacts. A trial run makes no release.
+The Windows programs name no user folder but GitHub's (`runneradmin`;
+`scripts\package-windows.ps1` refuses anything else). The x86_64 server package passes
+`bash tests/docker/server-smoke/run.sh --package <file>`.
+
+## 7. Tag, check the draft, publish
+
+1. Add the date to the version's heading in `CHANGELOG.md`, commit, merge into `master`.
+2. Tag `vX.Y.Z` on that commit and push the tag. The workflow stops if the tag isn't the version
+   in `Cargo.toml`, isn't on `master`, or the changelog's section has no date. For the tag it
+   makes a **draft** release with the three archives and `SHA256SUMS`.
+3. Download each file of the draft and check it:
+
+   ```powershell
+   Get-FileHash <file>                                    # the same as in SHA256SUMS
+   gh attestation verify <file> --repo Zettoch/linkfuse
+   ```
+
+4. Install the zip from the draft over the last version, and update a server with its package.
+   Note what Windows asks, and fix the README where it says otherwise.
+5. Publish the draft. Check that the files download without a login.

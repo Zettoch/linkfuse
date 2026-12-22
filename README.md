@@ -38,11 +38,63 @@ There is no LinkFuse service and no account: everyone who wants the tunnel runs 
 
 ## Requirements
 
-- Windows 10/11
-- Rust (stable, MSVC) installed with `rustup` and the Visual Studio C++ Build Tools
+- Windows 10/11, 64-bit
 - Two or more network connections, each with its own internet gateway
+- Only to build it yourself: Rust (stable, MSVC) installed with `rustup` and the Visual Studio
+  C++ Build Tools
+
+## Download
+
+Ready-made downloads are on the [Releases](https://github.com/Zettoch/linkfuse/releases) page,
+from 0.8.1 on. GitHub's machines build them from the tagged source; nothing in them was built
+on somebody's own PC.
+
+- `linkfuse-<version>-windows-x64.zip`: the app for Windows, with `wintun.dll`.
+- `linkfuse-server-<version>-linux-x86_64.tar.gz` and `linkfuse-server-<version>-linux-aarch64.tar.gz`:
+  the [tunnel server](#tunnel-to-your-own-server) for Linux, on Intel or AMD and on ARM (such as
+  Oracle's A1 VMs). See [docs/server.md](docs/server.md#install).
+- `SHA256SUMS`: the SHA-256 of each file.
+
+To install the app:
+
+1. Download the zip and extract all of it (right-click it, *Extract All*). Opened inside the
+   zip, `install.cmd` only says to extract it first.
+2. In the new folder, double-click **`install.cmd`** and click Yes. What it does is under
+   [Install for everyday use](#install-for-everyday-use).
+3. Open **LinkFuse** from the desktop or the Start menu.
+
+To update, quit LinkFuse (tray menu → *Quit LinkFuse*) and do the same with the new zip. Your
+settings and your pairing stay.
+
+### Check a download
+
+In PowerShell, in the folder with the download:
+
+```powershell
+Get-FileHash linkfuse-0.8.1-windows-x64.zip
+```
+
+The hash must be the one for that file in `SHA256SUMS`. With the
+[GitHub CLI](https://cli.github.com) you can also check that GitHub built the file from this
+repository:
+
+```powershell
+gh attestation verify linkfuse-0.8.1-windows-x64.zip --repo Zettoch/linkfuse
+```
+
+### What Windows may say
+
+LinkFuse has no code signature yet.
+
+- SmartScreen may warn about a program that few people have downloaded. Check the file first
+  (above); it is then your choice to run it.
+- Smart App Control (Windows 11), when it is on, blocks unsigned programs it doesn't know. It
+  can't make an exception for one program, so LinkFuse can't be used on that PC for now. A code
+  signature is planned (see the [roadmap](#roadmap)).
 
 ## Build
+
+To build LinkFuse yourself instead of downloading it:
 
 ```bash
 git clone https://github.com/Zettoch/linkfuse
@@ -56,7 +108,8 @@ This builds two programs in `target/release/`:
 
 ## Install for everyday use
 
-LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard project: download
+A download has everything it needs: run its `install.cmd` (see [Download](#download)). From
+the source, LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard project: download
 `wintun-0.14.1.zip` from <https://www.wintun.net> and copy `wintun\bin\amd64\wintun.dll` into
 `third_party\wintun\` (with the zip's `LICENSE.txt`), or next to `scripts\install.ps1`. After
 `cargo build --release`, double-click **`scripts\install.cmd`** and click Yes. It:
@@ -74,8 +127,10 @@ LinkFuse needs Wintun, the virtual network adapter driver from the WireGuard pro
   lists, and runs no other program. It always prints the version and build time of what it
   installs. Programs next to the script (a release folder) are not checked. If one program is
   next to the script and the other in `target\release`, it says so;
-- copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`) and
-  `linkfuse.png` (the icon on LinkFuse's notifications) into `C:\Program Files\LinkFuse`;
+- copies the two programs, `wintun.dll`, its licence (as `WINTUN-LICENSE.txt`),
+  `linkfuse.png` (the icon on LinkFuse's notifications) and the licence files
+  (`LICENSE-MIT`, `LICENSE-APACHE`, and in a download `THIRD-PARTY-LICENSES.txt`) into
+  `C:\Program Files\LinkFuse`;
 - puts a **LinkFuse** shortcut on your desktop and in the Start menu, set to run as
   administrator;
 - gives `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse` (where the [pairing records](#pairing) are) its
@@ -963,9 +1018,11 @@ Done:
 5. ✅ A faster tunnel and a pairing record only an administrator can change (0.7)
 6. ✅ Clean-up: IPv6 sites connect at once, and small fixes from the 0.7 reviews (0.7.1)
 7. ✅ Bonding, game routes and traffic priority, through the same server (0.8)
+8. ✅ Ready-made downloads for Windows and the server (0.8.1)
 
 Planned:
 
+- A code signature for the Windows programs, a check for updates, and winget
 - 0.9: a faster tunnel
 - 1.0: polish, optimisation from real use, and a full review and security audit
 - Android app (VpnService + Wi-Fi + cellular)
@@ -994,4 +1051,6 @@ in LinkFuse by you, as defined in the Apache-2.0 license, shall be dual licensed
 without any additional terms or conditions.
 
 Wintun's `wintun.dll`, which whole-system mode needs, is not part of LinkFuse. It comes under
-its own licence, and you download it yourself from <https://www.wintun.net>.
+its own licence (`WINTUN-LICENSE.txt`). The Windows zip holds the unchanged, WireGuard-signed
+0.14.1 build from <https://www.wintun.net>; to build from the source, you download it yourself.
+`THIRD-PARTY-LICENSES.txt` in each download lists the Rust crates in it and their licences.

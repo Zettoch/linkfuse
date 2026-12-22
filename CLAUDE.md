@@ -36,7 +36,16 @@ bash tests/docker/multipath/run.sh             # simulation of two lines in Dock
 cargo test -p linkfuse-server --examples       # tests of the benchmark and the Docker tests' clients (a plain cargo test only builds them)
 cargo audit
 cargo run -p linkfuse-icongen                  # regenerate assets/icons after changing the icon code
+bash scripts/package-server.sh <program> <x86_64|aarch64> <licence texts> <out>   # the server download (any Linux with binutils)
+powershell -File scripts\package-windows.ps1 -Programs target\release -Wintun <dir> -Licenses <file> -Out <dir> -Trial   # the Windows zip; -Trial for a PC build, never to give away
+RELEASE_TAG=vX.Y.Z bash scripts/release-check.sh notes.md   # the release workflow's tag check
 ```
+
+Downloads are built only by `.github/workflows/release.yml` (tag `v*` or by hand). Builds on our
+PCs hold the Windows user's name, and `package-windows.ps1` refuses them without `-Trial`. The
+licence texts come from `cargo about` (0.9.3, `about.toml`; its `accepted` list must match
+`allow` in `deny.toml`). `server-install.sh` works from an unpacked package (the program next to
+it) or from the source.
 
 Release checklist (from README): clippy `-D warnings`, `cargo test`, `cargo audit`,
 `cargo deny check`, and the server-only `cargo deny` run above (`deny.toml` lists Windows
@@ -51,7 +60,8 @@ the smoke test and the multipath simulation), and `buffers.sh`. CI never runs th
 The `server-linux` job runs as a normal user, so its tests must pass without root. Actions are
 pinned to commit SHAs and the jobs have read-only permissions. Keep it that way: anyone can open a
 pull request, and CI then builds and runs their code. Never add secrets, write access or
-`pull_request_target`. Keep the triggers narrow.
+`pull_request_target`. Keep the triggers narrow. The one exception is `release.yml`'s job
+`publish`: write access only for a pushed tag, and it runs no code from the repository.
 
 Install with `scripts\install.cmd`; remove with `scripts\uninstall.cmd`. The install
 self-elevates and checks the wintun.dll SHA-256. It checks a `target\release` build against the

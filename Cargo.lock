@@ -1974,7 +1974,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
 name = "linkfuse-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64",
  "linkfuse-wire",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "blake2 0.10.6",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-gui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2038,11 +2038,11 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-icon"
-version = "0.8.0"
+version = "0.8.1"
 
 [[package]]
 name = "linkfuse-icongen"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "linkfuse-icon",
  "png",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-proxy"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "linkfuse-core",
  "thiserror 2.0.21",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-server"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "blake2 0.10.6",
  "libc",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-tun"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "etherparse",
  "ipstack",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "linkfuse-wire"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64",
  "blake2 0.10.6",

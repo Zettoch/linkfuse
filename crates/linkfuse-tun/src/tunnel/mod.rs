@@ -477,4 +477,6 @@ pub(crate) fn is_transient(e: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+mod speed_tests;
+#[cfg(test)]
 mod tests;

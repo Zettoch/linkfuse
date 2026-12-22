@@ -1,0 +1,264 @@
+# Builds the downloads on GitHub's machines, so nothing built on somebody's own PC is published.
+# For a pushed tag v<version> it makes a draft release; a person checks the draft and publishes
+# it (docs/release-checklist.md). Started by hand (workflow_dispatch) it only builds, as a trial:
+# the files are then in the run's artifacts.
+#
+# Jobs: check (the tag, and the release notes from CHANGELOG.md), windows (the zip), server (one
+# archive per processor, each built on a machine of that processor), publish (tag only).
+#
+# Security: this is the only workflow with write access, and only its job publish has it. That
+# job runs only for a pushed tag, which only people with write access can push. It checks out
+# nothing and runs no code from the repository: it takes the built files, writes SHA256SUMS,
+# attests where every file was built (gh attestation verify), and makes the draft. No pull
+# request ever starts this workflow. Every action is pinned to a full commit SHA, and there is no
+# cache, so nothing a pull request left behind can reach a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The same Rust version as ci.yml.
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: tag and release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: the tag's commit must be on master.
+          fetch-depth: 0
+
+      - name: Tag, version and release notes
+        env:
+          # The tag's name reaches the shell only here, as a variable.
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash scripts/release-check.sh notes.md
+
+      - name: Keep the release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows zip
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          rustup default $env:RUST_VERSION
+          rustc --version
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Build
+        run: cargo build --release --locked -p linkfuse-gui -p linkfuse-cli
+
+      - name: Licence texts of the crates
+        # The whole workspace: linkfuse.exe has crates (clap and others) that the window doesn't.
+        run: cargo about generate --workspace --locked --fail --target x86_64-pc-windows-msvc -o "$env:RUNNER_TEMP\THIRD-PARTY-LICENSES.txt" scripts/third-party-licenses.hbs
+
+      - name: Wintun 0.14.1
+        # Checked before it is unpacked; package-windows.ps1 checks the DLL and its licence again.
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw "wintun-0.14.1.zip has another SHA-256: $hash"
+          }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'wintun-zip'
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'wintun')
+          Copy-Item -LiteralPath (Join-Path $unpacked 'wintun\bin\amd64\wintun.dll') -Destination $dir
+          Copy-Item -LiteralPath (Join-Path $unpacked 'wintun\LICENSE.txt') -Destination $dir
+
+      - name: Pack
+        # Windows PowerShell 5.1, as people run the install with.
+        shell: pwsh
+        run: |
+          $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          & $ps -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Programs target\release `
+            -Wintun (Join-Path $env:RUNNER_TEMP 'wintun') -Licenses (Join-Path $env:RUNNER_TEMP 'THIRD-PARTY-LICENSES.txt') -Out dist
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed (exit $LASTEXITCODE)" }
+
+      - name: Try the zip
+        # As a download: unpacked, then the install script's own check, which installs nothing.
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem -Path dist -Filter '*.zip')
+          if ($zip.Count -ne 1) { throw "expected one zip in dist, found $($zip.Count)" }
+          $to = Join-Path $env:RUNNER_TEMP 'try'
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $to
+          $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $to "$($zip[0].BaseName)\install.ps1") -CheckOnly
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -CheckOnly failed (exit $LASTEXITCODE)" }
+
+      - name: Keep the zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+          # Already compressed.
+          compression-level: 0
+
+  server:
+    name: server for ${{ matrix.arch }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04: the oldest system the program must run on (glibc 2.35). Each builds on
+          # a machine of its own processor, so no cross compiler is needed.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          rustc --version
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Tests (server and wire)
+        run: cargo test -p linkfuse-server -p linkfuse-wire --locked --no-fail-fast --target "$TARGET"
+
+      - name: Build
+        # The target is named, so the flags for it in .cargo/config.toml apply. On arm64 that
+        # is ChaCha20's NEON code: without it the tunnel is much slower, so the build must show it.
+        run: |
+          cargo build --release --locked -p linkfuse-server --target "$TARGET" -v 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if [ "$ARCH" = aarch64 ] && ! grep -q 'chacha20_force_neon' "$RUNNER_TEMP/build.log"; then
+            echo "Error: the build did not use chacha20_force_neon." >&2
+            exit 1
+          fi
+
+      - name: Licence texts of the crates
+        run: cargo about generate --manifest-path crates/linkfuse-server/Cargo.toml -c about.toml --locked --fail --target "$TARGET" -o "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" scripts/third-party-licenses.hbs
+
+      - name: Pack
+        run: bash scripts/package-server.sh "target/$TARGET/release/linkfuse-server" "$ARCH" "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" dist
+
+      - name: Try the archive
+        # As a download: unpacked, then the program runs.
+        run: |
+          archive="$(ls dist/*.tar.gz)"
+          mkdir "$RUNNER_TEMP/try"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/try"
+          name="$(basename "$archive" .tar.gz)"
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          got="$("$RUNNER_TEMP/try/$name/linkfuse-server" version)"
+          echo "$got"
+          [ "$got" = "linkfuse-server $version" ]
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    name: draft release
+    needs: [check, windows, server]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{windows,server-*}"
+          path: dist
+          merge-multiple: true
+
+      - name: Get the release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
+
+      - name: Check the files and write SHA256SUMS
+        run: |
+          cd dist
+          v="${TAG#v}"
+          want=("linkfuse-$v-windows-x64.zip" "linkfuse-server-$v-linux-aarch64.tar.gz" "linkfuse-server-$v-linux-x86_64.tar.gz")
+          got="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$got" != "$(printf '%s\n' "${want[@]}")" ]; then
+            printf 'Error: expected these files:\n%s\nbut found:\n%s\n' "${want[*]}" "$got" >&2
+            exit 1
+          fi
+          sha256sum -- "${want[@]}" >SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "LinkFuse ${TAG#v}" \
+            --notes-file notes/notes.md dist/*

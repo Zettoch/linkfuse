@@ -33,8 +33,7 @@ shared, and the busiest server thread was full. The server reads and sends packe
 uses two threads, one for each direction (from the PC and to the PC), and on arm64 uses the
 fast NEON code for the encryption. Under full load it can take both cores of a 2-OCPU VM from
 other programs on it. With *All except listed*, list the apps or sites of large downloads in
-LinkFuse: they go direct, at full speed. To compare two versions of the server on one PC, see
-[tests/docker/bench/README.md](../tests/docker/bench/README.md).
+LinkFuse: they go direct, at full speed.
 
 ## Other servers
 
@@ -48,16 +47,6 @@ LinkFuse: they go direct, at full speed. To compare two versions of the server o
 - LinkFuse takes the server's address as an IPv4 address and port (`ip:port`), not a host
   name. If the server's public address changes (common on home lines), enter the new address
   in LinkFuse again.
-
-## Test the install before a real server
-
-To try the install script, the service and a real tunnel without a VM, run the Docker smoke
-test on a PC with Docker: `bash tests/docker/server-smoke/run.sh`. It installs the server in
-an Ubuntu container the way this page says, and sends test traffic through it. It does not
-touch your PC's network or your files; Docker keeps some volumes, images and loaded kernel
-modules afterwards (the README lists them). It does not replace a test on the real VM: it runs
-on amd64, with no real internet and no Oracle firewall.
-See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md).
 
 ## Install
 

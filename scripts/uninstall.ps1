@@ -6,7 +6,7 @@
 .DESCRIPTION
     Asks for administrator rights (a UAC prompt). LinkFuse removes its routes and virtual adapter
     whenever it stops, so quitting it first is all that's needed for those. Windows keeps the
-    Wintun driver, which other VPN apps (such as WireGuard) use too; the README says how to
+    Wintun driver, which other VPN apps (such as WireGuard) use too; docs/guide.md says how to
     remove it if none of them needs it.
 #>
 $ErrorActionPreference = 'Stop'

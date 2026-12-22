@@ -11,7 +11,5 @@ assets/icons/*.ico binary
 # Linux server files: LF line endings on every checkout (bash and systemd need them).
 *.sh text eol=lf
 *.service text eol=lf
-# The Docker smoke test's files are read inside Linux containers.
-tests/docker/** text=auto eol=lf
 # The README in the Windows zip: people open it in Notepad.
 scripts/README-windows.txt text eol=crlf

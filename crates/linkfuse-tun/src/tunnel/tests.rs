@@ -2342,7 +2342,7 @@ async fn twice_sends_one_datagram_on_two_links() {
 
 #[tokio::test(start_paused = true)]
 async fn a_game_that_never_pauses_still_gets_copies_when_the_first_keepalive_was_lost() {
-    // Found by the multipath simulation (tests/docker/multipath): on a line with loss, the
+    // Found in a simulation of two lines: on a line with loss, the
     // home line's first keep-alive answer was lost, then a game's answers came every 20 ms.
     // The active path waits for idle before a keep-alive, so it never got a round-trip time
     // while the phone had one, and copies need one on both paths: no copies for good.

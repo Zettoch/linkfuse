@@ -1,8 +1,5 @@
 //! The health of one tunnel path, without any I/O. The client feeds it what it sent and what
 //! it received; it says when the path is dead and when the next keep-alive is due.
-//!
-//! Keep in sync: `crates/linkfuse-server/examples/sim_client.rs` (the multipath simulation's
-//! client) has a copy of `Health` and `Role`.
 
 use std::time::Duration;
 

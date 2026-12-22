@@ -181,7 +181,7 @@ protocol is unchanged: a 0.7.1 PC works with a 0.7.0 server, and the other way r
 ## 0.7.0 (2026-11-29)
 
 A faster tunnel, and a pairing that a program running as you can't change. On an Oracle Cloud
-A1 VM with 2 OCPUs (the results are in `docs/roadmap.md`): downloads through the tunnel about
+A1 VM with 2 OCPUs: downloads through the tunnel about
 290 to 300 Mbit/s (0.6: about 200), 94 % of the home line that day; uploads about 100, the same
 as direct. Under a full speedtest the ping through the tunnel still rises by about 17 ms.
 
@@ -201,7 +201,7 @@ the tunnel stays off until you confirm the pairing (see *Security*).
 - **Install checks the build**: `scripts\install.ps1` compares the programs in `target\release`
   with the source files by file times (no git, no other program) and asks before it installs a
   stale build. `-CheckOnly` runs the check without installing.
-- **Benchmark** for the server (`bash tests/docker/bench/run.sh`): packets and Mbit/s of the
+- **Benchmark** for the server: packets and Mbit/s of the
   server core in each direction on loopback, to compare two versions on one PC.
 
 ### Changed
@@ -255,7 +255,7 @@ the tunnel stays off until you confirm the pairing (see *Security*).
 
 Tested live with a server on an Oracle Cloud A1 VM (Ubuntu 26.04, arm64): unplugging the home
 line moved the tunnel with no gap, a server restart paused a download for 2.9 s, sleep and wake
-took about 4 s, and the tunnel added about 1–5 ms. The results are in `docs/roadmap.md`.
+took about 4 s, and the tunnel added about 1–5 ms.
 
 To go back to 0.5, remove the `[tunnel]` section from `linkfuse.toml` first (0.5 refuses it).
 

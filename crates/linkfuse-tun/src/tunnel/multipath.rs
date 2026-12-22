@@ -1,10 +1,6 @@
 //! The PC's side of multipath (0.8), without I/O: what the client task keeps to put bonded
 //! downloads back in order, to report what each path received, to time each path's queue and
 //! to show how much each link carries. The client task (`client.rs`) does the sending.
-//!
-//! Keep in sync: `crates/linkfuse-server/examples/sim_client.rs` (the multipath simulation's
-//! client) has copies of `RttSamples`, `OneWaySamples`, `DownCounts`, `DownReorder` and
-//! `plan_differs`, and of what `client.rs` does with them.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

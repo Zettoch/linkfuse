@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests two checks of scripts/server-install.sh: which processor a program is for, and whether
-# another user could change it. See README.md in this folder.
+# another user could change it.
 #
-#   bash tests/docker/server-smoke/package-checks.sh
+#   bash scripts/tests/package-checks.sh
 #
 # The functions are cut out of the install script and run on files in a temp folder. getent is a
 # function with made-up users. It needs no root and no Docker, but real Unix permissions (so not
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly SCRIPT="${HERE}/../../../scripts/server-install.sh"
+readonly SCRIPT="${HERE}/../server-install.sh"
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
 

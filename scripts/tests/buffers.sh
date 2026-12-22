@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests the ping range and socket buffer blocks of scripts/server-install.sh against a fake
-# sysctl. See README.md in this folder.
+# sysctl.
 #
-#   bash tests/docker/server-smoke/buffers.sh
+#   bash scripts/tests/buffers.sh
 #
 # net.core.rmem_max and wmem_max belong to the whole machine, and a container can't change them.
 # So the blocks are cut out of the install script and run in a temp folder that stands for "/":
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly SCRIPT="${HERE}/../../../scripts/server-install.sh"
+readonly SCRIPT="${HERE}/../server-install.sh"
 readonly MIB4=4194304 MIB8=8388608 LOW=212992
 readonly RMEM="net.core.rmem_max = ${MIB4}" WMEM="net.core.wmem_max = ${MIB4}"
 readonly COMMENT="# Written by the LinkFuse install script. Put your own values in another file."

@@ -1,6 +1,6 @@
 # Builds the downloads on GitHub's machines, so nothing built on somebody's own PC is published.
 # For a pushed tag v<version> it makes a draft release; a person checks the draft and publishes
-# it (docs/release-checklist.md). Started by hand (workflow_dispatch) it only builds, as a trial:
+# it. Started by hand (workflow_dispatch) it only builds, as a trial:
 # the files are then in the run's artifacts.
 #
 # Jobs: check (the tag, and the release notes from CHANGELOG.md), windows (the zip), server (one

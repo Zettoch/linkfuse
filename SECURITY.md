@@ -31,7 +31,7 @@ These are the parts where a problem matters most:
 - the local proxies: use from another computer, or reaching addresses that should be blocked;
 - private data in the log.
 
-The limits that are known and accepted are in the README, under [Security](README.md#security).
+The limits that are known and accepted are in the guide, under [Security](docs/guide.md#security).
 
 Every user runs their own server. There is no LinkFuse service, so please test only on your own
 server and your own PC.

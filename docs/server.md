@@ -72,8 +72,9 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
    5. Save.
 3. Log in to the VM with SSH.
 4. Install the server, from a download (A) or from the source (B). Either way, work in a
-   folder that belongs to your own user, and at the end the script prints the server's public
-   key.
+   folder that belongs to your own user and that no other user can write (your home folder is
+   fine). The script runs as root, so it refuses files that others could change. At the end it
+   prints the server's public key.
 
    **A. From a download** (no Rust needed; Ubuntu 22.04 or newer). Take the package for the VM's
    processor from the [Releases](https://github.com/Zettoch/linkfuse/releases) page: `uname -m`
@@ -90,8 +91,9 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
 
    `sha256sum` must say `OK`; otherwise the next steps don't run. To also check that GitHub built the file from this repository, run
    `gh attestation verify <file> --repo Zettoch/linkfuse` where the
-   [GitHub CLI](https://cli.github.com) is installed. The script first runs the program once: a
-   package for another processor (or an older system) stops with a message and changes nothing.
+   [GitHub CLI](https://cli.github.com) is installed. The script first checks a
+   copy of the program that only root can change, and runs it once: a package for another
+   processor (or an older system) stops with a message and changes nothing.
    The arm64 package uses the fast NEON code of ChaCha20 (the encryption); the release build
    checks that.
 

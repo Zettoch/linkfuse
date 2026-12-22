@@ -8,6 +8,14 @@
   newest version, only when you click, and gives you the link to its download page. It downloads
   and installs nothing.
 
+### Changed
+
+- **The server's install script checks more before it installs.** It stops when other users of the
+  machine could change the program or its folder, and says which folder. It reads a package's
+  processor from the program itself, so the wrong package also stops on a machine that could run
+  it with an emulator. And it checks the same copy that it then installs, one only root can
+  change.
+
 ## 0.8.1 (2026-12-22)
 
 LinkFuse comes ready to download: no Rust and no build any more, on Windows and on the server.

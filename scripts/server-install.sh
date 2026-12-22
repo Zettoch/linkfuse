@@ -10,7 +10,7 @@
 # What it does:
 # - installs the packages it needs (nftables, iproute2, iptables, and a compiler to build) when
 #   they are missing;
-# - from a package: checks that its program runs on this machine, and installs it;
+# - from a package: checks that its program is for this machine and runs, and installs it;
 # - from the source: installs Rust with the official rustup installer when it is missing (downloaded over HTTPS,
 #   checked, then run), then builds linkfuse-server from this source with stable Rust;
 # - creates the system user "linkfuse" and /etc/linkfuse;
@@ -90,6 +90,67 @@ else
     fail "run this script from an unpacked server package (sudo bash server-install.sh) or from the LinkFuse source folder (sudo bash scripts/server-install.sh)."
 fi
 
+# --- Who can change these files --------------------------------------------------------------
+
+# Whether the group of <path> has a member besides the path's owner and root: one listed in the
+# group, or a user whose own group it is.
+group_has_others() {
+    local owner gid members user rest
+    owner="$(stat -c '%U' -- "$1")" && gid="$(stat -c '%g' -- "$1")" || return 0
+    members="$(getent group "${gid}" | cut -d: -f4 | tr ',' '\n' || true)"
+    while IFS=: read -r user _ _ rest; do
+        if [ "${rest%%:*}" = "${gid}" ]; then
+            members+=$'\n'"${user}"
+        fi
+    done < <(getent passwd)
+    while read -r user; do
+        case "${user}" in
+            "" | root | "${owner}") ;;
+            *) return 0 ;;
+        esac
+    done <<<"${members}"
+    return 1
+}
+
+# Whether another user can change <path> (absolute, without links) or put another file in its
+# place: it, or a folder above it, is writable by everyone or by a group with other members.
+# Prints the first such path. In a folder like /tmp (sticky bit) nobody can replace the files of
+# others, so that is fine.
+writable_by_others() {
+    local path="$1" mode
+    while true; do
+        # A path that can't be checked counts as one that others can change.
+        mode="$(stat -c '%a' -- "${path}")" || mode=2
+        mode=$((8#${mode}))
+        if [ ! -d "${path}" ] || [ $((mode & 8#1000)) = 0 ]; then
+            if [ $((mode & 8#2)) != 0 ] ||
+                { [ $((mode & 8#20)) != 0 ] && group_has_others "${path}"; }; then
+                printf '%s\n' "${path}"
+                return 0
+            fi
+        fi
+        [ "${path}" != / ] || return 1
+        path="$(dirname -- "${path}")"
+    done
+}
+
+# Root runs or installs these files, so nobody else may be able to change them.
+refuse_shared() {
+    local shared
+    if [ -L "$1" ] || [ ! -f "$1" ]; then
+        fail "$1 is not a regular file."
+    fi
+    if shared="$(writable_by_others "$1")"; then
+        fail "other users can change ${shared}. Put these files in a folder that only you can write, for example a new one in your home folder, and run this script again from there."
+    fi
+}
+
+refuse_shared "${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
+refuse_shared "${SCRIPT_DIR}/linkfuse-server.service"
+if [ "${PACKAGED}" = 1 ]; then
+    refuse_shared "${SERVER_PROGRAM}"
+fi
+
 # --- Packages ------------------------------------------------------------------------------
 
 missing=()
@@ -162,48 +223,69 @@ build_from_source() {
         _ "${REPO_DIR}"
 }
 
-# Tries the package's program before anything is replaced: a package for another processor (or
-# an older system) stops here, and the installed server keeps running.
+# Which processor a program is for, from the start of its ELF header: x86_64, aarch64, or
+# unknown for anything else (also a program of 32 bits).
+elf_machine() {
+    local b
+    read -r -a b < <(od -An -v -tu1 -w20 -N20 -- "$1") || true
+    case "${b[*]:0:6} ${b[*]:18:2}" in
+        "127 69 76 70 2 1 62 0") echo x86_64 ;;
+        "127 69 76 70 2 1 183 0") echo aarch64 ;;
+        *) echo unknown ;;
+    esac
+}
+
+# Copies a file from that folder to a root-owned file next to <dest>, whose name goes to STAGED.
+# From there nobody else can change it, so what is checked is what gets installed. It is read
+# with the owner's rights, so a link in the folder cannot make root copy a file the owner cannot
+# read.
+STAGED=""
+trap '[ -z "${STAGED}" ] || rm -f -- "${STAGED}"' EXIT
+stage() {
+    local src="$1" dest="$2" mode="$3"
+    if [ -L "${src}" ] || [ ! -f "${src}" ]; then
+        fail "${src} is not a regular file."
+    fi
+    STAGED="$(mktemp -- "${dest}.XXXXXX")"
+    as_builder /usr/bin/cat -- "${src}" >"${STAGED}" || fail "could not read ${src}."
+    chown root:root -- "${STAGED}"
+    chmod "${mode}" -- "${STAGED}"
+}
+
+# Puts the staged copy in its place.
+install_staged() {
+    mv -f -- "${STAGED}" "$1"
+    STAGED=""
+}
+
+# Tries the copy of the package's program before anything is replaced: a package for another
+# processor (or an older system) stops here, and the installed server keeps running. The
+# processor is read from the file: a machine with an emulator would run the wrong one, slowly.
 check_package() {
-    local version
-    if [ -L "${SERVER_PROGRAM}" ] || [ ! -f "${SERVER_PROGRAM}" ]; then
-        fail "${SERVER_PROGRAM} is not a regular file."
-    fi
-    # What the system says about a failure (wrong format, missing library) is shown as it is.
-    if [ ! -x "${SERVER_PROGRAM}" ]; then
-        fail "${SERVER_PROGRAM} may not be run (it lost its execute permission). Unpack the archive again on this machine, with tar -xzf."
-    fi
-    version="$(as_builder "${SERVER_PROGRAM}" version)" ||
-        fail "this package does not run on this machine ($(uname -m)). It may be for another processor (download the one for x86_64 or aarch64), or need a newer system (Ubuntu 22.04, Debian 12 or newer)."
+    local version machine wrong
+    machine="$(uname -m)"
+    wrong="this package does not run on this machine (${machine}). It may be for another processor (download the one for x86_64 or aarch64), or need a newer system (Ubuntu 22.04, Debian 12 or newer)."
+    [ "${machine}" != arm64 ] || machine="aarch64"
+    [ "$(elf_machine "${STAGED}")" = "${machine}" ] || fail "${wrong}"
+    # What the system says about a failure (a missing library) is shown as it is.
+    version="$(as_builder "${STAGED}" version)" || fail "${wrong}"
     [[ "${version}" =~ ^linkfuse-server\ [0-9A-Za-z.+-]{1,40}$ ]] ||
         fail "${SERVER_PROGRAM} is not the LinkFuse server."
     say "Installing ${version} from this package."
 }
 
 if [ "${PACKAGED}" = 1 ]; then
+    if [ ! -x "${SERVER_PROGRAM}" ]; then
+        fail "${SERVER_PROGRAM} may not be run (it lost its execute permission). Unpack the archive again on this machine, with tar -xzf."
+    fi
+    stage "${SERVER_PROGRAM}" "${BIN}" 0755
     check_package
 else
     build_from_source
+    refuse_shared "${SERVER_PROGRAM}"
+    stage "${SERVER_PROGRAM}" "${BIN}" 0755
 fi
-
-# Copies a file from that folder to a root-owned place. It is read with the owner's rights, so
-# a link in the folder cannot make root copy a file the owner cannot read.
-copy_from_source() {
-    local src="$1" dest="$2" mode="$3" tmp
-    if [ -L "${src}" ] || [ ! -f "${src}" ]; then
-        fail "${src} is not a regular file."
-    fi
-    tmp="$(mktemp -- "${dest}.XXXXXX")"
-    if ! as_builder /usr/bin/cat -- "${src}" >"${tmp}"; then
-        rm -f -- "${tmp}"
-        fail "could not read ${src}."
-    fi
-    chown root:root -- "${tmp}"
-    chmod "${mode}" -- "${tmp}"
-    mv -f -- "${tmp}" "${dest}"
-}
-
-copy_from_source "${SERVER_PROGRAM}" "${BIN}" 0755
+install_staged "${BIN}"
 
 # --- User, folder, key and config --------------------------------------------------------
 
@@ -477,7 +559,8 @@ mv -f -- "${IPT_SCRIPT}.new" "${IPT_SCRIPT}"
 
 # --- Service -----------------------------------------------------------------------------
 
-copy_from_source "${SCRIPT_DIR}/linkfuse-server.service" "${UNIT}" 0644
+stage "${SCRIPT_DIR}/linkfuse-server.service" "${UNIT}" 0644
+install_staged "${UNIT}"
 systemctl daemon-reload
 systemctl enable linkfuse-server.service >/dev/null
 

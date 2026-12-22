@@ -21,8 +21,8 @@ Options:
 
 - `--package <tar.gz>` installs from a server package (made by `scripts/package-server.sh`, or a
   download) instead of building the source. It then also checks that no compiler and no Rust is
-  needed, that a package for another processor changes nothing, that another user's folder is
-  refused, and that a package unpacked with sudo works.
+  needed, that a package for another processor changes nothing, that another user's folder and a
+  folder that others can write are refused, and that a package unpacked with sudo works.
 - `--fresh` deletes the cache volumes first, so the install really installs Rust.
 - `--keep` leaves the containers running, to look inside.
 - `--out <folder>` puts the logs and results there.
@@ -67,6 +67,10 @@ Layer A, the install:
   leaves a limit that an administrator's file sets and takes it out of its own file, and goes on
   when a write is refused. It needs no Docker and no root (CI runs it too):
   `bash tests/docker/server-smoke/buffers.sh`;
+- `package-checks.sh` (run by CI, not by `run.sh`): the parts of the script that read a program's
+  processor from its header, and that find a folder or file other users can change, with made-up
+  users. It needs no Docker and no root, but real Unix permissions (not Git Bash):
+  `bash tests/docker/server-smoke/package-checks.sh`;
 - after a restart of the container (a reboot), the service starts by itself, and
   systemd-sysctl sets `net.ipv4.ip_forward` and `net.ipv4.ping_group_range` again (Docker
   starts them at 0 and "1 0" at every start);

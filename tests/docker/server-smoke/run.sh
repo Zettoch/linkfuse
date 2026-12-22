@@ -643,16 +643,32 @@ fi
 
 if [ -n "${PACKAGE}" ]; then
     # A package that can't run here must change nothing: the installed program and the running
-    # service stay. A text file stands for a program of another processor.
+    # service stay. A text file stands for a program of another processor, then the real program
+    # with the other processor's number in its header, as an emulator might run it.
     expect P2 "a package for another processor changes nothing" '
 d=/home/ubuntu/wrong; cp -a /home/ubuntu/linkfuse "${d}"
+state() { sha256sum /usr/local/bin/linkfuse-server*; systemctl show linkfuse-server -p MainPID,ActiveState; }
+before="$(state)"
+try() {
+    code=0
+    out="$(runuser -l ubuntu -c "cd ~/wrong && sudo bash server-install.sh" 2>&1)" || code=$?
+    echo "exit ${code}; ${out}"
+    [ "${code}" = 1 ] && grep -q "does not run on this machine" <<<"${out}" && [ "$(state)" = "${before}" ]
+}
+case "$(uname -m)" in x86_64) other="\267" ;; *) other="\076" ;; esac
+printf "${other}" | dd of="${d}/linkfuse-server" bs=1 seek=18 conv=notrunc status=none
+header=0; try || header=1
 printf "not a program\n" >"${d}/linkfuse-server"
-state() { sha256sum /usr/local/bin/linkfuse-server; systemctl show linkfuse-server -p MainPID,ActiveState; }
-before="$(state)"; code=0
-out="$(runuser -l ubuntu -c "cd ~/wrong && sudo bash server-install.sh" 2>&1)" || code=$?
+text=0; try || text=1
+rm -rf "${d}"
+[ "${header}${text}" = 00 ] && grep -q ActiveState=active <<<"${before}"'
+    expect P5 "a package in a folder that others can write is refused" '
+d=/home/ubuntu/shared; cp -a /home/ubuntu/linkfuse "${d}"; chmod o+w "${d}"; code=0
+state() { sha256sum /usr/local/bin/linkfuse-server*; systemctl show linkfuse-server -p MainPID,ActiveState; }
+before="$(state)"
+out="$(runuser -l ubuntu -c "cd ~/shared && sudo bash server-install.sh" 2>&1)" || code=$?
 rm -rf "${d}"; echo "exit ${code}; ${out}"
-[ "${code}" = 1 ] && grep -q "does not run on this machine" <<<"${out}" && [ "$(state)" = "${before}" ] &&
-    grep -q ActiveState=active <<<"${before}"'
+[ "${code}" = 1 ] && grep -q "other users can change ${d}\." <<<"${out}" && [ "$(state)" = "${before}" ]'
     expect P3 "a package in another user's folder is refused" '
 d=/home/ubuntu/other; cp -a /home/ubuntu/linkfuse "${d}"; chown -R nobody "${d}"; code=0
 out="$(runuser -l ubuntu -c "cd ~/other && sudo bash server-install.sh" 2>&1)" || code=$?

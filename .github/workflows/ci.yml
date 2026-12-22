@@ -5,9 +5,9 @@
 #   linkfuse-server (its examples too) and linkfuse-wire, which cover file modes and owners, link
 #   refusal and the daemon's code; clippy for the server on 64-bit ARM; cargo-deny for the server's Linux
 #   dependencies; bash -n and shellcheck on scripts/server-install.sh, and shellcheck on the
-#   scripts of the smoke test and the multipath simulation (not their runs); the test of the
-#   install script's sysctl steps (buffers.sh). No test there needs root: all run as the
-#   runner's user.
+#   scripts of the smoke test and the multipath simulation (not their runs); the tests of the
+#   install script's sysctl steps (buffers.sh) and of its checks of the program it installs
+#   (package-checks.sh). No test there needs root: all run as the runner's user.
 #
 # Kept small on purpose: it runs only for pull requests and master, a newer push cancels a run
 # still going for the same branch, and the build is cached between runs.
@@ -133,10 +133,15 @@ jobs:
         # No Docker and no root: it works in a temp folder.
         run: bash tests/docker/server-smoke/buffers.sh
 
+      - name: The install script's checks of the program
+        # The processor, and whether another user could change it. No Docker and no root.
+        run: bash tests/docker/server-smoke/package-checks.sh
+
       - name: Shell scripts (shellcheck)
         # shellcheck comes with the ubuntu-24.04 runner image.
         run: |
           shellcheck --version
           shellcheck scripts/server-install.sh tests/docker/server-smoke/run.sh tests/docker/server-smoke/init.sh \
             scripts/package-server.sh scripts/release-check.sh tests/docker/server-smoke/buffers.sh \
+            tests/docker/server-smoke/package-checks.sh \
             tests/docker/multipath/run.sh tests/docker/multipath/init.sh

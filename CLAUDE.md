@@ -32,6 +32,7 @@ cargo clippy -p linkfuse-server --all-targets --target aarch64-unknown-linux-gnu
 bash tests/docker/server-smoke/run.sh          # Docker smoke test: server install + a real tunnel (needs Docker Desktop; see its README)
 bash tests/docker/bench/run.sh                 # server throughput benchmark on loopback in Docker (not a test; compare before/after a change; see its README)
 bash tests/docker/server-smoke/buffers.sh      # the install script's ping range and socket buffer steps, with a fake sysctl (no Docker, no root; CI runs it too)
+bash tests/docker/server-smoke/package-checks.sh   # the install script's checks of the program (processor, who can change it); no root, but needs Linux; CI runs it too
 bash tests/docker/multipath/run.sh             # simulation of two lines in Docker: bonding, send twice, priority (3 rounds, about 7 min each; --only <case> runs one; see its README)
 cargo test -p linkfuse-server --examples       # tests of the benchmark and the Docker tests' clients (a plain cargo test only builds them)
 cargo audit
@@ -56,7 +57,7 @@ the local toolchain moves on) runs on every pull request and push to `master`. T
 tests of `linkfuse-server` (its examples too) and `linkfuse-wire` on Linux (their Linux-only
 code and tests run nowhere else), the server's aarch64 clippy, the server-only `cargo deny` run,
 `bash -n` and `shellcheck` on `scripts/server-install.sh` (shellcheck also on the scripts of
-the smoke test and the multipath simulation), and `buffers.sh`. CI never runs the Docker tests themselves.
+the smoke test and the multipath simulation), `buffers.sh` and `package-checks.sh`. CI never runs the Docker tests themselves.
 The `server-linux` job runs as a normal user, so its tests must pass without root. Actions are
 pinned to commit SHAs and the jobs have read-only permissions. Keep it that way: anyone can open a
 pull request, and CI then builds and runs their code. Never add secrets, write access or

@@ -124,7 +124,9 @@ group_has_others() {
 # Whether another user can change <path> (absolute, without links) or put another file in its
 # place: it, or a folder above it, belongs to someone else, or is writable by everyone or by a
 # group with other members. Prints the first such path. In a folder like /tmp (root's, with the
-# sticky bit) nobody can replace the files of others, so that is fine.
+# sticky bit) nobody can replace the files of others, so that is fine for a package. Not for the
+# source: anyone can add a .cargo/config.toml there, and Cargo, which reads it from every folder
+# above the source, would run what it names.
 writable_by_others() {
     local path="$1" mode
     while true; do
@@ -136,7 +138,7 @@ writable_by_others() {
         # A path that can't be checked counts as one that others can change.
         mode="$(stat -c '%a' -- "${path}")" || mode=2
         mode=$((8#${mode}))
-        if [ ! -d "${path}" ] || [ $((mode & 8#1000)) = 0 ]; then
+        if [ "${PACKAGED}" = 0 ] || [ ! -d "${path}" ] || [ $((mode & 8#1000)) = 0 ]; then
             if [ $((mode & 8#2)) != 0 ] ||
                 { [ $((mode & 8#20)) != 0 ] && group_has_others "${path}"; }; then
                 printf '%s\n' "${path}"

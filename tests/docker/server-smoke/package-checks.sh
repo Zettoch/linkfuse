@@ -65,6 +65,8 @@ GID="$(id -g)"
 readonly ME GID
 # The user who ran sudo, for the functions under test.
 export SUDO_USER="${ME}"
+# 1 for a package, 0 for the source.
+export PACKAGED=1
 # A path that belongs to eve.
 OF_EVE=""
 # shellcheck disable=SC2329 # called by the functions under test
@@ -142,4 +144,18 @@ MEMBERS="eve"
 check "a folder of another user and that user's group" "${TEMP}/a" "$(found)"
 OF_EVE=""
 check "that user's group on a folder of one's own" "${TEMP}/a" "$(found)"
+MEMBERS=""
+
+# Cargo reads .cargo/config.toml from every folder above the source, and in a folder like /tmp
+# anyone can add one.
+modes 0755 1777 0755
+PACKAGED=0
+check "the source in a folder like /tmp" "${DIR}" "$(found)"
+modes 0755 0755 0755
+check "the source below the real /tmp" "$(dirname -- "${TEMP}")" "$(found)"
+PACKAGED=1
+
+# A link to a folder elsewhere: what is above that folder is not looked at, so it is refused.
+ln -s -- "${DIR}" "${TEMP}/link"
+check "a program in a linked folder" "${TEMP}/link" "$(writable_by_others "${TEMP}/link/linkfuse-server" || echo none)"
 exit "${failed}"

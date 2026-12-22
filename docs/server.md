@@ -103,7 +103,9 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
    git clone https://github.com/Zettoch/linkfuse
    ```
 
-   Or copy the folder from your PC with `scp`. In the source folder, run:
+   Or copy the folder from your PC with `scp`. Don't put it under `/tmp`: Cargo reads settings
+   from every folder above the source, and any user can add some there, so the script refuses it.
+   In the source folder, run:
 
    ```bash
    sudo bash scripts/server-install.sh

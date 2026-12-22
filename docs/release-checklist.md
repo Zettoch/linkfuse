@@ -132,3 +132,6 @@ The Windows programs name no user folder but GitHub's (`runneradmin`;
 4. Install the zip from the draft over the last version, and update a server with its package.
    Note what Windows asks, and fix the README where it says otherwise.
 5. Publish the draft. Check that the files download without a login.
+
+If a job fails on the tag: delete the draft (if there is one) and the tag, on GitHub and here
+(`git push origin :refs/tags/vX.Y.Z`, `git tag -d vX.Y.Z`), fix it on `master`, and tag again.

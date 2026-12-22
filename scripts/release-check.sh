@@ -32,7 +32,7 @@ if [ -n "${TAG}" ]; then
     git rev-parse --verify --quiet origin/master >/dev/null ||
         fail "origin/master is missing: check out the whole history."
     git merge-base --is-ancestor HEAD origin/master || fail "the commit of ${TAG} is not on master."
-    heading_re="^## ${version_re} [(][0-9]{4}-[0-9]{2}-[0-9]{2}[)]\$"
+    heading_re="^## ${version_re} [(][0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][)]\$"
     what="dated section \"## ${VERSION} (<date>)\""
 else
     heading_re="^## ${version_re} [(].+[)]\$"
@@ -54,3 +54,7 @@ else
     echo "Trial run of version ${VERSION}: no tag, nothing is released."
 fi
 echo "Release notes: $(wc -l <"${NOTES}") lines in ${NOTES}."
+# For the workflow's later jobs.
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "version=${VERSION}" >>"${GITHUB_OUTPUT}"
+fi

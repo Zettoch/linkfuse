@@ -2,7 +2,8 @@ LinkFuse: combine several internet connections on one Windows PC.
 
 Install
   1. Extract the whole zip (right-click it, Extract All).
-  2. Open the new folder and double-click install.cmd. Windows asks for
+  2. Open the new folder, then the folder inside it, and double-click
+     install.cmd. Windows asks for
      administrator rights.
   3. Open LinkFuse from the desktop or the Start menu.
 

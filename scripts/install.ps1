@@ -369,6 +369,14 @@ try {
     foreach ($name in $wanted.Keys) {
         $found = Find-File $wanted[$name]
         if (-not $found -and $name -notin $optional) {
+            $inSource = Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\Cargo.toml') -PathType Leaf
+            if (-not $inSource) {
+                # A download folder: the zip holds every file.
+                throw "$name is missing from this folder. Extract the whole zip again. If it is still missing, your antivirus may have removed it while unpacking."
+            }
+            if ($name -like '*.exe') {
+                throw "$name was not found: this is LinkFuse's source code, not the ready-made download, and it is not built yet. Download linkfuse-<version>-windows-x64.zip from https://github.com/Zettoch/linkfuse/releases (not 'Source code'), or build it first (README.md, Build)."
+            }
             throw "$name was not found next to this script or in the LinkFuse folder. For wintun.dll and its licence, download wintun-0.14.1.zip from https://www.wintun.net and put wintun\bin\amd64\wintun.dll (and LICENSE.txt, as WINTUN-LICENSE.txt) next to this script."
         }
         if ($found) { $files[$name] = $found }

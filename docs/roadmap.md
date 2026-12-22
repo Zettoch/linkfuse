@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.8.1 are released. Developing and testing needs Smart App Control off: with it on,
+0.3.0 to 0.8.0 are released. Developing and testing needs Smart App Control off: with it on,
 newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
 them.
 

@@ -169,8 +169,11 @@ check_package() {
         fail "${SERVER_PROGRAM} is not a regular file."
     fi
     # What the system says about a failure (wrong format, missing library) is shown as it is.
+    if [ ! -x "${SERVER_PROGRAM}" ]; then
+        fail "${SERVER_PROGRAM} may not be run (it lost its execute permission). Unpack the archive again on this machine, with tar -xzf."
+    fi
     version="$(as_builder "${SERVER_PROGRAM}" version)" ||
-        fail "this package does not run on this machine ($(uname -m)). Download the one for your processor: x86_64 or aarch64."
+        fail "this package does not run on this machine ($(uname -m)). It may be for another processor (download the one for x86_64 or aarch64), or need a newer system (Ubuntu 22.04, Debian 12 or newer)."
     [[ "${version}" =~ ^linkfuse-server\ [0-9A-Za-z.+-]{1,40}$ ]] ||
         fail "${SERVER_PROGRAM} is not the LinkFuse server."
     say "Installing ${version} from this package."
@@ -490,4 +493,4 @@ else
 fi
 say ""
 say "Reminder: in the Oracle Cloud console, add an ingress rule to the VM's Security List:"
-say "  source 0.0.0.0/0, protocol UDP, destination port ${PORT}. See docs/server.md."
+say "  source 0.0.0.0/0, protocol UDP, destination port ${PORT}. See https://github.com/Zettoch/linkfuse/blob/master/docs/server.md"

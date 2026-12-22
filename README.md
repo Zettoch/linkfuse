@@ -38,7 +38,7 @@ There is no LinkFuse service and no account: everyone who wants the tunnel runs 
 
 ## Requirements
 
-- Windows 10/11, 64-bit
+- Windows 10/11 on a 64-bit Intel or AMD processor (x64)
 - Two or more network connections, each with its own internet gateway
 - Only to build it yourself: Rust (stable, MSVC) installed with `rustup` and the Visual Studio
   C++ Build Tools
@@ -57,9 +57,10 @@ on somebody's own PC.
 
 To install the app:
 
-1. Download the zip and extract all of it (right-click it, *Extract All*). Opened inside the
-   zip, `install.cmd` only says to extract it first.
-2. In the new folder, double-click **`install.cmd`** and click Yes. What it does is under
+1. Download `linkfuse-<version>-windows-x64.zip` (not *Source code*, which needs a build) and
+   extract all of it (right-click it, *Extract All*). Opened inside the zip, `install.cmd` only
+   says to extract it first.
+2. In the new folder, open the folder inside it and double-click **`install.cmd`** and click Yes. What it does is under
    [Install for everyday use](#install-for-everyday-use).
 3. Open **LinkFuse** from the desktop or the Start menu.
 
@@ -74,9 +75,9 @@ In PowerShell, in the folder with the download:
 Get-FileHash linkfuse-0.8.1-windows-x64.zip
 ```
 
-The hash must be the one for that file in `SHA256SUMS`. With the
-[GitHub CLI](https://cli.github.com) you can also check that GitHub built the file from this
-repository:
+The hash must be the one for that file in `SHA256SUMS` (upper or lower case doesn't matter).
+With the [GitHub CLI](https://cli.github.com), signed in to any GitHub account (`gh auth
+login`), you can also check that GitHub built the file from this repository:
 
 ```powershell
 gh attestation verify linkfuse-0.8.1-windows-x64.zip --repo Zettoch/linkfuse

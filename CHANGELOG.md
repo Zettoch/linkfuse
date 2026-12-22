@@ -11,11 +11,12 @@ Nothing else changes. A 0.8.1 PC and a 0.8.0 server work together, and the other
   Windows (the two programs, `wintun.dll` and the install scripts) and a server package for Linux
   on x86_64 and on arm64. GitHub's machines build them from the tagged source. `SHA256SUMS` and
   GitHub's attestations (`gh attestation verify`) show that a file is the one built there. See
-  [Download](README.md#download).
+  [Download](https://github.com/Zettoch/linkfuse/blob/master/README.md#download).
 - **The server installs from its package**: unpack it and run `sudo bash server-install.sh`. No
   compiler and no Rust are needed. The script first runs the program once: a package for another
   processor stops with a message, and the installed server keeps running. Installing from the
-  source works as before. See [docs/server.md](docs/server.md#install).
+  source works as before. See
+  [docs/server.md](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#install).
 - `linkfuse-server version` prints the server's version.
 - Each download holds the licence texts of the Rust crates LinkFuse is built from
   (`THIRD-PARTY-LICENSES.txt`). The install copies it, with LinkFuse's own licences, to

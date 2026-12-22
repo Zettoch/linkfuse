@@ -4,7 +4,9 @@
 # the files are then in the run's artifacts.
 #
 # Jobs: check (the tag, and the release notes from CHANGELOG.md), windows (the zip), server (one
-# archive per processor, each built on a machine of that processor), publish (tag only).
+# archive per processor, each built on a machine of that processor), publish (tag only), and
+# trial (by hand only: the same file checks as publish, read-only, without the attestations and
+# the release, so a trial run also tests how publish gets the files).
 #
 # Security: this is the only workflow with write access, and only its job publish has it. That
 # job runs only for a pushed tag, which only people with write access can push. It checks out
@@ -37,6 +39,8 @@ jobs:
     name: tag and release notes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      version: ${{ steps.release-check.outputs.version }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +50,7 @@ jobs:
           fetch-depth: 0
 
       - name: Tag, version and release notes
+        id: release-check
         env:
           # The tag's name reaches the shell only here, as a variable.
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -151,6 +156,10 @@ jobs:
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    defaults:
+      run:
+        # With pipefail: a failed build piped into tee must fail its step.
+        shell: bash
     env:
       ARCH: ${{ matrix.arch }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -224,7 +233,9 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
       REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
+      # Keep these three steps the same as in the job trial below.
       - name: Get the files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -240,8 +251,10 @@ jobs:
 
       - name: Check the files and write SHA256SUMS
         run: |
+          [ -s notes/notes.md ] || { echo "Error: no release notes." >&2; exit 1; }
           cd dist
           v="${TAG#v}"
+          [ "$v" = "$VERSION" ] || { echo "Error: the tag $TAG is not v$VERSION." >&2; exit 1; }
           want=("linkfuse-$v-windows-x64.zip" "linkfuse-server-$v-linux-aarch64.tar.gz" "linkfuse-server-$v-linux-x86_64.tar.gz")
           got="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
           if [ "$got" != "$(printf '%s\n' "${want[@]}")" ]; then
@@ -262,3 +275,42 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "LinkFuse ${TAG#v}" \
             --notes-file notes/notes.md dist/*
+
+  trial:
+    name: files for a release (trial, nothing is published)
+    needs: [check, windows, server]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: v${{ needs.check.outputs.version }}
+    steps:
+      # The same steps as in the job publish above.
+      - name: Get the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{windows,server-*}"
+          path: dist
+          merge-multiple: true
+
+      - name: Get the release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
+
+      - name: Check the files and write SHA256SUMS
+        run: |
+          [ -s notes/notes.md ] || { echo "Error: no release notes." >&2; exit 1; }
+          cd dist
+          v="${TAG#v}"
+          [ "$v" = "$VERSION" ] || { echo "Error: the tag $TAG is not v$VERSION." >&2; exit 1; }
+          want=("linkfuse-$v-windows-x64.zip" "linkfuse-server-$v-linux-aarch64.tar.gz" "linkfuse-server-$v-linux-x86_64.tar.gz")
+          got="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$got" != "$(printf '%s\n' "${want[@]}")" ]; then
+            printf 'Error: expected these files:\n%s\nbut found:\n%s\n' "${want[*]}" "$got" >&2
+            exit 1
+          fi
+          sha256sum -- "${want[@]}" >SHA256SUMS
+          cat SHA256SUMS

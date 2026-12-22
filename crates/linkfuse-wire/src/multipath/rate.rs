@@ -61,6 +61,9 @@ pub struct ReportInterval {
     pub lost: u32,
     /// How much the one-way delay rose, in microseconds (see the module text).
     pub owd_rise_us: u32,
+    /// The time the bytes took to arrive, on the receiver's clock (`TimedEntry::span_us`).
+    /// `None`: not known, as in every plain report. This module does not use it.
+    pub span: Option<Duration>,
 }
 
 /// The rate of a path before its first report, in bits per second.
@@ -560,6 +563,7 @@ mod tests {
             packets,
             lost,
             owd_rise_us,
+            span: None,
         }
     }
 

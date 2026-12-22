@@ -249,7 +249,7 @@ impl ReorderBuffer {
             self.release_below(counter - (SPAN - 1), out);
             self.release_ready(out);
         }
-        // Below SPAN (2048), so it fits in usize.
+        // Below SPAN, so it fits in usize.
         usize::try_from(counter - self.base).ok()
     }
 
@@ -679,16 +679,17 @@ mod tests {
         let t0 = Instant::now();
         let mut b = spread_buffer(t0);
         let mut out = Vec::new();
-        // Gaps at 0 and 2: 1 and 3..=1025 are held, 1,024 packets.
+        // Gaps at 0 and 2: 1 and 3..=last are held, MAX_HELD packets.
+        let last = MAX_HELD as u64 + 1;
         b.push(1, 0, Flags::BONDED, pkt(1), t0, &mut out);
-        for c in 3..=1025 {
+        for c in 3..=last {
             b.push(c, 0, Flags::BONDED, pkt(c), t0, &mut out);
         }
-        assert!(out.is_empty(), "1,024 packets fit");
-        b.push(1026, 0, Flags::BONDED, pkt(1026), t0, &mut out);
-        assert_eq!(take(&mut out), vec![1], "the 1,025th releases the oldest");
+        assert!(out.is_empty(), "MAX_HELD packets fit");
+        b.push(last + 1, 0, Flags::BONDED, pkt(last + 1), t0, &mut out);
+        assert_eq!(take(&mut out), vec![1], "one more releases the oldest");
         b.note(2, t0, &mut out);
-        assert_eq!(take(&mut out), (3..=1026).collect::<Vec<_>>());
+        assert_eq!(take(&mut out), (3..=last + 1).collect::<Vec<_>>());
     }
 
     #[test]
@@ -788,7 +789,9 @@ mod tests {
         // Mostly short times, and now and then one around the second a path's data counts.
         let after_ms = prop_oneof![30 => 0u64..40, 1 => 900u64..1100];
         let len = prop_oneof![1 => 20usize..=160, 3 => 161usize..1400];
-        (0u64..3000, 0u8..4, 0u8..4, len, after_ms, any::<bool>()).prop_map(
+        // Mostly close together, and now and then further ahead than the buffer spans.
+        let counter = prop_oneof![100 => 0u64..3000, 1 => 0..3 * WINDOW];
+        (counter, 0u8..4, 0u8..4, len, after_ms, any::<bool>()).prop_map(
             |(counter, kind, path, len, after_ms, poll)| Step {
                 counter,
                 kind,

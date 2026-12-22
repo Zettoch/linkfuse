@@ -1389,6 +1389,9 @@ impl<N: Net> Client<N> {
             Control::PathPlan(_) | Control::MeasureRequest { .. } => {
                 debug!("ignored a control message that only the PC sends");
             }
+            Control::TimedReport(_) => {
+                debug!("dropped a timed path report: this PC does not offer them");
+            }
         }
     }
 

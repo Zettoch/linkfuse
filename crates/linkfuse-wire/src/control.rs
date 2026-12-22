@@ -1,14 +1,14 @@
-//! Control messages (0.8). Each one is the payload of one datagram of kind `Control`, so it is
-//! encrypted and authenticated like data.
+//! Control messages (0.8; the timed report is new in 0.9). Each one is the payload of one
+//! datagram of kind `Control`, so it is encrypted and authenticated like data.
 //!
 //! The two ends find out what the other understands with `Hello`: each side sends one per
 //! session, and uses a feature only once the peer's `Hello` offered it too. A 0.7 peer drops
 //! the `Control` datagram as an unknown kind and never answers, so the features stay off.
 //!
-//! Layout: one type byte, then fixed-size fields, big-endian. A path plan or a path report is
-//! a count byte and that many entries. Decoding is strict: a message with a wrong length,
-//! unknown bits in an entry, a counter out of range, a duplicate path or more than `MAX_PATHS`
-//! entries is refused.
+//! Layout: one type byte, then fixed-size fields, big-endian. A path plan or a path report
+//! (plain or timed) is a count byte and that many entries. Decoding is strict: a message with a
+//! wrong length, unknown bits in an entry, a counter out of range, a duplicate path or more than
+//! `MAX_PATHS` entries is refused.
 //! Decoding never panics and allocates only the entry list.
 
 use std::net::Ipv4Addr;
@@ -34,6 +34,10 @@ impl Features {
     pub const PRIORITY: Features = Features(8);
     /// Every feature of 0.8.
     pub const ALL_08: Features = Features(15);
+    /// Path reports with the time their bytes took (`Control::TimedReport`, 0.9).
+    pub const TIMED: Features = Features(16);
+    /// Every feature of 0.9.
+    pub const ALL_09: Features = Features(31);
 
     /// True when every bit of `other` is set here.
     pub const fn contains(self, other: Features) -> bool {
@@ -91,6 +95,18 @@ pub struct ReportEntry {
     pub owd_rise_us: u32,
 }
 
+/// A `ReportEntry` with the time its bytes took to arrive (0.9). `bytes / span_us` is the speed
+/// the path delivered, also when the report itself is late. A lost report loses its bytes and
+/// its time together, so the next one is still right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedEntry {
+    pub entry: ReportEntry,
+    /// The receiver's time from the last datagram counted in its report before to the last one
+    /// counted in this one, in microseconds. 0 when there was none before: this report gives no
+    /// speed.
+    pub span_us: u32,
+}
+
 /// A control message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
@@ -104,6 +120,8 @@ pub enum Control {
     MeasureRequest { id: u16, addr: Ipv4Addr },
     /// The server's answer to the request `id`. `None`: no answer from the address.
     MeasureResult { id: u16, rtt_us: Option<u32> },
+    /// `PathReport` with times. Only for a peer that offered `Features::TIMED`.
+    TimedReport(Vec<TimedEntry>),
 }
 
 /// Why a control message was refused. For the local caller only; never sent to the peer.
@@ -134,6 +152,7 @@ const PATH_PLAN: u8 = 2;
 const PATH_REPORT: u8 = 3;
 const MEASURE_REQUEST: u8 = 4;
 const MEASURE_RESULT: u8 = 5;
+const TIMED_REPORT: u8 = 6;
 
 /// The bits of a plan entry's last byte.
 const PLAN_OVERFLOW: u8 = 0x01;
@@ -171,11 +190,7 @@ impl Control {
                 let entries = &entries[..entries.len().min(MAX_PATHS)];
                 out.extend_from_slice(&[PATH_REPORT, entries.len() as u8]);
                 for e in entries {
-                    out.push(e.path);
-                    out.extend_from_slice(&e.bytes.to_be_bytes());
-                    out.extend_from_slice(&e.packets.to_be_bytes());
-                    out.extend_from_slice(&e.highest.to_be_bytes());
-                    out.extend_from_slice(&e.owd_rise_us.to_be_bytes());
+                    e.encode(out);
                 }
             }
             Control::MeasureRequest { id, addr } => {
@@ -188,6 +203,18 @@ impl Control {
                 out.extend_from_slice(&id.to_be_bytes());
                 out.push(u8::from(rtt_us.is_some()));
                 out.extend_from_slice(&rtt_us.unwrap_or(0).to_be_bytes());
+            }
+            Control::TimedReport(entries) => {
+                debug_assert!(
+                    entries.len() <= MAX_PATHS,
+                    "a report has more than MAX_PATHS entries"
+                );
+                let entries = &entries[..entries.len().min(MAX_PATHS)];
+                out.extend_from_slice(&[TIMED_REPORT, entries.len() as u8]);
+                for e in entries {
+                    e.entry.encode(out);
+                    out.extend_from_slice(&e.span_us.to_be_bytes());
+                }
             }
         }
     }
@@ -232,16 +259,7 @@ impl Control {
                 let count = r.count()?;
                 let mut entries: Vec<ReportEntry> = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let entry = ReportEntry {
-                        path: r.u8()?,
-                        bytes: r.u64()?,
-                        packets: r.u32()?,
-                        highest: r.u64()?,
-                        owd_rise_us: r.u32()?,
-                    };
-                    if entry.highest >= REKEY_AFTER_MESSAGES {
-                        return Err(ControlError::Malformed);
-                    }
+                    let entry = r.report_entry()?;
                     if entries.iter().any(|e| e.path == entry.path) {
                         return Err(ControlError::DuplicatePath(entry.path));
                     }
@@ -268,12 +286,36 @@ impl Control {
                 };
                 Control::MeasureResult { id, rtt_us }
             }
+            TIMED_REPORT => {
+                let count = r.count()?;
+                let mut entries: Vec<TimedEntry> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let entry = r.report_entry()?;
+                    let span_us = r.u32()?;
+                    if entries.iter().any(|e| e.entry.path == entry.path) {
+                        return Err(ControlError::DuplicatePath(entry.path));
+                    }
+                    entries.push(TimedEntry { entry, span_us });
+                }
+                Control::TimedReport(entries)
+            }
             other => return Err(ControlError::UnknownType(other)),
         };
         if !r.0.is_empty() {
             return Err(ControlError::Trailing);
         }
         Ok(message)
+    }
+}
+
+impl ReportEntry {
+    /// The 25 bytes of an entry, in both kinds of path report.
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.path);
+        out.extend_from_slice(&self.bytes.to_be_bytes());
+        out.extend_from_slice(&self.packets.to_be_bytes());
+        out.extend_from_slice(&self.highest.to_be_bytes());
+        out.extend_from_slice(&self.owd_rise_us.to_be_bytes());
     }
 }
 
@@ -306,6 +348,21 @@ impl Reader<'_> {
         self.take().map(u64::from_be_bytes)
     }
 
+    /// What `ReportEntry::encode` wrote. Refuses a highest counter that no datagram can have.
+    fn report_entry(&mut self) -> Result<ReportEntry, ControlError> {
+        let entry = ReportEntry {
+            path: self.u8()?,
+            bytes: self.u64()?,
+            packets: self.u32()?,
+            highest: self.u64()?,
+            owd_rise_us: self.u32()?,
+        };
+        if entry.highest >= REKEY_AFTER_MESSAGES {
+            return Err(ControlError::Malformed);
+        }
+        Ok(entry)
+    }
+
     /// The count byte of a plan or report, at most `MAX_PATHS`.
     fn count(&mut self) -> Result<usize, ControlError> {
         let count = usize::from(self.u8()?);
@@ -320,6 +377,19 @@ impl Reader<'_> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn timed(path: u8, span_us: u32) -> TimedEntry {
+        TimedEntry {
+            entry: ReportEntry {
+                path,
+                bytes: 1_250_000,
+                packets: 1_000,
+                highest: REKEY_AFTER_MESSAGES - 1,
+                owd_rise_us: 4_321,
+            },
+            span_us,
+        }
+    }
 
     fn samples() -> Vec<Control> {
         vec![
@@ -371,6 +441,13 @@ mod tests {
                     owd_rise_us: 0,
                 },
             ]),
+            Control::TimedReport(vec![]),
+            Control::TimedReport(vec![timed(1, 98_765)]),
+            Control::TimedReport(
+                (0..MAX_PATHS as u8)
+                    .map(|path| timed(path, u32::MAX - u32::from(path)))
+                    .collect(),
+            ),
             Control::MeasureRequest {
                 id: 0xBEEF,
                 addr: Ipv4Addr::new(1, 1, 1, 1),
@@ -465,6 +542,57 @@ mod tests {
             }),
             [5, 1, 2, 0, 0, 0, 0, 0]
         );
+        // A timed entry is the 25 bytes of a plain one, then the time.
+        assert_eq!(
+            encoded(&Control::TimedReport(vec![TimedEntry {
+                entry: ReportEntry {
+                    path: 9,
+                    bytes: 0x0102_0304_0506_0708,
+                    packets: 0x1112_1314,
+                    highest: 0x0A21_2223_2425_2627,
+                    owd_rise_us: 0x3132_3334,
+                },
+                span_us: 0x4142_4344,
+            }])),
+            [
+                6, 1, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x12, 0x13, 0x14, 0x0A, 0x21, 0x22, 0x23,
+                0x24, 0x25, 0x26, 0x27, 0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x44
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_refuses_a_bad_timed_report() {
+        let two = encoded(&Control::TimedReport(vec![timed(6, 1), timed(7, 1)]));
+        assert_eq!(two.len(), 2 + 2 * 29);
+        // 9 entries, all there.
+        let mut nine = vec![6, MAX_PATHS as u8 + 1];
+        for _ in 0..=MAX_PATHS {
+            nine.extend_from_slice(&two[2..31]);
+        }
+        assert_eq!(
+            Control::decode(&nine),
+            Err(ControlError::TooManyEntries(MAX_PATHS + 1))
+        );
+        // One path twice.
+        let mut twice = two.clone();
+        twice[31] = 6;
+        assert_eq!(Control::decode(&twice), Err(ControlError::DuplicatePath(6)));
+        // One byte more, one byte less, and no count.
+        let mut long = two.clone();
+        long.push(0);
+        assert_eq!(Control::decode(&long), Err(ControlError::Trailing));
+        assert_eq!(
+            Control::decode(&two[..two.len() - 1]),
+            Err(ControlError::Truncated)
+        );
+        assert_eq!(Control::decode(&[6]), Err(ControlError::Truncated));
+        // The highest counter is below REKEY_AFTER_MESSAGES, in every entry.
+        for at in [2, 31] {
+            let mut high = two.clone();
+            high[at + 13..at + 21].copy_from_slice(&REKEY_AFTER_MESSAGES.to_be_bytes());
+            assert_eq!(Control::decode(&high), Err(ControlError::Malformed));
+        }
     }
 
     #[test]
@@ -472,7 +600,7 @@ mod tests {
         // Empty.
         assert_eq!(Control::decode(&[]), Err(ControlError::Empty));
         // Unknown type byte.
-        for t in [0u8, 6, 255] {
+        for t in [0u8, 7, 255] {
             assert_eq!(Control::decode(&[t, 0]), Err(ControlError::UnknownType(t)));
         }
         // More than MAX_PATHS entries, in a plan and in a report.
@@ -640,6 +768,16 @@ mod tests {
     /// See `encode_report_with_too_many_entries`.
     #[test]
     #[cfg_attr(debug_assertions, should_panic(expected = "MAX_PATHS"))]
+    fn encode_timed_report_with_too_many_entries() {
+        let report = Control::TimedReport((0..=MAX_PATHS as u8).map(|p| timed(p, 1)).collect());
+        let bytes = encoded(&report);
+        assert_eq!(bytes[1] as usize, MAX_PATHS);
+        assert_eq!(bytes.len(), 2 + MAX_PATHS * 29);
+    }
+
+    /// See `encode_report_with_too_many_entries`.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "MAX_PATHS"))]
     fn encode_writes_at_most_max_paths_entries() {
         let plan = Control::PathPlan(
             (0..20u8)
@@ -669,6 +807,9 @@ mod tests {
         assert!(Features::ALL_08.contains(Features::MEASURE));
         assert!(Features::ALL_08.contains(Features::PRIORITY));
         assert!(!Features::BONDING.contains(Features::TWICE));
+        assert_eq!(Features::TIMED, Features(16));
+        assert_eq!(Features::ALL_09, Features::ALL_08.union(Features::TIMED));
+        assert!(!Features::ALL_08.contains(Features::TIMED));
         assert_eq!(Features::ALL_08.without(Features::PRIORITY), Features(7));
         assert_eq!(
             Features::BONDING.without(Features::TWICE),
@@ -700,9 +841,9 @@ mod tests {
 
         #[test]
         fn decode_never_panics_on_likely_prefixes(
-            kind in 1u8..=5,
+            kind in 1u8..=6,
             count in 0u8..=10,
-            rest in proptest::collection::vec(any::<u8>(), 0..200),
+            rest in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
             let mut bytes = vec![kind, count];
             bytes.extend_from_slice(&rest);

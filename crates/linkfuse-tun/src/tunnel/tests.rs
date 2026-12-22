@@ -1723,6 +1723,15 @@ impl FloodNet {
         s.ready.notify_one();
     }
 
+    /// Seals `packet` as the server would, with `flags`. The caller makes it ready.
+    fn seal(&self, flags: Flags, packet: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let session = self.0.session.lock().expect("lock");
+        let sealer = session.as_ref().expect("a session").sealer();
+        sealer.seal_flagged(Kind::Data, 0, flags, packet, &mut out).expect("seal");
+        out
+    }
+
     /// Seals `control` as the server would and makes it ready at once.
     fn push_control(&self, control: &Control) {
         let mut payload = Vec::new();
@@ -1826,15 +1835,23 @@ struct FloodRig {
 impl FloodRig {
     /// A client with one path ("home") on a flood socket, up. The clock stands still.
     async fn up() -> FloodRig {
+        // Room for everything a test sends, so no packet is lost to a full adapter queue.
+        FloodRig::up_with(1, 1 << 16).await
+    }
+
+    /// Like `up`, with `links` paths, and a queue of `queue` packets to the adapter. The paths
+    /// read the same datagrams: when both wait, the one that waits longer gets the next.
+    async fn up_with(links: u8, queue: usize) -> FloodRig {
         let frozen = freeze();
         let server_key = StaticKeypair::generate();
         let client_key = StaticKeypair::generate();
         let table = Arc::new(LinkTable::new(Config::default()));
-        table.add_static("home", LinkKind::Ethernet, LinkAddrs { v4: Some(HOME), v6: None }, 10);
+        for (name, ip) in [("home", HOME), ("second", PHONE)].into_iter().take(links.into()) {
+            table.add_static(name, LinkKind::Ethernet, LinkAddrs { v4: Some(ip), v6: None }, 10);
+        }
         let counters = Arc::new(TunnelCounters::default());
         let net = FloodNet::new(&server_key, &client_key, counters.clone());
-        // Room for everything a test sends, so no packet is lost to a full adapter queue.
-        let (to_adapter, adapter) = mpsc::channel(1 << 16);
+        let (to_adapter, adapter) = mpsc::channel(queue);
         let params = TunnelParams {
             server: "127.0.0.1:9".parse().expect("addr"),
             server_key: server_key.public,
@@ -1911,6 +1928,41 @@ async fn upload_moves_while_a_download_floods_the_client() {
     assert_eq!(r.net.waiting(), 0);
     assert_eq!(Instant::now(), start);
     assert!(r.client.is_up());
+}
+
+/// The longest release of the reorder buffer (`MAX_HELD` packets) fits in the queue to the
+/// adapter, with room for what comes right after it.
+#[tokio::test(start_paused = true)]
+async fn a_full_release_reaches_the_adapter() {
+    let mut r = FloodRig::up_with(2, DOWN_QUEUE).await;
+    r.net.push_control(&Control::Hello { features: Features::ALL_08 });
+    r.yield_until(|_| false).await;
+    // Bonded data on both paths: from now on a bonded packet waits for a lower counter.
+    let down = |seq: usize| flow_down(u32::try_from(seq).expect("seq"), 200);
+    for seq in [0, 1] {
+        r.net.push_raw(vec![r.net.seal(Flags::BONDED, &down(seq))]);
+        r.yield_until(|_| false).await;
+    }
+    // Packet 2 is missing, and as many as the buffer holds come after it.
+    let missing = r.net.seal(Flags::BONDED, &down(2));
+    let held: Vec<_> = (3..3 + MAX_HELD).map(|seq| r.net.seal(Flags::BONDED, &down(seq))).collect();
+    r.net.push_raw(held);
+    assert!(r.yield_until(|r| r.net.waiting() == 0).await, "not all read");
+    r.yield_until(|_| false).await;
+    assert_eq!(r.adapter.len(), 2, "the others wait");
+    // It comes, with 1,000 plain packets behind it. The adapter takes nothing meanwhile.
+    let last = 3 + MAX_HELD + 1000;
+    let mut rest = vec![missing];
+    rest.extend((3 + MAX_HELD..last).map(|seq| r.net.seal(Flags::NONE, &down(seq))));
+    r.net.push_raw(rest);
+    assert!(r.yield_until(|r| r.net.waiting() == 0).await, "not all read");
+    r.yield_until(|_| false).await;
+    let mut got = Vec::new();
+    while let Ok(p) = r.adapter.try_recv() {
+        got.push(udp_seq(&p) as usize);
+    }
+    assert_eq!(got.len(), last, "some were dropped");
+    assert!(got.iter().copied().eq(0..last), "in order");
 }
 
 #[tokio::test(start_paused = true)]

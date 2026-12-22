@@ -1593,7 +1593,8 @@ fn counter_limit_is_inclusive_below_and_stays_refused() {
 #[test]
 fn session_replay_counter_zero_and_window_edges() {
     let mut p = handshake(Instant::now());
-    let packets: Vec<Vec<u8>> = (0..2100u32)
+    let head = crate::replay::WINDOW as usize + 51;
+    let packets: Vec<Vec<u8>> = (0..=head)
         .map(|_| seal(&mut p.client, Kind::Data, 0, b"x"))
         .collect();
     assert!(open(&mut p.server, &packets[0]).is_ok());
@@ -1601,8 +1602,8 @@ fn session_replay_counter_zero_and_window_edges() {
         open(&mut p.server, &packets[0]),
         Err(SessionError::Replayed)
     );
-    // Head = 2099: counter 52 (= head - 2047) is the oldest accepted, once; 51 is refused.
-    assert!(open(&mut p.server, &packets[2099]).is_ok());
+    // Counter 52 (= head - (WINDOW - 1)) is the oldest accepted, once; 51 is refused.
+    assert!(open(&mut p.server, &packets[head]).is_ok());
     assert!(open(&mut p.server, &packets[52]).is_ok());
     assert_eq!(
         open(&mut p.server, &packets[52]),

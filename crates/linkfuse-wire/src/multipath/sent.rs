@@ -11,14 +11,15 @@
 //! report whose highest counter is older than what the record still holds gives no loss.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::MAX_PATHS;
-use crate::control::ReportEntry;
+use crate::control::{ReportEntry, TimedEntry};
 
 use super::rate::ReportInterval;
 
 /// The most counters kept per path.
-pub const SENT_LOG: usize = 4096;
+pub const SENT_LOG: usize = 32_768;
 
 /// What the sender sent on each path in the current session. Feed it every datagram sent
 /// (`on_sent`) and every path report from the receiver (`on_report`).
@@ -133,7 +134,20 @@ impl SentLog {
             packets,
             lost: u32::try_from(lost.saturating_sub(before)).unwrap_or(u32::MAX),
             owd_rise_us: entry.owd_rise_us,
+            span: None,
         })
+    }
+
+    /// Like `on_report`, for a report with times: the interval has the time its bytes took
+    /// (`span`), unless the receiver had none (`span_us` 0). A report that brings no new datagram
+    /// is one already taken: it gives no bytes and no time, so its speed never counts twice.
+    pub fn on_timed_report(&mut self, session: u32, e: &TimedEntry) -> Option<ReportInterval> {
+        let got = self.on_report(session, &e.entry)?;
+        if got.packets == 0 {
+            return Some(ReportInterval { bytes: 0, ..got });
+        }
+        let span = (e.span_us > 0).then(|| Duration::from_micros(u64::from(e.span_us)));
+        Some(ReportInterval { span, ..got })
     }
 }
 
@@ -204,7 +218,12 @@ mod tests {
             packets,
             lost,
             owd_rise_us: 0,
+            span: None,
         }
+    }
+
+    fn timed(entry: ReportEntry, span_us: u32) -> TimedEntry {
+        TimedEntry { entry, span_us }
     }
 
     /// Counters 0..n of session 1, even ones on path 0 and odd ones on path 1.
@@ -291,19 +310,22 @@ mod tests {
 
     #[test]
     fn the_record_is_bounded_and_stays_exact_past_its_end() {
+        // The first 1,000 counters are pushed out again.
+        let sent = SENT_LOG as u64 + 1_000;
+        let all = u32::try_from(sent).expect("fits");
         let mut log = SentLog::new();
-        for c in 0..5_000 {
+        for c in 0..sent {
             log.on_sent(1, 0, c);
         }
         assert!(log.paths.iter().all(|p| p.ring.len() <= SENT_LOG));
-        // The ring holds 904..4999; with the counters pushed out it still counts 5,000.
+        // With the counters pushed out it still counts all of them.
         assert_eq!(
-            log.on_report(1, &entry(0, 0, 4_990, 4_999)),
-            Some(interval(0, 4_990, 10))
+            log.on_report(1, &entry(0, 0, all - 10, sent - 1)),
+            Some(interval(0, all - 10, 10))
         );
         // A first report whose highest counter is older than the ring: no loss known.
         let mut log = SentLog::new();
-        for c in 0..5_000 {
+        for c in 0..sent {
             log.on_sent(1, 0, c);
         }
         assert_eq!(
@@ -312,13 +334,13 @@ mod tests {
         );
         // Once the highest counter is in the ring again, the loss is exact.
         assert_eq!(
-            log.on_report(1, &entry(0, 0, 4_997, 4_999)),
-            Some(interval(0, 4_897, 3))
+            log.on_report(1, &entry(0, 0, all - 3, sent - 1)),
+            Some(interval(0, all - 103, 3))
         );
         // A counter older than the ring, sent late, is counted without growing the ring.
         log.on_sent(1, 0, 3);
         assert_eq!(log.paths[0].ring.len(), SENT_LOG);
-        assert_eq!(log.paths[0].dropped, 5_001 - SENT_LOG as u64);
+        assert_eq!(log.paths[0].dropped, 1_001);
     }
 
     #[test]
@@ -369,6 +391,59 @@ mod tests {
             log.on_report(1, &entry(0, 0, 4, 8)),
             Some(interval(0, 1, 0))
         );
+    }
+
+    #[test]
+    fn a_timed_report_gives_the_time_its_bytes_took() {
+        let mut log = alternating(100);
+        // The receiver's first report has no time before it: no speed.
+        assert_eq!(
+            log.on_timed_report(1, &timed(entry(0, 12_500, 10, 18), 0)),
+            Some(interval(12_500, 10, 0))
+        );
+        let with_span = |i, us| {
+            Some(ReportInterval {
+                span: Some(Duration::from_micros(us)),
+                ..i
+            })
+        };
+        assert_eq!(
+            log.on_timed_report(1, &timed(entry(0, 12_500, 20, 40), 98_765)),
+            with_span(interval(12_500, 10, 1), 98_765)
+        );
+        // The next report is lost, with its bytes and its time. The one after it covers its
+        // own time only, so bytes / span is still the line's speed.
+        let got = log.on_timed_report(1, &timed(entry(0, 12_500, 40, 80), 100_000));
+        assert_eq!(got, with_span(interval(12_500, 20, 0), 100_000));
+        // A plain report never has a time.
+        assert_eq!(
+            log.on_report(1, &entry(0, 1_250, 41, 82)),
+            Some(interval(1_250, 1, 0))
+        );
+        // Another session, or a path nothing was sent on.
+        assert_eq!(log.on_timed_report(2, &timed(entry(0, 1, 50, 98), 1)), None);
+        assert_eq!(log.on_timed_report(1, &timed(entry(7, 1, 50, 98), 1)), None);
+    }
+
+    #[test]
+    fn a_repeated_or_old_timed_report_gives_no_speed_twice() {
+        let mut log = alternating(100);
+        let older = timed(entry(0, 12_500, 10, 18), 90_000);
+        let newer = timed(entry(0, 12_500, 20, 38), 100_000);
+        for report in [older, newer] {
+            let got = log.on_timed_report(1, &report).expect("new");
+            assert_eq!((got.bytes, got.packets), (12_500, 10));
+            assert!(got.span.is_some());
+        }
+        // The same one again: nothing new, so no bytes and no time.
+        assert_eq!(log.on_timed_report(1, &newer), Some(interval(0, 0, 0)));
+        // One from before: refused.
+        assert_eq!(log.on_timed_report(1, &older), None);
+        // The next one counts from the newest: its own bytes over its own time.
+        let next = timed(entry(0, 6_250, 25, 48), 50_000);
+        let got = log.on_timed_report(1, &next).expect("new");
+        assert_eq!((got.bytes, got.packets), (6_250, 5));
+        assert_eq!(got.span, Some(Duration::from_millis(50)));
     }
 
     #[test]
@@ -430,7 +505,7 @@ mod tests {
     #[test]
     fn the_interval_drives_the_path_rate() {
         use super::super::PathRate;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let t0 = Instant::now();
         let mut log = SentLog::new();

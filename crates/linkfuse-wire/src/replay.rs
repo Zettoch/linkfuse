@@ -8,7 +8,7 @@
 //! with a huge counter would move the window and make real packets look too old.
 
 /// How many counters below the highest one are still accepted (the highest included).
-pub const WINDOW: u64 = 2048;
+pub const WINDOW: u64 = 16_384;
 
 const WORDS: usize = (WINDOW / 64) as usize;
 
@@ -114,8 +114,16 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn window_is_at_least_2048() {
-        const { assert!(WINDOW >= 2048) };
+    fn the_window_holds_16_384_counters() {
+        for h in [16_383u64, 16_384, 50_000, 1 << 40] {
+            let mut w = ReplayWindow::new();
+            assert!(w.check_and_set(h));
+            assert!(w.check_and_set(h - 16_383), "the oldest counter inside {h}");
+            assert!(!w.check_and_set(h - 16_383), "and only once");
+            if let Some(below) = h.checked_sub(16_384) {
+                assert!(!w.check_and_set(below), "one below the window of {h}");
+            }
+        }
     }
 
     #[test]
@@ -123,12 +131,13 @@ mod tests {
         let mut w = ReplayWindow::new();
         assert!(w.check_and_set(0));
         assert!(!w.check_and_set(0), "duplicate of the first counter");
-        assert!(w.check_and_set(5000));
-        assert!(!w.check_and_set(5000), "duplicate of the highest");
-        // The window holds 5000 and the 2047 counters below it.
-        assert!(w.check_and_set(5000 - 2047), "oldest counter still inside");
-        assert!(!w.check_and_set(5000 - 2047), "and only once");
-        assert!(!w.check_and_set(5000 - 2048), "one below the window");
+        let h = 50_000;
+        assert!(w.check_and_set(h));
+        assert!(!w.check_and_set(h), "duplicate of the highest");
+        // The window holds the highest and the WINDOW - 1 counters below it.
+        assert!(w.check_and_set(h - (WINDOW - 1)), "oldest counter still inside");
+        assert!(!w.check_and_set(h - (WINDOW - 1)), "and only once");
+        assert!(!w.check_and_set(h - WINDOW), "one below the window");
         assert!(!w.check_and_set(0), "far too old");
         assert!(!w.check(u64::MAX), "the reserved counter");
         assert!(!w.check_and_set(u64::MAX));
@@ -146,18 +155,19 @@ mod tests {
     #[test]
     fn a_big_jump_clears_old_bits() {
         let mut w = ReplayWindow::new();
-        for c in 0..2048 {
+        for c in 0..WINDOW {
             assert!(w.check_and_set(c));
         }
         // Jump exactly one window ahead: the slots are reused for new counters.
-        assert!(w.check_and_set(4095));
-        for c in 2048..4095 {
+        let ahead = 2 * WINDOW - 1;
+        assert!(w.check_and_set(ahead));
+        for c in WINDOW..ahead {
             assert!(w.check_and_set(c), "counter {c} reuses a cleared slot");
         }
         // Jump far ahead.
         assert!(w.check_and_set(1 << 59));
         assert!(w.check_and_set((1 << 59) - 1));
-        assert!(!w.check_and_set(4095));
+        assert!(!w.check_and_set(ahead));
     }
 
     #[test]
@@ -180,8 +190,8 @@ mod tests {
 
     proptest! {
         #[test]
-        fn replay_window_accepts_reordering_within_2048(order in shuffled_in_windows()) {
-            prop_assert_eq!(order.len(), 4096);
+        fn replay_window_accepts_reordering_within_the_window(order in shuffled_in_windows()) {
+            prop_assert_eq!(order.len() as u64, 2 * WINDOW);
             let mut w = ReplayWindow::new();
             for &c in &order {
                 prop_assert!(w.check_and_set(c), "counter {} refused", c);
@@ -193,7 +203,7 @@ mod tests {
 
         #[test]
         fn never_accepts_a_counter_twice(
-            counters in proptest::collection::vec(0u64..10_000, 0..3000)
+            counters in proptest::collection::vec(0..5 * WINDOW, 0..3000)
         ) {
             let mut w = ReplayWindow::new();
             let mut seen = std::collections::HashSet::new();

@@ -2224,6 +2224,87 @@ mod batches {
         task.abort();
     }
 
+    /// The longest release of the reorder buffer (`MAX_HELD` packets) reaches the device, and so
+    /// do the plain packets that come in the same receive, right behind it.
+    #[tokio::test]
+    async fn a_full_release_of_held_uploads_is_not_dropped() {
+        test_log();
+        let keypair = StaticKeypair::generate();
+        let server = keypair.public;
+        let client = StaticKeypair::generate();
+        let net = FakeNet::new(64);
+        let device = Arc::new(BusyDevice::default());
+        let cfg = ServerConfig {
+            listen: A,
+            keypair,
+            client: client.public,
+            client_inner: DEFAULT_CLIENT_INNER,
+            pinger: None,
+        };
+        let (socket, sender) = fake_sockets(&net);
+        // The server's clock stands still, so no hold runs out.
+        let start = Instant::now();
+        let clock: Clock = Arc::new(move || start);
+        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
+        let (init, init_msg) = Initiator::new(&client, &server, start).expect("init");
+        net.push_one(A, &init_msg);
+        let sent = net.wait_sent(1, ARRIVE).await;
+        let mut s = init.finish(&sent[0].1).expect("the handshake finishes");
+        let mut hello = Vec::new();
+        Control::Hello {
+            features: Features::ALL_08,
+        }
+        .encode(&mut hello);
+        net.push_one(A, &sealed(&mut s, Kind::Control, 0, &hello));
+        net.wait_sent(2, ARRIVE).await;
+
+        let data = |i: usize, path, flags| {
+            let mut p = ipv4_from(CLIENT_IP, 200, 0);
+            p[198..].copy_from_slice(&u16::try_from(i).expect("number").to_be_bytes());
+            let mut out = Vec::new();
+            s.sealer()
+                .seal_flagged(Kind::Data, path, flags, &p, &mut out)
+                .expect("seal");
+            out
+        };
+        let written = || device.numbers.lock().expect("lock").len();
+        // Bonded data on both paths: from now on a bonded upload waits for a lower counter.
+        net.push([
+            msg(A, data(0, 0, Flags::BONDED)),
+            msg(B, data(1, 1, Flags::BONDED)),
+        ]);
+        // Upload 2 is missing, and as many as the buffer holds come after it.
+        let missing = data(2, 0, Flags::BONDED);
+        let held: Vec<FakeMsg> = (3..3 + MAX_HELD)
+            .map(|i| msg(A, data(i, 0, Flags::BONDED)))
+            .collect();
+        net.push(held);
+        // An answered keepalive: the server has handled all of them.
+        let mut keepalive = Vec::new();
+        s.sealer()
+            .seal_flagged(Kind::Keepalive, 0, Flags::NONE, b"k", &mut keepalive)
+            .expect("seal");
+        net.push_one(A, &keepalive);
+        net.wait_sent(3, ARRIVE).await;
+        wait_until("the first two were written", || written() >= 2).await;
+        assert_eq!(written(), 2, "the others wait");
+
+        // It comes, with plain uploads behind it: the rest of its receive and two more.
+        let count = 3 + MAX_HELD + 3 * BATCH - 1;
+        let mut rest = vec![msg(A, missing)];
+        rest.extend((3 + MAX_HELD..count).map(|i| msg(A, data(i, 0, Flags::NONE))));
+        net.push(rest);
+        wait_until("the last packet was written", || {
+            let numbers = device.numbers.lock().expect("lock");
+            numbers.last().is_some_and(|&n| usize::from(n) == count - 1)
+        })
+        .await;
+        let numbers = device.numbers.lock().expect("lock").clone();
+        assert_eq!(numbers.len(), count, "some were dropped");
+        assert!(numbers.iter().map(|&n| usize::from(n)).eq(0..count), "in order");
+        task.abort();
+    }
+
     /// A device whose first write never ends.
     #[derive(Default)]
     struct StuckDevice {
@@ -4244,6 +4325,7 @@ mod features {
             packets: 100,
             lost: 0,
             owd_rise_us: 6_000,
+            span: None,
         };
         rate.on_report(&full, b.start + ms(100));
         assert!(rate.is_found());

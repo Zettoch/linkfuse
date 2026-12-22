@@ -463,6 +463,7 @@ mod tests {
             packets: u32::try_from(bytes / 1400).unwrap_or(u32::MAX),
             lost: 0,
             owd_rise_us,
+            span: None,
         }
     }
 

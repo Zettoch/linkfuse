@@ -21,4 +21,4 @@ use std::time::Duration;
 pub const MAX_HOLD: Duration = Duration::from_millis(100);
 
 /// The most bonded packets one session holds for reordering. Over it, the oldest are released.
-pub const MAX_HELD: usize = 1024;
+pub const MAX_HELD: usize = 8_192;

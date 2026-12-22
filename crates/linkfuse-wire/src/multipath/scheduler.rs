@@ -974,6 +974,7 @@ mod tests {
             packets: 50,
             lost,
             owd_rise_us: 0,
+            span: None,
         };
         let mut now = t;
         let mut full = false;
@@ -1725,6 +1726,7 @@ mod tests {
                 packets: (got[1].min(line) / 1400) as u32,
                 lost: 0,
                 owd_rise_us: if got[1] > line { 10_000 } else { 0 },
+                span: None,
             };
             s.on_report(1, &report, now + 100 * MS);
             for (all, n) in sent.iter_mut().zip(got) {
@@ -1769,7 +1771,7 @@ mod tests {
                 s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
                 let light = run(&mut s, t0, 100 * MS, 2 * MBIT, 1400, Flags::BONDED)[1];
                 let packets = (light / 1400) as u32 - lost;
-                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us };
+                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us, span: None };
                 s.on_report(1, &report, start);
                 run_on_line(&mut s, start, 40, 60 * MBIT, line_bps)[2]
             };
@@ -1828,6 +1830,7 @@ mod tests {
                         packets,
                         lost: 0,
                         owd_rise_us: queued.as_micros() as u32,
+                        span: None,
                     };
                     s.on_report(line as u8 + 1, &report, now);
                 }
@@ -1861,7 +1864,7 @@ mod tests {
                 let light = run(&mut s, now, 100 * MS, 2 * MBIT, 1400, Flags::BONDED)[1];
                 now += 100 * MS;
                 let packets = (light / 1400) as u32 - lost;
-                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us };
+                let report = ReportInterval { bytes: u64::from(packets) * 1400, packets, lost, owd_rise_us, span: None };
                 s.on_report(1, &report, now);
             }
             let sent = run_on_line(&mut s, now, 40, 60 * MBIT, 100 * MBIT);
@@ -2168,6 +2171,7 @@ mod tests {
             packets: u32::try_from(bytes / 1400).expect("fits"),
             lost: 0,
             owd_rise_us,
+            span: None,
         }
     }
 

@@ -10,7 +10,7 @@ use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
 use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
 use crate::strong_host::{self, CloseOnDrop, HostNotes, Notice, StrongHost};
-use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
+use crate::tunnel::{DOWN_QUEUE, StartClient, TunnelClient, TunnelCounters, TunnelSlot};
 use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_GUID, ADAPTER_NAME, SystemError, address, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
@@ -212,7 +212,7 @@ async fn start_tunnel(
     // client's server (see `set_on_start` below).
     let server = setup.server.or(setup.params.as_ref().map(|p| p.server)).and_then(datapath::v4_of);
     // One channel for every client the slot runs, so the downstream task stays.
-    let (down_tx, down_rx) = mpsc::channel(PIPE_DEPTH);
+    let (down_tx, down_rx) = mpsc::channel(DOWN_QUEUE);
     let start_table = Arc::clone(table);
     let options = Arc::clone(&setup.client_options);
     let start: StartClient = Box::new(move |params, counters| {

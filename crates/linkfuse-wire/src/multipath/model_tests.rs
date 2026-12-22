@@ -342,6 +342,7 @@ fn run(mut load: Load, phone: &Phone, warm_up: f64, seconds: f64) -> Carried {
                     packets: *packets + 1,
                     lost: *lost,
                     owd_rise_us: (rise * 1000.0) as u32,
+                    span: None,
                 };
                 coming.push_back((now + RTT / 2.0, line as u8, report));
                 reports[line] = (0, 0, f64::MAX);

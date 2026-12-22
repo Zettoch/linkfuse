@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 
 use linkfuse_core::{LinkTable, Treatment};
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
+use linkfuse_wire::multipath::MAX_HELD;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -97,6 +98,12 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Packets waiting to go into the tunnel. More are dropped, like on a full link.
 const UP_QUEUE: usize = 1024;
+
+/// The size of the queue from the tunnel to the adapter: one full release of the reorder buffer
+/// (`MAX_HELD` packets come out at once when a gap is filled or given up), and 1,024 more for
+/// what comes around it. More are dropped, like on a full link. The queue takes memory only for
+/// the packets in it.
+pub(crate) const DOWN_QUEUE: usize = MAX_HELD + 1024;
 
 /// What the tunnel client needs to reach the server.
 pub struct TunnelParams {

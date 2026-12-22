@@ -128,7 +128,14 @@ const HELD_MAX: usize = DEVICE_BUFFERS - MAX_READ_BATCH;
 /// The buffers for packets that wait for the device writer. When all of them are in use, a
 /// packet for the device is dropped, as a full network queue does. The loop lets the writer
 /// catch up (`writer_catch_up`), so that only happens while the device itself is slow.
+/// Packets the reorder buffer releases may wait beside them, in their own buffers
+/// (`WRITE_QUEUE`).
 const WRITE_BUFFERS: usize = 256;
+
+/// The most packets that wait for the device writer: one full release of the reorder buffer
+/// comes at once, and there is always room for all `WRITE_BUFFERS` besides it. The queue takes
+/// memory only for the packets in it.
+const WRITE_QUEUE: usize = MAX_HELD + 2 * WRITE_BUFFERS;
 
 /// How often expired sessions are dropped when there is no traffic.
 const TICK: Duration = Duration::from_secs(1);
@@ -153,10 +160,10 @@ const HELLO_LEN: usize = HEADER_LEN + 2 + TAG_LEN;
 /// How many delivered copies are remembered, so the second copy of each can be counted.
 const SEEN_COPIES: usize = 64;
 
-/// The most empty buffers kept for packets that go into the reorder buffer: as many as it
-/// holds, so a full buffer needs no new allocation once it has been full before. At most
-/// `MAX_HELD` buffers of `MAX_DATAGRAM` bytes, about 1.5 MB.
-const SPARES: usize = MAX_HELD;
+/// The most empty buffers kept for packets that go into the reorder buffer: 1,024 of
+/// `MAX_DATAGRAM` bytes, about 1.5 MB. The buffer can hold more (`MAX_HELD`). The others are
+/// allocated when they are needed and freed after, so an idle server doesn't keep them.
+const SPARES: usize = 1024;
 
 /// The most messages from the upload loop that wait for the download loop (`Feedback`). More
 /// are dropped: a report or a count is missed, nothing else.
@@ -670,12 +677,15 @@ async fn next_feedback(feedback: &mut Option<mpsc::Receiver<Feedback>>) -> Feedb
 }
 
 // The bound behind `writer_catch_up`: a queue under `BATCH`, the writer's own batch, and one
-// more batch from the socket always fit.
+// more batch from the socket always fit. So does a full release (`DeviceWriter::push_released`),
+// which leaves `BATCH` buffers and room for `WRITE_BUFFERS` in the queue.
 const _: () = assert!(WRITE_BUFFERS >= 3 * BATCH);
+const _: () = assert!(WRITE_QUEUE > MAX_HELD + 2 * BATCH + WRITE_BUFFERS);
 
 /// Yields until the writer has fewer than `BATCH` packets queued, as long as it can run. The
-/// writer holds at most `BATCH` packets besides its queue, and one batch adds at most `BATCH`,
-/// so the next batch always finds a free buffer.
+/// writer holds at most `BATCH` packets besides its queue, and one batch adds at most `BATCH`
+/// (and what the reorder buffer releases, in its own buffers), so the next batch always finds a
+/// free buffer.
 ///
 /// The runtime has one thread. Two yields in a row run every task that was ready: the first
 /// may wake this task before others that yielded with it, and the second lets those run. So
@@ -823,7 +833,7 @@ async fn read_device<D: PacketDevice>(
 }
 
 /// The task that writes packets to the device, in order, and its fixed set of
-/// `WRITE_BUFFERS` buffers.
+/// `WRITE_BUFFERS` buffers. A long release of the reorder buffer adds more for a moment.
 struct DeviceWriter {
     queue: mpsc::Sender<Vec<u8>>,
     free: mpsc::Receiver<Vec<u8>>,
@@ -835,8 +845,8 @@ struct DeviceWriter {
 
 impl DeviceWriter {
     fn spawn<D: PacketDevice + 'static>(dev: Arc<D>) -> DeviceWriter {
-        // Both channels hold every buffer at once, so sends to them never wait.
-        let (queue, queue_rx) = mpsc::channel(WRITE_BUFFERS);
+        // Both channels hold every buffer of the set at once, so sends to them never wait.
+        let (queue, queue_rx) = mpsc::channel(WRITE_QUEUE);
         let (free_tx, free) = mpsc::channel(WRITE_BUFFERS);
         for _ in 0..WRITE_BUFFERS {
             let _ = free_tx.try_send(Vec::with_capacity(MAX_DATAGRAM));
@@ -877,6 +887,23 @@ impl DeviceWriter {
             .map_err(|_| io::Error::other("the device writer stopped"))
     }
 
+    /// `push` for a packet that the reorder buffer released: up to `MAX_HELD` of them come at
+    /// once, far more than the set has buffers. When few are left, the packet goes in its own
+    /// buffer, which is freed after the write, and `packet` is left empty. So the last `BATCH`
+    /// buffers stay for the other packets of the batch, and the queue keeps room for the set.
+    fn push_released(&mut self, packet: &mut Vec<u8>) -> io::Result<()> {
+        if self.free.len() > BATCH || self.queue.is_closed() {
+            return self.push(packet);
+        }
+        if self.queue.capacity() <= WRITE_BUFFERS {
+            debug!("dropped a released packet for the device: its queue is full");
+            return Ok(());
+        }
+        self.queue
+            .try_send(std::mem::take(packet))
+            .map_err(|_| io::Error::other("the device writer stopped"))
+    }
+
     /// The packets in the queue that the writer has not taken yet.
     fn queued(&self) -> usize {
         self.queue.max_capacity() - self.queue.capacity()
@@ -899,7 +926,8 @@ async fn write_device<D: PacketDevice>(
             if let Err(e) = dev.send(&packet).await {
                 debug!(error = %e, "could not write a packet to the device");
             }
-            // The channel has room for every buffer.
+            // The channel has room for every buffer of the set. When it is full, this one came
+            // on top of the set (`push_released`) and is freed.
             let _ = free.try_send(packet);
         }
     }
@@ -925,12 +953,12 @@ fn to_device(server: &mut Server, writer: &mut DeviceWriter, action: &Action) ->
         // Taken out and put back, so the list keeps its room.
         let mut released = std::mem::take(&mut server.released);
         for mut packet in released.drain(..) {
-            if let Err(e) = writer.push(&mut packet) {
+            if let Err(e) = writer.push_released(&mut packet) {
                 result = Err(e);
             }
             // `packet` is an empty buffer of the writer's set now (or the dropped packet):
-            // the next packet that is held goes into it.
-            if server.spares.len() < SPARES {
+            // the next packet that is held goes into it. No buffer: it went to the writer.
+            if packet.capacity() > 0 && server.spares.len() < SPARES {
                 packet.clear();
                 server.spares.push(packet);
             }
@@ -1515,6 +1543,10 @@ impl Server {
             }
             Control::MeasureResult { .. } => {
                 debug!("ignored a measure result: only the server sends them");
+                Action::Nothing
+            }
+            Control::TimedReport(_) => {
+                debug!("dropped a timed path report: this server does not offer them");
                 Action::Nothing
             }
         }

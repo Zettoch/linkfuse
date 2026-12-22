@@ -63,6 +63,8 @@ pub struct ReorderBuffer {
     held: usize,
     /// The two paths that bonded data came on last, and when. The last one is first.
     paths: [Option<(u8, Instant)>; 2],
+    /// See `late`.
+    late: u64,
 }
 
 impl std::fmt::Debug for ReorderBuffer {
@@ -89,7 +91,14 @@ impl ReorderBuffer {
             order: VecDeque::new(),
             held: 0,
             paths: [None; 2],
+            late: 0,
         }
+    }
+
+    /// How many packets came late since `new`: their counter was released or given up already.
+    /// `reset` keeps the count.
+    pub fn late(&self) -> u64 {
+        self.late
     }
 
     /// Sets how long a bonded packet waits for a gap below it, at most `max_hold`. Packets
@@ -122,7 +131,12 @@ impl ReorderBuffer {
         }
         match self.index(counter, out) {
             // Late: its counter was released or given up already.
-            None => out.push(packet),
+            None => {
+                if counter < self.base {
+                    self.late += 1;
+                }
+                out.push(packet);
+            }
             Some(i) => {
                 let slot = self.slot_mut(i);
                 let missing = matches!(slot, Slot::Missing);
@@ -461,6 +475,29 @@ mod tests {
         assert_eq!(take(&mut out), vec![0]);
         b.push(4, 0, Flags::BONDED, pkt(4), t0 + 60 * MS, &mut out);
         assert_eq!(take(&mut out), vec![4]);
+    }
+
+    #[test]
+    fn late_packets_are_counted() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        b.push(0, 0, Flags::BONDED, pkt(0), t0, &mut out);
+        b.push(2, 1, Flags::BONDED, pkt(2), t0, &mut out);
+        assert_eq!(take(&mut out), vec![0]);
+        b.poll(t0 + MAX_HOLD, &mut out);
+        assert_eq!(take(&mut out), vec![2]);
+        assert_eq!(b.late(), 0);
+        b.push(1, 0, Flags::BONDED, pkt(1), t0 + MAX_HOLD, &mut out);
+        assert_eq!(take(&mut out), vec![1], "still delivered");
+        assert_eq!(b.late(), 1);
+        // A late note is not a packet.
+        b.note(1, t0 + MAX_HOLD, &mut out);
+        assert_eq!(b.late(), 1);
+        // The count goes on in the next session.
+        b.flush(&mut out);
+        b.reset();
+        assert_eq!(b.late(), 1);
     }
 
     #[test]

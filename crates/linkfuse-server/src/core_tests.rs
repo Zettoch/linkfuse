@@ -4471,20 +4471,27 @@ mod features {
         let client = async {
             let start = Instant::now();
             let (mut packets, mut highest, mut bytes) = (0u32, 0u64, 0u64);
+            // What came between the 4th and the 6th report, and when those two went.
             let mut late_bytes = 0u64;
+            let (mut late_from, mut late_until) = (start, start);
             let mut reports = 0u32;
-            let mut next_report = start + ms(100);
+            let mut last_report = start;
             let mut buf = vec![0u8; 2048];
             let mut plain = Vec::new();
             let waited = loop {
                 let now = Instant::now();
-                if now >= next_report {
-                    // Two rising reports set the limit at 0.8 times the 4 Mbit/s claimed;
-                    // then no rise, so it climbs 6 % per report.
+                if now >= last_report + ms(100) {
+                    // As the tunnel client does, the next report comes 100 ms after this one,
+                    // also when this one is late. Two at once (a catch-up on a busy machine)
+                    // make the second one's interval a moment with a packet or two: not busy,
+                    // so the two rising reports set no limit.
+                    // Two rising reports set the limit at about 0.8 times the 4 Mbit/s claimed
+                    // (500 bytes per ms); then no rise, so it climbs 6 % per report.
+                    let line = (now.duration_since(last_report).as_secs_f64() * 500_000.0) as u64;
                     let rise = if reports < 2 { 20_000 } else { 0 };
                     let entry = ReportEntry {
                         path: 0,
-                        bytes: bytes.min(50_000),
+                        bytes: bytes.min(line),
                         packets,
                         highest,
                         owd_rise_us: rise,
@@ -4494,13 +4501,17 @@ mod features {
                     h.send(&sock, &mut s, Kind::Control, 0, &payload).await;
                     reports += 1;
                     bytes = 0;
-                    next_report += ms(100);
+                    last_report = now;
+                    if reports == 4 {
+                        late_from = now;
+                    }
                     if reports == 6 {
+                        late_until = now;
                         *asked.lock().expect("lock") = Some(Instant::now());
                     }
                 }
                 assert!(now < start + Duration::from_secs(5), "the interactive packet never came");
-                let wait = next_report.saturating_duration_since(now);
+                let wait = (last_report + ms(100)).saturating_duration_since(now);
                 let Ok(Ok((n, _))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await
                 else {
                     continue;
@@ -4523,12 +4534,13 @@ mod features {
                 }
             };
             stop.store(true, Ordering::SeqCst);
-            (waited, late_bytes)
+            (waited, late_bytes, late_until.duration_since(late_from))
         };
-        let ((waited, late_bytes), ()) = tokio::join!(client, flood);
+        let ((waited, late_bytes, late), ()) = tokio::join!(client, flood);
         // The limit binds: far less than the flood got through before the interactive packet.
-        let late_bps = late_bytes * 8 * 5;
-        assert!(late_bps < 10_000_000, "{late_bps} bit/s delivered: no limit");
+        // Over the time those reports really took (at least 200 ms): a late one makes it longer.
+        let late_bps = late_bytes as f64 * 8.0 / late.as_secs_f64();
+        assert!(late_bps < 10e6, "{late_bps:.0} bit/s delivered over {late:?}: no limit");
         // Real time: a bound well above the few ms it takes, for slow CI machines. Before the
         // bound on held bulk it waited 1.1 s.
         assert!(waited < ms(150), "the interactive packet waited {waited:?}");

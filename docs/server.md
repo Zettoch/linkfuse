@@ -250,6 +250,10 @@ from the source to a package, or back, the same way. Check the version with
 `linkfuse-server version` (0.8.1 and newer). The key and the config are kept, so you
 don't pair the PC again.
 
+**From 0.8.1 to 0.8.2.** Worth it if you use bonding: when a connection dies, bonded uploads now
+stay in order. The install script also checks more, and may refuse a folder it took before (see
+[Install](#install)). You can update the PC or the server first.
+
 **From 0.8.0 to 0.8.1.** Only the way to install is new, and the command `linkfuse-server
 version`. The server needs no update, but a package is the easier way from now on.
 

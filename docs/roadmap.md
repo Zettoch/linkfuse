@@ -431,6 +431,7 @@ measured route changes.
 
 - *Check for updates* in the window's settings: asks GitHub when clicked, and gives the link.
 - Copy and paste in the window reach Windows' clipboard.
+- Bonded packets stay in order when a connection falls silent.
 - The server's install script checks who can change the package and which processor it is for.
 
 ## 0.9: a faster tunnel

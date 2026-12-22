@@ -24,6 +24,11 @@ an older 0.8 server work together, and the other way round.
 - **Copy and paste in the window.** The *Copy* buttons (the log, this PC's key) and Ctrl+C never
   reached Windows' clipboard, and Ctrl+V pasted nothing from other programs, so the server's key
   had to be typed. This was so since the first version of the window.
+- **Bonded packets stay in order when a connection falls silent.** About a second after one of
+  two bonded connections died, a few packets could come out in the wrong order, once. Nothing was
+  lost, but a download or upload could slow down for a moment. For uploads the fix is in the
+  server, so [update it](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#update)
+  too.
 
 ## 0.8.1 (2026-12-22)
 

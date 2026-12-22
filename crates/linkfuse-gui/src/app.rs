@@ -19,6 +19,7 @@ use crate::logbuf::LogLines;
 use crate::setup::{self, Check, CheckUpdate, FinishStep, Setup};
 use crate::theme::{self, *};
 use crate::tray::{Tray, TrayAction, TrayInput, TrayModel, connection_items};
+use crate::update::UpdateCheck;
 use crate::widgets::{self, ButtonStyle};
 use anyhow::Context as _;
 use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, pos2, vec2};
@@ -397,6 +398,8 @@ pub struct LinkFuseApp {
     autostart_message: Option<(bool, String)>,
     /// A check or change of "Start when I log in" under way.
     autostart_job: Option<Receiver<AutostartDone>>,
+    /// *Check for updates* on the Settings screen.
+    update: UpdateCheck,
     /// A look at which connections Windows marks as metered (and phones), for the caps card.
     metered_job: Option<Receiver<Vec<(String, CapReason)>>>,
     /// The running LinkFuse's connections when the last metered job started (see `link_set`).
@@ -505,6 +508,7 @@ impl LinkFuseApp {
             autostart: None,
             autostart_message: None,
             autostart_job: None,
+            update: UpdateCheck::default(),
             metered_job: None,
             metered_seen: Vec::new(),
             setup_job: None,
@@ -1189,6 +1193,7 @@ impl eframe::App for LinkFuseApp {
         self.poll_windows_user();
         self.poll_autostart_job(ctx);
         self.poll_metered_job();
+        self.update.poll();
         self.poll_setup_job();
         self.take_cap_moves();
         if self.tray.is_some() {

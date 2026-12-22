@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Check for updates** under *Settings → App*, next to LinkFuse's version. It asks GitHub for the
+  newest version, only when you click, and gives you the link to its download page. It downloads
+  and installs nothing.
+
 ## 0.8.1 (2026-12-22)
 
 LinkFuse comes ready to download: no Rust and no build any more, on Windows and on the server.

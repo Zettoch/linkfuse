@@ -74,10 +74,8 @@ behind to find out why.
 
 ### Deferred
 
-- **Update check**: only useful once there is a public download (a GitHub release), so it is left
-  out until then. With public releases: a *Check for updates* button
-  that asks only when clicked and opens the release page. It never downloads or installs
-  anything by itself.
+- **Update check**: only useful once there is a public download (a GitHub release), so it was
+  left out until then. Done in 0.8.2.
 
 ## 0.5: the phone as a backup (released 2026-11-13)
 
@@ -427,7 +425,7 @@ measured route changes.
   tag, with `SHA256SUMS`, attestations and the licence texts of the crates. The server installs
   from its package without Rust.
 - Next for the downloads: a code signature for the Windows programs (SignPath's free plan for
-  open-source projects), a check for updates in the app, and winget.
+  open-source projects), and winget. A check for updates in the app came in 0.8.2.
 
 ## 0.9: a faster tunnel
 

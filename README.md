@@ -208,6 +208,13 @@ reported. Turn them off under *Settings → App* or in the tray menu (at once, n
 switching them back on shows one notification to confirm. With `linkfuse.png` installed, they
 carry the LinkFuse icon.
 
+**Check for updates**, under *Settings → App*, next to LinkFuse's version, asks GitHub which
+version is the newest. When there is a newer one, *Copy link* copies the address of its download
+page for your browser. LinkFuse doesn't open the browser itself: it runs as administrator, and so
+might the browser. It never checks by itself, and never downloads or installs anything. The check
+is one HTTPS request to github.com, made by Windows' own `curl.exe`. It holds nothing about you or
+your PC; like any website, GitHub sees your public IP address.
+
 **LinkFuse lives next to the clock.** Closing the window (X) only hides it; LinkFuse keeps
 running. The tray icon is the LinkFuse mark: green while LinkFuse runs, amber while it starts or
 stops, and white (dark taskbar) or grey (light taskbar) when it's stopped; it follows the
@@ -973,9 +980,11 @@ Found a security problem? Please report it privately: see [SECURITY.md](SECURITY
   (request smuggling), SOCKS5 fields are length-checked, and there are handshake, connect,
   overall-dial and idle timeouts plus a connection cap.
 - **The window runs as administrator** (for whole-system mode), so it is kept simple: egui draws
-  everything itself, with no web engine, scripting or plugins. Its only network use of its own
-  is in the [first-run setup](#first-run-setup): one public-IP lookup per connection, the same
-  one LinkFuse makes for its [shared-line warning](#how-it-works). It reads and writes only
+  everything itself, with no web engine, scripting or plugins. Its own network use is one
+  public-IP lookup per connection in the [first-run setup](#first-run-setup), the same one
+  LinkFuse makes for its [shared-line warning](#how-it-works), and one request to github.com
+  each time you click *Check for updates*. From GitHub's answer it takes only a version number,
+  and only when the answer is exactly the address of a LinkFuse release. It reads and writes only
   `%APPDATA%\LinkFuse\` (settings, usage and its history, the tunnel key, the routes learned for
   games) and `%LOCALAPPDATA%\LinkFuse\` (its log,
   a lock file that keeps it to one window), never a file in the current folder, and writes the
@@ -983,11 +992,13 @@ Found a security problem? Please report it privately: see [SECURITY.md](SECURITY
   notifications it registers the name "LinkFuse" and its icon under
   `HKCU\Software\Classes\AppUserModelId\LinkFuse.App` (and removes the older
   `LinkFuse.LinkFuse`, which had no icon). The Windows tools it runs (netsh,
-  schtasks, whoami, reg) are started by full path, with fixed arguments, from the system folder
+  schtasks, whoami, reg, curl) are started by full path, with fixed arguments, from the system folder
   that Windows itself reports. The `SystemRoot` environment variable isn't trusted for that: a
   program running as you can change it for programs you later start as administrator. whoami
   runs on a thread of its own, never the window's, and is stopped if it doesn't answer within
-  5 seconds; the answer then counts as unknown (not administrator, no user).
+  5 seconds; the answer then counts as unknown (not administrator, no user). curl, which asks
+  GitHub for the newest version, gets none of your environment variables and reads no settings
+  file, so a program running as you can't give it a proxy or a certificate of its own that way.
 - Logs never contain URLs. Only host:port appears, and only at debug level.
 - Dependencies are few, come only from crates.io, and are pinned in `Cargo.lock`. Before each
   release, run:
@@ -1021,10 +1032,11 @@ Done:
 6. ✅ Clean-up: IPv6 sites connect at once, and small fixes from the 0.7 reviews (0.7.1)
 7. ✅ Bonding, game routes and traffic priority, through the same server (0.8)
 8. ✅ Ready-made downloads for Windows and the server (0.8.1)
+9. ✅ A check for updates, only when you click (0.8.2)
 
 Planned:
 
-- A code signature for the Windows programs, a check for updates, and winget
+- A code signature for the Windows programs, and winget
 - 0.9: a faster tunnel
 - 1.0: polish, optimisation from real use, and a full review and security audit
 - Android app (VpnService + Wi-Fi + cellular)

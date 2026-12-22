@@ -6,6 +6,7 @@ use super::{LinkFuseApp, SettingsForm, link_set, tunnel_card};
 use crate::autostart;
 use crate::controller::{Phase, lock};
 use crate::theme::*;
+use crate::update::{self, Outcome, UpdateCheck};
 use crate::widgets::{self, ButtonStyle, Tone};
 use eframe::egui::{Align, Id, Layout, RichText, Ui};
 use linkfuse_core::config::{DataSaver, Ipv6Mode, MAX_DATA_CAP_MIB};
@@ -131,6 +132,7 @@ impl LinkFuseApp {
         let autostart_busy = self.autostart_job.is_some();
         let autostart_message = self.autostart_message.clone();
         let mut autostart_click = None;
+        let mut update_click = UpdateClick::None;
         let mut reload = false;
         // The tunnel needs whole-system mode: the mode running now, else the one chosen.
         let (system, tunnel_problem, apply_error, tunnel_live) = {
@@ -191,6 +193,8 @@ impl LinkFuseApp {
                         ui.add_space(6.0);
                         widgets::banner(ui, if *ok { Tone::Success } else { Tone::Error }, text, 1.0);
                     }
+                    ui.add_space(6.0);
+                    update_click = update_row(ui, &self.update);
                 });
             }
             ui.add_space(GAP * 2.0);
@@ -204,6 +208,17 @@ impl LinkFuseApp {
         if let Some(on) = autostart_click {
             self.autostart_message = None;
             self.start_autostart_job(&ctx, Some(on));
+        }
+        match update_click {
+            UpdateClick::None => {}
+            UpdateClick::Check => {
+                let ctx = ctx.clone();
+                self.update.start(update::check_now, move || ctx.request_repaint());
+            }
+            UpdateClick::Copy => {
+                ctx.copy_text(update::LATEST_URL.to_owned());
+                self.update.copied = true;
+            }
         }
     }
 }
@@ -380,9 +395,55 @@ pub(super) fn startup_row(ui: &mut Ui, status: Option<&autostart::Status>, busy:
     clicked
 }
 
+/// What was clicked in [`update_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateClick {
+    None,
+    Check,
+    Copy,
+}
+
+/// This program's version with *Check for updates*, and below it what the last check found.
+fn update_row(ui: &mut Ui, check: &UpdateCheck) -> UpdateClick {
+    let mut clicked = UpdateClick::None;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(format!("LinkFuse {}", update::this_version())).color(TEXT));
+            ui.label(RichText::new("Asks GitHub only when you click.").small().color(TEXT_FAINT));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let text = if check.checking() { "Checking…" } else { "Check for updates" };
+            if widgets::button(ui, text, ButtonStyle::Secondary, !check.checking()).clicked() {
+                clicked = UpdateClick::Check;
+            }
+        });
+    });
+    let Some(result) = &check.result else { return clicked };
+    let tone = match result {
+        Outcome::Newest => Tone::Success,
+        Outcome::Newer(_) => Tone::Info,
+        Outcome::Failed(_) => Tone::Error,
+    };
+    ui.add_space(6.0);
+    widgets::banner(ui, tone, &result.message(), 1.0);
+    if matches!(result, Outcome::Newer(_)) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Open this page in your browser to download it:").small().color(TEXT_FAINT));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(update::LATEST_URL).font(mono(13.0)).color(TEXT));
+            let text = if check.copied { "Copied" } else { "Copy link" };
+            if widgets::button(ui, text, ButtonStyle::Secondary, true).clicked() {
+                clicked = UpdateClick::Copy;
+            }
+        });
+    }
+    clicked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::Version;
     use eframe::egui;
     use linkfuse_engine::settings::Settings;
 
@@ -390,6 +451,114 @@ mod tests {
     fn suggestion_text_names_the_reason() {
         assert_eq!(suggestion_text(CapReason::Metered), "Windows marks this connection as metered.");
         assert_eq!(suggestion_text(CapReason::Phone), "Looks like phone USB tethering.");
+    }
+
+    /// Draws the update row at the smallest window's width and clicks the text `click` in it.
+    /// Returns the texts drawn, with their places, and what the click gave.
+    fn draw_update_row(check: &UpdateCheck, click: Option<&str>) -> (Vec<(String, egui::Rect)>, UpdateClick) {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        let mut clicked = UpdateClick::None;
+        // Two frames to settle, then the pointer moves there, presses and releases.
+        for frame in 0..5 {
+            let at = click.and_then(|t| texts.iter().find(|(s, _)| s == t)).map(|(_, r)| r.center());
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let events = match (frame, at) {
+                (2, Some(pos)) => vec![egui::Event::PointerMoved(pos)],
+                (3, Some(pos)) => vec![button(pos, true)],
+                (4, Some(pos)) => vec![button(pos, false)],
+                _ => Vec::new(),
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ROW_WIDTH, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let now = update_row(ui, check);
+                if now != UpdateClick::None {
+                    clicked = now;
+                }
+            });
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().all(|(_, r)| r.max.x <= ROW_WIDTH), "inside the card: {texts:?}");
+        (texts, clicked)
+    }
+
+    /// A card's inner width in the smallest window: 640 wide (main.rs), 24 free on each side, and
+    /// the card's own margins (at most 24 each).
+    const ROW_WIDTH: f32 = 640.0 - 2.0 * 24.0 - 2.0 * 24.0;
+
+    fn shows(texts: &[(String, egui::Rect)], text: &str) -> bool {
+        texts.iter().any(|(t, _)| t == text)
+    }
+
+    #[test]
+    fn the_version_line_shows_this_build() {
+        let (texts, clicked) = draw_update_row(&UpdateCheck::default(), Some("Check for updates"));
+        assert!(shows(&texts, &format!("LinkFuse {}", update::this_version())), "{texts:?}");
+        assert_eq!(clicked, UpdateClick::Check);
+        assert!(!shows(&texts, "Copy link"));
+    }
+
+    #[test]
+    fn checking_greys_the_button() {
+        let mut check = UpdateCheck::default();
+        // Ends only when the test does.
+        let (keep, wait) = std::sync::mpsc::channel::<()>();
+        check.start(
+            move || {
+                let _ = wait.recv();
+                Outcome::Newest
+            },
+            || {},
+        );
+        let (texts, clicked) = draw_update_row(&check, Some("Checking…"));
+        assert!(shows(&texts, "Checking…") && !shows(&texts, "Check for updates"), "{texts:?}");
+        assert_eq!(clicked, UpdateClick::None);
+        drop(keep);
+    }
+
+    #[test]
+    fn a_newer_version_shows_the_link() {
+        let mut check = UpdateCheck::default();
+        check.result = Some(Outcome::Newer(Version(0, 9, 0)));
+        let (texts, clicked) = draw_update_row(&check, Some("Copy link"));
+        for text in ["LinkFuse 0.9.0 is out.", update::LATEST_URL, "Copy link"] {
+            assert!(shows(&texts, text), "{text}: {texts:?}");
+        }
+        assert_eq!(clicked, UpdateClick::Copy);
+        check.copied = true;
+        let (texts, _) = draw_update_row(&check, None);
+        assert!(shows(&texts, "Copied") && !shows(&texts, "Copy link"), "{texts:?}");
+    }
+
+    #[test]
+    fn other_results_show_no_link() {
+        for (result, text) in [
+            (Outcome::Newest, "You have the newest version."),
+            (Outcome::Failed("GitHub did not answer in time".into()), "Couldn't check: GitHub did not answer in time."),
+        ] {
+            let mut check = UpdateCheck::default();
+            check.result = Some(result);
+            let (texts, _) = draw_update_row(&check, None);
+            assert!(shows(&texts, text) && !shows(&texts, update::LATEST_URL), "{texts:?}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.2 (not released yet)
+## 0.8.2 (2026-12-23)
 
 Finding out about a new version gets easy, and copy and paste work in the window. A 0.8.2 PC and
 an older 0.8 server work together, and the other way round.

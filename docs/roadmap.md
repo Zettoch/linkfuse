@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.8.1 are released. Developing and testing needs Smart App Control off: with it on,
+0.3.0 to 0.8.2 are released. Developing and testing needs Smart App Control off: with it on,
 newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
 them.
 
@@ -427,7 +427,7 @@ measured route changes.
 - Next for the downloads: a code signature for the Windows programs (SignPath's free plan for
   open-source projects), and winget. A check for updates in the app came in 0.8.2.
 
-## 0.8.2: check for updates
+## 0.8.2: check for updates (released 2026-12-23)
 
 - *Check for updates* in the window's settings: asks GitHub when clicked, and gives the link.
 - Copy and paste in the window reach Windows' clipboard.

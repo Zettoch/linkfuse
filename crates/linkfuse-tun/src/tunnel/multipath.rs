@@ -359,6 +359,11 @@ impl DownReorder {
         }
     }
 
+    /// How many packets went out after they were held (`ReorderBuffer::waited`).
+    pub(crate) fn waited(&self) -> u64 {
+        self.buf.waited()
+    }
+
     /// A path died: what waited for its packets goes out at once.
     pub(crate) fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
         self.buf.flush(out);

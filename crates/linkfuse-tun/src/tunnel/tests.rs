@@ -1888,9 +1888,10 @@ impl FloodRig {
         }
     }
 
-    /// Needs two links. Bonded packets 0 and 1 go out; 2 is missing, and the reorder buffer is
-    /// full with the `MAX_HELD` after it. Returns 2: when it comes, all go out at once.
-    async fn hold_a_full_release(&self) -> Vec<u8> {
+    /// Needs two links. Bonded packets 0 and 1 go out, and the reorder buffer is full with
+    /// `MAX_HELD` after them. Packet 2 and every `every`th after it are missing. Returns those:
+    /// each one that comes lets out the held ones up to the next.
+    async fn hold_a_full_release(&self, every: usize) -> Vec<Vec<u8>> {
         self.net.push_control(&Control::Hello { features: Features::ALL_08 });
         self.yield_until(|_| false).await;
         let seal = |seq: usize| {
@@ -1901,8 +1902,15 @@ impl FloodRig {
             self.net.push_raw(vec![seal(seq)]);
             self.yield_until(|_| false).await;
         }
-        let missing = seal(2);
-        self.net.push_raw((3..3 + MAX_HELD).map(seal).collect());
+        let (mut missing, mut held) = (Vec::new(), Vec::new());
+        for i in 0.. {
+            if held.len() == MAX_HELD {
+                break;
+            }
+            let to = if i % every == 0 { &mut missing } else { &mut held };
+            to.push(seal(2 + i));
+        }
+        self.net.push_raw(held);
         self.all_read().await;
         assert_eq!(self.adapter.len(), 2, "the others wait");
         missing
@@ -1968,10 +1976,10 @@ async fn upload_moves_while_a_download_floods_the_client() {
 #[tokio::test(start_paused = true)]
 async fn a_full_release_reaches_the_adapter() {
     let mut r = FloodRig::up_with(2, DOWN_QUEUE).await;
-    let missing = r.hold_a_full_release().await;
-    // It comes, with 1,000 plain packets behind it. The adapter takes nothing meanwhile.
+    let mut rest = r.hold_a_full_release(usize::MAX).await;
+    // The missing one comes, with 1,000 plain packets behind it. The adapter takes nothing
+    // meanwhile.
     let last = 3 + MAX_HELD + 1000;
-    let mut rest = vec![missing];
     rest.extend((3 + MAX_HELD..last).map(|seq| {
         r.net.seal(Flags::NONE, &flow_down(u32::try_from(seq).expect("seq"), 200))
     }));
@@ -1983,6 +1991,65 @@ async fn a_full_release_reaches_the_adapter() {
     }
     assert_eq!(got.len(), last, "some were dropped");
     assert!(got.iter().copied().eq(0..last), "in order");
+}
+
+/// With several gaps, what the reorder buffer holds goes out in parts, one per gap that is filled.
+/// All of it fits, in 2 and 4 parts and in parts of 9 and 4 packets. The missing packets never
+/// waited: they fit as long as `DOWN_PLAIN` of them do.
+#[tokio::test(start_paused = true)]
+async fn a_full_release_in_parts_reaches_the_adapter() {
+    // The missing packets come one by one, or in one burst.
+    for (every, burst) in [(MAX_HELD / 2 + 1, 1), (MAX_HELD / 4 + 1, 1), (10, MAX_HELD), (5, MAX_HELD)] {
+        let mut r = FloodRig::up_with(2, DOWN_QUEUE).await;
+        let missing = r.hold_a_full_release(every).await;
+        let not_held = 2 + missing.len();
+        for late in missing.chunks(burst) {
+            r.net.push_raw(late.to_vec());
+            r.all_read().await;
+        }
+        let mut got = Vec::new();
+        while let Ok(p) = r.adapter.try_recv() {
+            got.push(udp_seq(&p) as usize);
+        }
+        assert_eq!(got.len(), MAX_HELD + not_held.min(DOWN_PLAIN), "every {every}");
+        assert!(got.is_sorted(), "in order, every {every}");
+        let held = got.iter().filter(|&&seq| seq >= 2 && (seq - 2) % every != 0).count();
+        assert_eq!(held, MAX_HELD, "every {every}");
+    }
+}
+
+/// Plain packets that come between the parts of a release get in too, until `DOWN_PLAIN` packets
+/// that never waited are in the queue.
+#[tokio::test(start_paused = true)]
+async fn plain_packets_get_in_between_the_parts_of_a_release() {
+    let mut r = FloodRig::up_with(2, DOWN_QUEUE).await;
+    let missing = r.hold_a_full_release(10).await;
+    let net = r.net.clone();
+    let ping = |n: usize| {
+        let seq = u32::try_from(100_000 + n).expect("seq");
+        net.seal(Flags::NONE, &flow_down(seq, 200))
+    };
+    let not_held = 2 + missing.len();
+    let mut burst = Vec::new();
+    for (n, late) in missing.into_iter().enumerate() {
+        burst.push(late);
+        if n % 10 == 0 {
+            burst.push(ping(n));
+        }
+    }
+    let pings = burst.len() + 2 - not_held;
+    r.net.push_raw(burst);
+    r.all_read().await;
+    assert_eq!(r.adapter.len(), MAX_HELD + not_held + pings, "all of them");
+    // Up to the limit, and not more.
+    r.net.push_raw((0..100).map(ping).collect());
+    r.all_read().await;
+    assert_eq!(r.adapter.len(), MAX_HELD + DOWN_PLAIN);
+    // Pings get in again as soon as the adapter has taken some that never waited: 0 and 1.
+    r.take(2);
+    r.net.push_raw((0..100).map(ping).collect());
+    r.all_read().await;
+    assert_eq!(r.adapter.len(), MAX_HELD + DOWN_PLAIN);
 }
 
 /// The room for a long release is not for plain downloads: with an adapter that takes nothing,
@@ -2010,9 +2077,9 @@ async fn plain_downloads_do_not_fill_the_room_for_a_release() {
 #[tokio::test(start_paused = true)]
 async fn plain_downloads_do_not_take_over_the_places_of_a_release() {
     let mut r = FloodRig::up_with(2, DOWN_QUEUE).await;
-    let missing = r.hold_a_full_release().await;
+    let missing = r.hold_a_full_release(usize::MAX).await;
     r.take(2);
-    r.net.push_raw(vec![missing]);
+    r.net.push_raw(missing);
     r.all_read().await;
     let mut release = MAX_HELD + 1;
     assert_eq!(r.adapter.len(), release);

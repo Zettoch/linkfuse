@@ -65,6 +65,8 @@ pub struct ReorderBuffer {
     paths: [Option<(u8, Instant)>; 2],
     /// See `late`.
     late: u64,
+    /// See `waited`.
+    waited: u64,
 }
 
 impl std::fmt::Debug for ReorderBuffer {
@@ -92,6 +94,7 @@ impl ReorderBuffer {
             held: 0,
             paths: [None; 2],
             late: 0,
+            waited: 0,
         }
     }
 
@@ -99,6 +102,13 @@ impl ReorderBuffer {
     /// `reset` keeps the count.
     pub fn late(&self) -> u64 {
         self.late
+    }
+
+    /// How many packets went out after they were held, since `new`. `reset` keeps the count. The
+    /// difference over one call tells how many of the packets it put in `out` were held; the only
+    /// other one is the packet given to `push`.
+    pub fn waited(&self) -> u64 {
+        self.waited
     }
 
     /// Sets how long a bonded packet waits for a gap below it, at most `max_hold`. Packets
@@ -210,6 +220,7 @@ impl ReorderBuffer {
             Slot::Missing | Slot::Seen => None,
         }));
         self.base += len;
+        self.waited += self.held as u64;
         self.held = 0;
         self.order.clear();
     }
@@ -314,6 +325,7 @@ impl ReorderBuffer {
             if let Slot::Held(packet) = slot {
                 out.push(packet);
                 self.held -= 1;
+                self.waited += 1;
             }
             self.base += 1;
         }
@@ -498,6 +510,38 @@ mod tests {
         b.flush(&mut out);
         b.reset();
         assert_eq!(b.late(), 1);
+    }
+
+    #[test]
+    fn packets_that_were_held_are_counted_when_they_go_out() {
+        let t0 = Instant::now();
+        let mut b = buffer();
+        let mut out = Vec::new();
+        let push = |b: &mut ReorderBuffer, counter, path, at, out: &mut Vec<Vec<u8>>| {
+            b.push(counter, path, Flags::BONDED, pkt(counter), at, out);
+        };
+        push(&mut b, 0, 0, t0, &mut out);
+        for counter in [2, 3, 5, 7, 9] {
+            push(&mut b, counter, 1, t0, &mut out);
+        }
+        assert_eq!(take(&mut out), vec![0]);
+        assert_eq!(b.waited(), 0, "0 was not held, the others still are");
+        // 1 fills a gap and was not held itself; a note is no packet.
+        push(&mut b, 1, 0, t0, &mut out);
+        assert_eq!((take(&mut out), b.waited()), (vec![1, 2, 3], 2));
+        b.note(4, t0, &mut out);
+        assert_eq!((take(&mut out), b.waited()), (vec![5], 3));
+        b.poll(t0 + MAX_HOLD, &mut out);
+        assert_eq!((take(&mut out), b.waited()), (vec![7, 9], 5));
+        // A late packet was not held.
+        push(&mut b, 6, 0, t0 + MAX_HOLD, &mut out);
+        assert_eq!((take(&mut out), b.waited()), (vec![6], 5));
+        // A flush lets out the rest. The count goes on in the next session.
+        push(&mut b, 11, 1, t0 + MAX_HOLD, &mut out);
+        b.flush(&mut out);
+        assert_eq!((take(&mut out), b.waited()), (vec![11], 6));
+        b.reset();
+        assert_eq!(b.waited(), 6);
     }
 
     #[test]

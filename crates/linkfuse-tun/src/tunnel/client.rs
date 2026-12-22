@@ -9,6 +9,7 @@
 //! datagram is sealed and opened exactly as in 0.7.1: no flags, no control messages but the
 //! `Hello`, no path scheduler and no reorder buffer.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -211,71 +212,98 @@ struct Measure {
     deadline: Instant,
 }
 
-/// The sending end of the queue to the adapter. `DOWN_PLAIN` packets may wait in it, and besides
-/// them those of one long release of the reorder buffer, as long as they are in the queue. So a
-/// release fits, and plain downloads never take its room.
+/// The sending end of the queue to the adapter. Packets that were held in the reorder buffer get
+/// in while the queue has room: it has room for all that the buffer can hold, in however many
+/// parts that comes out. Of the other packets, only `DOWN_PLAIN` may wait, so a download never
+/// takes that room, and no such packet is refused because of a release.
 ///
-/// It follows the release's place in the queue. A count of its packets alone would not do: while
-/// a download fills every free place at once, the queue never gets shorter, and the count would
-/// not either.
+/// For that it knows the kind of every packet in the queue, in order.
 struct DownQueue {
     queue: mpsc::Sender<Vec<u8>>,
-    /// The packets in the queue at the last look.
-    seen: usize,
-    /// The packets of the last long release, and how many packets the adapter must still take
-    /// until it has the last of them.
-    release: usize,
-    release_end: usize,
+    /// The packets in the queue at the last look, first the next one to leave: runs of one kind,
+    /// as (was held, how many).
+    runs: VecDeque<(bool, usize)>,
+    /// How many packets the runs have, and how many of them were not held.
+    len: usize,
+    plain: usize,
+    /// For each packet of the next `deliver`, as far as `mark` was called: was it held?
+    marks: Vec<bool>,
+    /// `ReorderBuffer::waited` at the last `mark`.
+    waited: u64,
 }
 
 impl DownQueue {
     fn new(queue: mpsc::Sender<Vec<u8>>) -> DownQueue {
-        DownQueue { queue, seen: 0, release: 0, release_end: 0 }
+        DownQueue { queue, runs: VecDeque::new(), len: 0, plain: 0, marks: Vec::new(), waited: 0 }
     }
 
-    /// The packets in the queue now.
-    fn waiting(&mut self) -> usize {
-        let waiting = self.queue.max_capacity() - self.queue.capacity();
-        let taken = self.seen.saturating_sub(waiting);
-        self.release_end = self.release_end.saturating_sub(taken);
-        self.seen = waiting;
-        waiting
+    /// Notes which packets of `out` were held. For the ones the reorder buffer let out since the
+    /// last call; `waited` is its count now. After one `push`, at most one was not held: the
+    /// pushed one. It comes first when it fills a gap. When it comes later, it is still noted as
+    /// the first, which changes nothing but its place in the queue by a few packets.
+    fn mark(&mut self, out: &[Vec<u8>], waited: u64) {
+        let new = out.len() - self.marks.len();
+        let held = usize::try_from(waited - self.waited).unwrap_or(usize::MAX).min(new);
+        self.waited = waited;
+        self.marks.extend((0..new).map(|i| i >= new - held));
     }
 
-    /// The packets of the long release that are still in the queue.
-    fn release_left(&self) -> usize {
-        self.release.min(self.release_end)
+    /// Queues what the reorder buffer let out. `waited` as in `mark`.
+    fn deliver(&mut self, out: &mut Vec<Vec<u8>>, waited: u64) {
+        self.mark(out, waited);
+        let mut marks = std::mem::take(&mut self.marks);
+        for (packet, held) in out.drain(..).zip(marks.drain(..)) {
+            self.send(packet, held);
+        }
+        // Put back, so it keeps its room.
+        self.marks = marks;
     }
 
-    /// Queues one packet when fewer than `DOWN_PLAIN` wait besides a long release: the one in the
-    /// queue, or the one of `release` packets that this packet is from. Otherwise, and when the
-    /// queue is closed, the packet is dropped, like on a full link (`false`).
-    fn send(&mut self, packet: Vec<u8>, release: usize) -> bool {
-        let waiting = self.waiting();
-        let room = DOWN_PLAIN + release.max(self.release_left());
-        if waiting >= room || self.queue.try_send(packet).is_err() {
+    /// Queues one packet. `false`: it was dropped, like on a full link. There was no room for it,
+    /// or the queue is closed.
+    fn send(&mut self, packet: Vec<u8>, held: bool) -> bool {
+        self.look();
+        if (!held && self.plain >= DOWN_PLAIN) || self.queue.try_send(packet).is_err() {
             debug!("dropped a packet from the tunnel: the adapter queue is full");
             return false;
         }
-        self.seen += 1;
+        self.add(held, 1);
         true
     }
 
-    /// Queues what the reorder buffer let out. One batch of datagrams brings at most
-    /// `RECV_BATCH` packets by itself, so more are a long release.
-    fn deliver(&mut self, packets: &mut Vec<Vec<u8>>) {
-        let release = if packets.len() > RECV_BATCH { packets.len() } else { 0 };
-        let mut sent = 0;
-        for packet in packets.drain(..) {
-            sent += usize::from(self.send(packet, release));
+    fn add(&mut self, held: bool, n: usize) {
+        match self.runs.back_mut() {
+            Some((kind, count)) if *kind == held => *count += n,
+            _ => self.runs.push_back((held, n)),
         }
-        if release > 0 {
-            let waiting = self.waiting();
-            // An older release that has more packets left keeps its room; this one gets none.
-            if sent > self.release_left() {
-                self.release = sent;
-                self.release_end = waiting;
+        self.len += n;
+        if !held {
+            self.plain += n;
+        }
+    }
+
+    /// Takes out of the runs what the adapter has taken. After it, `len` is the queue's length,
+    /// so a mistake can't last longer than the packets in the queue.
+    fn look(&mut self) {
+        let waiting = self.queue.max_capacity() - self.queue.capacity();
+        while self.len > waiting {
+            let Some((held, count)) = self.runs.front_mut() else {
+                break;
+            };
+            let gone = (*count).min(self.len - waiting);
+            *count -= gone;
+            self.len -= gone;
+            if !*held {
+                self.plain -= gone;
             }
+            if *count == 0 {
+                self.runs.pop_front();
+            }
+        }
+        if waiting > self.len {
+            // The client before this one left them. Its kinds are not known: they take no room
+            // of the packets that were not held.
+            self.add(true, waiting - self.len);
         }
     }
 }
@@ -1365,8 +1393,9 @@ impl<N: Net> Client<N> {
                 if flags_ok {
                     let packet = self.plain.clone();
                     self.reorder.push(&opened, id, packet, now.into_std(), &mut self.delivered);
+                    self.to_adapter.mark(&self.delivered, self.reorder.waited());
                 } else {
-                    self.to_adapter.send(self.plain.clone(), 0);
+                    self.to_adapter.send(self.plain.clone(), false);
                 }
             }
             Kind::Keepalive => {
@@ -1401,12 +1430,13 @@ impl<N: Net> Client<N> {
     fn note_counter(&mut self, session: u32, counter: u64, now: Instant) {
         if self.features.is_some() {
             self.reorder.note(session, counter, now.into_std(), &mut self.delivered);
+            self.to_adapter.mark(&self.delivered, self.reorder.waited());
         }
     }
 
     /// Hands what the reorder buffer let out to the adapter.
     fn deliver(&mut self) {
-        self.to_adapter.deliver(&mut self.delivered);
+        self.to_adapter.deliver(&mut self.delivered, self.reorder.waited());
     }
 
     /// The control message in `self.plain`, of `session`.
@@ -1913,7 +1943,84 @@ fn fallback_order(a: &Link, b: &Link) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
+    use super::super::DOWN_QUEUE;
     use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// `DownQueue` against a plain list of what is in the queue. A held packet is refused only
+        /// when the queue is full, another one also when `DOWN_PLAIN` of its kind wait. And an
+        /// empty queue starts over.
+        #[test]
+        fn the_adapter_queue_lets_in_what_a_plain_model_does(
+            left_over in 0usize..2000,
+            steps in proptest::collection::vec((0u8..5, 1usize..4000), 1..30),
+        ) {
+            let (tx, mut rx) = mpsc::channel(DOWN_QUEUE);
+            // Packets of the client before this one count as held.
+            let mut model: VecDeque<(bool, u32)> = VecDeque::new();
+            for _ in 0..left_over {
+                tx.try_send(u32::MAX.to_be_bytes().to_vec()).expect("room");
+                model.push_back((true, u32::MAX));
+            }
+            let mut q = DownQueue::new(tx);
+            let (mut id, mut plain) = (0u32, 0);
+            for (step, n) in steps.into_iter().chain([(4, DOWN_QUEUE), (0, 2000)]) {
+                for i in 0..n {
+                    let held = match step {
+                        0 => false,
+                        1 => true,
+                        // Small parts of a release: 3 held packets and one that was not.
+                        2 | 3 => i % 4 != 0,
+                        // The adapter takes them.
+                        _ => {
+                            let got = rx.try_recv().ok();
+                            let want = model.pop_front();
+                            prop_assert_eq!(got, want.map(|(_, id)| id.to_be_bytes().to_vec()));
+                            plain -= usize::from(want.is_some_and(|(held, _)| !held));
+                            continue;
+                        }
+                    };
+                    id += 1;
+                    let room = model.len() < DOWN_QUEUE && (held || plain < DOWN_PLAIN);
+                    prop_assert_eq!(q.send(id.to_be_bytes().to_vec(), held), room);
+                    if room {
+                        model.push_back((held, id));
+                        plain += usize::from(!held);
+                    }
+                }
+            }
+            prop_assert_eq!(rx.len(), DOWN_PLAIN, "the queue was empty before the last step");
+        }
+    }
+
+    #[test]
+    fn packets_are_marked_as_held_or_not() {
+        let (tx, mut rx) = mpsc::channel(DOWN_QUEUE);
+        let mut q = DownQueue::new(tx);
+        // Two calls of the reorder buffer: a pushed packet with two held ones, and one alone.
+        let mut out = vec![vec![1], vec![2], vec![3]];
+        q.mark(&out, 2);
+        out.push(vec![4]);
+        q.mark(&out, 2);
+        // The two after the last `mark` were held.
+        out.extend([vec![5], vec![6]]);
+        q.deliver(&mut out, 4);
+        assert!(out.is_empty());
+        assert_eq!(q.runs, [(false, 1), (true, 2), (false, 1), (true, 2)]);
+        assert_eq!((q.len, q.plain), (6, 2));
+        for n in 1..=6 {
+            assert_eq!(rx.try_recv(), Ok(vec![n]));
+        }
+        q.look();
+        assert_eq!((q.runs.len(), q.len, q.plain), (0, 0, 0));
+        // The marks start over too.
+        q.deliver(&mut vec![vec![7]], 4);
+        assert_eq!(q.runs, [(false, 1)]);
+    }
 
     fn firsts(ups: &[Vec<u8>]) -> Vec<u8> {
         ups.iter().filter_map(|p| p.first().copied()).collect()

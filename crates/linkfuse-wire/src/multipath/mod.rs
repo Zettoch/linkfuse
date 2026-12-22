@@ -1,6 +1,7 @@
 //! Multipath (0.8): what both ends need to spread one session's packets over several paths.
 //! No I/O and no clock: callers pass the time in.
 
+mod delivery;
 pub mod limit;
 #[cfg(test)]
 mod model_tests;
@@ -9,6 +10,7 @@ mod reorder;
 pub mod scheduler;
 mod sent;
 
+pub use delivery::DeliveryRate;
 pub use limit::DelayLimit;
 pub use rate::{PathRate, ReportInterval};
 pub use reorder::ReorderBuffer;

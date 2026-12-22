@@ -51,6 +51,10 @@ use std::time::{Duration, Instant};
 
 /// What a path delivered in one report interval, as the sender works it out from the
 /// receiver's report (`SentLog::on_report`).
+///
+/// After a lost report, `packets` and `lost` cover the lost interval too, but `bytes` and `span`
+/// only the last one. So never divide `bytes` by `packets`. `bytes` over `span` is right, but both
+/// come from the peer: bound the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReportInterval {
     /// Bytes the receiver got on the path in the interval.

@@ -82,13 +82,13 @@ See [tests/docker/server-smoke/README.md](../tests/docker/server-smoke/README.md
    ```bash
    curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.1/linkfuse-server-0.8.1-linux-aarch64.tar.gz
    curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.1/SHA256SUMS
-   sha256sum --ignore-missing -c SHA256SUMS
-   tar -xzf linkfuse-server-0.8.1-linux-aarch64.tar.gz
-   cd linkfuse-server-0.8.1-linux-aarch64
-   sudo bash server-install.sh
+   sha256sum --ignore-missing -c SHA256SUMS &&
+       tar -xzf linkfuse-server-0.8.1-linux-aarch64.tar.gz &&
+       cd linkfuse-server-0.8.1-linux-aarch64 &&
+       sudo bash server-install.sh
    ```
 
-   `sha256sum` must say `OK`. To also check that GitHub built the file from this repository, run
+   `sha256sum` must say `OK`; otherwise the next steps don't run. To also check that GitHub built the file from this repository, run
    `gh attestation verify <file> --repo Zettoch/linkfuse` where the
    [GitHub CLI](https://cli.github.com) is installed. The script first runs the program once: a
    package for another processor (or an older system) stops with a message and changes nothing.

@@ -542,6 +542,8 @@ try {
 } catch {
     Write-Host ''
     Write-Host "Not installed: $($_.Exception.Message)" -ForegroundColor Red
+    # The release workflow runs -CheckOnly: a failure must fail its step.
+    if ($CheckOnly) { exit 1 }
 }
 Write-Host ''
 Read-Host 'Press Enter to close' | Out-Null

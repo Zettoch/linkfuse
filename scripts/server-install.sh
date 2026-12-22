@@ -74,8 +74,9 @@ if [ "$(uname -s)" != "Linux" ]; then
     fail "the LinkFuse server runs on Linux only."
 fi
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# The real folders, not links to them: their owner is checked below.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 # From a package or from the source? SOURCE_DIR is the folder of the one that is used.
 if [ -e "${SCRIPT_DIR}/linkfuse-server" ]; then
     PACKAGED=1
@@ -193,7 +194,7 @@ copy_from_source() {
         fail "${src} is not a regular file."
     fi
     tmp="$(mktemp -- "${dest}.XXXXXX")"
-    if ! as_builder cat -- "${src}" >"${tmp}"; then
+    if ! as_builder /usr/bin/cat -- "${src}" >"${tmp}"; then
         rm -f -- "${tmp}"
         fail "could not read ${src}."
     fi

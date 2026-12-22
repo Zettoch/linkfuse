@@ -155,7 +155,8 @@ async fn client_speed() {
     assert!(client.is_up(), "{:?}", client.state());
 
     for offered in OFFERED {
-        device.pps.store(offered * 1_000_000 / 8 / LEN as u64, Ordering::Relaxed);
+        let pps = offered * 1_000_000 / 8 / LEN as u64;
+        device.pps.store(pps, Ordering::Relaxed);
         tokio::time::sleep(SETTLE).await;
         let taken = device.taken.load(Ordering::Relaxed);
         let got = delivered.load(Ordering::Relaxed);
@@ -164,16 +165,27 @@ async fn client_speed() {
         let seconds = start.elapsed().as_secs_f64();
         let taken = device.taken.load(Ordering::Relaxed) - taken;
         let got = delivered.load(Ordering::Relaxed) - got;
-        // Packets on their way at the two ends of the count can make this a little negative.
-        let lost = (100.0 - got as f64 * 100.0 / taken as f64).max(0.0);
+        // Of what the server took. Packets on their way at the two ends of the count can make
+        // this a little negative. With nothing taken there is no figure, not a 0.
+        let lost = if taken == 0 {
+            " n/a".to_owned()
+        } else {
+            format!("{:>4.1}", (100.0 - got as f64 * 100.0 / taken as f64).max(0.0))
+        };
         eprintln!(
-            "client_speed down {offered:>5}: server took {:>5.0}, delivered {:>5.0} Mbit/s, lost {lost:>4.1} %",
+            "client_speed down {offered:>5}: server took {:>5.0}, delivered {:>5.0} Mbit/s, lost {lost} %",
             mbit(taken, seconds),
             mbit(got, seconds),
         );
         assert!(client.is_up(), "{:?}", client.state());
         if offered == OFFERED[0] {
+            // Almost nothing may be lost between the server and this end.
             assert!(got * 100 >= taken * 99, "only {got} of {taken} packets arrived");
+            // And the rate must really have been offered: a server that takes nothing, or only
+            // a part, must fail too. 90 %, not 99 %: the device drops the time it loses when
+            // the PC leaves its thread waiting (up to 8 % less has been seen on a busy PC).
+            let wanted = pps as f64 * seconds;
+            assert!(got as f64 >= wanted * 0.9, "only {got} of {wanted:.0} offered packets arrived");
         }
     }
     device.pps.store(0, Ordering::Relaxed);
@@ -198,5 +210,6 @@ async fn client_speed() {
     let seconds = start.elapsed().as_secs_f64();
     let written = device.written.load(Ordering::Relaxed) - written;
     eprintln!("client_speed up     max: delivered {:>5.0} Mbit/s", mbit(written, seconds));
+    assert!(written > 0, "no upload packet reached the server");
     assert!(client.is_up(), "{:?}", client.state());
 }

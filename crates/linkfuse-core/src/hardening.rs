@@ -226,6 +226,7 @@ fn wait_until_ended(
     child.stop();
     None
 }
+
 /// The longest output of `whoami /user /fo csv /nh` that is read: a name of up to a few hundred
 /// characters and a SID.
 const MAX_WHOAMI_OUTPUT: usize = 1024;

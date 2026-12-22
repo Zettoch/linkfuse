@@ -21,7 +21,7 @@ TEMP="$(mktemp -d "${TMPDIR:-/tmp}/linkfuse-package.XXXXXX")" || die "could not 
 trap 'rm -rf -- "${TEMP}"' EXIT
 TEMP="$(cd -- "${TEMP}" && pwd -P)"
 
-for name in elf_machine group_has_others writable_by_others; do
+for name in elf_machine belongs_to_other group_has_others writable_by_others; do
     body="$(sed -n "/^${name}() {\$/,/^}\$/p" "${SCRIPT}")"
     [ -n "${body}" ] || die "could not find ${name} in ${SCRIPT}."
     eval "${body}"
@@ -63,13 +63,22 @@ check "an empty file" unknown "$(elf_machine "${TEMP}/program")"
 ME="$(id -un)"
 GID="$(id -g)"
 readonly ME GID
+# The user who ran sudo, for the functions under test.
+export SUDO_USER="${ME}"
+# A path that belongs to eve.
+OF_EVE=""
+# shellcheck disable=SC2329 # called by the functions under test
+stat() {
+    if [ "$2" = %U ] && [ "$4" = "${OF_EVE}" ]; then echo eve; else command stat "$@"; fi
+}
 # The members of this user's group, and other users whose own group it is.
-MEMBERS="" SHARED_WITH=""
+MEMBERS="" SHARED_WITH="" GROUP_FAILS="" USERS_FAIL=""
 # shellcheck disable=SC2329 # called by the functions under test
 getent() {
     case "$*" in
-        "group ${GID}") printf 'mine:x:%s:%s\n' "${GID}" "${MEMBERS}" ;;
+        "group ${GID}") [ -z "${GROUP_FAILS}" ] || return 2; printf 'mine:x:%s:%s\n' "${GID}" "${MEMBERS}" ;;
         passwd)
+            [ -z "${USERS_FAIL}" ] || return 1
             printf 'root:x:0:0:root:/root:/bin/sh\n%s:x:1:%s::/:/bin/sh\n' "${ME}" "${GID}"
             printf 'other:x:2:99999::/:/bin/sh\n'
             [ -z "${SHARED_WITH}" ] || printf '%s:x:3:%s::/:/bin/sh\n' "${SHARED_WITH}" "${GID}"
@@ -111,4 +120,26 @@ MEMBERS="" SHARED_WITH="eve"
 check "another user whose own group it is" "${TEMP}/a" "$(found)"
 modes 0755 0755 0755
 check "a shared group that can't write" none "$(found)"
+SHARED_WITH=""
+
+modes 0775 0755 0755
+GROUP_FAILS=1
+check "a group that can't be read counts as shared" "${TEMP}/a" "$(found)"
+GROUP_FAILS="" USERS_FAIL=1
+check "so does one when the users can't be read" "${TEMP}/a" "$(found)"
+USERS_FAIL=""
+modes 0755 0755 0755
+
+# The owner of a folder can replace what is in it, whatever its mode.
+OF_EVE="${FILE}"
+check "a file of another user" "${FILE}" "$(found)"
+OF_EVE="${TEMP}/a"
+check "a folder further up of another user" "${TEMP}/a" "$(found)"
+modes 1755 0755 0755
+check "a folder like /tmp, of another user" "${TEMP}/a" "$(found)"
+modes 0775 0755 0755
+MEMBERS="eve"
+check "a folder of another user and that user's group" "${TEMP}/a" "$(found)"
+OF_EVE=""
+check "that user's group on a folder of one's own" "${TEMP}/a" "$(found)"
 exit "${failed}"

@@ -92,20 +92,29 @@ fi
 
 # --- Who can change these files --------------------------------------------------------------
 
-# Whether the group of <path> has a member besides the path's owner and root: one listed in the
-# group, or a user whose own group it is.
+# "You" is the user who ran sudo, or root. Whether <path> belongs to someone else (not you and
+# not root).
+belongs_to_other() {
+    local owner
+    owner="$(stat -c '%U' -- "$1")" || return 0
+    [ "${owner}" != root ] && [ "${owner}" != "${SUDO_USER:-root}" ]
+}
+
+# Whether the group of <path> has a member besides you and root: one listed in the group, or a
+# user whose own group it is. A group or users that can't be read count as others.
 group_has_others() {
-    local owner gid members user rest
-    owner="$(stat -c '%U' -- "$1")" && gid="$(stat -c '%g' -- "$1")" || return 0
-    members="$(getent group "${gid}" | cut -d: -f4 | tr ',' '\n' || true)"
+    local gid group users members user rest
+    gid="$(stat -c '%g' -- "$1")" && group="$(getent group "${gid}")" &&
+        users="$(getent passwd)" || return 0
+    members="$(cut -d: -f4 <<<"${group}" | tr ',' '\n')"
     while IFS=: read -r user _ _ rest; do
         if [ "${rest%%:*}" = "${gid}" ]; then
             members+=$'\n'"${user}"
         fi
-    done < <(getent passwd)
+    done <<<"${users}"
     while read -r user; do
         case "${user}" in
-            "" | root | "${owner}") ;;
+            "" | root | "${SUDO_USER:-root}") ;;
             *) return 0 ;;
         esac
     done <<<"${members}"
@@ -113,12 +122,17 @@ group_has_others() {
 }
 
 # Whether another user can change <path> (absolute, without links) or put another file in its
-# place: it, or a folder above it, is writable by everyone or by a group with other members.
-# Prints the first such path. In a folder like /tmp (sticky bit) nobody can replace the files of
-# others, so that is fine.
+# place: it, or a folder above it, belongs to someone else, or is writable by everyone or by a
+# group with other members. Prints the first such path. In a folder like /tmp (root's, with the
+# sticky bit) nobody can replace the files of others, so that is fine.
 writable_by_others() {
     local path="$1" mode
     while true; do
+        # The owner can always change it, whatever the mode says.
+        if belongs_to_other "${path}"; then
+            printf '%s\n' "${path}"
+            return 0
+        fi
         # A path that can't be checked counts as one that others can change.
         mode="$(stat -c '%a' -- "${path}")" || mode=2
         mode=$((8#${mode}))
@@ -141,6 +155,9 @@ refuse_shared() {
         fail "$1 is not a regular file."
     fi
     if shared="$(writable_by_others "$1")"; then
+        if belongs_to_other "${shared}"; then
+            fail "${shared} belongs to $(stat -c '%U' -- "${shared}"), not to you (${SUDO_USER:-root}). Run the script from your own copy, in a folder of your own."
+        fi
         fail "other users can change ${shared}. Put these files in a folder that only you can write, for example a new one in your home folder, and run this script again from there."
     fi
 }
@@ -173,7 +190,8 @@ done
 # --- Program -------------------------------------------------------------------------------
 
 # Build (or try the package's program) as the owner of the folder, never as root unless root
-# owns it. Root later runs that program, so the owner must be the user who ran sudo (or root).
+# owns it. The checks above let only files of the user who ran sudo (or root) through; this one
+# is for the folder as a whole.
 BUILD_USER="$(stat -c '%U' -- "${SOURCE_DIR}")"
 if [ "${BUILD_USER}" != "root" ] && [ "${BUILD_USER}" != "${SUDO_USER:-}" ]; then
     fail "${SOURCE_DIR} belongs to ${BUILD_USER}, not to you (${SUDO_USER:-root}). Run the script from your own copy."

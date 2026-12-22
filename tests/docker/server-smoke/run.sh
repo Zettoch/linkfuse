@@ -643,8 +643,8 @@ fi
 
 if [ -n "${PACKAGE}" ]; then
     # A package that can't run here must change nothing: the installed program and the running
-    # service stay. A text file stands for a program of another processor, then the real program
-    # with the other processor's number in its header, as an emulator might run it.
+    # service stay. First the real program with the other processor's number in its header, as an
+    # emulator might run it, then a text file.
     expect P2 "a package for another processor changes nothing" '
 d=/home/ubuntu/wrong; cp -a /home/ubuntu/linkfuse "${d}"
 state() { sha256sum /usr/local/bin/linkfuse-server*; systemctl show linkfuse-server -p MainPID,ActiveState; }
@@ -669,6 +669,13 @@ before="$(state)"
 out="$(runuser -l ubuntu -c "cd ~/shared && sudo bash server-install.sh" 2>&1)" || code=$?
 rm -rf "${d}"; echo "exit ${code}; ${out}"
 [ "${code}" = 1 ] && grep -q "other users can change ${d}\." <<<"${out}" && [ "$(state)" = "${before}" ]'
+    expect P6 "a package of your own inside another user's folder is refused" '
+d=/srv/linkfuse-other; install -d -o nobody "${d}"; cp -a /home/ubuntu/linkfuse "${d}/package"; code=0
+state() { sha256sum /usr/local/bin/linkfuse-server*; systemctl show linkfuse-server -p MainPID,ActiveState; }
+before="$(state)"
+out="$(runuser -l ubuntu -c "cd ${d}/package && sudo bash server-install.sh" 2>&1)" || code=$?
+rm -rf "${d}"; echo "exit ${code}; ${out}"
+[ "${code}" = 1 ] && grep -q "${d} belongs to nobody, not to you" <<<"${out}" && [ "$(state)" = "${before}" ]'
     expect P3 "a package in another user's folder is refused" '
 d=/home/ubuntu/other; cp -a /home/ubuntu/linkfuse "${d}"; chown -R nobody "${d}"; code=0
 out="$(runuser -l ubuntu -c "cd ~/other && sudo bash server-install.sh" 2>&1)" || code=$?

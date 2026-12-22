@@ -9,7 +9,8 @@
 //!   is in order.
 //! - Any packet while bonded data comes on one path only (`SPREAD_FOR`). That path keeps its
 //!   order. Path checks and control messages take counters of the same session and may go over a
-//!   slower path, but nothing has to wait for them.
+//!   slower path, but nothing has to wait for them. When a path falls silent, what still waits
+//!   goes out before the next bulk packet of the other one, so that one never overtakes it.
 //!
 //! Any other bonded packet waits until every lower counter since the last release has been seen
 //! (as a packet or as a note), or until it has waited the hold. Then it goes out, and with it
@@ -110,9 +111,15 @@ impl ReorderBuffer {
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) {
-        let may_wait = flags.contains(Flags::BONDED)
-            && self.data_is_spread(path, now)
-            && classify(&packet, flags) == Class::Bulk;
+        let bonded = flags.contains(Flags::BONDED);
+        let spread = bonded && self.data_is_spread(path, now);
+        let bulk = bonded && classify(&packet, flags) == Class::Bulk;
+        let may_wait = bulk && spread;
+        if bulk && !spread && self.held > 0 {
+            // The other path fell silent while packets waited for its data. This packet waits
+            // no more, so they must not either: it would overtake them.
+            self.release_held_below(counter, out);
+        }
         match self.index(counter, out) {
             // Late: its counter was released or given up already.
             None => out.push(packet),
@@ -262,6 +269,17 @@ impl ReorderBuffer {
             self.pop_front(out);
         }
         self.trim_order();
+    }
+
+    /// Releases every held packet below `counter`, giving up the gaps below them.
+    fn release_held_below(&mut self, counter: u64, out: &mut Vec<Vec<u8>>) {
+        let below = usize::try_from(counter.saturating_sub(self.base)).unwrap_or(usize::MAX);
+        let last = self.ring.iter().take(below).rposition(|slot| matches!(slot, Slot::Held(_)));
+        if let Some(last) = last {
+            // `last` is an index of the ring, so this stays below `counter`.
+            self.release_below(self.base + last as u64 + 1, out);
+            self.release_ready(out);
+        }
     }
 
     /// Releases up to and including the lowest held packet, then what follows it in order.
@@ -524,16 +542,37 @@ mod tests {
         assert_eq!(b.next_deadline(), Some(t0 + MS + MAX_HOLD));
         b.push(2, 1, Flags::BONDED, pkt(2), t0 + 10 * MS, &mut out);
         assert_eq!(take(&mut out), vec![2, 3, 4]);
-        // The last data on path 1 is 1 s old: it still counts. A moment later it does not, but
-        // what is held keeps waiting.
+        // The last data on path 1 is 1 s old: it still counts. A moment later it does not: the
+        // next packet does not wait, and what is held goes out before it.
         let t = t0 + 1010 * MS;
         b.push(6, 0, Flags::BONDED, pkt(6), t, &mut out);
         assert!(out.is_empty());
         b.push(8, 0, Flags::BONDED, pkt(8), t + MS, &mut out);
-        assert_eq!(take(&mut out), vec![8]);
-        assert_eq!(b.next_deadline(), Some(t + MAX_HOLD));
+        assert_eq!(take(&mut out), vec![6, 8]);
+        assert_eq!(b.next_deadline(), None);
         b.push(5, 0, Flags::BONDED, pkt(5), t + 2 * MS, &mut out);
-        assert_eq!(take(&mut out), vec![5, 6]);
+        assert_eq!(take(&mut out), vec![5], "late, delivered at once");
+    }
+
+    #[test]
+    fn a_path_that_falls_silent_never_turns_the_other_ones_packets_around() {
+        // Path 1 died: every second counter is lost with it. Path 0 brings the others in order,
+        // so they must come out in order, also around the moment path 1 stops counting.
+        let t0 = Instant::now();
+        let mut b = buffer();
+        b.set_hold(15 * MS);
+        let mut out = Vec::new();
+        b.push(0, 0, Flags::BONDED, pkt(0), t0, &mut out);
+        b.push(1, 1, Flags::BONDED, pkt(1), t0, &mut out);
+        let sent: Vec<u64> = (1..300).map(|i| 2 * i + 1).collect();
+        for (i, &c) in (1u32..).zip(&sent) {
+            b.push(c, 0, Flags::BONDED, pkt(c), t0 + 5 * MS * i, &mut out);
+            b.check_invariants();
+        }
+        let mut want = vec![0, 1];
+        want.extend(&sent);
+        assert_eq!(take(&mut out), want);
+        assert_eq!(b.next_deadline(), None);
     }
 
     #[test]

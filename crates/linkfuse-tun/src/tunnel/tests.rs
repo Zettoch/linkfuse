@@ -2391,8 +2391,19 @@ async fn a_game_that_never_pauses_still_gets_copies_when_the_first_keepalive_was
 
 #[tokio::test(start_paused = true)]
 async fn a_dying_path_flushes_the_reorder() {
-    // Review Focus 1: a bonded download over both links; the phone dies in the middle. Its
-    // packets are over 160 bytes: smaller ones never wait.
+    a_path_dies_in_a_bonded_download(Duration::from_millis(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dying_path_never_turns_packets_around() {
+    // A packet is held for 10 ms, longer than a step: some are still held when the phone's last
+    // data gets 1 s old. Home's next packets must not overtake them.
+    a_path_dies_in_a_bonded_download(Duration::from_millis(5)).await;
+}
+
+/// Review Focus 1: a bonded download over both links, four packets every `step`; the phone dies
+/// in the middle. The packets are over 160 bytes: smaller ones never wait.
+async fn a_path_dies_in_a_bonded_download(step: Duration) {
     let mut r = Rig::build(false).await;
     r.ready().await;
     r.adapter_packets();
@@ -2413,7 +2424,7 @@ async fn a_dying_path_flushes_the_reorder() {
             injected_at.push(start.elapsed());
             next += 1;
         }
-        r.step(Duration::from_millis(10)).await;
+        r.step(step).await;
         r.device_packets().await;
         got.extend(r.adapter_packets().iter().map(|p| (udp_seq(p), start.elapsed())));
     }

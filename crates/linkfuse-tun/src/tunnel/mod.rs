@@ -100,10 +100,15 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const UP_QUEUE: usize = 1024;
 
 /// The size of the queue from the tunnel to the adapter: one full release of the reorder buffer
-/// (`MAX_HELD` packets come out at once when a gap is filled or given up), and 1,024 more for
+/// (`MAX_HELD` packets come out at once when a gap is filled or given up), and `DOWN_PLAIN` for
 /// what comes around it. More are dropped, like on a full link. The queue takes memory only for
 /// the packets in it.
-pub(crate) const DOWN_QUEUE: usize = MAX_HELD + 1024;
+pub(crate) const DOWN_QUEUE: usize = MAX_HELD + DOWN_PLAIN;
+
+/// The most packets in that queue besides those of a long release. When the adapter is slower
+/// than the line, a download fills the queue and everything waits behind it, so without a
+/// release it stays this short (`client::DownQueue`).
+const DOWN_PLAIN: usize = 1024;
 
 /// What the tunnel client needs to reach the server.
 pub struct TunnelParams {

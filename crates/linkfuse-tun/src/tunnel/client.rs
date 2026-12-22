@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 use super::multipath::{DownCounts, DownReorder, OneWaySamples, RttSamples, ShareMeter, plan_differs};
 use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
-    BACKOFF_FIRST, BACKOFF_MAX, ClientOptions, Net, PathSocket, Shared, TunnelParams,
+    BACKOFF_FIRST, BACKOFF_MAX, ClientOptions, DOWN_PLAIN, Net, PathSocket, Shared, TunnelParams,
     TunnelState, UNAVAILABLE_AFTER, handshake_wait, is_transient,
 };
 
@@ -211,11 +211,80 @@ struct Measure {
     deadline: Instant,
 }
 
+/// The sending end of the queue to the adapter. `DOWN_PLAIN` packets may wait in it, and besides
+/// them those of one long release of the reorder buffer, as long as they are in the queue. So a
+/// release fits, and plain downloads never take its room.
+///
+/// It follows the release's place in the queue. A count of its packets alone would not do: while
+/// a download fills every free place at once, the queue never gets shorter, and the count would
+/// not either.
+struct DownQueue {
+    queue: mpsc::Sender<Vec<u8>>,
+    /// The packets in the queue at the last look.
+    seen: usize,
+    /// The packets of the last long release, and how many packets the adapter must still take
+    /// until it has the last of them.
+    release: usize,
+    release_end: usize,
+}
+
+impl DownQueue {
+    fn new(queue: mpsc::Sender<Vec<u8>>) -> DownQueue {
+        DownQueue { queue, seen: 0, release: 0, release_end: 0 }
+    }
+
+    /// The packets in the queue now.
+    fn waiting(&mut self) -> usize {
+        let waiting = self.queue.max_capacity() - self.queue.capacity();
+        let taken = self.seen.saturating_sub(waiting);
+        self.release_end = self.release_end.saturating_sub(taken);
+        self.seen = waiting;
+        waiting
+    }
+
+    /// The packets of the long release that are still in the queue.
+    fn release_left(&self) -> usize {
+        self.release.min(self.release_end)
+    }
+
+    /// Queues one packet when fewer than `DOWN_PLAIN` wait besides a long release: the one in the
+    /// queue, or the one of `release` packets that this packet is from. Otherwise, and when the
+    /// queue is closed, the packet is dropped, like on a full link (`false`).
+    fn send(&mut self, packet: Vec<u8>, release: usize) -> bool {
+        let waiting = self.waiting();
+        let room = DOWN_PLAIN + release.max(self.release_left());
+        if waiting >= room || self.queue.try_send(packet).is_err() {
+            debug!("dropped a packet from the tunnel: the adapter queue is full");
+            return false;
+        }
+        self.seen += 1;
+        true
+    }
+
+    /// Queues what the reorder buffer let out. One batch of datagrams brings at most
+    /// `RECV_BATCH` packets by itself, so more are a long release.
+    fn deliver(&mut self, packets: &mut Vec<Vec<u8>>) {
+        let release = if packets.len() > RECV_BATCH { packets.len() } else { 0 };
+        let mut sent = 0;
+        for packet in packets.drain(..) {
+            sent += usize::from(self.send(packet, release));
+        }
+        if release > 0 {
+            let waiting = self.waiting();
+            // An older release that has more packets left keeps its room; this one gets none.
+            if sent > self.release_left() {
+                self.release = sent;
+                self.release_end = waiting;
+            }
+        }
+    }
+}
+
 struct Client<N: Net> {
     net: N,
     params: TunnelParams,
     table: Arc<LinkTable>,
-    to_adapter: mpsc::Sender<Vec<u8>>,
+    to_adapter: DownQueue,
     shared: Arc<Shared>,
     inbound: mpsc::Sender<Inbound>,
     paths: Vec<Path<N::Socket>>,
@@ -305,7 +374,7 @@ pub(crate) async fn run<N: Net>(
         net,
         params,
         table,
-        to_adapter,
+        to_adapter: DownQueue::new(to_adapter),
         shared,
         inbound: in_tx,
         paths: Vec::new(),
@@ -1296,9 +1365,8 @@ impl<N: Net> Client<N> {
                 if flags_ok {
                     let packet = self.plain.clone();
                     self.reorder.push(&opened, id, packet, now.into_std(), &mut self.delivered);
-                } else if self.to_adapter.try_send(self.plain.clone()).is_err() {
-                    // A full or closed adapter queue drops the packet, like a full link.
-                    debug!("dropped a packet from the tunnel: the adapter queue is full");
+                } else {
+                    self.to_adapter.send(self.plain.clone(), 0);
                 }
             }
             Kind::Keepalive => {
@@ -1338,12 +1406,7 @@ impl<N: Net> Client<N> {
 
     /// Hands what the reorder buffer let out to the adapter.
     fn deliver(&mut self) {
-        for packet in self.delivered.drain(..) {
-            // A full or closed adapter queue drops the packet, like a full link.
-            if self.to_adapter.try_send(packet).is_err() {
-                debug!("dropped a packet from the tunnel: the adapter queue is full");
-            }
-        }
+        self.to_adapter.deliver(&mut self.delivered);
     }
 
     /// The control message in `self.plain`, of `session`.

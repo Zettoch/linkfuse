@@ -2224,16 +2224,16 @@ mod batches {
         task.abort();
     }
 
-    /// The longest release of the reorder buffer (`MAX_HELD` packets) reaches the device, and so
-    /// do the plain packets that come in the same receive, right behind it.
-    #[tokio::test]
-    async fn a_full_release_of_held_uploads_is_not_dropped() {
+    /// A server with a client that said `Hello` (2 datagrams sent so far). The server's clock
+    /// stands still, so no hold runs out.
+    async fn bonding<D: PacketDevice + 'static>(
+        device: Arc<D>,
+    ) -> (Arc<FakeNet>, Session, JoinHandle<io::Result<()>>) {
         test_log();
         let keypair = StaticKeypair::generate();
         let server = keypair.public;
         let client = StaticKeypair::generate();
         let net = FakeNet::new(64);
-        let device = Arc::new(BusyDevice::default());
         let cfg = ServerConfig {
             listen: A,
             keypair,
@@ -2242,10 +2242,9 @@ mod batches {
             pinger: None,
         };
         let (socket, sender) = fake_sockets(&net);
-        // The server's clock stands still, so no hold runs out.
         let start = Instant::now();
         let clock: Clock = Arc::new(move || start);
-        let task = tokio::spawn(run_on(cfg, socket, sender, device.clone(), clock));
+        let task = tokio::spawn(run_on(cfg, socket, sender, device, clock));
         let (init, init_msg) = Initiator::new(&client, &server, start).expect("init");
         net.push_one(A, &init_msg);
         let sent = net.wait_sent(1, ARRIVE).await;
@@ -2257,16 +2256,27 @@ mod batches {
         .encode(&mut hello);
         net.push_one(A, &sealed(&mut s, Kind::Control, 0, &hello));
         net.wait_sent(2, ARRIVE).await;
+        (net, s, task)
+    }
 
-        let data = |i: usize, path, flags| {
-            let mut p = ipv4_from(CLIENT_IP, 200, 0);
-            p[198..].copy_from_slice(&u16::try_from(i).expect("number").to_be_bytes());
-            let mut out = Vec::new();
-            s.sealer()
-                .seal_flagged(Kind::Data, path, flags, &p, &mut out)
-                .expect("seal");
-            out
-        };
+    /// Upload `i` of 200 bytes, with its number at the end.
+    fn upload(s: &Session, i: usize, path: u8, flags: Flags) -> Vec<u8> {
+        let mut p = ipv4_from(CLIENT_IP, 200, 0);
+        p[198..].copy_from_slice(&u16::try_from(i).expect("number").to_be_bytes());
+        let mut out = Vec::new();
+        s.sealer()
+            .seal_flagged(Kind::Data, path, flags, &p, &mut out)
+            .expect("seal");
+        out
+    }
+
+    /// The longest release of the reorder buffer (`MAX_HELD` packets) reaches the device, and so
+    /// do the plain packets that come in the same receive, right behind it.
+    #[tokio::test]
+    async fn a_full_release_of_held_uploads_is_not_dropped() {
+        let device = Arc::new(BusyDevice::default());
+        let (net, s, task) = bonding(device.clone()).await;
+        let data = |i, path, flags| upload(&s, i, path, flags);
         let written = || device.numbers.lock().expect("lock").len();
         // Bonded data on both paths: from now on a bonded upload waits for a lower counter.
         net.push([
@@ -2364,6 +2374,41 @@ mod batches {
             vec![(A, Kind::Keepalive, Some((0, b"k".to_vec())))]
         );
         assert_eq!(device.writes.load(Ordering::SeqCst), 1, "the first write never ended");
+        task.abort();
+    }
+
+    /// The device takes nothing, and two full releases of the reorder buffer come: more than the
+    /// writer's queue holds. The rest is dropped. The queue keeps room for the plain uploads
+    /// after them, so it never overflows, which would end the server.
+    #[tokio::test]
+    async fn two_full_releases_to_a_stuck_device_do_not_stop_the_server() {
+        const { assert!(2 * MAX_HELD > WRITE_QUEUE) };
+        let device = Arc::new(StuckDevice::default());
+        let (net, mut s, task) = bonding(device.clone()).await;
+        net.push([
+            msg(A, upload(&s, 0, 0, Flags::BONDED)),
+            msg(B, upload(&s, 1, 1, Flags::BONDED)),
+        ]);
+        for _ in 0..2 {
+            let missing = upload(&s, 2, 0, Flags::BONDED);
+            let held: Vec<FakeMsg> = (0..MAX_HELD)
+                .map(|i| msg(A, upload(&s, i, 0, Flags::BONDED)))
+                .collect();
+            net.push(held);
+            net.push_one(A, &missing);
+        }
+        let plain: Vec<FakeMsg> = (0..WRITE_BUFFERS)
+            .map(|i| msg(A, upload(&s, i, 0, Flags::NONE)))
+            .collect();
+        net.push(plain);
+        net.push_one(A, &sealed(&mut s, Kind::Keepalive, 0, b"k"));
+        let sent = net.wait_sent(3, 4 * ARRIVE).await;
+        assert_eq!(
+            read_replies(&sent[2..], &mut s),
+            vec![(A, Kind::Keepalive, Some((0, b"k".to_vec())))]
+        );
+        assert_eq!(device.writes.load(Ordering::SeqCst), 1, "the first write never ended");
+        assert!(!task.is_finished(), "the server runs");
         task.abort();
     }
 

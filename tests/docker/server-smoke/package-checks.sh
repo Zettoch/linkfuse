@@ -69,13 +69,13 @@ export SUDO_USER="${ME}"
 export PACKAGED=1
 # A path that belongs to eve.
 OF_EVE=""
-# shellcheck disable=SC2329 # called by the functions under test
+# shellcheck disable=SC2317,SC2329 # called by the functions under test (SC2317 in shellcheck 0.9)
 stat() {
     if [ "$2" = %U ] && [ "$4" = "${OF_EVE}" ]; then echo eve; else command stat "$@"; fi
 }
 # The members of this user's group, and other users whose own group it is.
 MEMBERS="" SHARED_WITH="" GROUP_FAILS="" USERS_FAIL=""
-# shellcheck disable=SC2329 # called by the functions under test
+# shellcheck disable=SC2317,SC2329 # called by the functions under test (SC2317 in shellcheck 0.9)
 getent() {
     case "$*" in
         "group ${GID}") [ -z "${GROUP_FAILS}" ] || return 2; printf 'mine:x:%s:%s\n' "${GID}" "${MEMBERS}" ;;

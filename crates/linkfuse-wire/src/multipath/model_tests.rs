@@ -423,16 +423,35 @@ impl Receiver {
     }
 }
 
-/// Sends `load` for `seconds` over both lines, the limits on, as the server does. The home line
-/// carries `home` Mbit/s. The reports start `phase` ms into their pattern.
+/// The home line: a policer.
+struct Home {
+    /// Mbit/s.
+    speed: f64,
+    /// Nothing gets through at this time, in ms.
+    out: fn(f64) -> bool,
+}
+
+impl From<f64> for Home {
+    /// A home line without outages.
+    fn from(speed: f64) -> Home {
+        Home {
+            speed,
+            out: |_| false,
+        }
+    }
+}
+
+/// Sends `load` for `seconds` over both lines, the limits on, as the server does. The reports
+/// start `phase` ms into their pattern.
 fn run<E: Estimator>(
     mut load: Load,
-    home: f64,
+    home: impl Into<Home>,
     phone: &Phone,
     phase: f64,
     warm_up: f64,
     seconds: f64,
 ) -> Carried {
+    let home = home.into();
     let t0 = Instant::now();
     let at = |ms: f64| t0 + Duration::from_nanos((ms * 1e6) as u64);
     let view = |path, capped| PathView {
@@ -452,7 +471,7 @@ fn run<E: Estimator>(
     // The rates that the scheduler paces at.
     let mut paced = [0; 2];
     let mut joined = false;
-    let mut lines = [Line::policer(home, 20e6), Line::queue(phone.speed, 50.0)];
+    let mut lines = [Line::policer(home.speed, 20e6), Line::queue(phone.speed, 50.0)];
     // Per line, and one for what the server's own queue dropped.
     let mut acks: [Acks; 3] = Default::default();
     // Per line: what is on its way to the PC, and what its next report says.
@@ -469,6 +488,7 @@ fn run<E: Estimator>(
     let mut home_steps = vec![0.0; (seconds * 10.0) as usize + 1];
     for i in 0..(seconds * 1000.0 / STEP) as u64 {
         let now = i as f64 * STEP;
+        lines[0].down = (home.out)(now);
         if let Some((from, speed)) = phone.turns
             && now >= from * 1000.0
         {
@@ -729,6 +749,7 @@ fn after_a_breakdown<E: Estimator>() -> f64 {
 #[test]
 fn a_second_line_that_breaks_down_does_not_hold_up_the_first() {
     let home = after_a_breakdown::<DeliveryRate>();
+    eprintln!("home after the breakdown {home:.1}");
     assert!(home >= 0.9 * HOME, "{home}");
 }
 
@@ -757,23 +778,26 @@ fn a_bonded_download_is_soon_at_full_speed() {
 }
 
 /// One line with one estimator, and no TCP: packets always wait, or come at a fixed speed.
-struct Alone {
+struct Alone<'a> {
     line: Line,
     /// Changes the line at a time in s.
-    change: fn(f64, &mut Line),
+    change: &'a dyn Fn(f64, &mut Line),
     /// What there is to send at a time in s, in Mbit/s. Infinity: packets always wait.
-    offered: fn(f64) -> f64,
+    offered: &'a dyn Fn(f64) -> f64,
+    /// What the line adds to the delay of every packet at a time in s, in ms.
+    rise: fn(f64) -> f64,
     /// How late report `i` comes, in ms. `None`: it is lost.
     late: fn(usize) -> Option<f64>,
     seconds: f64,
 }
 
-impl Default for Alone {
-    fn default() -> Alone {
+impl Default for Alone<'_> {
+    fn default() -> Self {
         Alone {
             line: Line::queue(100.0, 50.0),
-            change: |_, _| (),
-            offered: |_| f64::INFINITY,
+            change: &|_, _| (),
+            offered: &|_| f64::INFINITY,
+            rise: |_| 0.0,
             late: |_| Some(0.0),
             seconds: 15.0,
         }
@@ -824,7 +848,7 @@ impl Steps {
     }
 }
 
-fn alone<E: Estimator>(mut model: Alone) -> Steps {
+fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
     let t0 = Instant::now();
     let at = |ms: f64| t0 + Duration::from_nanos((ms * 1e6) as u64);
     let mut rate = E::new();
@@ -862,11 +886,12 @@ fn alone<E: Estimator>(mut model: Alone) -> Steps {
             arriving.push_back(passed);
         }
         step.rate = rate.rate_bps() as f64 / 1e6;
-        while let Some(p) = arriving.pop_front_if(|p| p.at + RTT / 2.0 <= now) {
-            receiver.take(p.lost, p.at + RTT / 2.0, p.queue);
+        let rise = (model.rise)(now / 1000.0);
+        while let Some(p) = arriving.pop_front_if(|p| p.at + RTT / 2.0 + rise <= now) {
+            receiver.take(p.lost, p.at + RTT / 2.0 + rise, p.queue + rise);
         }
         if REPORTS.contains(&(now % 400.0)) {
-            let mut report = receiver.report(now, 0.0);
+            let mut report = receiver.report(now, rise);
             // After a lost report the datagrams cover both intervals, the bytes and the time
             // only the last one, as `SentLog` gives it.
             report.packets += missed.0;
@@ -926,7 +951,7 @@ fn a_queue_is_not_filled() {
 /// after, and what is delivered in the second after.
 fn idle<E: Estimator>() -> (f64, f64, f64) {
     let steps = alone::<E>(Alone {
-        offered: |s| match s {
+        offered: &|s| match s {
             ..10.0 => f64::INFINITY,
             ..20.0 => 0.0,
             ..30.0 => 2.0,
@@ -950,7 +975,7 @@ fn an_idle_line_keeps_its_rate() {
 /// Mbit/s arrive, and what arrives after 45 s.
 fn faster<E: Estimator>() -> (f64, f64) {
     let steps = alone::<E>(Alone {
-        change: |s, line| line.speed = bytes_per_ms(if s < 30.0 { 100.0 } else { 300.0 }),
+        change: &|s, line| line.speed = bytes_per_ms(if s < 30.0 { 100.0 } else { 300.0 }),
         seconds: 78.0,
         ..Alone::default()
     });
@@ -968,7 +993,7 @@ fn a_line_that_gets_faster() {
 fn slower<E: Estimator>() -> (f64, f64) {
     let steps = alone::<E>(Alone {
         line: Line::queue(300.0, 50.0),
-        change: |s, line| line.speed = bytes_per_ms(if s < 10.0 { 300.0 } else { 100.0 }),
+        change: &|s, line| line.speed = bytes_per_ms(if s < 10.0 { 300.0 } else { 100.0 }),
         ..Alone::default()
     });
     (steps.rate(9.9), steps.rate(10.9))
@@ -985,7 +1010,7 @@ fn a_line_that_gets_slower() {
 /// after it.
 fn outage<E: Estimator>() -> (f64, f64) {
     let steps = alone::<E>(Alone {
-        change: |s, line| line.down = (10.0..12.0).contains(&s),
+        change: &|s, line| line.down = (10.0..12.0).contains(&s),
         seconds: 16.0,
         ..Alone::default()
     });
@@ -1027,6 +1052,166 @@ fn lost_and_late_reports() {
     }
 }
 
+/// A short outage: how often, in s, and how long, in ms.
+type Outage = (f64, f64);
+
+/// Short outages, as Wi-Fi has them.
+fn short_outages() -> Vec<Outage> {
+    let often = [0.5, 1.0, 1.5, 2.5, 5.0];
+    let each = |ms| often.map(|every| (every, ms));
+    [each(20.0), each(50.0)].concat()
+}
+
+/// True while an outage lasts, `s` seconds after the first one began.
+fn is_out(s: f64, (every, ms): Outage) -> bool {
+    s >= 0.0 && s % every < ms / 1000.0
+}
+
+/// Light traffic of `mbit` Mbit/s with short outages, from 4 to 16 s, on a line of 100 Mbit/s
+/// that was found before, or on a new path: the lowest rate, and what is delivered.
+fn light<E: Estimator>(settled: bool, mbit: f64, outage: Outage) -> (f64, f64) {
+    let steps = alone::<E>(Alone {
+        change: &|s, line| line.down = is_out(s - 4.0, outage),
+        offered: &|s| match s {
+            ..3.0 if settled => f64::INFINITY,
+            ..3.0 => 0.0,
+            _ => mbit,
+        },
+        seconds: 16.0,
+        ..Alone::default()
+    });
+    let lowest = steps.between(4.0, 16.0).iter().map(|s| s.rate);
+    (lowest.fold(f64::INFINITY, f64::min), steps.got(4.0, 16.0))
+}
+
+#[test]
+fn light_traffic_with_short_outages_keeps_its_speed() {
+    let mut cases = Vec::new();
+    for settled in [true, false] {
+        for mbit in [2.0, 5.0] {
+            cases.extend(short_outages().iter().map(|&outage| (settled, mbit, outage)));
+        }
+    }
+    let all = each(cases.len(), |i| {
+        let (settled, mbit, outage) = cases[i];
+        let before = light::<PathRate>(settled, mbit, outage).1;
+        (before, light::<DeliveryRate>(settled, mbit, outage))
+    });
+    let mut bad = 0;
+    for (case, (before, (rate, got))) in cases.iter().zip(&all) {
+        let good = *got >= 0.95 * before && (!case.0 || *rate >= 80.0);
+        eprintln!("{case:?}: {before:.2} -> {got:.2}, rate {rate:.1}, {good}");
+        bad += u32::from(!good);
+    }
+    assert_eq!(bad, 0);
+}
+
+/// Traffic that comes and goes on a line of 100 Mbit/s with short outages, and full load from
+/// 23 s on: the seconds until 80 Mbit/s arrive.
+fn after_chunks<E: Estimator>(settled: bool, page: bool, outage: Outage) -> f64 {
+    let steps = alone::<E>(Alone {
+        change: &|s, line| line.down = is_out(s - 4.0, outage),
+        offered: &|s| match s {
+            ..3.0 if settled => f64::INFINITY,
+            ..3.0 => 0.0,
+            23.0.. => f64::INFINITY,
+            // 10 s of near silence, and one page. Or a second of 20 Mbit/s every 5 s.
+            _ if page => if (20.0..21.0).contains(&s) { 20.0 } else { 0.05 },
+            _ => if s % 5.0 < 1.0 { 20.0 } else { 0.0 },
+        },
+        seconds: 28.0,
+        ..Alone::default()
+    });
+    steps.time_until(23.0, 80.0)
+}
+
+#[test]
+fn a_full_load_after_light_traffic_is_soon_at_full_speed() {
+    let mut cases = Vec::new();
+    for settled in [true, false] {
+        for page in [true, false] {
+            cases.extend(short_outages().iter().map(|&outage| (settled, page, outage)));
+        }
+    }
+    let all = each(cases.len(), |i| {
+        let (settled, page, outage) = cases[i];
+        let time = after_chunks::<DeliveryRate>(settled, page, outage);
+        // A new path has only seen the light traffic. With an outage every 1.5 s or more often,
+        // neither estimator finds the line's speed that soon.
+        let most = match settled {
+            true => 2.0,
+            false => after_chunks::<PathRate>(settled, page, outage).max(2.0),
+        };
+        (time, most)
+    });
+    for (case, (time, most)) in cases.iter().zip(&all) {
+        eprintln!("{case:?}: {time:.1} s, at most {most:.1}, {}", time <= most);
+    }
+    assert!(all.iter().all(|(time, most)| time <= most));
+}
+
+/// What a phone with a data cap carries of `mbit` Mbit/s, next to a home line that is out for
+/// 20 ms every 1.5 s: in the first start phase, and the mean of all.
+fn spills<E: Estimator>(mbit: f64) -> (f64, f64) {
+    let all = each(PHASES, |i| {
+        let home = Home {
+            speed: HOME,
+            out: |ms| is_out(ms / 1000.0 - 2.0, (1.5, 20.0)),
+        };
+        run::<E>(Load::Steady(mbit, 0.0), home, &QUIET, phase(i), 2.0, 12.0).phone
+    });
+    (all[0], mean(&all, |&phone| phone))
+}
+
+#[test]
+fn short_outages_put_no_more_on_a_phone_with_a_cap() {
+    for mbit in [5.0, 20.0, 80.0] {
+        let (before, now) = (spills::<PathRate>(mbit), spills::<DeliveryRate>(mbit));
+        eprintln!("{mbit}: {before:.2?} -> {now:.2?}");
+        // 0.1 Mbit/s: about one packet in 100 ms.
+        assert!(now.0 <= before.0 + 0.1 && now.1 <= before.1 + 0.1, "{mbit}");
+    }
+}
+
+/// A line of `mbit` Mbit/s that carries 100 from 20 s on: the seconds until 80 arrive.
+fn from_very_slow<E: Estimator>(mbit: f64) -> f64 {
+    let steps = alone::<E>(Alone {
+        line: Line::queue(mbit, 50.0),
+        change: &|s, line| line.speed = bytes_per_ms(if s < 20.0 { mbit } else { 100.0 }),
+        seconds: 68.0,
+        ..Alone::default()
+    });
+    steps.time_until(20.0, 80.0)
+}
+
+#[test]
+fn a_very_slow_line_that_gets_faster() {
+    let times = each(2, |i| from_very_slow::<DeliveryRate>([1.0, 2.0][i]));
+    eprintln!("from 1 and 2 Mbit/s: {times:?}");
+    assert!(times.iter().all(|&time| time <= 45.0));
+}
+
+/// Light traffic of 0.5 Mbit/s for 10 s and a bit more in each phase, then full load, when the
+/// delay rises by 8 ms and stays there: the lowest rate.
+fn late_from_a_start<E: Estimator>(i: usize) -> f64 {
+    let start = 13.0 + phase(i) / 1000.0;
+    let steps = alone::<E>(Alone {
+        offered: &|s| if s >= 3.0 && s < start { 0.5 } else { f64::INFINITY },
+        rise: |s| if s < 3.0 { 0.0 } else { 8.0 },
+        seconds: 20.0,
+        ..Alone::default()
+    });
+    let rates = steps.between(3.0, 20.0).iter().map(|s| s.rate);
+    rates.fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn a_start_after_light_traffic_is_not_a_slow_line() {
+    let rates = each(PHASES, late_from_a_start::<DeliveryRate>);
+    eprintln!("lowest rates {rates:.1?}");
+    assert!(rates.iter().all(|&rate| rate >= 80.0));
+}
+
 /// Not a check: prints what each estimator gives in each case.
 #[test]
 #[ignore = "prints a table, about half a minute"]
@@ -1048,6 +1233,13 @@ fn both_estimators() {
             format!("outage, s and speed: {:.1?}", outage::<E>()),
             format!("bad reports, queue: {:.1?}", bad_reports::<E>(LINES[0])),
             format!("bad reports, policer: {:.1?}", bad_reports::<E>(LINES[1])),
+            format!("light, rate and speed: {:.2?}", light::<E>(true, 5.0, (1.0, 20.0))),
+            format!("light, new path: {:.2?}", light::<E>(false, 5.0, (1.0, 20.0))),
+            format!("phone with a cap at 5: {:.2?}", spills::<E>(5.0)),
+            format!("phone with a cap at 20: {:.2?}", spills::<E>(20.0)),
+            format!("phone with a cap at 80: {:.2?}", spills::<E>(80.0)),
+            format!("from 1 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(1.0)),
+            format!("from 2 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(2.0)),
         ]
         .join("\n  ")
     }

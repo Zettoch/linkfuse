@@ -1,6 +1,6 @@
 # Roadmap: 0.3 to 1.0
 
-0.3.0 to 0.8.0 are released. Developing and testing needs Smart App Control off: with it on,
+0.3.0 to 0.8.1 are released. Developing and testing needs Smart App Control off: with it on,
 newly built programs (and often the compiler's own helpers) are blocked until Microsoft clears
 them.
 
@@ -421,7 +421,7 @@ measured route changes.
   nothing to bonding. In the live test (about 310 Mbit/s and a phone) the total was no higher than
   the line alone.
 
-## 0.8.1: ready-made downloads
+## 0.8.1: ready-made downloads (released 2026-12-22)
 
 - A zip for Windows and a server package for Linux (x86_64 and arm64), built by GitHub for each
   tag, with `SHA256SUMS`, attestations and the licence texts of the crates. The server installs

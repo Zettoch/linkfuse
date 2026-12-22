@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.1 (not released yet)
+## 0.8.1 (2026-12-22)
 
 LinkFuse comes ready to download: no Rust and no build any more, on Windows and on the server.
 Nothing else changes. A 0.8.1 PC and a 0.8.0 server work together, and the other way round.

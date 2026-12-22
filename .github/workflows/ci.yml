@@ -52,9 +52,14 @@ jobs:
       - name: Install Rust ${{ env.RUST_VERSION }}
         shell: pwsh
         run: |
+          # A failed command fails the step (not only the last one).
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
           rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy
           rustup default $env:RUST_VERSION
-          rustc --version
+          $got = rustc --version
+          $got
+          if (-not $got.StartsWith("rustc $env:RUST_VERSION ")) { throw "expected Rust $env:RUST_VERSION" }
 
       - name: Cache the build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

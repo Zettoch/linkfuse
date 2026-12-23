@@ -22,7 +22,13 @@
 //!   a packet: there it goes further, and for longer. When more arrives, the line is faster: the
 //!   rate climbs again, by 25 % per report. When not, the next probe waits twice as long, up to
 //!   40 s. So does the one after a climb that ended near the old top: a policed line lets a burst
-//!   through that looks like a faster line.
+//!   through that looks like a faster line. The first failed probe of a top does
+//!   not change the wait.
+//! - *A top must hold*: a short outage in light traffic looks like a full line, and then the rate
+//!   is no more than the traffic. The next outage would lower it again, and so on. So a top that
+//!   is new, or clearly lower than at the last probe, is probed at once, after the first report
+//!   that is not full. Full reports don't put a probe off. A probe in which less than the top
+//!   arrived shows nothing, because that loss was not the probe's: it comes again at once.
 //! - *Slower*: three full reports in a row under 80 % of the top are the new top. One or two
 //!   are not: after an outage one report has the time of the whole outage in it.
 //!
@@ -36,13 +42,16 @@
 //!   that brought about half of the climb's best speed takes the rate down, but never below the
 //!   clean speed of the last 2 s. Before the first busy full report that is only a *guess* of the
 //!   top. Each such report makes a new one, so the path gets busy soon and shows its real speed.
-//!   Light traffic that made a new path climb can end here too. It fills the guess, so the path is
-//!   busy, and more loss then lowers the rate.
+//!   Light traffic that made a new path climb (from about 8 Mbit/s on) can end here too. It fills
+//!   the guess, so the path is busy, and more loss then lowers the rate, until a probe shows that
+//!   the line carries more.
 //! - *A rate far over the line's speed*: the line got much slower, or nothing paced the path
 //!   before. It takes three reports with loss (two at the end of a climb):
 //!   - A report counts only when clearly more was sent in it than the clean speed of the last 2 s.
-//!     So the rate gives way about 2 s after a line got slower, and a shorter spell of loss does
-//!     nothing. At the end of a climb each one counts: the clean speed may be a burst there.
+//!     So a shorter spell of loss does nothing, and the rate gives way 2 s after a line got slower
+//!     at the soonest. It can take a minute: when TCP soon sends little more than the slower line
+//!     carries, a report without loss now and then is enough to keep the rate. At the end of a
+//!     climb each one counts: the clean speed may be a burst there.
 //!   - A report without loss ends the count, unless clearly more was sent in those with loss than
 //!     arrived in this one.
 //!   - Then the rate goes to the median of their speeds, or to the clean speed since the first of
@@ -201,6 +210,10 @@ pub struct DeliveryRate {
     best: f64,
     next_probe: Option<Instant>,
     probe_every: Duration,
+    /// The top at the last probe. Infinite: a probe has still to show something about this top.
+    probed: f64,
+    /// A probe of this top failed.
+    failed: bool,
     last_sent: Option<Instant>,
     sending: Sending,
     arrived: Arrived,
@@ -463,6 +476,8 @@ impl DeliveryRate {
             best: 0.0,
             next_probe: None,
             probe_every: PROBE_EVERY,
+            probed: f64::INFINITY,
+            failed: false,
             last_sent: None,
             sending: Sending::default(),
             arrived: Arrived::default(),
@@ -587,14 +602,18 @@ impl DeliveryRate {
     fn on_full(&mut self, bps: f64, busy: bool, now: Instant) {
         let settled = self.is_settled(now);
         match self.phase {
-            Phase::Climb(Some(before)) if bps <= SAME * before => self.wait_longer(),
+            Phase::Climb(Some(before)) if bps <= SAME * before => self.probe_failed(),
             Phase::Climb(_) => {
                 self.speeds.clear();
                 self.guess = None;
                 self.top_since = Some(now);
                 self.probe_every = PROBE_EVERY;
+                self.probed = f64::INFINITY;
+                self.failed = false;
             }
-            Phase::Probe { .. } => self.wait_longer(),
+            // Less than the top arrived: that loss was not the probe's. The probe comes again.
+            Phase::Probe { .. } if FASTER * bps < self.top() => self.probed = f64::INFINITY,
+            Phase::Probe { .. } => self.probe_failed(),
             Phase::Top => {}
         }
         if settled && bps < SLOWER * self.top() {
@@ -616,7 +635,12 @@ impl DeliveryRate {
                 self.speeds.pop_front();
             }
         }
-        self.follow_top(now);
+        match self.phase {
+            // A probe comes when it is due, also when loss goes on.
+            Phase::Top => self.set_rate(self.top(), now),
+            _ => self.follow_top(now),
+        }
+        self.probe_new_top(now);
     }
 
     /// `bps` arrived with too much loss, although the sender sent only `sent_bps`, less than the
@@ -626,7 +650,8 @@ impl DeliveryRate {
         let Some(bps) = bps else {
             return;
         };
-        // A path that never climbed is no exception: light traffic alone does not make it climb.
+        // A path that has not climbed yet is no exception. Light traffic makes it climb only from
+        // about 8 Mbit/s on: less does not keep the first rate busy.
         let unsure = !self.is_settled(now) && self.best > 0.0;
         // As much got through without loss just before: this is a bad moment of the line. Not at
         // the end of a climb: what got through before may be the burst that a policed line allows.
@@ -730,10 +755,13 @@ impl DeliveryRate {
                 } else if now.saturating_duration_since(until) >= JUDGE_FOR {
                     // A probe that could not show anything did not fail.
                     if shown && busy {
-                        self.wait_longer();
+                        self.probe_failed();
+                    } else if bps.is_some() {
+                        self.probed = f64::INFINITY;
                     }
                     self.follow_top(now);
-                } else if bps.is_some() {
+                    self.probe_new_top(now);
+                } else if bps.is_some_and(|bps| FASTER * bps >= top) {
                     self.phase = Phase::Probe {
                         until,
                         over,
@@ -759,14 +787,26 @@ impl DeliveryRate {
         self.set_rate(self.top(), now);
     }
 
-    /// The last probe found nothing: the next ones come less often.
-    fn wait_longer(&mut self) {
-        self.probe_every = self.probe_every.saturating_mul(2).min(MAX_PROBE_EVERY);
+    /// Loss alone may have made a top that is new, or lower than at the last probe: the next probe
+    /// comes at once.
+    fn probe_new_top(&mut self, now: Instant) {
+        if SAME * self.top() < self.probed {
+            self.next_probe = Some(now);
+        }
+    }
+
+    /// The last probe found nothing. After the first one of a top the next ones come less often.
+    fn probe_failed(&mut self) {
+        if self.failed {
+            self.probe_every = self.probe_every.saturating_mul(2).min(MAX_PROBE_EVERY);
+        }
+        self.failed = true;
     }
 
     /// The rate goes over the top for a short time. What arrived before does not count.
     fn start_probe(&mut self, now: Instant) {
         let top = self.top();
+        self.probed = top;
         let least = Duration::from_secs_f64(LEAST_PROBE_BITS / top.max(MIN_RATE_BPS as f64));
         self.phase = Phase::Probe {
             until: now + PROBE_FOR.max(least),
@@ -1148,6 +1188,38 @@ mod tests {
         assert!((195..=210).contains(&gaps[1]), "{gaps:?}");
         assert!((395..=410).contains(&gaps[2]), "{gaps:?}");
         assert!((395..=410).contains(&gaps[3]), "{gaps:?}");
+    }
+
+    #[test]
+    fn loss_does_not_put_a_probe_off() {
+        let mut path = Path::at_100();
+        // A tenth is lost in every tenth report, whatever the rate is.
+        let steps = (1..200).find(|i| {
+            path.step(1.0, arrived(100.0, 1_000, if i % 10 == 0 { 100 } else { 0 }));
+            path.mbit() > 100.0
+        });
+        assert!(steps.is_some_and(|i| i <= 60), "{steps:?}");
+    }
+
+    #[test]
+    fn a_probe_in_an_outage_has_not_failed() {
+        let mut path = Path::at_100();
+        let probes = |path: &Path| matches!(path.rate.phase, Phase::Probe { .. });
+        // Two probes fail. The third falls into an outage.
+        for _ in 0..3 {
+            while probes(&path) {
+                path.step(1.0, line_100(path.mbit()));
+            }
+            while !probes(&path) {
+                path.step(1.0, line_100(path.mbit()));
+            }
+        }
+        let before = path.rate.probe_every;
+        path.step(1.0, arrived(50.0, 500, 500));
+        assert!(!probes(&path) && path.mbit() == 100.0);
+        path.step(1.0, line_100(100.0));
+        assert!(probes(&path));
+        assert_eq!(path.rate.probe_every, before);
     }
 
     #[test]

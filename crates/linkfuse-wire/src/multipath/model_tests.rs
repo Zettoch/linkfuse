@@ -1218,14 +1218,79 @@ fn light_traffic_with_spells_of_loss_does_not_wait() {
     assert_eq!(bad, 0);
 }
 
+/// Light traffic and loss on it: Mbit/s, the share lost, and how often and how long.
+type Lossy = (f64, f64, Outage);
+
+/// Light traffic with ordinary loss.
+const LOSSY: [Lossy; 6] = [
+    (20.0, 1.0, (1.5, 20.0)),
+    (9.0, 0.1, (20.0, 1000.0)),
+    (20.0, 0.1, (4.0, 1000.0)),
+    (40.0, 0.1, (4.0, 1000.0)),
+    (20.0, 0.1, (20.0, 1000.0)),
+    (20.0, 1.0, (5.0, 20.0)),
+];
+
+/// Light traffic from the start on a new path that can carry 100 Mbit/s: what is delivered and the
+/// mean of what waits, in kB, in the first and the last `part` s of `seconds`. The mean of runs
+/// in which the loss begins at different times.
+fn new_path<E: Estimator>(
+    (mbit, share, spell): Lossy,
+    part: f64,
+    seconds: f64,
+) -> [(f64, f64); 2] {
+    let all = each(PHASES, |i| {
+        let from = spell.0 * i as f64 / PHASES as f64;
+        let steps = alone::<E>(Alone {
+            line: Line::queue(100.0, 50.0).with_random_loss(0.0, i as u64),
+            change: &|s, line| line.random = if is_out(s + from, spell) { share } else { 0.0 },
+            offered: &|_| mbit,
+            seconds,
+            ..Alone::default()
+        });
+        [0.0, seconds - part].map(|from| {
+            let steps = steps.between(from, from + part);
+            (mean(steps, |s| s.got), mean(steps, |s| s.waiting))
+        })
+    });
+    [0, 1].map(|i| (mean(&all, |a| a[i].0), mean(&all, |a| a[i].1)))
+}
+
+/// 60 s show the same as 4 minutes do. Those are in the table of `both_estimators`.
+#[test]
+fn light_traffic_with_loss_does_not_wear_a_new_path_down() {
+    let mut bad = 0;
+    for case in LOSSY {
+        let before = new_path::<PathRate>(case, 20.0, 60.0);
+        let now = new_path::<DeliveryRate>(case, 20.0, 60.0);
+        // What the traffic brings in one round trip more may wait, in kB.
+        let more = case.0 * RTT / 8.0;
+        let good = |i: usize| now[i].0 >= 0.95 * before[i].0 && now[i].1 <= before[i].1 + more;
+        let good = good(0) && good(1);
+        eprintln!("{case:?}: {before:.1?} -> {now:.1?}, {good}");
+        bad += u32::from(!good);
+    }
+    assert_eq!(bad, 0);
+}
+
 /// What a phone with a data cap carries of `mbit` Mbit/s, next to a home line that loses the share
 /// `lost` of its packets at a time in ms: in the first start phase, and the mean of all. The
 /// load is full until `full_until` s. The phone counts for 10 s, from 2 s after that on.
 fn spills<E: Estimator>(mbit: f64, full_until: f64, lost: fn(f64) -> f64) -> (f64, f64) {
+    spills_for::<E>(mbit, full_until, lost, 10.0)
+}
+
+/// The same, but the phone counts for `seconds`.
+fn spills_for<E: Estimator>(
+    mbit: f64,
+    full_until: f64,
+    lost: fn(f64) -> f64,
+    seconds: f64,
+) -> (f64, f64) {
     let from = full_until + 2.0;
     let all = each(PHASES, |i| {
         let home = Home { speed: HOME, lost };
-        run::<E>(steady(mbit, full_until), home, &QUIET, phase(i), from, from + 10.0).phone
+        run::<E>(steady(mbit, full_until), home, &QUIET, phase(i), from, from + seconds).phone
     });
     (all[0], mean(&all, |&phone| phone))
 }
@@ -1260,6 +1325,31 @@ fn short_outages_put_no_more_on_a_phone_with_a_cap() {
 fn spells_of_loss_put_no_more_on_a_phone_with_a_cap() {
     // The home line was full before, so its speed is found.
     check_spills(4.0, third_lost);
+}
+
+/// A home line that loses a tenth for 1 s every 4 s, from 2 s on.
+fn tenth_lost(ms: f64) -> f64 {
+    f64::from(u8::from(is_out(ms / 1000.0 - 2.0, (4.0, 1000.0)))) / 10.0
+}
+
+/// The home line was never full. 18 s have two of the rarest spells.
+#[test]
+fn a_new_line_with_loss_puts_no_more_on_a_phone_with_a_cap() {
+    let mut bad = 0;
+    for (name, lost) in [
+        ("short", short_out as fn(f64) -> f64),
+        ("third", third_lost),
+        ("tenth", tenth_lost),
+    ] {
+        for mbit in [20.0, 80.0] {
+            let before = spills_for::<PathRate>(mbit, 0.0, lost, 18.0).1;
+            let now = spills_for::<DeliveryRate>(mbit, 0.0, lost, 18.0).1;
+            let good = now <= before + 0.1;
+            eprintln!("{name} {mbit}: {before:.2} -> {now:.2}, {good}");
+            bad += u32::from(!good);
+        }
+    }
+    assert_eq!(bad, 0);
 }
 
 /// A line of `mbit` Mbit/s that carries 100 from 20 s on: the seconds until 80 arrive.
@@ -1301,12 +1391,29 @@ fn a_start_after_light_traffic_is_not_a_slow_line() {
     assert!(rates.iter().all(|&rate| rate >= 80.0));
 }
 
+/// Eight downloads next to a second line that falls to `to` Mbit/s at 8 s: what both lines carry
+/// together from 2 to 12 s after that, and from 30 to 60 s after it. The mean and the lowest.
+fn after_a_fall<E: Estimator>(to: f64) -> [(f64, f64); 2] {
+    let falls = |i| Phone {
+        turns: Some((8.0, to)),
+        ..second_line(i)
+    };
+    [(10.0, 20.0), (38.0, 68.0)].map(|(from, until)| {
+        let all = each(PHASES, |i| {
+            let c = run::<E>(downloads(), HOME, &falls(i), phase(i), from, until);
+            c.home + c.phone
+        });
+        let lowest = all.iter().copied().fold(f64::INFINITY, f64::min);
+        (mean(&all, |&total| total), lowest)
+    })
+}
+
 /// Not a check: prints what each estimator gives in each case.
 #[test]
-#[ignore = "prints a table, about half a minute"]
+#[ignore = "prints a table, less than a minute"]
 fn both_estimators() {
     fn all<E: Estimator>(name: &str) -> String {
-        [
+        let mut rows = vec![
             format!("{name}:"),
             format!("gain at 310 + 50: {:.1}", gain::<E>(HOME, second_line)),
             format!("gain at 500 + 50: {:.1}", gain::<E>(500.0, second_line)),
@@ -1329,8 +1436,14 @@ fn both_estimators() {
             format!("phone with a cap at 80: {:.2?}", spills::<E>(80.0, 0.0, short_out)),
             format!("from 1 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(1.0)),
             format!("from 2 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(2.0)),
-        ]
-        .join("\n  ")
+            format!("second line falls to 5: {:.1?}", after_a_fall::<E>(5.0)),
+            format!("second line falls to 10: {:.1?}", after_a_fall::<E>(10.0)),
+        ];
+        rows.extend(LOSSY.map(|case| {
+            let [first, fourth] = new_path::<E>(case, 60.0, 240.0);
+            format!("new path {case:?}, minutes 1 and 4: {first:.1?} {fourth:.1?}")
+        }));
+        rows.join("\n  ")
     }
     let (old, new) = (all::<PathRate>("PathRate"), all::<DeliveryRate>("DeliveryRate"));
     eprintln!("{old}\n{new}");

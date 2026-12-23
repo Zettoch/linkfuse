@@ -18,9 +18,10 @@
 //! route: a flow's route and treatment never change once decided.
 //!
 //! A game set to "auto" never uses two routes in the middle of a match: while it has a live
-//! flow, its new flows take that flow's route ([`FlowTable::game_route`]). The learned route
-//! applies once none is left. Fail-open still comes first: while the tunnel is down, new flows
-//! go direct.
+//! flow, its new flows take that flow's route ([`FlowTable::game_route`]). Once the game has
+//! used UDP, only a live UDP flow counts: a TCP connection to a lobby often stays open between
+//! matches. The learned route applies once none counts. Fail-open still comes first: while the
+//! tunnel is down, new flows go direct.
 //!
 //! Only packets from the adapter's own addresses can use the tunnel (the server accepts only
 //! those as the inner source); any other source goes direct.
@@ -550,14 +551,24 @@ impl Flow {
 /// a game is taken off the list. It holds flows of the table only, so it is bounded like it.
 #[derive(Debug, Default)]
 struct GameFlows {
-    /// Per game: the flows by when they started, newest last.
-    by_game: HashMap<Arc<str>, BTreeMap<u64, FlowKey>>,
+    by_game: HashMap<Arc<str>, LiveGame>,
+}
+
+/// The counted flows of one game.
+#[derive(Debug, Default)]
+struct LiveGame {
+    /// The flows by when they started, newest last.
+    flows: BTreeMap<u64, FlowKey>,
+    /// One of them was UDP: from then on only UDP flows answer for the game's route.
+    used_udp: bool,
 }
 
 impl GameFlows {
     fn join(&mut self, seq: u64, key: FlowKey, flow: &mut Flow) {
         if let Some(game) = &flow.game {
-            self.by_game.entry(Arc::clone(game)).or_default().insert(seq, key);
+            let live = self.by_game.entry(Arc::clone(game)).or_default();
+            live.flows.insert(seq, key);
+            live.used_udp |= key.proto == UDP;
             flow.game_seq = Some(seq);
         }
     }
@@ -570,17 +581,22 @@ impl GameFlows {
     }
 
     fn drop_seq(&mut self, game: &str, seq: u64) {
-        if let Some(flows) = self.by_game.get_mut(game) {
-            flows.remove(&seq);
-            if flows.is_empty() {
+        if let Some(live) = self.by_game.get_mut(game) {
+            live.flows.remove(&seq);
+            if live.flows.is_empty() {
                 self.by_game.remove(game);
             }
         }
     }
 
-    /// The newest flow of `game` that has not left.
-    fn newest(&self, game: &str) -> Option<(u64, FlowKey)> {
-        self.by_game.get(game)?.last_key_value().map(|(seq, key)| (*seq, *key))
+    /// The newest flow of `game` that has not left and started before `before`.
+    fn newest_before(&self, game: &str, before: u64) -> Option<(u64, FlowKey)> {
+        self.by_game.get(game)?.flows.range(..before).next_back().map(|(seq, key)| (*seq, *key))
+    }
+
+    /// Whether a flow of `proto` may answer for the route of `game`.
+    fn answers(&self, game: &str, proto: u8) -> bool {
+        proto == UDP || !self.by_game.get(game).is_some_and(|live| live.used_udp)
     }
 }
 
@@ -752,14 +768,20 @@ impl FlowTable {
         self.lru.insert(seq, key);
     }
 
-    /// The route of the newest live flow of the listed game `game`; `None` when it has none. A
+    /// The route of the newest live flow of the listed game `game`; `None` when it has none.
+    /// Once the game has used UDP, only its UDP flows count, until its last flow is gone. A
     /// flow that went idle is taken out here, not only at the next [`FlowTable::sweep`]: each
-    /// one once, so a new flow never looks at the whole table.
+    /// one once. A new flow looks at the game's flows only, never at the whole table.
     pub fn game_route(&mut self, game: &str, now: Instant) -> Option<Route> {
-        while let Some((seq, key)) = self.games.newest(game) {
+        let mut before = u64::MAX;
+        while let Some((seq, key)) = self.games.newest_before(game, before) {
             if let Some(flow) = self.flows.get_mut(&key).filter(|f| f.game_seq == Some(seq)) {
                 if flow.holds_game_route(key.proto, self.udp_idle, now) {
-                    return Some(flow.route);
+                    if self.games.answers(game, key.proto) {
+                        return Some(flow.route);
+                    }
+                    before = seq;
+                    continue;
                 }
                 flow.game_seq = None;
             }

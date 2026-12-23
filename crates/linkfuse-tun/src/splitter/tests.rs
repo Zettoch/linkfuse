@@ -3146,7 +3146,7 @@ impl Rig {
 
     /// How many live flows the table counts for `game`.
     fn counted(&self, game: &str) -> usize {
-        self.splitter.flows.games.by_game.get(game).map_or(0, BTreeMap::len)
+        self.splitter.flows.games.by_game.get(game).map_or(0, |live| live.flows.len())
     }
 }
 
@@ -3171,16 +3171,18 @@ fn a_route_flip_during_a_match_waits_until_the_match_is_over() {
         let voice = syn(57_002, GAME, 443);
         assert_eq!(start_as(&mut rig, &voice, CS2, mid), way(first));
         rig.splitter.note_reply(&reply_to(&voice, |b| b.syn().ack(1)), mid);
-        // The UDP flows end, the TCP connection still runs.
+        // The UDP flows end, the TCP connection still runs. The game has used UDP, so the
+        // connection holds nothing: the learned route applies.
         let late = mid + 2 * UDP_IDLE;
-        assert_eq!(start_as(&mut rig, &udp(57_003, GAME, 27015), CS2, late), way(first), "TCP holds the route");
-        // It closes, and the last UDP flow goes idle. No sweep ran since: the learned route
-        // applies right then.
+        assert_eq!(start_as(&mut rig, &udp(57_003, GAME, 27015), CS2, late), way(second), "the next match");
+        // The connection closes. No sweep ran since that UDP flow: it holds the route until it
+        // is idle, and the learned route applies right then.
         let _ = rig.route(&tcp_with(57_002, GAME, 443, |b| b.fin().ack(1)), late);
+        rig.learn_cs2(first);
         let almost = late + UDP_IDLE - Duration::from_millis(1);
-        assert_eq!(rig.splitter.flows.game_route("cs2.exe", almost), Some(way(first).0));
+        assert_eq!(rig.splitter.flows.game_route("cs2.exe", almost), Some(way(second).0));
         let over = late + UDP_IDLE;
-        assert_eq!(start_as(&mut rig, &udp(57_004, GAME, 27015), CS2, over), way(second), "the next match");
+        assert_eq!(start_as(&mut rig, &udp(57_004, GAME, 27015), CS2, over), way(first), "the match after");
         assert_eq!(rig.counted("cs2.exe"), 1);
     }
 }
@@ -3362,8 +3364,78 @@ fn a_game_taken_off_the_list_or_renamed_leaves_no_count_behind() {
     assert!(rig.splitter.flows.is_empty());
 }
 
+// ---- 0.9: an old TCP connection no longer holds a game's route ----
+
+/// Stores a flow of cs2.exe on `route`, opened by `pkt`. A TCP connection is answered at once.
+fn add_cs2(t: &mut FlowTable, pkt: &[u8], route: Route, now: Instant) {
+    let key = key_of(pkt);
+    let syn = TcpFlags { syn: key.proto == TCP, ..TcpFlags::default() };
+    let decision = Decision { route, treatment: Treatment::default(), game: Some(Arc::from("cs2.exe")) };
+    t.insert_decision(key, decision, syn, now);
+    if key.proto == TCP {
+        t.note_reply(key.reversed(), TcpFlags { ack: true, ..syn }, now);
+    }
+}
+
+#[test]
+fn a_game_with_only_tcp_keeps_its_newest_tcp_route() {
+    let mut t = FlowTable::new(UDP_IDLE);
+    let now = Instant::now();
+    add_cs2(&mut t, &syn(58_001, GAME, 443), Route::Tunnel, now);
+    assert_eq!(t.game_route("cs2.exe", now), Some(Route::Tunnel));
+    add_cs2(&mut t, &syn(58_002, GAME, 443), Route::Direct, now);
+    assert_eq!(t.game_route("cs2.exe", now), Some(Route::Direct));
+}
+
+#[test]
+fn a_game_that_used_udp_takes_its_route_from_udp_only() {
+    let mut t = FlowTable::new(UDP_IDLE);
+    let t0 = Instant::now();
+    // The lobby, then a match.
+    add_cs2(&mut t, &syn(58_101, GAME, 443), Route::Tunnel, t0);
+    add_cs2(&mut t, &udp(58_102, GAME, 27015), Route::Direct, t0);
+    assert_eq!(t.game_route("cs2.exe", t0), Some(Route::Direct));
+    // A newer TCP connection does not answer while the UDP flow lives.
+    add_cs2(&mut t, &syn(58_103, GAME, 443), Route::Tunnel, t0);
+    assert_eq!(t.game_route("cs2.exe", t0), Some(Route::Direct));
+}
+
+#[test]
+fn an_old_tcp_connection_does_not_hold_the_route_after_a_match() {
+    let mut t = FlowTable::new(UDP_IDLE);
+    let t0 = Instant::now();
+    add_cs2(&mut t, &syn(58_101, GAME, 443), Route::Tunnel, t0);
+    add_cs2(&mut t, &udp(58_102, GAME, 27015), Route::Direct, t0);
+    add_cs2(&mut t, &syn(58_103, GAME, 443), Route::Tunnel, t0);
+    // The match is over, the lobby is not.
+    let over = t0 + UDP_IDLE;
+    assert_eq!(t.game_route("cs2.exe", over), None);
+    assert_eq!(t.len(), 3, "the connections stay known");
+    // All flows gone: TCP counts again.
+    for port in [58_101, 58_103] {
+        t.outbound(key_of(&syn(port, GAME, 443)), TcpFlags { rst: true, ..TcpFlags::default() }, over);
+    }
+    add_cs2(&mut t, &syn(58_104, GAME, 443), Route::Tunnel, over);
+    assert_eq!(t.game_route("cs2.exe", over), Some(Route::Tunnel));
+}
+
+#[test]
+fn a_connection_that_no_longer_holds_the_route_does_not_keep_the_udp_mark() {
+    let mut t = FlowTable::new(UDP_IDLE);
+    let t0 = Instant::now();
+    add_cs2(&mut t, &udp(58_201, GAME, 27015), Route::Direct, t0);
+    // Never answered: in the table for a day, but it holds nothing after a while.
+    let decision = Decision { route: Route::Tunnel, treatment: Treatment::default(), game: Some(Arc::from("cs2.exe")) };
+    t.insert_decision(key_of(&syn(58_202, GAME, 443)), decision, TcpFlags { syn: true, ..TcpFlags::default() }, t0);
+    let later = t0 + UDP_IDLE.max(TCP_UNANSWERED_IDLE);
+    assert_eq!(t.game_route("cs2.exe", later), None);
+    add_cs2(&mut t, &syn(58_203, GAME, 443), Route::Tunnel, later);
+    assert_eq!(t.game_route("cs2.exe", later), Some(Route::Tunnel));
+}
+
 // The counted flows against the table itself: whatever happens, `game_route` is the route of the
-// newest live flow of the game, and exactly the flows that say so are counted.
+// newest live flow of the game (of its UDP ones once it used UDP), and exactly the flows that say
+// so are counted.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 2000, rng_seed: proptest::test_runner::RngSeed::Fixed(43), ..ProptestConfig::default() })]
 
@@ -3396,21 +3468,23 @@ proptest! {
             }
             now += Duration::from_secs(u64::from(secs));
             for game in ["a.exe", "b.exe"] {
+                let used_udp = t.games.by_game.get(game).is_some_and(|live| live.used_udp);
                 let want = t
                     .flows
                     .iter()
                     .filter(|(k, f)| f.game.as_deref() == Some(game) && f.holds_game_route(k.proto, UDP_IDLE, now))
-                    .filter(|(_, f)| f.game_seq.is_some())
+                    .filter(|(k, f)| f.game_seq.is_some() && (k.proto == UDP || !used_udp))
                     .max_by_key(|(_, f)| f.game_seq)
                     .map(|(_, f)| f.route);
                 prop_assert_eq!(t.game_route(game, now), want);
             }
             // Every counted flow is in the table and says so, and the other way round.
-            let counted: usize = t.games.by_game.values().map(BTreeMap::len).sum();
+            let counted: usize = t.games.by_game.values().map(|live| live.flows.len()).sum();
             prop_assert_eq!(counted, t.flows.values().filter(|f| f.game_seq.is_some()).count());
-            prop_assert!(t.games.by_game.values().all(|f| !f.is_empty()));
-            for (game, flows) in &t.games.by_game {
-                for (seq, key) in flows {
+            prop_assert!(t.games.by_game.values().all(|live| !live.flows.is_empty()));
+            for (game, live) in &t.games.by_game {
+                for (seq, key) in &live.flows {
+                    prop_assert!(live.used_udp || key.proto != UDP);
                     let f = t.flows.get(key);
                     prop_assert!(f.is_some_and(|f| f.game_seq == Some(*seq) && f.game.as_ref() == Some(game)));
                 }

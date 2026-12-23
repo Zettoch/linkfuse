@@ -123,7 +123,11 @@ fn path_rate_at(bps: u64, found: bool, now: Instant) -> PathRate {
             let now = rate.rate_bps() as f64;
             report(&mut rate, now, bps as f64 / 0.9, 1, rise);
         }
+    } else if found {
+        report(&mut rate, 0.4 * bps as f64, 0.4 * bps as f64, 0, rise);
     }
+    // On the way down from 15 it is found in any case.
+    assert!(rate.is_found() || !found, "{bps}");
     let got = rate.rate_bps();
     assert!(got.abs_diff(bps) <= bps / 1_000 + 1_000, "{got}, wanted {bps}");
     rate
@@ -260,6 +264,8 @@ struct Cubic {
     cut: f64,
     /// Losses until then belong to the last cut.
     recover: f64,
+    /// The packets that have still to arrive.
+    left: f64,
 }
 
 impl Cubic {
@@ -272,12 +278,22 @@ impl Cubic {
             slow_start: true,
             cut: 0.0,
             recover: 0.0,
+            left: f64::INFINITY,
+        }
+    }
+
+    /// Nothing to send.
+    fn done() -> Cubic {
+        Cubic {
+            left: 0.0,
+            ..Cubic::new()
         }
     }
 
     /// The sender learns of one packet: it arrived after `queue` ms of waiting, or was lost.
     fn on_ack(&mut self, lost: bool, queue: f64, now: f64) {
         self.flying -= 1.0;
+        self.left -= f64::from(u8::from(!lost));
         if lost {
             if now > self.recover {
                 self.before = self.window;
@@ -308,25 +324,91 @@ impl Cubic {
     }
 }
 
-/// What the server has to send.
-enum Load {
-    Downloads(Vec<Cubic>),
-    /// A steady stream.
-    Steady {
-        /// Mbit/s.
-        mbit: f64,
-        /// Until this time in s it is more than any line of the models carries.
-        full_until: f64,
-        /// The bytes that are due.
-        due: f64,
-    },
+/// What the server has to send: downloads, and a stream.
+#[derive(Default)]
+struct Load {
+    /// Downloads without an end, or those of the pages.
+    flows: Vec<Cubic>,
+    pages: Option<Pages>,
+    /// The stream, in Mbit/s.
+    mbit: f64,
+    /// Until this time in s the stream is more than any line of the models carries.
+    full_until: f64,
+    /// It runs only for the second time of each first one, in s. Between them there is a trickle.
+    bursts: Option<(f64, f64)>,
+    /// The bytes of the stream that are due.
+    due: f64,
 }
+
+/// What is sent between bursts and between pages, in Mbit/s.
+const TRICKLE: f64 = 0.2;
+
+/// Web pages one after the other: every flow brings a part of each.
+struct Pages {
+    /// The time from one page to the next, in s. The first one starts after it.
+    every: f64,
+    /// The packets of each part.
+    part: f64,
+    /// When the last one began, in s.
+    began: f64,
+    loading: bool,
+    /// How long each one took, in ms, with the time in s when it began.
+    took: Vec<(f64, f64)>,
+}
+
+impl Pages {
+    fn new(every: f64, part: f64) -> Pages {
+        Pages {
+            every,
+            part,
+            began: 0.0,
+            loading: false,
+            took: Vec::new(),
+        }
+    }
+}
+
+impl Load {
+    /// The stream's speed at a time in s, in Mbit/s.
+    fn stream(&self, s: f64) -> f64 {
+        if s < self.full_until {
+            return 600.0;
+        }
+        match self.bursts {
+            Some((every, on)) if s % every >= on => TRICKLE,
+            _ => self.mbit,
+        }
+    }
+
+    /// Ends a page that is there, and starts the next one when it is due.
+    fn turn_pages(&mut self, s: f64) {
+        let Some(pages) = &mut self.pages else {
+            return;
+        };
+        if pages.loading && self.flows.iter().all(|flow| flow.left <= 0.0) {
+            pages.loading = false;
+            pages.took.push((pages.began, (s - pages.began) * 1000.0));
+        }
+        if !pages.loading && s >= pages.began + pages.every {
+            (pages.loading, pages.began) = (true, s);
+            for flow in &mut self.flows {
+                *flow = Cubic {
+                    left: pages.part,
+                    ..Cubic::new()
+                };
+            }
+        }
+    }
+}
+
+/// The `packet[1]` of the stream's packets.
+const STREAM: usize = 255;
 
 /// The model's packets on their way back to the sender: when, whose, lost, the wait.
 type Acks = VecDeque<(f64, usize, bool, f64)>;
 
 /// What the two lines carried after the warm-up, in Mbit/s.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Carried {
     home: f64,
     phone: f64,
@@ -334,6 +416,10 @@ struct Carried {
     queues: [f64; 2],
     /// What the home line delivered in each 100 ms, from the start on, in Mbit/s.
     home_steps: Vec<f64>,
+    /// How long the stream's packets waited for a path: the mean and the longest, in ms.
+    waits: (f64, f64),
+    /// The mean time a page took, in ms.
+    page: f64,
 }
 
 /// The second line: a phone, with a data cap or without.
@@ -455,6 +541,8 @@ struct Home {
     bucket: f64,
     /// Its speed changes, as `Phone::turns`.
     turns: Option<(f64, f64)>,
+    /// What the line adds to the delay of every packet at a time in s, in ms.
+    rise: fn(f64) -> f64,
     /// The server has the delay limits on.
     limits: bool,
 }
@@ -468,6 +556,7 @@ impl From<f64> for Home {
             queue: None,
             bucket: 20e6,
             turns: None,
+            rise: |_| 0.0,
             limits: true,
         }
     }
@@ -524,6 +613,8 @@ fn run<E: Estimator>(
     // Per line: the packets after the warm-up, and the sum of the queues they found.
     let mut queues = [(0.0f64, 0.0f64); 2];
     let mut home_steps = vec![0.0; (seconds * 10.0) as usize + 1];
+    // Of the stream after the warm-up: the packets, their waits and the longest one.
+    let mut waits = (0.0f64, 0.0f64, 0.0f64);
     for i in 0..(seconds * 1000.0 / STEP) as u64 {
         let now = i as f64 * STEP;
         let time = at(now);
@@ -536,41 +627,32 @@ fn run<E: Estimator>(
                 line.speed = bytes_per_ms(speed);
             }
         }
-        if let Load::Downloads(flows) = &mut load {
-            for queue in &mut acks {
-                while let Some((_, id, lost, wait)) = queue.pop_front_if(|a| a.0 <= now) {
-                    flows[id].on_ack(lost, wait, now);
+        for queue in &mut acks {
+            while let Some((_, id, lost, wait)) = queue.pop_front_if(|a| a.0 <= now) {
+                if let Some(flow) = load.flows.get_mut(id) {
+                    flow.on_ack(lost, wait, now);
                 }
             }
         }
+        load.turn_pages(now / 1000.0);
         let mut send = |id: usize| {
             let mut packet = vec![0u8; LEN];
             packet[0] = 0x45;
             packet[1] = id as u8;
+            packet[100..108].copy_from_slice(&now.to_le_bytes());
             if !scheduler.enqueue(packet, Flags::BONDED, time) {
                 acks[2].push_back((now + RTT, id, true, 0.0));
             }
         };
-        match &mut load {
-            Load::Downloads(flows) => {
-                for (id, flow) in flows.iter_mut().enumerate() {
-                    while flow.flying + 1.0 <= flow.window {
-                        flow.flying += 1.0;
-                        send(id);
-                    }
-                }
-            }
-            Load::Steady {
-                mbit,
-                full_until,
-                due,
-            } => {
-                let full = now < *full_until * 1000.0;
-                *due += bytes_per_ms(if full { 600.0 } else { *mbit }) * STEP;
-                while *due >= LEN as f64 {
-                    *due -= LEN as f64;
-                    send(0);
-                }
+        load.due += bytes_per_ms(load.stream(now / 1000.0)) * STEP;
+        while load.due >= LEN as f64 {
+            load.due -= LEN as f64;
+            send(STREAM);
+        }
+        for (id, flow) in load.flows.iter_mut().enumerate() {
+            while flow.flying + 1.0 <= flow.window.min(flow.left) {
+                flow.flying += 1.0;
+                send(id);
             }
         }
         while let Some((packet, _, send)) = scheduler.dequeue(time) {
@@ -578,6 +660,11 @@ fn run<E: Estimator>(
                 panic!("a bonded packet goes on one path");
             };
             let line = usize::from(path);
+            if now >= warm_up * 1000.0 && usize::from(packet[1]) == STREAM {
+                let came = packet[100..108].try_into().expect("8 bytes");
+                let wait = now - f64::from_le_bytes(came);
+                waits = (waits.0 + 1.0, waits.1 + wait, waits.2.max(wait));
+            }
             rates[line].on_sent(LEN, time);
             let passed = lines[line].pass(now);
             if now >= warm_up * 1000.0 {
@@ -616,7 +703,10 @@ fn run<E: Estimator>(
         }
         let report_now = REPORTS.contains(&((now + phase) % 400.0));
         for line in 0..2 {
-            let jitter = if line == 1 { rise(interval) } else { 0.0 };
+            let jitter = match line {
+                0 => (home.rise)(now / 1000.0),
+                _ => rise(interval),
+            };
             while let Some((id, p)) =
                 arriving[line].pop_front_if(|(_, p)| p.at + one_way[line] + jitter <= now)
             {
@@ -634,11 +724,21 @@ fn run<E: Estimator>(
         interval += usize::from(report_now);
     }
     let mbit = |bytes: f64| bytes * 8.0 / 1e6 / (seconds - warm_up);
+    let mut took = Vec::new();
+    if let Some(pages) = load.pages {
+        took = pages.took;
+        if pages.loading {
+            took.push((pages.began, (seconds - pages.began) * 1000.0));
+        }
+        took.retain(|page| page.0 >= warm_up);
+    }
     Carried {
         home: mbit(carried[0]),
         phone: mbit(carried[1]),
         queues: queues.map(|(packets, sum)| sum / packets.max(1.0)),
         home_steps,
+        waits: (waits.1 / waits.0.max(1.0), waits.2),
+        page: took.iter().map(|page| page.1).sum::<f64>() / took.len().max(1) as f64,
     }
 }
 
@@ -657,7 +757,14 @@ fn mean<T>(of: &[T], value: impl Fn(&T) -> f64) -> f64 {
 
 /// Eight downloads.
 fn downloads() -> Load {
-    Load::Downloads((0..8).map(|_| Cubic::new()).collect())
+    flows(8)
+}
+
+fn flows(count: usize) -> Load {
+    Load {
+        flows: (0..count).map(|_| Cubic::new()).collect(),
+        ..Load::default()
+    }
 }
 
 /// What 12 runs of 8 downloads carried on average, each measured from 10 s on until `seconds`.
@@ -674,7 +781,7 @@ fn mean_of_starts<E: Estimator>(phone: impl Fn(usize) -> Phone + Sync, seconds: 
         home: mean(&all, |c| c.home),
         phone: mean(&all, |c| c.phone),
         queues: [0, 1].map(|line| mean(&all, |c| c.queues[line])),
-        home_steps: Vec::new(),
+        ..Carried::default()
     }
 }
 
@@ -692,10 +799,10 @@ fn a_full_policed_line_overflows_to_the_phone() {
 
 /// A steady stream of `mbit` Mbit/s, after full load until `full_until` s.
 fn steady(mbit: f64, full_until: f64) -> Load {
-    Load::Steady {
+    Load {
         mbit,
         full_until,
-        due: 0.0,
+        ..Load::default()
     }
 }
 
@@ -785,7 +892,7 @@ fn a_faster_policer_and_a_second_line_add_up() {
 
 /// What `flows` downloads get from a home line and a phone with a cap and jitter, on average over
 /// every fourth start phase.
-fn with_a_cap<E: Estimator>(home: impl Fn() -> Home + Sync, flows: usize) -> Carried {
+fn with_a_cap<E: Estimator>(home: impl Fn() -> Home + Sync, count: usize) -> Carried {
     let all = each(PHASES / 4, |i| {
         let i = 4 * i;
         let phone = Phone {
@@ -793,14 +900,13 @@ fn with_a_cap<E: Estimator>(home: impl Fn() -> Home + Sync, flows: usize) -> Car
             queue: 100.0,
             ..second_line(i)
         };
-        let load = Load::Downloads((0..flows).map(|_| Cubic::new()).collect());
-        run::<E>(load, home(), &phone, phase(i), 8.0, 20.0)
+        run::<E>(flows(count), home(), &phone, phase(i), 8.0, 20.0)
     });
     let got = Carried {
         home: mean(&all, |c| c.home),
         phone: mean(&all, |c| c.phone),
         queues: [0, 1].map(|line| mean(&all, |c| c.queues[line])),
-        home_steps: Vec::new(),
+        ..Carried::default()
     };
     eprintln!("{got:.1?}");
     got
@@ -929,6 +1035,8 @@ struct Step {
     rate: f64,
     /// What waits at the end because of the rate, in kB.
     waiting: f64,
+    /// The longest a packet waited for the rate, in ms.
+    longest: f64,
 }
 
 struct Steps(Vec<Step>);
@@ -969,6 +1077,8 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
     let mut rate = E::new();
     let mut limit = DelayLimit::new();
     let (mut tokens, mut waiting) = (0.0f64, 0.0f64);
+    // Since when each packet waits.
+    let mut since = VecDeque::new();
     let mut arriving: VecDeque<Passed> = VecDeque::new();
     let mut receiver = Receiver::new();
     let mut coming: VecDeque<(f64, ReportInterval)> = VecDeque::new();
@@ -992,12 +1102,14 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
         let offered = bytes_per_ms((model.offered)(now / 1000.0));
         // At most 1,024 packets wait, as in the scheduler.
         waiting = (waiting + offered * STEP).min(1024.0 * len);
+        since.resize((waiting / len) as usize, now);
         while tokens >= len
             && waiting >= len
             && limit.ready_at(LEN, Class::Bulk, at(now)) <= at(now)
         {
             tokens -= len;
             waiting -= len;
+            step.longest = since.pop_front().map_or(0.0, |t| now - t).max(step.longest);
             rate.on_sent(LEN, at(now));
             if model.limited {
                 limit.on_sent(LEN, at(now));
@@ -1318,7 +1430,7 @@ fn spells<E: Estimator>(mbit: f64, share: f64, spell: Outage) -> (f64, f64, f64)
 #[test]
 fn light_traffic_with_spells_of_loss_does_not_wait() {
     let mut cases = Vec::new();
-    for mbit in [2.0, 5.0, 20.0] {
+    for mbit in [2.0, 5.0, 10.0, 20.0] {
         for share in [0.1, 0.3] {
             for ms in [300.0, 500.0, 1000.0] {
                 cases.extend([4.0, 9.0].map(|every| (mbit, share, (every, ms))));

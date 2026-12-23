@@ -1845,6 +1845,8 @@ struct Uploads {
     flagged: Option<Instant>,
     /// When the next path report is due. `None` while none is.
     next_report: Option<Instant>,
+    /// When the flow that is reported now started. No report has a time from before it.
+    started: Option<Instant>,
 }
 
 /// What one path got in this session.
@@ -1881,6 +1883,7 @@ impl Uploads {
             copies: VecDeque::new(),
             flagged: None,
             next_report: None,
+            started: None,
         }
     }
 
@@ -1918,6 +1921,7 @@ impl Uploads {
         self.fresh = false;
         self.flagged = None;
         self.next_report = None;
+        self.started = None;
     }
 
     /// A bonded or copied upload came: reports go out for the next second.
@@ -1925,6 +1929,7 @@ impl Uploads {
         self.flagged = Some(now);
         if self.next_report.is_none() {
             self.next_report = Some(now + REPORT_EVERY);
+            self.started = Some(now);
         }
     }
 
@@ -1994,12 +1999,14 @@ impl Uploads {
         self.count(path, datagram.len(), counter, now);
     }
 
-    /// The report about every counted path. Its byte counts and its times start again at 0.
+    /// The report about every counted path. Its byte counts and its times start again at 0. A
+    /// path that was idle before the flow has no time in its first report about the flow.
     fn take_report(&mut self) -> Vec<TimedEntry> {
+        let started = self.started;
         self.counts
             .iter_mut()
             .map(|c| {
-                let before = c.reported.replace(c.last);
+                let before = c.reported.replace(c.last).filter(|&t| Some(t) >= started);
                 let span = before.map_or(Duration::ZERO, |t| c.last.saturating_duration_since(t));
                 TimedEntry {
                     entry: ReportEntry {

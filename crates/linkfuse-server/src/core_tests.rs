@@ -4528,6 +4528,47 @@ mod features {
         }
     }
 
+    /// A flow after a pause: no report has a time from before it. The bytes count as before.
+    #[test]
+    fn the_first_report_of_an_upload_leaves_the_idle_time_out() {
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_09);
+        let send = |b: &mut Bare, at: u64, path: u8, flags: Flags| {
+            b.at(at);
+            let d = if flags == Flags::BONDED {
+                b.data(path, flags, &ipv4(1))
+            } else {
+                b.seal(Kind::Keepalive, path, flags, &[])
+            };
+            b.feed(&d, A);
+        };
+        let report = |b: &mut Bare, at: u64| {
+            b.at(at);
+            assert_eq!(b.timer().0, Some(A));
+            match b.open_reply().1 {
+                Some(Control::TimedReport(e)) => {
+                    e.iter().map(|e| (e.entry.path, e.entry.bytes > 0, e.span_us / 1000)).collect::<Vec<_>>()
+                }
+                other => panic!("no report with times: {other:?}"),
+            }
+        };
+        for start in [10_000, 20_000] {
+            // Only keep-alives, up to 1 s before the flow.
+            send(&mut b, start - 1_000, 1, Flags::NONE);
+            send(&mut b, start - 500, 0, Flags::NONE);
+            send(&mut b, start, 0, Flags::BONDED);
+            assert_eq!(report(&mut b, start + 100), [(0, true, 0), (1, true, 0)]);
+            send(&mut b, start + 110, 1, Flags::BONDED);
+            send(&mut b, start + 190, 0, Flags::BONDED);
+            assert_eq!(report(&mut b, start + 200), [(0, true, 190), (1, true, 0)]);
+            send(&mut b, start + 280, 1, Flags::BONDED);
+            assert_eq!(report(&mut b, start + 300), [(0, false, 0), (1, true, 170)]);
+            // The flow ends.
+            b.at(start + 2_000);
+            assert_eq!(b.timer().0, None);
+        }
+    }
+
     /// What the upload side told the download side about reports.
     fn reports_told(link: &mut DownloadLink) -> usize {
         let rx = link.feedback.as_mut().expect("the channel");

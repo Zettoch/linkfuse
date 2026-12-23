@@ -219,7 +219,7 @@ struct HelloTry {
     /// Every try went unanswered: from now on it is sent every `HELLO_AGAIN`.
     silent: bool,
     /// The server has it (a datagram with flags came), so its answers were lost. The features
-    /// stay, and only the reports with times still need the answer.
+    /// stay, but it is still asked: it may offer others now.
     heard: bool,
 }
 
@@ -1411,14 +1411,10 @@ impl<N: Net> Client<N> {
         self.last_valid = Some(now);
         if opened.flags != Flags::NONE && opened.session == sending {
             // The server sends flags only in a session it has a Hello in. So it has this one,
-            // also when every answer was lost. One that offered reports with times is still
-            // asked: only its answer says that it takes them in this session.
-            if self.timed() {
-                if let Some(h) = self.hello.as_mut() {
-                    h.heard = true;
-                }
-            } else {
-                self.hello = None;
+            // also when every answer was lost. It is still asked: only its answer says which
+            // features it has now (since the rekey it may be another version).
+            if let Some(h) = self.hello.as_mut() {
+                h.heard = true;
             }
         }
         let spread = opened.flags.contains(Flags::BONDED)
@@ -1720,11 +1716,13 @@ impl<N: Net> Client<N> {
         self.flowing_until = Some(now + FLOW_WINDOW);
         if !was {
             // The first report covers the flow only: the bytes from before are left out. A
-            // download's reports already go: they carry on.
+            // download's reports already go: they carry on. But no time goes back to before
+            // the flow: a path that waited may have had its last datagram seconds ago.
             if !self.downloading(now) {
-                let _ = self.down.take_report(|_| 0);
+                self.down.forget_bytes();
                 self.last_report = now;
             }
+            self.down.forget_times();
             self.multipath_tick(now);
         }
     }
@@ -1752,7 +1750,8 @@ impl<N: Net> Client<N> {
         let was = self.downloading(now);
         self.downloading_until = Some(now + FLOW_WINDOW);
         if !was && !self.flowing(now) {
-            let _ = self.down.take_report(|_| 0);
+            self.down.forget_bytes();
+            self.down.forget_times();
             self.last_report = now;
         }
     }

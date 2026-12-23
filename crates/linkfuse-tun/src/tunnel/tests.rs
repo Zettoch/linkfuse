@@ -3912,6 +3912,113 @@ async fn a_server_that_restarts_as_0_8_gets_reports_without_times() {
     assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
 }
 
+/// The server was updated from 0.8 to 0.9 just before a rekey, and its answers are lost. The
+/// bonded downloads show that it has the Hello, but the client still asks: only the answer says
+/// what the server takes now.
+#[tokio::test(start_paused = true)]
+async fn a_0_8_server_that_comes_back_as_0_9_is_asked_until_it_answers() {
+    let r = FloodRig::up().await;
+    r.net.serve(Some(Features::ALL_08));
+    r.run_for(2 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+
+    r.net.serve(None);
+    r.next_session().await;
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
+    // Four more tries, 1 s apart, and then one each 30 s. The features stay.
+    let hellos = |r: &FloodRig| {
+        let sent = r.net.take_controls();
+        sent.iter().filter(|c| matches!(c, Control::Hello { .. })).count()
+    };
+    r.run_for(10 * SEC).await;
+    assert_eq!(hellos(&r), 4);
+    assert_eq!(r.features(), Some(Features::ALL_08));
+
+    r.net.serve(Some(Features::ALL_09));
+    r.run_for(31 * SEC).await;
+    assert_eq!(hellos(&r), 1);
+    assert_eq!(r.features(), Some(Features::ALL_09));
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| timed), "{reports:?}");
+    // It answered: no more Hello in this session.
+    r.run_for(31 * SEC).await;
+    assert_eq!(hellos(&r), 0);
+}
+
+/// The first answer after a rekey. Another version than before: what was learned with the old
+/// one goes. The packets that wait for a lower counter come out, and the server gets the plan
+/// again. The same version: everything stays as it is.
+#[tokio::test(start_paused = true)]
+async fn other_features_after_a_rekey_start_over() {
+    for (answer, starts_over) in [(Features::ALL_09, false), (Features::ALL_08, true)] {
+        let mut r = FloodRig::up_with(2, 1024).await;
+        let net = r.net.clone();
+        net.serve(Some(Features::ALL_09));
+        r.run_for(2 * SEC).await;
+        assert_eq!(r.features(), Some(Features::ALL_09));
+        net.serve(None);
+        r.next_session().await;
+        // Bonded data on both paths, and the plan goes out. Then a gap, and one that waits.
+        for seq in 0..12 {
+            net.push_raw(vec![net.seal(Flags::BONDED, &flow_down(seq, 200))]);
+            r.run_for(Duration::from_millis(50)).await;
+        }
+        let _missing = net.seal(Flags::BONDED, &flow_down(12, 200));
+        while r.adapter.try_recv().is_ok() {}
+        net.push_raw(vec![net.seal(Flags::BONDED, &flow_down(13, 200))]);
+        r.all_read().await;
+        assert!(r.adapter.try_recv().is_err(), "it waits");
+        net.take_controls();
+
+        net.push_control(&Control::Hello { features: answer });
+        r.all_read().await;
+        assert_eq!(r.features(), Some(answer));
+        let out = r.adapter.try_recv().ok().map(|p| udp_seq(&p));
+        assert_eq!(out, starts_over.then_some(13), "{answer:?}");
+        for seq in 14..20 {
+            net.push_raw(vec![net.seal(Flags::BONDED, &flow_down(seq, 200))]);
+            r.run_for(Duration::from_millis(50)).await;
+        }
+        let sent = net.take_controls();
+        let plans = sent.iter().filter(|c| matches!(c, Control::PathPlan(_))).count();
+        // A new plan goes out three times: one of them may be lost.
+        assert_eq!(plans, if starts_over { 3 } else { 0 }, "{answer:?}: {sent:?}");
+    }
+}
+
+/// No report has a time that goes back to before the flow: a path that waited had its last
+/// datagram up to some seconds ago, and the speed would look far too low.
+#[tokio::test(start_paused = true)]
+async fn the_first_report_of_a_flow_leaves_the_idle_time_out() {
+    for downloading in [false, true] {
+        let mut r = Rig::build(false).await;
+        r.ready().await;
+        r.run_for(4 * SEC + Duration::from_millis(700), Duration::from_millis(10)).await;
+        if downloading {
+            r.plain_download(SEC, 4).await;
+        }
+        let before = r.client().shared.sent_reports.lock().expect("lock").len();
+        r.bonded_load(SEC, 4, 1000).await;
+        let sent = r.client().shared.sent_reports.lock().expect("lock")[before..].to_vec();
+        let mut spans: std::collections::BTreeMap<u8, Vec<u32>> = Default::default();
+        for report in &sent {
+            let Control::TimedReport(entries) = report else {
+                panic!("without times: {report:?}");
+            };
+            for e in entries.iter().filter(|e| e.entry.bytes > 0) {
+                spans.entry(e.entry.path).or_default().push(e.span_us / 1000);
+            }
+        }
+        assert_eq!(spans.len(), 2, "both paths: {spans:?}");
+        for spans in spans.values() {
+            assert_eq!(spans[0], 0, "downloading {downloading}: {spans:?}");
+            assert!(spans.len() >= 6, "{spans:?}");
+            assert!(spans[1..].iter().all(|ms| (1..=150).contains(ms)), "{spans:?}");
+        }
+    }
+}
+
 /// What comes just before the server's Hello takes counters too. A bonded packet after it never
 /// waits for them.
 #[tokio::test(start_paused = true)]

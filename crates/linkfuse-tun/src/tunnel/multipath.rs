@@ -132,7 +132,7 @@ struct PathCount {
     highest: u64,
     /// When the last one came.
     last: Instant,
-    /// `last` at the last report. `None` before the first.
+    /// `last` at the last report that had bytes. `None` before the first of a flow.
     reported: Option<Instant>,
 }
 
@@ -255,13 +255,32 @@ impl DownCounts {
         self.count(session, path, datagram.len(), counter, now);
     }
 
+    /// Leaves the bytes since the last report out of the next one.
+    pub(crate) fn forget_bytes(&mut self) {
+        for c in &mut self.counts {
+            c.bytes = 0;
+        }
+    }
+
+    /// A flow starts: the first report of each path that brings bytes has no time, so none goes
+    /// back to before the flow.
+    pub(crate) fn forget_times(&mut self) {
+        for c in &mut self.counts {
+            c.reported = None;
+        }
+    }
+
     /// The report about every counted path, with `rise(path)` as its delay rise. The byte
     /// counts and the times start again at 0.
     pub(crate) fn take_report(&mut self, rise: impl Fn(u8) -> u32) -> Vec<TimedEntry> {
         self.counts
             .iter_mut()
             .map(|c| {
-                let before = c.reported.replace(c.last);
+                let before = c.reported;
+                if c.bytes > 0 {
+                    // Else nothing came since: `last` may be from before `forget_times`.
+                    c.reported = Some(c.last);
+                }
                 let span = before.map_or(Duration::ZERO, |t| c.last.saturating_duration_since(t));
                 TimedEntry {
                     entry: ReportEntry {
@@ -615,6 +634,38 @@ mod tests {
         assert_eq!(spans(&mut c), [(0, u32::MAX), (1, 0)]);
         c.count(8, 0, 100, 0, at(5_000_010));
         assert_eq!(spans(&mut c), [(0, 0)]);
+    }
+
+    #[test]
+    fn down_counts_forget_the_time_before_a_flow() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut c = DownCounts::default();
+        let report = |c: &mut DownCounts| {
+            let r = c.take_report(|_| 0);
+            r.iter().map(|e| (e.entry.path, e.entry.bytes, e.span_us / 1000)).collect::<Vec<_>>()
+        };
+        c.count(7, 0, 100, 1, at(0));
+        c.count(7, 1, 100, 2, at(10));
+        report(&mut c);
+        // A keep-alive on each while nothing flows. A flow starts with a datagram on path 0.
+        c.count(7, 1, 100, 3, at(4_000));
+        c.count(7, 0, 100, 4, at(5_000));
+        c.forget_bytes();
+        c.forget_times();
+        // The report that goes out at once changes nothing.
+        assert_eq!(report(&mut c), [(0, 0, 0), (1, 0, 0)]);
+        c.count(7, 0, 100, 5, at(5_090));
+        assert_eq!(report(&mut c), [(0, 100, 0), (1, 0, 0)]);
+        c.count(7, 0, 100, 6, at(5_180));
+        c.count(7, 1, 100, 7, at(5_190));
+        assert_eq!(report(&mut c), [(0, 100, 90), (1, 100, 0)]);
+        c.count(7, 1, 100, 8, at(5_270));
+        assert_eq!(report(&mut c), [(0, 0, 0), (1, 100, 80)]);
+        // The bytes stay without `forget_bytes`.
+        c.count(7, 0, 100, 9, at(5_280));
+        c.forget_times();
+        assert_eq!(report(&mut c), [(0, 100, 0), (1, 0, 0)]);
     }
 
     #[test]

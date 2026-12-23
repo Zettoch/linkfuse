@@ -50,8 +50,9 @@
 //! every 100 ms. An idle tunnel sends none of these.
 //!
 //! Bonded downloads go through a reorder buffer: a packet that came early waits at most the
-//! paths' round-trip spread plus 10 ms (never over 100 ms) for the ones before it. When a path
-//! dies, what waited for it goes out at once.
+//! paths' round-trip spread plus 10 ms (never over 100 ms) for the ones before it. It no longer
+//! waits for one that is lost: once each path has brought later packets, that one can't come any
+//! more. When a path dies, what waited for it goes out at once.
 
 mod client;
 mod multipath;

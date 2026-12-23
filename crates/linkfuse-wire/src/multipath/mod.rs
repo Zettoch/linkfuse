@@ -13,7 +13,7 @@ mod sent;
 pub use delivery::DeliveryRate;
 pub use limit::DelayLimit;
 pub use rate::{PathRate, ReportInterval};
-pub use reorder::ReorderBuffer;
+pub use reorder::{NOTE_AHEAD, ReorderBuffer};
 pub use scheduler::Scheduler;
 pub use sent::{SENT_LOG, SentLog};
 

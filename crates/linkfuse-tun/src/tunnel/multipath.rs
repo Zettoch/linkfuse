@@ -358,15 +358,22 @@ impl DownReorder {
         self.settle(out);
     }
 
-    /// A counter of `session` that carried no data packet: it fills its gap.
-    pub(crate) fn note(&mut self, session: u32, counter: u64, now: Instant, out: &mut Vec<Vec<u8>>) {
+    /// A counter of `session` that came on `path` and carried no data packet: it fills its gap.
+    pub(crate) fn note(
+        &mut self,
+        session: u32,
+        counter: u64,
+        path: u8,
+        now: Instant,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         self.expire(now);
         self.enter(session, out);
-        self.buf.note(counter, now, out);
+        self.buf.note(counter, Some(path), now, out);
         self.settle(out);
     }
 
-    /// The held packets whose hold ran out.
+    /// The held packets whose hold ran out, and those that wait only for lost ones.
     pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
         self.expire(now);
         self.buf.poll(now, out);
@@ -717,7 +724,7 @@ mod tests {
         r.push(&bonded(5, 2), 0, vec![2], t0 + MS, &mut out);
         assert_eq!(out, vec![vec![0], vec![2]]);
         assert_eq!(r.next_deadline(), None);
-        r.note(5, 1, t0 + 20 * MS, &mut out);
+        r.note(5, 1, 1, t0 + 20 * MS, &mut out);
         assert_eq!(out.len(), 2);
     }
 
@@ -742,6 +749,24 @@ mod tests {
         out.clear();
         r.push(&bonded(5, 1), 0, vec![1], t0, &mut out);
         assert_eq!(out, vec![vec![1]]);
+    }
+
+    #[test]
+    fn a_lost_download_is_not_waited_for_once_both_paths_are_past_it() {
+        let mut r = DownReorder::default();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        r.push(&bonded(5, 0), 0, vec![0], t0, &mut out);
+        r.push(&bonded(5, 1), 1, vec![1], t0, &mut out);
+        out.clear();
+        // Counter 2 went on path 0 and is lost. Path 1 brings only an answer to a path check.
+        for counter in 3..10 {
+            r.push(&bonded(5, counter), 0, vec![counter as u8], t0 + MS, &mut out);
+        }
+        assert!(out.is_empty(), "2 may be on its way on path 1");
+        r.note(5, 200, 1, t0 + 2 * MS, &mut out);
+        assert_eq!(out, (3..10).map(|counter| vec![counter]).collect::<Vec<_>>());
+        assert_eq!(r.next_deadline(), None);
     }
 
     #[test]
@@ -822,7 +847,7 @@ mod tests {
         // The new session's counters start at 0 again; its first packet is not held.
         r.push(&bonded(2, 4), 0, vec![10], t0, &mut out);
         assert_eq!(out, vec![vec![0], vec![2], vec![10]]);
-        r.note(2, 5, t0, &mut out);
+        r.note(2, 5, 0, t0, &mut out);
         r.push(&bonded(2, 7), 1, vec![11], t0, &mut out);
         assert_eq!(out.len(), 3, "7 waits for 6");
         r.stop(&mut out);

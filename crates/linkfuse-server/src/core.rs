@@ -53,8 +53,8 @@
 //!   to send on: a `PathActive` with COPY is ignored. Each copy counts, for the path reports, on
 //!   the path it arrived on: the second one too, though the replay window refuses it, when its
 //!   bytes are those of the first.
-//! - Bonded uploads go through the session's reorder buffer (a 50 ms hold); every other counter
-//!   is noted in it. A new session releases what the old one held, then starts over.
+//! - Bonded uploads go through the session's reorder buffer (a hold of 50 ms at most); every other
+//!   counter is noted in it. A new session releases what the old one held, then starts over.
 //! - `PathPlan` replaces the plan when every path it names is known.
 //! - While bonded or copied uploads came in the last second, a path report about uploads goes
 //!   out every 100 ms on the path to send on.
@@ -94,7 +94,7 @@ use linkfuse_wire::multipath::scheduler::{
     BULK_QUEUE, Class, INTERACTIVE_QUEUE, PathView, Send as Route, classify,
 };
 use linkfuse_wire::multipath::{
-    MAX_HELD, MAX_HOLD, ReorderBuffer, ReportInterval, Scheduler, SentLog,
+    MAX_HELD, MAX_HOLD, NOTE_AHEAD, ReorderBuffer, ReportInterval, Scheduler, SentLog,
 };
 use linkfuse_wire::session::{
     HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Opened, Responder, Rotating, Sealer,
@@ -109,6 +109,10 @@ use tracing::{debug, warn};
 use crate::batch::{BATCH, BatchSocket, DatagramIo, UdpIo};
 use crate::flows::SharedFlows;
 use crate::measure::{self, Done, IN_FLIGHT, Measure, SharedPinger};
+
+// An answer of the upload loop can overtake the round that the download loop is sending. The PC's
+// reorder buffer allows for that round and as many answers.
+const _: () = assert!(2 * BATCH as u64 <= NOTE_AHEAD);
 
 /// Handshakes answered per second at most.
 pub(crate) const HANDSHAKES_PER_SECOND: u32 = 10;
@@ -1373,7 +1377,7 @@ impl Server {
         let action = match opened.kind {
             Kind::Data => self.on_data(&opened, arrived, now),
             Kind::Keepalive => {
-                self.note(opened.counter, now);
+                self.note(opened.counter, arrived, now);
                 // With `PRIORITY` the answer carries our send time too: the PC times the
                 // download direction alone with it. Only when the Hello came in this
                 // keep-alive's session: after a new handshake the client may be 0.7, whose
@@ -1401,7 +1405,7 @@ impl Server {
                 }
             }
             Kind::PathActive => {
-                self.note(opened.counter, now);
+                self.note(opened.counter, arrived, now);
                 match self.plain[..] {
                     // A copy never moves the path to send on.
                     _ if copy => debug!("ignored a path change: it is a copy"),
@@ -1411,7 +1415,7 @@ impl Server {
                 Action::Nothing
             }
             Kind::Control => {
-                self.note(opened.counter, now);
+                self.note(opened.counter, arrived, now);
                 match control {
                     Some(control) => self.on_control(control, &opened, arrived, from, now),
                     None => Action::Nothing,
@@ -1452,7 +1456,7 @@ impl Server {
             };
         }
         if !allowed {
-            self.note(opened.counter, now);
+            self.note(opened.counter, arrived, now);
             return Action::Nothing;
         }
         self.flows.learn(&self.plain, opened.flags, now);
@@ -1474,7 +1478,7 @@ impl Server {
             );
             Action::Nothing
         } else {
-            self.note(opened.counter, now);
+            self.note(opened.counter, arrived, now);
             Action::Device
         }
     }
@@ -1601,10 +1605,13 @@ impl Server {
         sealed.then_some(to)
     }
 
-    /// Notes a counter that brought no packet to the reorder buffer, so it fills its gap.
-    fn note(&mut self, counter: u64, now: Instant) {
+    /// Notes a counter that brought no packet to the reorder buffer, so it fills its gap. It came
+    /// on path `arrived`, if that is known.
+    fn note(&mut self, counter: u64, arrived: Option<u8>, now: Instant) {
         if self.features.is_some() {
-            self.uploads.reorder.note(counter, now, &mut self.released);
+            self.uploads
+                .reorder
+                .note(counter, arrived, now, &mut self.released);
         }
     }
 

@@ -3741,6 +3741,41 @@ mod features {
         assert_eq!(b.feed(&check, B), (Action::Send(B), vec![]));
     }
 
+    /// A lost upload does not hold up the others for the whole hold: once both paths have brought
+    /// later datagrams, it can't come any more. A path check says so too, for a path that brings
+    /// no data.
+    #[test]
+    fn a_lost_upload_is_not_waited_for_once_both_paths_are_past_it() {
+        let mut b = Bare::new();
+        b.hello(A, 0);
+        b.bond_two_paths();
+        let _lost = b.data(0, Flags::BONDED, &big(1));
+        for t in 2..8 {
+            let d = b.data(0, Flags::BONDED, &big(t));
+            assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        }
+        let d: Vec<_> = (8..12).map(|t| b.data(1, Flags::BONDED, &big(t))).collect();
+        assert_eq!(b.feed(&d[0], B), (Action::Nothing, (2..9).map(big).collect()));
+        for (t, d) in (9..).zip(&d[1..]) {
+            assert_eq!(b.feed(d, B), (Action::Nothing, vec![big(t)]));
+        }
+
+        let _lost = b.data(0, Flags::BONDED, &big(1));
+        let after = b.data(0, Flags::BONDED, &big(2));
+        assert_eq!(b.feed(&after, A), (Action::Nothing, vec![]));
+        let mut checks = Vec::new();
+        for _ in 0..NOTE_AHEAD {
+            checks = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k");
+        }
+        let later = b.data(0, Flags::BONDED, &big(3));
+        assert_eq!(b.feed(&later, A), (Action::Nothing, vec![]));
+        // An address that is no path: nobody knows which path this copy came on.
+        let copy = b.data(1, Flags::TWICE.union(Flags::COPY), &ipv4(9));
+        let elsewhere = SocketAddr::from(([203, 0, 113, 99], 9));
+        assert_eq!(b.feed(&copy, elsewhere), (Action::Device, vec![ipv4(9)]));
+        assert_eq!(b.feed(&checks, B), (Action::Send(B), vec![big(2)]));
+    }
+
     /// Datagrams that carry no data packet (keepalives, control messages) fill their gap.
     #[test]
     fn a_keepalive_fills_its_gap_in_the_order() {

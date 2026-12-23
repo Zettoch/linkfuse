@@ -1449,11 +1449,11 @@ impl<N: Net> Client<N> {
                     self.to_adapter.mark(&self.delivered, self.reorder.waited());
                 } else {
                     self.to_adapter.send(self.plain.clone(), false);
-                    self.note_counter(opened.session, opened.counter, now);
+                    self.note_counter(opened.session, opened.counter, id, now);
                 }
             }
             Kind::Keepalive => {
-                self.note_counter(opened.session, opened.counter, now);
+                self.note_counter(opened.session, opened.counter, id, now);
                 if let Some((stamp, server_us)) = keepalive::read(&self.plain) {
                     let sent = self.epoch + Duration::from_nanos(stamp);
                     if sent <= now {
@@ -1466,11 +1466,11 @@ impl<N: Net> Client<N> {
                 }
             }
             Kind::Control => {
-                self.note_counter(opened.session, opened.counter, now);
+                self.note_counter(opened.session, opened.counter, id, now);
                 self.on_control(opened.session, now);
             }
             Kind::PathActive | Kind::HandshakeInit | Kind::HandshakeResp => {
-                self.note_counter(opened.session, opened.counter, now);
+                self.note_counter(opened.session, opened.counter, id, now);
             }
         }
         let up = self.shared.is_up();
@@ -1480,11 +1480,12 @@ impl<N: Net> Client<N> {
         true
     }
 
-    /// A counter whose datagram gave the reorder buffer no packet fills its gap there. Also
-    /// before the server answered Hello: what comes on a faster path than the answer must not
-    /// leave a gap for bonded packets to wait for. Until then the buffer holds nothing.
-    fn note_counter(&mut self, session: u32, counter: u64, now: Instant) {
-        self.reorder.note(session, counter, now.into_std(), &mut self.delivered);
+    /// A counter whose datagram, received on path `id`, gave the reorder buffer no packet fills its
+    /// gap there. Also before the server answered Hello: what comes on a faster path than the
+    /// answer must not leave a gap for bonded packets to wait for. Until then the buffer holds
+    /// nothing.
+    fn note_counter(&mut self, session: u32, counter: u64, id: u8, now: Instant) {
+        self.reorder.note(session, counter, id, now.into_std(), &mut self.delivered);
         self.to_adapter.mark(&self.delivered, self.reorder.waited());
     }
 

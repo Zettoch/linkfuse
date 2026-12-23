@@ -3755,25 +3755,25 @@ mod features {
             assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
         }
         let d: Vec<_> = (8..12).map(|t| b.data(1, Flags::BONDED, &big(t))).collect();
-        assert_eq!(b.feed(&d[0], B), (Action::Nothing, (2..9).map(big).collect()));
-        for (t, d) in (9..).zip(&d[1..]) {
-            assert_eq!(b.feed(d, B), (Action::Nothing, vec![big(t)]));
+        for d in &d[..3] {
+            assert_eq!(b.feed(d, B), (Action::Nothing, vec![]));
         }
+        assert_eq!(b.feed(&d[3], B), (Action::Nothing, (2..12).map(big).collect()));
 
         let _lost = b.data(0, Flags::BONDED, &big(1));
-        let after = b.data(0, Flags::BONDED, &big(2));
-        assert_eq!(b.feed(&after, A), (Action::Nothing, vec![]));
+        for t in 2..6 {
+            let d = b.data(0, Flags::BONDED, &big(t));
+            assert_eq!(b.feed(&d, A), (Action::Nothing, vec![]));
+        }
         let mut checks = Vec::new();
         for _ in 0..NOTE_AHEAD {
             checks = b.seal(Kind::Keepalive, 1, Flags::NONE, b"k");
         }
-        let later = b.data(0, Flags::BONDED, &big(3));
-        assert_eq!(b.feed(&later, A), (Action::Nothing, vec![]));
         // An address that is no path: nobody knows which path this copy came on.
         let copy = b.data(1, Flags::TWICE.union(Flags::COPY), &ipv4(9));
         let elsewhere = SocketAddr::from(([203, 0, 113, 99], 9));
         assert_eq!(b.feed(&copy, elsewhere), (Action::Device, vec![ipv4(9)]));
-        assert_eq!(b.feed(&checks, B), (Action::Send(B), vec![big(2)]));
+        assert_eq!(b.feed(&checks, B), (Action::Send(B), (2..6).map(big).collect()));
     }
 
     /// Datagrams that carry no data packet (keepalives, control messages) fill their gap.

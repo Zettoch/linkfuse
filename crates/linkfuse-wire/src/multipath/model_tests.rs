@@ -308,8 +308,15 @@ impl Cubic {
 /// What the server has to send.
 enum Load {
     Downloads(Vec<Cubic>),
-    /// A steady stream, in Mbit/s, and the bytes of it that are due.
-    Steady(f64, f64),
+    /// A steady stream.
+    Steady {
+        /// Mbit/s.
+        mbit: f64,
+        /// Until this time in s it is more than any line of the models carries.
+        full_until: f64,
+        /// The bytes that are due.
+        due: f64,
+    },
 }
 
 /// The model's packets on their way back to the sender: when, whose, lost, the wait.
@@ -427,16 +434,16 @@ impl Receiver {
 struct Home {
     /// Mbit/s.
     speed: f64,
-    /// Nothing gets through at this time, in ms.
-    out: fn(f64) -> bool,
+    /// The share of the packets that is lost at a time in ms.
+    lost: fn(f64) -> f64,
 }
 
 impl From<f64> for Home {
-    /// A home line without outages.
+    /// A home line that loses only what is too much.
     fn from(speed: f64) -> Home {
         Home {
             speed,
-            out: |_| false,
+            lost: |_| 0.0,
         }
     }
 }
@@ -488,7 +495,7 @@ fn run<E: Estimator>(
     let mut home_steps = vec![0.0; (seconds * 10.0) as usize + 1];
     for i in 0..(seconds * 1000.0 / STEP) as u64 {
         let now = i as f64 * STEP;
-        lines[0].down = (home.out)(now);
+        lines[0].random = (home.lost)(now);
         if let Some((from, speed)) = phone.turns
             && now >= from * 1000.0
         {
@@ -518,8 +525,13 @@ fn run<E: Estimator>(
                     }
                 }
             }
-            Load::Steady(mbit, due) => {
-                *due += bytes_per_ms(*mbit) * STEP;
+            Load::Steady {
+                mbit,
+                full_until,
+                due,
+            } => {
+                let full = now < *full_until * 1000.0;
+                *due += bytes_per_ms(if full { 600.0 } else { *mbit }) * STEP;
                 while *due >= LEN as f64 {
                     *due -= LEN as f64;
                     send(0);
@@ -637,9 +649,18 @@ fn a_full_policed_line_overflows_to_the_phone() {
     assert!(got.phone >= 10.0, "{got:?}");
 }
 
+/// A steady stream of `mbit` Mbit/s, after full load until `full_until` s.
+fn steady(mbit: f64, full_until: f64) -> Load {
+    Load::Steady {
+        mbit,
+        full_until,
+        due: 0.0,
+    }
+}
+
 #[test]
 fn a_policed_line_that_is_not_full_keeps_the_phone_out() {
-    let got = run::<PathRate>(Load::Steady(80.0, 0.0), HOME, &QUIET, 0.0, 3.0, 13.0);
+    let got = run::<PathRate>(steady(80.0, 0.0), HOME, &QUIET, 0.0, 3.0, 13.0);
     assert!((79.0..81.0).contains(&got.home), "{got:?}");
     assert_eq!(got.phone, 0.0, "{got:?}");
 }
@@ -814,6 +835,8 @@ struct Step {
     packets: f64,
     /// The rate at the end, in Mbit/s.
     rate: f64,
+    /// What waits at the end because of the rate, in kB.
+    waiting: f64,
 }
 
 struct Steps(Vec<Step>);
@@ -886,6 +909,7 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
             arriving.push_back(passed);
         }
         step.rate = rate.rate_bps() as f64 / 1e6;
+        step.waiting = waiting / 1000.0;
         let rise = (model.rise)(now / 1000.0);
         while let Some(p) = arriving.pop_front_if(|p| p.at + RTT / 2.0 + rise <= now) {
             receiver.take(p.lost, p.at + RTT / 2.0 + rise, p.queue + rise);
@@ -1150,27 +1174,92 @@ fn a_full_load_after_light_traffic_is_soon_at_full_speed() {
     assert!(all.iter().all(|(time, most)| time <= most));
 }
 
-/// What a phone with a data cap carries of `mbit` Mbit/s, next to a home line that is out for
-/// 20 ms every 1.5 s: in the first start phase, and the mean of all.
-fn spills<E: Estimator>(mbit: f64) -> (f64, f64) {
+/// Light traffic of `mbit` Mbit/s from 3 s on, on a found line of 100 Mbit/s that loses `share` of
+/// the packets in each spell: what is delivered from 4 s on, the mean of what waits, in kB, and
+/// the lowest rate. The mean of two seeds, but the lowest rate of both.
+fn spells<E: Estimator>(mbit: f64, share: f64, spell: Outage) -> (f64, f64, f64) {
+    let all = [1, 2].map(|seed| {
+        let steps = alone::<E>(Alone {
+            line: Line::queue(100.0, 50.0).with_random_loss(0.0, seed),
+            change: &|s, line| line.random = if is_out(s - 4.0, spell) { share } else { 0.0 },
+            offered: &|s| if s < 3.0 { f64::INFINITY } else { mbit },
+            seconds: 18.0,
+            ..Alone::default()
+        });
+        let steps = steps.between(4.0, 18.0);
+        let lowest = steps.iter().map(|s| s.rate).fold(f64::INFINITY, f64::min);
+        (mean(steps, |s| s.got), mean(steps, |s| s.waiting), lowest)
+    });
+    (mean(&all, |a| a.0), mean(&all, |a| a.1), all[0].2.min(all[1].2))
+}
+
+#[test]
+fn light_traffic_with_spells_of_loss_does_not_wait() {
+    let mut cases = Vec::new();
+    for mbit in [2.0, 5.0, 20.0] {
+        for share in [0.1, 0.3] {
+            for ms in [300.0, 500.0, 1000.0] {
+                cases.extend([4.0, 9.0].map(|every| (mbit, share, (every, ms))));
+            }
+        }
+    }
+    let all = each(cases.len(), |i| {
+        let (mbit, share, spell) = cases[i];
+        let before = spells::<PathRate>(mbit, share, spell);
+        (before, spells::<DeliveryRate>(mbit, share, spell))
+    });
+    let mut bad = 0;
+    for (case, (before, now)) in cases.iter().zip(&all) {
+        // One packet of 1.4 kB more may wait. The rate stays far over the traffic.
+        let good = now.0 >= 0.95 * before.0 && now.1 <= before.1 + 1.4 && now.2 >= 80.0;
+        eprintln!("{case:?}: {before:.2?} -> {now:.2?}, {good}");
+        bad += u32::from(!good);
+    }
+    assert_eq!(bad, 0);
+}
+
+/// What a phone with a data cap carries of `mbit` Mbit/s, next to a home line that loses the share
+/// `lost` of its packets at a time in ms: in the first start phase, and the mean of all. The
+/// load is full until `full_until` s. The phone counts for 10 s, from 2 s after that on.
+fn spills<E: Estimator>(mbit: f64, full_until: f64, lost: fn(f64) -> f64) -> (f64, f64) {
+    let from = full_until + 2.0;
     let all = each(PHASES, |i| {
-        let home = Home {
-            speed: HOME,
-            out: |ms| is_out(ms / 1000.0 - 2.0, (1.5, 20.0)),
-        };
-        run::<E>(Load::Steady(mbit, 0.0), home, &QUIET, phase(i), 2.0, 12.0).phone
+        let home = Home { speed: HOME, lost };
+        run::<E>(steady(mbit, full_until), home, &QUIET, phase(i), from, from + 10.0).phone
     });
     (all[0], mean(&all, |&phone| phone))
 }
 
-#[test]
-fn short_outages_put_no_more_on_a_phone_with_a_cap() {
+/// A home line that is out for 20 ms every 1.5 s, from 2 s on.
+fn short_out(ms: f64) -> f64 {
+    f64::from(u8::from(is_out(ms / 1000.0 - 2.0, (1.5, 20.0))))
+}
+
+/// A home line that loses a third for 0.5 s every 9 s, from 6 s on.
+fn third_lost(ms: f64) -> f64 {
+    f64::from(u8::from(is_out(ms / 1000.0 - 6.0, (9.0, 500.0)))) / 3.0
+}
+
+/// Checks that `DeliveryRate` puts no more on the phone than `PathRate`.
+fn check_spills(full_until: f64, lost: fn(f64) -> f64) {
     for mbit in [5.0, 20.0, 80.0] {
-        let (before, now) = (spills::<PathRate>(mbit), spills::<DeliveryRate>(mbit));
+        let before = spills::<PathRate>(mbit, full_until, lost);
+        let now = spills::<DeliveryRate>(mbit, full_until, lost);
         eprintln!("{mbit}: {before:.2?} -> {now:.2?}");
         // 0.1 Mbit/s: about one packet in 100 ms.
         assert!(now.0 <= before.0 + 0.1 && now.1 <= before.1 + 0.1, "{mbit}");
     }
+}
+
+#[test]
+fn short_outages_put_no_more_on_a_phone_with_a_cap() {
+    check_spills(0.0, short_out);
+}
+
+#[test]
+fn spells_of_loss_put_no_more_on_a_phone_with_a_cap() {
+    // The home line was full before, so its speed is found.
+    check_spills(4.0, third_lost);
 }
 
 /// A line of `mbit` Mbit/s that carries 100 from 20 s on: the seconds until 80 arrive.
@@ -1235,9 +1324,9 @@ fn both_estimators() {
             format!("bad reports, policer: {:.1?}", bad_reports::<E>(LINES[1])),
             format!("light, rate and speed: {:.2?}", light::<E>(true, 5.0, (1.0, 20.0))),
             format!("light, new path: {:.2?}", light::<E>(false, 5.0, (1.0, 20.0))),
-            format!("phone with a cap at 5: {:.2?}", spills::<E>(5.0)),
-            format!("phone with a cap at 20: {:.2?}", spills::<E>(20.0)),
-            format!("phone with a cap at 80: {:.2?}", spills::<E>(80.0)),
+            format!("phone with a cap at 5: {:.2?}", spills::<E>(5.0, 0.0, short_out)),
+            format!("phone with a cap at 20: {:.2?}", spills::<E>(20.0, 0.0, short_out)),
+            format!("phone with a cap at 80: {:.2?}", spills::<E>(80.0, 0.0, short_out)),
             format!("from 1 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(1.0)),
             format!("from 2 Mbit/s to 100, s: {:.1}", from_very_slow::<E>(2.0)),
         ]

@@ -29,20 +29,24 @@
 //! TCP can't fill a rate that is far over the line's speed: the losses hold it back. No report
 //! would be busy then, and both the rate and the losses would stay. But light traffic on a good
 //! line loses packets too, in a short outage. The difference is the speed at which the loss comes:
-//! light traffic got through at the same speed just before and just after. So the best speeds that
-//! arrived without loss are kept (*clean speed*), and reports with loss that are not busy count in
-//! two cases only:
+//! as much got through just before, or does just after. So the best speeds that arrived without
+//! loss are kept (*clean speed*), and reports with loss that are not busy count in two cases only:
 //!
 //! - *The end of a climb*, until the top has three speeds, or one and 2 s have passed. A report
 //!   that brought about half of the climb's best speed takes the rate down, but never below the
 //!   clean speed of the last 2 s. Before the first busy full report that is only a *guess* of the
 //!   top. Each such report makes a new one, so the path gets busy soon and shows its real speed.
-//!   Light traffic may never do that, but a guess is not below its speed.
+//!   Light traffic that made a new path climb can end here too. It fills the guess, so the path is
+//!   busy, and more loss then lowers the rate.
 //! - *A rate far over the line's speed*: the line got much slower, or nothing paced the path
-//!   before. It takes three reports with loss (two at the end of a climb). A report without loss
-//!   ends the count, unless clearly more was sent in those with loss than arrived in this one.
-//!   Then the rate goes to the median of their speeds, or to the clean speed since the first of
-//!   them if that is higher, and climbs again from there.
+//!   before. It takes three reports with loss (two at the end of a climb):
+//!   - A report counts only when clearly more was sent in it than the clean speed of the last 2 s.
+//!     So the rate gives way about 2 s after a line got slower, and a shorter spell of loss does
+//!     nothing. At the end of a climb each one counts: the clean speed may be a burst there.
+//!   - A report without loss ends the count, unless clearly more was sent in those with loss than
+//!     arrived in this one.
+//!   - Then the rate goes to the median of their speeds, or to the clean speed since the first of
+//!     them if that is higher, and climbs again from there.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -121,7 +125,8 @@ const SETTLE_FOR: Duration = Duration::from_secs(2);
 const NEAR_BEST: f64 = 0.55;
 
 /// This many reports with loss that are not busy, each within this time of the last, and none
-/// without loss at about their speed: the rate is far over the line's speed.
+/// without loss at about their speed between them or just before: the rate is far over the line's
+/// speed.
 const TOO_FAST: usize = 3;
 const TOO_FAST_FOR: Duration = Duration::from_secs(2);
 
@@ -529,7 +534,7 @@ impl DeliveryRate {
 
         self.on_clean(r, now);
         if self.full {
-            let clean = self.clean.front().map_or(0.0, |c| c.1);
+            let clean = self.clean_bps();
             let near = |bps: f64| self.best > 0.0 && bps >= NEAR_BEST * self.best;
             match speed {
                 Some(bps) if busy => self.on_full(bps, true, now),
@@ -621,6 +626,13 @@ impl DeliveryRate {
         let Some(bps) = bps else {
             return;
         };
+        // A path that never climbed is no exception: light traffic alone does not make it climb.
+        let unsure = !self.is_settled(now) && self.best > 0.0;
+        // As much got through without loss just before: this is a bad moment of the line. Not at
+        // the end of a climb: what got through before may be the burst that a policed line allows.
+        if !unsure && sent_bps <= MORE * self.clean_bps() {
+            return;
+        }
         let old = |t: Instant| now.saturating_duration_since(t) >= TOO_FAST_FOR;
         let mut before = self.too_fast.take().filter(|t| !old(t.last));
         let row = before.get_or_insert_with(|| TooFast {
@@ -632,12 +644,7 @@ impl DeliveryRate {
         row.speeds.push(bps);
         row.sent = row.sent.min(sent_bps);
         row.last = now;
-        // A path that never climbed is no exception: light traffic alone does not make it climb.
-        let enough = if self.is_settled(now) || self.best == 0.0 {
-            TOO_FAST
-        } else {
-            TOO_FAST_UNSETTLED
-        };
+        let enough = if unsure { TOO_FAST_UNSETTLED } else { TOO_FAST };
         if row.speeds.len() < enough {
             self.too_fast = before;
             return;
@@ -645,6 +652,11 @@ impl DeliveryRate {
         let rate = median(&row.speeds).unwrap_or(0.0).max(row.clean);
         let rate = rate.min(self.rate as f64);
         self.climb(None, rate, rate, now);
+    }
+
+    /// The best speed without loss of the last `CLEAN_FOR`, in bits per second.
+    fn clean_bps(&self) -> f64 {
+        self.clean.front().map_or(0.0, |c| c.1)
     }
 
     /// Takes the speed of a report without loss. It ends the count of `on_too_fast`, unless clearly
@@ -967,13 +979,17 @@ mod tests {
         // As in `a_rate_far_over_the_line_gives_way_to_losses`, but now and then nothing is lost,
         // because less was sent.
         let mut path = Path::at_100();
-        for _ in 0..2 {
-            path.step(0.3, arrived(10.0, 100, 200));
-            path.step(0.1, arrived(10.0, 100, 0));
+        let mut reports = 0;
+        while path.mbit() == 100.0 && reports < 100 {
+            reports += 1;
+            if reports % 2 == 1 {
+                path.step(0.3, arrived(10.0, 100, 200));
+            } else {
+                path.step(0.1, arrived(10.0, 100, 0));
+            }
         }
-        assert_eq!(path.mbit(), 100.0);
-        path.step(0.3, arrived(10.0, 100, 200));
-        assert_eq!(path.mbit(), 10.0);
+        // The 100 Mbit/s from before are too old after 2 s. Then the third with loss counts.
+        assert_eq!((reports, path.mbit()), (25, 10.0));
     }
 
     #[test]
@@ -1031,14 +1047,14 @@ mod tests {
     fn a_rate_far_over_the_line_gives_way_to_losses() {
         // The line is down to 10 Mbit/s, and TCP offers only 30 because of the losses.
         let mut path = Path::at_100();
-        let mut rates = Vec::new();
-        for _ in 0..6 {
-            let share = (30.0 / path.mbit()).min(1.0);
-            path.step(share, arrived(10.0, 100, 200));
-            rates.push(path.mbit().round());
+        let mut reports = 0;
+        while path.mbit() == 100.0 && reports < 100 {
+            path.step(0.3, arrived(10.0, 100, 200));
+            reports += 1;
         }
-        // Two may be chance. The third counts.
-        assert_eq!(rates, [100.0, 100.0, 10.0, 10.0, 10.0, 10.0]);
+        // For 2 s it may be a bad moment: 100 Mbit/s got through before. Then two may be chance,
+        // and the third counts. So the rate gives way after 2.3 s.
+        assert_eq!((reports, path.mbit()), (23, 10.0));
         for _ in 0..10 {
             path.step(1.0, arrived(path.mbit().min(10.0), 100, 40));
         }

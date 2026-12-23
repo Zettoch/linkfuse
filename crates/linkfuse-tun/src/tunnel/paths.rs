@@ -23,6 +23,11 @@ pub const KEEPALIVE_BONDING: Duration = Duration::from_millis(100);
 /// Never on the active path.
 pub const KEEPALIVE_WAITING: Duration = Duration::from_secs(1);
 
+/// A check of a waiting path with no answer for this long (0.9): the path is checked every
+/// `KEEPALIVE_BONDING` until something arrives on it. With `KEEPALIVE_WAITING` alone, the next
+/// check would come when the path already counts as dead: one lost datagram would be enough.
+const WAITING_RETRY_AFTER: Duration = Duration::from_millis(400);
+
 /// A path is dead once this long passed since the first unanswered datagram sent on it.
 pub const DEAD_AFTER: Duration = Duration::from_secs(1);
 
@@ -125,7 +130,14 @@ impl Health {
                 let idle = self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE);
                 by_interval.max(idle)
             }
-            Role::Standby { .. } | Role::Bonding | Role::Waiting => by_interval,
+            Role::Standby { .. } | Role::Bonding => by_interval,
+            Role::Waiting => {
+                let retry = self
+                    .unanswered_since
+                    .zip(self.last_keepalive)
+                    .map(|(first, last)| (first + WAITING_RETRY_AFTER).max(last + KEEPALIVE_BONDING));
+                by_interval.map(|t| retry.map_or(t, |r| t.min(r)))
+            }
         }
     }
 
@@ -219,6 +231,26 @@ mod tests {
         assert!(!h.keepalive_due(Role::Bonding, t0 + 99 * MS));
         assert!(h.keepalive_due(Role::Bonding, t0 + 100 * MS));
         assert!(!h.keepalive_due(Role::Active, t0 + 250 * MS), "the active path waits for idle");
+    }
+
+    #[test]
+    fn a_waiting_path_is_checked_again_soon_while_a_check_is_unanswered() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.note_keepalive(t0);
+        h.on_send(t0);
+        h.on_valid();
+        assert_eq!(h.next_keepalive(Role::Waiting), Some(t0 + KEEPALIVE_WAITING));
+        let t1 = t0 + KEEPALIVE_WAITING;
+        h.note_keepalive(t1);
+        h.on_send(t1);
+        assert_eq!(h.next_keepalive(Role::Waiting), Some(t1 + 400 * MS));
+        h.note_keepalive(t1 + 400 * MS);
+        h.on_send(t1 + 400 * MS);
+        assert_eq!(h.next_keepalive(Role::Waiting), Some(t1 + 500 * MS));
+        assert_eq!(h.dead_at(), Some(t1 + DEAD_AFTER), "the retries do not move it");
+        h.on_valid();
+        assert_eq!(h.next_keepalive(Role::Waiting), Some(t1 + 400 * MS + KEEPALIVE_WAITING));
     }
 
     #[test]

@@ -44,6 +44,12 @@ const PUBLIC: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 struct ShimState {
     /// Links whose datagrams are lost, both ways.
     dropped: Mutex<HashSet<Ipv4Addr>>,
+    /// Datagrams of a kind byte that are lost on their way to the client on a link.
+    lost_incoming: Mutex<HashSet<(Ipv4Addr, u8)>>,
+    /// Links that lose datagrams at random, both ways: (percent, state of the generator).
+    random_loss: Mutex<HashMap<Ipv4Addr, (u64, u64)>>,
+    /// Datagrams lost by `lost_incoming` or `random_loss`: (on the way out, on the way in).
+    lost: (AtomicUsize, AtomicUsize),
     /// Datagrams sent per link and kind byte (dropped ones included).
     sent: Mutex<HashMap<(Ipv4Addr, u8), usize>>,
     /// Sockets opened so far.
@@ -216,6 +222,27 @@ impl ShimNet {
         }
     }
 
+    /// Datagrams of `kind` that reach `ip` are lost (`on`) or not.
+    fn lose_incoming(&self, ip: Ipv4Addr, kind: Kind, on: bool) {
+        let mut lost = self.state.lost_incoming.lock().expect("lock");
+        if on {
+            lost.insert((ip, kind as u8));
+        } else {
+            lost.remove(&(ip, kind as u8));
+        }
+    }
+
+    /// `ip` loses `percent` of its datagrams from now on, both ways: the same ones every run.
+    fn lose_at_random(&self, ip: Ipv4Addr, percent: u64) {
+        let seed = 0x9e37_79b9_7f4a_7c15;
+        self.state.random_loss.lock().expect("lock").insert(ip, (percent, seed));
+    }
+
+    /// How many datagrams were lost on the way out and on the way in.
+    fn lost(&self) -> (usize, usize) {
+        (self.state.lost.0.load(Ordering::SeqCst), self.state.lost.1.load(Ordering::SeqCst))
+    }
+
     /// Keeps back what reaches the client of `kind` (`on`), or lets it through again.
     fn hold_kind(&self, kind: Kind, on: bool) {
         let mut held = self.state.held_kinds.lock().expect("lock");
@@ -288,6 +315,28 @@ impl ShimSocket {
         self.state.dropped.lock().expect("lock").contains(&self.local)
     }
 
+    /// Whether the link's random loss takes the next datagram (xorshift).
+    fn unlucky(&self) -> bool {
+        let mut links = self.state.random_loss.lock().expect("lock");
+        links.get_mut(&self.local).is_some_and(|(percent, x)| {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x % 100 < *percent
+        })
+    }
+
+    /// Whether `d` is lost on its way to the client.
+    fn lost_on_the_way_in(&self, d: &[u8]) -> bool {
+        let kind = d.get(1).copied().unwrap_or(0);
+        let lost = self.state.lost_incoming.lock().expect("lock").contains(&(self.local, kind))
+            || self.unlucky();
+        if lost {
+            self.state.lost.1.fetch_add(1, Ordering::SeqCst);
+        }
+        lost
+    }
+
     /// Keeps `d` back if its kind is held.
     fn hold(&self, d: &[u8]) -> bool {
         let held = d.get(1).is_some_and(|k| self.state.held_kinds.lock().expect("lock").contains(k));
@@ -345,7 +394,12 @@ impl PathSocket for ShimSocket {
         }
         let lose_kind = self.state.lost_kinds.lock().expect("lock").contains(&kind)
             || self.state.lost_on_link.lock().expect("lock").contains(&(self.local, kind));
+        let unlucky = self.unlucky();
+        if unlucky {
+            self.state.lost.0.fetch_add(1, Ordering::SeqCst);
+        }
         let lose = lose_kind
+            || unlucky
             || kind == Kind::PathActive as u8
                 && self
                 .state
@@ -429,7 +483,7 @@ impl PathSocket for ShimSocket {
                     if self.is_broken() {
                         return Err(broken_pipe());
                     }
-                    if self.is_dropped() || self.hold(&buf[..n]) {
+                    if self.is_dropped() || self.lost_on_the_way_in(&buf[..n]) || self.hold(&buf[..n]) {
                         continue;
                     }
                     n
@@ -463,7 +517,7 @@ impl PathSocket for ShimSocket {
             if self.is_broken() {
                 return Err(broken_pipe());
             }
-            if !self.is_dropped() && !self.hold(&buf[..n]) {
+            if !self.is_dropped() && !self.lost_on_the_way_in(&buf[..n]) && !self.hold(&buf[..n]) {
                 self.note_arrival(&buf[..n]);
                 return Ok(n);
             }
@@ -3469,4 +3523,180 @@ async fn overflow_into_a_phone_that_just_died_stops_within_about_a_second() {
         assert!(span.is_none_or(|s| s <= Duration::from_millis(1100)), "{span:?}");
         assert!(into.last().is_none_or(|&t| t - died <= Duration::from_millis(2100)), "{into:?}");
     }
+}
+
+impl Rig {
+    /// The one datagram of `kind` held back that was sent to `ip`.
+    fn held_on(&self, ip: Ipv4Addr, kind: Kind) -> Vec<u8> {
+        let held: Vec<Vec<u8>> = self.net.held(kind).into_iter().filter(|h| h.0 == ip).map(|h| h.1).collect();
+        assert_eq!(held.len(), 1, "one datagram held on {ip}");
+        held[0].clone()
+    }
+
+    /// Loses one check of the waiting phone (`answer`: its answer), and checks that the path
+    /// lives on: checked again soon, and once a second after that.
+    async fn lose_one_check(&mut self, answer: bool) {
+        self.bonded_load(3 * SEC, 1, 200).await;
+        self.phone.take_suspect();
+        let plans = self.plans().len();
+        let lose = |net: &ShimNet, on| {
+            if answer {
+                net.lose_incoming(PHONE, Kind::Keepalive, on);
+            } else {
+                net.lose_kind_on(PHONE, Kind::Keepalive, on);
+            }
+        };
+        lose(&self.net, true);
+        let from = Instant::now();
+        let before = self.net.sent(PHONE, Kind::Keepalive);
+        let mut seq = 4_000_000;
+        while self.net.sent(PHONE, Kind::Keepalive) == before {
+            let _ = self.client().send(&flow_up(seq, 200), BONDED);
+            seq += 1;
+            self.step(Duration::from_millis(10)).await;
+        }
+        // Its answer, if it went out, arrives now.
+        self.step(Duration::from_millis(10)).await;
+        lose(&self.net, false);
+        if answer {
+            assert_eq!(self.net.lost().1, 1, "one answer lost");
+        }
+        self.bonded_load(3 * SEC, 1, 200).await;
+        assert!(!self.phone.take_suspect(), "a problem was reported: the path counted as dead");
+        let plans = &self.plans()[plans..];
+        assert!(plans.iter().all(|p| p.iter().any(|e| e.path == 1)), "{plans:?}");
+        let checks = times_of(self, PHONE, Kind::Keepalive, from);
+        let again = checks[1] - checks[0];
+        assert!(near(again, Duration::from_millis(400), Duration::from_millis(15)), "checked again after {again:?}");
+        // The retry is answered, so the rest come once a second.
+        assert!(checks.len() <= 6, "{} checks in about 4 s", checks.len());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_lost_check_does_not_kill_a_waiting_phone() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.lose_one_check(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_lost_answer_does_not_kill_a_waiting_phone() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.lose_one_check(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_phone_with_2_percent_loss_lives_for_10_minutes() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(SEC, 1, 200).await;
+    r.phone.take_suspect();
+    r.net.lose_at_random(PHONE, 2);
+    let data = r.net.sent(PHONE, Kind::Data);
+    let before = r.net.sent(PHONE, Kind::Keepalive);
+    let plans = r.plans().len();
+    let start = Instant::now();
+    let mut seq = 0;
+    while start.elapsed() < 600 * SEC {
+        // Light bonded traffic on home: 5 packets a second.
+        if seq % 4 == 0 {
+            let _ = r.client().send(&flow_up(seq, 200), BONDED);
+        }
+        seq += 1;
+        r.step(Duration::from_millis(50)).await;
+        r.device_packets().await;
+        assert!(!r.phone.take_suspect(), "dead after {:?}", start.elapsed());
+    }
+    let checks = r.net.sent(PHONE, Kind::Keepalive) - before;
+    let (out, back) = r.net.lost();
+    eprintln!("MEASURE 2 % loss: {checks} checks in 600 s, {out} lost on the way out, {back} on the way back");
+    assert!(out >= 5 && back >= 5, "too little loss to prove anything: {out} and {back}");
+    assert_eq!(r.net.sent(PHONE, Kind::Data), data);
+    assert!(r.plans()[plans..].iter().all(|p| p.iter().any(|e| e.path == 1)));
+    // One a second, and a few more after each loss.
+    assert!((590..=800).contains(&checks), "{checks} checks in 600 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_phone_that_is_the_active_path_keeps_10_checks_a_second() {
+    // Both links have a cap. Home's is used up when the tunnel starts, so the phone is the
+    // active path; it stays so when home has room again.
+    let mut r = Rig::build_with(true, ClientOptions { bonding_links: Arc::new(|_| true), ..ClientOptions::default() }, false).await;
+    r.home.set_data_cap(Some(0));
+    r.phone.set_data_cap(Some(1 << 30));
+    r.wait_up_on("phone", 2 * SEC).await;
+    r.home.set_data_cap(Some(1 << 30));
+    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    // The server sends this flow's replies twice. Its copies are held back, and later only
+    // those of home get through: traffic flows, and none of it goes over the phone.
+    let game = udp((CLIENT_INNER, 4001), (PUBLIC, 5001), 0, 64);
+    r.client().send(&game, TWICE).expect("up");
+    r.run_for(SEC / 2, Duration::from_millis(10)).await;
+    r.net.hold_kind(Kind::Data, true);
+    for seq in 0..24 {
+        let reply = udp((PUBLIC, 5001), (CLIENT_INNER, 4001), seq, 64);
+        r.server.dev.inject(&reply).await.expect("inject");
+        r.step(Duration::from_millis(10)).await;
+    }
+    let held: Vec<Vec<u8>> =
+        r.net.held(Kind::Data).into_iter().filter(|h| h.0 == HOME).map(|h| h.1).collect();
+    assert_eq!(held.len(), 24);
+    r.run_for(2 * SEC, Duration::from_millis(50)).await;
+    let mut held = held.into_iter();
+    let mut from = None;
+    let mut before = 0;
+    for i in 0..24 {
+        r.net.inject(HOME, held.next().expect("held"));
+        r.run_for(SEC / 2, Duration::from_millis(10)).await;
+        // Counted from 1 s in, for 10 s.
+        if i == 1 {
+            from = Some(Instant::now());
+            before = r.net.sent(PHONE, Kind::Keepalive);
+        }
+        if i == 21 {
+            break;
+        }
+    }
+    assert!((Instant::now() - from.expect("from")) >= 10 * SEC);
+    let checks = r.net.sent(PHONE, Kind::Keepalive) - before;
+    assert!((95..=101).contains(&checks), "{checks} checks on the active phone in 10 s");
+    assert_eq!(r.path().as_deref(), Some("phone"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn bonded_uploads_on_a_capped_phone_bring_10_checks_a_second() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.home_was_full().await;
+    r.bonded_load(3 * SEC, 1, 200).await;
+    let from = Instant::now();
+    // Far more than home's pace for a moment: overflow.
+    r.bonded_load(Duration::from_millis(500), 40, 1400).await;
+    r.bonded_load(4 * SEC, 1, 200).await;
+    let sent: Vec<Sent> = r.net.sent_of(PHONE, Kind::Data).into_iter().filter(|s| s.at >= from).collect();
+    assert!(!sent.is_empty() && sent.iter().all(|s| s.flags == Flags::BONDED.0), "bonded, not copies");
+    let first = sent.first().expect("sent").at;
+    let last = sent.last().expect("sent").at;
+    assert_checked_while_carrying(&r, first, last);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_bonded_packet_from_the_server_on_a_capped_phone_brings_10_checks_a_second() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(3 * SEC, 1, 200).await;
+    r.net.hold_kind(Kind::Data, true);
+    r.server.dev.inject(&flow_down(1, 64)).await.expect("inject");
+    r.step(Duration::from_millis(20)).await;
+    // The server sends it on home. It is brought to the phone: the header's path id says
+    // nothing to the client, the socket it arrives on does.
+    let reply = r.held_on(HOME, Kind::Data);
+    assert_eq!(reply.get(3), Some(&Flags::BONDED.0));
+    let t0 = Instant::now();
+    r.net.inject(PHONE, reply);
+    r.bonded_load(3 * SEC, 1, 200).await;
+    assert_checked_while_carrying(&r, t0, t0);
 }

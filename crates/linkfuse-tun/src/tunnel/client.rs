@@ -64,9 +64,12 @@ const PATH_ACTIVE_SLOW: Duration = Duration::from_secs(1);
 /// The wait before a failed path socket is opened again.
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
 
-/// An unanswered `Hello` is sent again this often, at most `HELLO_TRIES` times in all.
+/// An unanswered `Hello` is sent again this often, `HELLO_TRIES` times in all at first.
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 const HELLO_TRIES: u8 = 5;
+/// After those tries, a server that stays silent is still asked this often: all five may have
+/// been lost.
+const HELLO_AGAIN: Duration = Duration::from_secs(30);
 
 /// The size of a sealed `Hello`. Before the server answered one, only a control message of
 /// this size is opened (it may be the answer); others are dropped unopened, as 0.7 did.
@@ -203,6 +206,8 @@ struct Handshake {
 struct HelloTry {
     sent: u8,
     next: Instant,
+    /// Every try went unanswered: from now on it is sent every `HELLO_AGAIN`.
+    silent: bool,
 }
 
 /// A measurement that waits for the server's answer.
@@ -352,8 +357,9 @@ struct Client<N: Net> {
     /// `None` before: then everything works as in 0.7.1.
     features: Option<Features>,
     hello: Option<HelloTry>,
-    /// A Hello since the last full handshake got no answer in any of its tries: the server lacks
-    /// the features (0.7). With `features`, whether the features are known.
+    /// A Hello since the last full handshake got no answer in any of its tries, and no answer
+    /// came later: the server lacks the features (0.7). With `features`, whether the features
+    /// are known.
     hello_unanswered: bool,
     scheduler: Scheduler,
     /// Packets in the scheduler's queues.
@@ -1180,20 +1186,26 @@ impl<N: Net> Client<N> {
         }
         // Every new session gets a Hello: the server sends flags only in a session it has one
         // in. Features already found stay until every try of this one went unanswered.
-        self.hello = Some(HelloTry { sent: 0, next: now });
+        self.hello = Some(HelloTry {
+            sent: 0,
+            next: now,
+            silent: false,
+        });
         self.send_hello(now);
         self.update_paths(now);
         self.set_up();
     }
 
-    /// Sends the `Hello` of this session on the active path, or gives up after
-    /// `HELLO_TRIES` sends: the features go then, also those found in an earlier session.
+    /// Sends the `Hello` of this session on the active path. After `HELLO_TRIES` sends it gives
+    /// up: the features go then, also those found in an earlier session. It still asks every
+    /// `HELLO_AGAIN`.
     fn send_hello(&mut self, now: Instant) {
         let Some(h) = self.hello.as_mut() else {
             return;
         };
-        if h.sent >= HELLO_TRIES {
-            self.hello = None;
+        if !h.silent && h.sent >= HELLO_TRIES {
+            h.silent = true;
+            h.next = now + HELLO_AGAIN;
             if self.features.take().is_some() {
                 // Found in an earlier session, but not answered in this one: the server came
                 // back as 0.7 just before the rekey. It must not get flags.
@@ -1208,8 +1220,12 @@ impl<N: Net> Client<N> {
             self.set_up();
             return;
         }
-        h.sent += 1;
-        h.next = now + HELLO_EVERY;
+        if h.silent {
+            h.next = now + HELLO_AGAIN;
+        } else {
+            h.sent += 1;
+            h.next = now + HELLO_EVERY;
+        }
         if let Some(i) = self.active_index() {
             let features = self.offered();
             self.send_control(i, &Control::Hello { features }, now);
@@ -1449,6 +1465,12 @@ impl<N: Net> Client<N> {
             }
         };
         match control {
+            // An answer to an earlier session's Hello can still come after a new handshake. The
+            // server may be another version by now, and this session's Hello still needs its
+            // own answer.
+            Control::Hello { .. } if self.sessions.as_ref().is_none_or(|s| s.sending().id() != session) => {
+                debug!("ignored an answer to the Hello of an earlier session");
+            }
             Control::Hello { features } => self.on_hello(features, now),
             _ if self.features.is_none() => {
                 debug!("dropped a control message: the server has not answered Hello");
@@ -1491,6 +1513,8 @@ impl<N: Net> Client<N> {
     /// The server's `Hello`: the first answer since the last full handshake sets the features.
     fn on_hello(&mut self, features: Features, now: Instant) {
         self.hello = None;
+        // Also after the tries: the server does answer.
+        self.hello_unanswered = false;
         if self.features.is_some() {
             return;
         }

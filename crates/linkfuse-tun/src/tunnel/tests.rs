@@ -77,6 +77,9 @@ struct ShimState {
     delays: Mutex<HashMap<Ipv4Addr, Duration>>,
     /// Every datagram that reached the client: its link, kind and flags.
     arrived: Mutex<Vec<(Ipv4Addr, u8, u8)>>,
+    /// Datagrams of these kinds that would reach the client are kept in `held` instead.
+    held_kinds: Mutex<HashSet<u8>>,
+    held: Mutex<Vec<(Ipv4Addr, Vec<u8>)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -213,6 +216,22 @@ impl ShimNet {
         }
     }
 
+    /// Keeps back what reaches the client of `kind` (`on`), or lets it through again.
+    fn hold_kind(&self, kind: Kind, on: bool) {
+        let mut held = self.state.held_kinds.lock().expect("lock");
+        if on {
+            held.insert(kind as u8);
+        } else {
+            held.remove(&(kind as u8));
+        }
+    }
+
+    /// The datagrams of `kind` held back so far, each with its link.
+    fn held(&self, kind: Kind) -> Vec<(Ipv4Addr, Vec<u8>)> {
+        let held = self.state.held.lock().expect("lock");
+        held.iter().filter(|(_, d)| d.get(1) == Some(&(kind as u8))).cloned().collect()
+    }
+
     /// The flags of each datagram of `kind` that reached the client on `ip`.
     fn arrived(&self, ip: Ipv4Addr, kind: Kind) -> Vec<u8> {
         let arrived = self.state.arrived.lock().expect("lock");
@@ -267,6 +286,15 @@ impl ShimSocket {
 
     fn is_dropped(&self) -> bool {
         self.state.dropped.lock().expect("lock").contains(&self.local)
+    }
+
+    /// Keeps `d` back if its kind is held.
+    fn hold(&self, d: &[u8]) -> bool {
+        let held = d.get(1).is_some_and(|k| self.state.held_kinds.lock().expect("lock").contains(k));
+        if held {
+            self.state.held.lock().expect("lock").push((self.local, d.to_vec()));
+        }
+        held
     }
 
     /// Counts a datagram that reached the client.
@@ -401,7 +429,7 @@ impl PathSocket for ShimSocket {
                     if self.is_broken() {
                         return Err(broken_pipe());
                     }
-                    if self.is_dropped() {
+                    if self.is_dropped() || self.hold(&buf[..n]) {
                         continue;
                     }
                     n
@@ -435,7 +463,7 @@ impl PathSocket for ShimSocket {
             if self.is_broken() {
                 return Err(broken_pipe());
             }
-            if !self.is_dropped() {
+            if !self.is_dropped() && !self.hold(&buf[..n]) {
                 self.note_arrival(&buf[..n]);
                 return Ok(n);
             }
@@ -3187,4 +3215,94 @@ async fn lost_answers_at_a_rekey_do_not_switch_the_features_off() {
     r.run_for(10 * SEC, Duration::from_millis(50)).await;
     assert_eq!(r.features(), Some(Features::ALL_08), "the last try was answered");
     assert!(r.bonded_both_ways(0, 100).await >= 95);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A server that answers `Hello` late.
+// ---------------------------------------------------------------------------------------------
+
+const UNANSWERED: &str = "the tunnel server does not answer Hello";
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_answers_hello_late_turns_features_on() {
+    let log = crate::testlog::record();
+    let mut r = Rig::build(false).await;
+    // Every control message is lost: before the client task first runs.
+    r.net.lose_kind_on(HOME, Kind::Control, true);
+    r.wait_up_on("home", 3 * SEC).await;
+    r.run_for(20 * SEC, Duration::from_millis(10)).await;
+    assert_eq!(r.features(), Some(Features(0)));
+    assert_eq!(r.features_known(), Some(true));
+    let last = r.net.sent_of(HOME, Kind::Control).last().expect("a Hello").at;
+    r.net.lose_kind_on(HOME, Kind::Control, false);
+    r.wait_until(31 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    assert!(last.elapsed() <= 31 * SEC + SEC / 10, "{:?}", last.elapsed());
+    assert_eq!(r.net.handshakes(), 1, "without a new handshake");
+    // Answered: asked no more.
+    let hellos = r.net.sent(HOME, Kind::Control);
+    r.run_for(60 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.net.sent(HOME, Kind::Control), hellos);
+    assert!(r.bonded_both_ways(0, 100).await >= 95);
+
+    // The answer is no longer missing: silence at a later rekey is said again.
+    assert_eq!(log.matching(tracing::Level::INFO, UNANSWERED).len(), 1);
+    r.net.lose_kind_on(HOME, Kind::Control, true);
+    r.net.lose_kind_on(PHONE, Kind::Control, true);
+    r.wait_until(130 * SEC, |r| r.features() == Some(Features(0))).await.expect("features off");
+    assert_eq!(log.matching(tracing::Level::INFO, UNANSWERED).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_0_7_server_is_asked_again_every_30_s_and_nothing_else_changes() {
+    let log = crate::testlog::record();
+    let mut r = Rig::build_with(true, ClientOptions::default(), true).await;
+    r.wait_up_on("home", 3 * SEC).await;
+    r.run_for(6 * SEC, Duration::from_millis(50)).await;
+    let all = Treatment { bonded: true, twice: true, game: true };
+    for seq in 0..294 {
+        r.client().send(&up_packet(seq), all).expect("up");
+        r.run_for(SEC, Duration::from_millis(50)).await;
+        assert_eq!(r.features(), Some(Features(0)));
+        assert_eq!(r.features_known(), Some(true), "{:?}", r.state());
+    }
+    assert_eq!(r.net.handshakes(), 3, "the first and two rekeys");
+    assert!(r.net.log().iter().all(|s| s.flags == 0), "a datagram with flags went to a 0.7 server");
+    assert_eq!(log.matching(tracing::Level::INFO, UNANSWERED).len(), 1);
+
+    // In each session: five tries 1 s apart, then one every 30 s.
+    let hellos = r.net.sent_of(HOME, Kind::Control);
+    assert_eq!(r.net.sent(PHONE, Kind::Control), 0);
+    let mut sessions = 0;
+    for of_session in hellos.chunk_by(|a, b| a.session == b.session) {
+        sessions += 1;
+        let gaps: Vec<Duration> = of_session.windows(2).map(|w| w[1].at - w[0].at).collect();
+        assert!(gaps.len() >= 5, "asked again: {gaps:?}");
+        assert!(gaps[..4].iter().all(|&g| near(g, SEC, SEC / 10)), "{gaps:?}");
+        assert!(near(gaps[4], 31 * SEC, SEC / 10), "{gaps:?}");
+        assert!(gaps[5..].iter().all(|&g| near(g, 30 * SEC, SEC / 10)), "{gaps:?}");
+    }
+    assert_eq!(sessions, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_an_earlier_sessions_hello_is_ignored() {
+    let mut r = Rig::build(false).await;
+    r.net.hold_kind(Kind::Control, true);
+    r.wait_up_on("home", 2 * SEC).await;
+    r.wait_until(SEC, |r| !r.net.held(Kind::Control).is_empty()).await.expect("an answer");
+    let (link, old) = r.net.held(Kind::Control)[0].clone();
+    let first = r.net.sent_of(HOME, Kind::Control)[0].session;
+    // No path answers any more, so a new handshake follows. Nothing of the new session has
+    // come back when the first session's answer arrives.
+    r.net.hold_kind(Kind::Keepalive, true);
+    r.wait_until(10 * SEC, |r| r.net.log().iter().any(|s| s.kind == Kind::Control as u8 && s.session != first))
+        .await
+        .expect("a Hello in a new session");
+    r.net.inject(link, old);
+    r.run_for(SEC / 10, Duration::from_millis(10)).await;
+    assert_eq!(r.features(), Some(Features(0)), "{:?}", r.state());
+    // The new session's own answer counts.
+    r.net.hold_kind(Kind::Keepalive, false);
+    r.net.hold_kind(Kind::Control, false);
+    r.wait_until(40 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
 }

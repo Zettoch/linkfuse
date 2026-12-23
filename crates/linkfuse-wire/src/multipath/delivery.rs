@@ -50,6 +50,11 @@
 //!   step takes away half of the loss. Else the loss is not the rate's: the steps are taken back,
 //!   and the next one waits twice as long, up to 40 s.
 //!
+//! On a line that always loses a little, TCP may never send as much as the line carries. What was
+//! sent between two losses is then TCP's speed, not the line's. `is_seen_full` tells the two apart:
+//! it is true only while the rate goes by a full report. The scheduler asks it before it paces a line
+//! that has nothing to share.
+//!
 //! A line with a long queue (20 ms and more) loses nothing for a long time. There a top that is
 //! unsure, or the start rate, gives way when what arrives would not make the path busy (but not when
 //! it is under 5 %). And a loss counts for every top, busy or not: a line that got slower may never
@@ -246,6 +251,8 @@ pub struct DeliveryRate {
     rate: u64,
     full: bool,
     found: bool,
+    /// See `is_seen_full`.
+    seen_full: bool,
     phase: Phase,
     /// The last `SPEEDS` speeds of the full line. The top is their median.
     speeds: VecDeque<f64>,
@@ -581,6 +588,7 @@ impl DeliveryRate {
             rate: START_RATE_BPS,
             full: false,
             found: false,
+            seen_full: false,
             phase: Phase::Climb(None),
             speeds: VecDeque::new(),
             top_since: None,
@@ -851,6 +859,7 @@ impl DeliveryRate {
     fn on_less(&mut self, bps: f64, busy: bool, now: Instant) {
         // What was sent at the old rate says nothing about the new one.
         self.run = None;
+        self.seen_full = false;
         if self.end_climb(bps, now) {
             return;
         }
@@ -903,6 +912,7 @@ impl DeliveryRate {
 
     /// The full line carried `bps`. When the path was not `busy` that is a guess.
     fn on_full(&mut self, bps: f64, busy: bool, now: Instant) {
+        self.seen_full = true;
         let settled = self.is_settled(now);
         if self.end_climb(bps, now) {
             return;
@@ -1086,6 +1096,7 @@ impl DeliveryRate {
     /// probe found too low.
     fn climb(&mut self, before: Option<f64>, bps: f64, rate: f64, now: Instant) {
         self.phase = Phase::Climb(before);
+        self.seen_full = false;
         self.old = None;
         self.run = None;
         self.trial = None;
@@ -1173,6 +1184,12 @@ impl DeliveryRate {
     /// send) showed a full line or a delay. Before that, the line may carry far more.
     pub fn is_found(&self) -> bool {
         self.found
+    }
+
+    /// True when a full report showed the line's speed, and the rate goes by it. False in a climb,
+    /// and while the rate goes by what was sent between two losses: that may be all that TCP sends.
+    pub fn is_seen_full(&self) -> bool {
+        self.seen_full
     }
 
     /// True when the last report showed the path full.
@@ -1629,6 +1646,43 @@ mod tests {
             let right = if i < 6 { 160.0..=160.0 } else { 59.0..=64.0 };
             assert!(right.contains(&rate), "{i}: {rate}");
         }
+    }
+
+    #[test]
+    fn only_a_full_report_shows_the_line_full() {
+        // The first full report ends the climb.
+        let mut path = Path::new();
+        while path.mbit() <= 100.0 {
+            assert!(!path.rate.is_seen_full(), "{}", path.mbit());
+            path.step(1.0, line_100(path.mbit()));
+        }
+        path.step(1.0, line_100(path.mbit()));
+        assert!(path.rate.is_seen_full());
+        // A good report changes nothing.
+        path.step(1.0, line_100(path.mbit()));
+        assert!(path.rate.is_seen_full());
+        // Later TCP sends 85 % of the rate and always loses a little: that is TCP's speed.
+        let mut path = Path::at_100();
+        assert!(path.rate.is_seen_full());
+        for _ in 0..12 {
+            path.step(0.85, arrived(0.85 * path.mbit(), 800, 8));
+        }
+        assert!(path.mbit() < 90.0, "{}", path.mbit());
+        assert!(!path.rate.is_seen_full());
+    }
+
+    #[test]
+    fn a_climb_forgets_that_the_line_was_full() {
+        let mut path = Path::at_100();
+        assert!(path.rate.is_seen_full());
+        // The line is faster now: a probe finds that.
+        for _ in 0..200 {
+            path.step(1.0, arrived(path.mbit(), 900, 0));
+            if path.mbit() > 110.0 {
+                break;
+            }
+        }
+        assert!(path.mbit() > 110.0 && !path.rate.is_seen_full(), "{}", path.mbit());
     }
 
     #[test]

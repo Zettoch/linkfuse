@@ -865,6 +865,41 @@ fn a_phone_with_a_cap_helps_a_full_line_as_much_as_before() {
     assert!(got.home + got.phone >= 126.0, "{got:?}");
 }
 
+/// A home line of 50 Mbit/s that always loses 2 %.
+fn bad_home() -> Home {
+    Home {
+        queue: Some(100.0),
+        lost: |_| 0.02,
+        ..Home::from(50.0)
+    }
+}
+
+/// TCP can't fill a line with that loss: what it sends says nothing about the line's speed. A pace
+/// taken from it holds the downloads back, and they spill over to the phone.
+#[test]
+fn a_phone_with_a_cap_does_not_slow_a_home_line_with_loss() {
+    let alone = each(PHASES / 4, |i| {
+        let never = Phone {
+            joins: f64::INFINITY,
+            ..second_line(4 * i)
+        };
+        run::<DeliveryRate>(flows(8), bad_home(), &never, phase(4 * i), 8.0, 20.0)
+    });
+    let alone = mean(&alone, |c| c.home);
+    assert!(alone <= 40.0, "the line is not full: {alone}");
+    let got = with_a_cap::<DeliveryRate>(bad_home, 8);
+    assert!(got.home >= 0.97 * alone, "alone {alone}, {got:?}");
+    assert!(got.phone <= 0.1, "{got:?}");
+}
+
+/// Enough downloads fill the same line, and then the phone helps. How much depends on the speed the
+/// first climb reached: overflow pauses while the load fits in the rate.
+#[test]
+fn a_phone_with_a_cap_helps_a_full_home_line_with_loss() {
+    let got = with_a_cap::<DeliveryRate>(bad_home, 32);
+    assert!(got.home >= 42.0 && got.phone >= 30.0, "{got:?}");
+}
+
 /// Nothing holds the queue of the home line, and the many downloads fill it before the path is
 /// busy. The rate must not stay far over the line's speed: then the phone would never help.
 #[test]

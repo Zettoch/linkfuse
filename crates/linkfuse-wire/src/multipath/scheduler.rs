@@ -9,7 +9,7 @@
 //!   paths marked for copies if any are marked, else the two with the lowest round-trip time.
 //!   With fewer than two such paths, the active path.
 //! - `BONDED`: spread over the bondable paths in proportion to their rates. Each path is paced
-//!   by a token bucket at its rate. A capped path takes only what the uncapped paths cannot
+//!   by a token bucket at its rate (one exception is below). A capped path takes only what the uncapped paths cannot
 //!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
 //!   head of a queue has waited more than 5 ms, and that has lasted 200 ms without a break.
 //!   A burst such as a web page, or one full read of the server, stays off it. So does the
@@ -21,6 +21,14 @@
 //!   is no bonding and no pacing: the packet goes on that path. With no uncapped bondable path
 //!   there is no bonding either: the packet goes on the active path, like a plain one, so a
 //!   phone never carries a bonded flow alone.
+//!
+//! With timed rates and the delay limit (both below), one uncapped path next to capped ones only is
+//! not paced from the start: it has nothing to share, so its delay limit alone holds it, as with one
+//! bondable path. It is paced once a report showed the line full (`DeliveryRate::is_seen_full`),
+//! until its rate climbs again or goes by what TCP sent. On a line that always loses a little, the
+//! rate is often no more than what TCP sent lately. A pace at that speed slows TCP down, and the
+//! packets that wait for it look like more than the line carries: they would go on the capped path.
+//! There they arrive later, and the whole download waits for them.
 //!
 //! The flags come out as they went in: they tell the other end how to treat the flow.
 //!
@@ -221,6 +229,14 @@ impl Rate {
             Rate::Timed(rate) => rate.is_found(),
         }
     }
+
+    /// `DeliveryRate::is_seen_full`. The rate of 0.8 can't tell: it always paces.
+    fn is_seen_full(&self) -> bool {
+        match self {
+            Rate::Loss(_) => true,
+            Rate::Timed(rate) => rate.is_seen_full(),
+        }
+    }
 }
 
 /// One path's state.
@@ -321,7 +337,7 @@ enum Bonding {
     Off,
     /// One bondable path, uncapped: on it, not paced.
     Single(usize),
-    /// Two or more, at least one uncapped: paced and spread.
+    /// Two or more, at least one uncapped: paced (but see `unpaced`) and spread.
     On,
 }
 
@@ -510,6 +526,7 @@ impl Scheduler {
     /// and its limit if it has one. A path not in the last `set_paths` is left out.
     pub fn on_report(&mut self, path: u8, r: &ReportInterval, now: Instant) {
         let limits = self.limits;
+        let unpaced = self.unpaced();
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             // The limit that held while the packets of this report went out.
             let held = s.limit(limits).and_then(DelayLimit::limit_bps);
@@ -517,6 +534,10 @@ impl Scheduler {
             if let Some(limit) = s.limit_mut(limits) {
                 limit.on_report(r, now);
             }
+        }
+        // It is paced from now on. What it sent before that is no debt.
+        if let Some(i) = unpaced.filter(|_| self.unpaced().is_none()) {
+            self.paths[i].tokens = self.paths[i].tokens.max(0.0);
         }
     }
 
@@ -792,6 +813,15 @@ impl Scheduler {
         }
     }
 
+    /// The path that needs no tokens while bonding is on (an index into `paths`): the only uncapped
+    /// one, until a report showed it full (see the module text). Only with the delay limit, which
+    /// then holds it alone.
+    fn unpaced(&self) -> Option<usize> {
+        let mut uncapped = self.bondable.iter().copied().filter(|&i| !self.paths[i].view.capped);
+        let only = uncapped.next().filter(|_| self.limits)?;
+        (uncapped.next().is_none() && !self.paths[only].rate.is_seen_full()).then_some(only)
+    }
+
     /// When the oldest bonded packet at the head of a queue was queued, while bonding is on.
     fn oldest_bonded_head(&self) -> Option<Instant> {
         if !matches!(self.bonding(), Bonding::On) {
@@ -946,10 +976,14 @@ impl Scheduler {
             Bonding::On => {
                 // A capped path only while the overflow rule allows it. From `now` on: the
                 // rule may have changed since the bucket was ready.
-                let paths = self.bondable.iter().map(|&i| &self.paths[i]);
+                let unpaced = self.unpaced();
+                let paths = self.bondable.iter().map(|&i| (i, &self.paths[i]));
                 paths
-                    .filter_map(|s| {
-                        let ready = s.ready_at(len)?.max(limit(s.view.path));
+                    .filter_map(|(i, s)| {
+                        let mut ready = limit(s.view.path);
+                        if unpaced != Some(i) {
+                            ready = ready.max(s.ready_at(len)?);
+                        }
                         if s.view.capped {
                             self.overflow_from(ready.max(now))
                         } else {
@@ -963,8 +997,8 @@ impl Scheduler {
 
     /// A bondable path for a bonded packet that counts as `len` bytes, of `class`, by smooth
     /// weighted round robin on the rates among the uncapped paths whose bucket (and limit)
-    /// allows it; if there are none and `overflow`, among the capped ones. `None`: none allows
-    /// it yet.
+    /// allows it (`unpaced`: only the limit); if there are none and `overflow`, among the capped
+    /// ones. `None`: none allows it yet.
     fn pick_bonded(
         &mut self,
         len: usize,
@@ -973,6 +1007,7 @@ impl Scheduler {
         now: Instant,
     ) -> Option<u8> {
         let limits = self.limits;
+        let unpaced = self.unpaced();
         let kinds: &[bool] = if overflow { &[false, true] } else { &[false] };
         for &capped in kinds {
             let mut total = 0i128;
@@ -982,7 +1017,8 @@ impl Scheduler {
                 let limited = s
                     .limit(limits)
                     .is_some_and(|limit| limit.ready_at(len, class, now) > now);
-                if s.view.capped != capped || s.tokens < s.need(len) || limited {
+                let paced = unpaced != Some(i) && s.tokens < s.need(len);
+                if s.view.capped != capped || paced || limited {
                     continue;
                 }
                 let weight = i128::from(s.rate.rate_bps());
@@ -2681,6 +2717,83 @@ mod tests {
         let sent = run_on_line(&mut s, now, 50, 200 * MBIT, 100 * MBIT);
         assert!(sent[2] > 0, "the phone never helped");
         assert_eq!(sent[3], 0);
+    }
+
+    /// A home line (path 1) and a phone with a cap (path 2) on the server, with timed reports.
+    fn timed_home_and_phone(t0: Instant) -> Scheduler {
+        let mut s = Scheduler::new(true);
+        s.set_limits(true);
+        s.set_timed(true);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+        s
+    }
+
+    /// Queues `packets` full bonded packets at `now`, and says how many go at once on the paths 1
+    /// and 2. Checks that `next_ready` agrees.
+    fn at_once(s: &mut Scheduler, packets: usize, now: Instant) -> (usize, usize) {
+        for _ in 0..packets {
+            assert!(s.enqueue(packet(1368, 0), Flags::BONDED, now));
+        }
+        let ready = s.next_ready().is_some_and(|t| t <= now);
+        let went = drain(s, now);
+        assert_eq!(ready, !went.is_empty(), "next_ready is wrong before");
+        assert!(s.next_ready().is_none_or(|t| t > now), "next_ready is wrong after");
+        let on = |path| went.iter().filter(|(_, _, send)| *send == Send::One(path)).count();
+        (on(1), on(2))
+    }
+
+    /// The report about 100 ms in which path 1 got `sent` packets and brought `came` of them.
+    fn timed_report(sent: u32, came: u32) -> ReportInterval {
+        ReportInterval {
+            bytes: u64::from(came) * 1400,
+            packets: came,
+            lost: sent - came,
+            owd_rise_us: 0,
+            span: Some(100 * MS),
+        }
+    }
+
+    #[test]
+    fn a_line_next_to_a_phone_with_a_cap_is_paced_only_once_it_was_full() {
+        let t0 = Instant::now();
+        let mut s = timed_home_and_phone(t0);
+        // 500 packets are 56 Mbit/s, far over the start rate. Nothing says that the line is full.
+        let mut now = t0;
+        for i in 0..10 {
+            assert_eq!(at_once(&mut s, 500, now), (500, 0), "interval {i}");
+            now += 100 * MS;
+            // Steady loss of 2 %.
+            s.on_report(1, &timed_report(500, 490), now);
+        }
+        // Now a third is lost: the line is full. It is paced, but what just went out is no debt.
+        assert_eq!(at_once(&mut s, 750, now), (750, 0));
+        now += 100 * MS;
+        assert_eq!(at_once(&mut s, 750, now), (750, 0));
+        s.on_report(1, &timed_report(750, 500), now);
+        let (home, phone) = at_once(&mut s, 500, now);
+        assert!(home < 100 && phone == 0, "not paced, or a burst on the phone: {home}, {phone}");
+        let ready = s.next_ready().expect("packets wait");
+        assert!(ready <= now + 5 * MS, "waits {:?} for a debt", ready - now);
+    }
+
+    #[test]
+    fn only_a_line_that_is_alone_next_to_capped_ones_goes_without_a_pace() {
+        // Two lines without a cap share by their rates, so both are paced from the start. So is
+        // every line without the delay limit, or with the rate of 0.8.
+        let t0 = Instant::now();
+        let mut s = timed_home_and_phone(t0);
+        let lines = [(1, false), (2, false), (3, true)].map(|(p, cap)| server_view(p, cap, false));
+        s.set_paths(Some(1), &lines, t0);
+        let (a, b) = at_once(&mut s, 500, t0);
+        assert!(a + b < 100, "{a} and {b} packets at once");
+        for (limits, timed) in [(true, false), (false, true), (false, false)] {
+            let mut s = Scheduler::new(true);
+            s.set_limits(limits);
+            s.set_timed(timed);
+            s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, true, false)], t0);
+            let (home, phone) = at_once(&mut s, 500, t0);
+            assert!(home < 100 && phone == 0, "limits {limits}, timed {timed}: {home}, {phone}");
+        }
     }
 
     proptest::proptest! {

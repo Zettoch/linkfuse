@@ -3306,3 +3306,167 @@ async fn an_answer_to_an_earlier_sessions_hello_is_ignored() {
     r.net.hold_kind(Kind::Control, false);
     r.wait_until(40 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
 }
+
+// ---------------------------------------------------------------------------------------------
+// A capped phone that carries nothing (0.9).
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the last plan marks the phone (path 1) for copies.
+fn phone_for_copies(r: &Rig) -> bool {
+    r.plans().last().expect("a plan").iter().any(|e| e.path == 1 && e.copies)
+}
+
+impl Rig {
+    /// The keep-alives the phone gets in `time`, while light bonded traffic flows on home.
+    async fn phone_checks(&mut self, time: Duration) -> usize {
+        let before = self.net.sent(PHONE, Kind::Keepalive);
+        self.bonded_load(time, 1, 200).await;
+        self.net.sent(PHONE, Kind::Keepalive) - before
+    }
+
+    /// Steps until just after a keep-alive left on the phone and its answer came.
+    async fn after_a_phone_check(&mut self) {
+        let before = self.net.sent(PHONE, Kind::Keepalive);
+        let mut seq = 2_000_000;
+        while self.net.sent(PHONE, Kind::Keepalive) == before {
+            let _ = self.client().send(&flow_up(seq, 200), BONDED);
+            seq += 1;
+            self.step(Duration::from_millis(10)).await;
+        }
+        self.step(Duration::from_millis(10)).await;
+    }
+}
+
+/// From `t0` on, the phone was checked at once and 10 times a second, until 1 s after `last`, and
+/// once a second after that.
+fn assert_checked_while_carrying(r: &Rig, t0: Instant, last: Instant) {
+    let checks = times_of(r, PHONE, Kind::Keepalive, t0);
+    let first = *checks.first().expect("a keep-alive") - t0;
+    assert!(first <= Duration::from_millis(110), "the first one after {first:?}");
+    let end = last + SEC;
+    let fast = checks.iter().filter(|&&at| at < end).count();
+    let want = usize::try_from((end - t0).as_millis() / 100).expect("fits");
+    assert!((want - 1..=want + 1).contains(&fast), "{fast} keep-alives in {:?}, want {want}", end - t0);
+    let slow = checks.iter().filter(|&&at| at >= end).count();
+    let after = (Instant::now() - end).as_secs() as usize;
+    assert!(slow <= after + 1, "{slow} keep-alives in the {after} s after");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_phone_that_carries_nothing_is_checked_once_a_second() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(SEC, 1, 200).await;
+    // With one other line the phone is always one of the two paths chosen for copies.
+    assert!(phone_for_copies(&r), "{:?}", r.plans().last());
+    let data = r.net.sent(PHONE, Kind::Data);
+    let checks = r.phone_checks(10 * SEC).await;
+    assert_eq!(r.net.sent(PHONE, Kind::Data), data, "light load stays on home");
+    assert!((9..=12).contains(&checks), "{checks} keep-alives on the phone in 10 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn copies_on_a_capped_phone_bring_10_checks_a_second_until_1_s_after_the_last() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(3 * SEC, 1, 200).await;
+    // One copy.
+    let t0 = Instant::now();
+    r.client().send(&up_packet(1), TWICE).expect("up");
+    r.bonded_load(4 * SEC, 1, 200).await;
+    assert_checked_while_carrying(&r, t0, t0);
+    // Copies for 2 s.
+    let t0 = Instant::now();
+    let mut last = t0;
+    for seq in 0..20 {
+        last = Instant::now();
+        r.client().send(&up_packet(seq), TWICE).expect("up");
+        r.bonded_load(Duration::from_millis(100), 1, 200).await;
+    }
+    r.bonded_load(4 * SEC, 1, 200).await;
+    assert_checked_while_carrying(&r, t0, last);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_from_the_server_on_a_capped_phone_brings_10_checks_a_second() {
+    // The phone's copy of a download may be the one that is delivered, or the refused second
+    // one: both count.
+    for phone_first in [true, false] {
+        let mut r = Rig::build_with(true, listing("phone"), false).await;
+        r.ready().await;
+        // The server sends the replies of this flow twice.
+        let game = udp((CLIENT_INNER, 4001), (PUBLIC, 5001), 0, 64);
+        r.client().send(&game, TWICE).expect("up");
+        r.bonded_load(3 * SEC, 1, 200).await;
+        r.net.hold_kind(Kind::Data, true);
+        let reply = udp((PUBLIC, 5001), (CLIENT_INNER, 4001), 0, 64);
+        r.server.dev.inject(&reply).await.expect("inject");
+        r.step(Duration::from_millis(20)).await;
+        let held = r.net.held(Kind::Data);
+        let of = |ip| held.iter().find(|h| h.0 == ip).map(|h| h.1.clone()).expect("a copy on each path");
+        let (home, phone) = (of(HOME), of(PHONE));
+        if !phone_first {
+            r.net.inject(HOME, home.clone());
+            r.bonded_load(2 * SEC, 1, 200).await;
+        }
+        let t0 = Instant::now();
+        r.net.inject(PHONE, phone);
+        r.step(Duration::from_millis(10)).await;
+        if phone_first {
+            r.net.inject(HOME, home);
+        }
+        r.bonded_load(3 * SEC, 1, 200).await;
+        assert_checked_while_carrying(&r, t0, t0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uncapped_path_chosen_for_copies_keeps_10_checks_a_second() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.bonded_load(SEC, 1, 200).await;
+    assert!(phone_for_copies(&r), "{:?}", r.plans().last());
+    let checks = r.phone_checks(10 * SEC).await;
+    assert!((95..=101).contains(&checks), "{checks} keep-alives in 10 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_phone_that_dies_is_noticed_within_2_s() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    r.bonded_load(3 * SEC, 1, 200).await;
+    // The worst moment: just after a check was answered.
+    r.after_a_phone_check().await;
+    r.net.drop_link(PHONE, true);
+    let start = Instant::now();
+    let mut seq = 3_000_000;
+    // The plan without the phone is what stops the server's overflow too.
+    while r.plans().last().expect("a plan").iter().any(|e| e.path == 1) {
+        assert!(start.elapsed() < 5 * SEC, "never noticed");
+        let _ = r.client().send(&flow_up(seq, 200), BONDED);
+        seq += 1;
+        r.step(Duration::from_millis(10)).await;
+    }
+    let took = start.elapsed();
+    assert!(took <= Duration::from_millis(2100), "noticed after {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overflow_into_a_phone_that_just_died_stops_within_about_a_second() {
+    for after in [0, 500, 900, 1000, 1200, 1500] {
+        let mut r = Rig::build_with(true, listing("phone"), false).await;
+        r.ready().await;
+        r.home_was_full().await;
+        r.bonded_load(3 * SEC, 1, 200).await;
+        r.after_a_phone_check().await;
+        r.net.drop_link(PHONE, true);
+        let died = Instant::now();
+        r.bonded_load(Duration::from_millis(after), 1, 200).await;
+        r.bonded_load(3 * SEC, 40, 1400).await;
+        let into: Vec<Instant> = times_of(&r, PHONE, Kind::Data, died);
+        let span = into.first().zip(into.last()).map(|(f, l)| *l - *f);
+        assert!(after > 0 || !into.is_empty(), "no overflow at all: the test proves nothing");
+        assert!(span.is_none_or(|s| s <= Duration::from_millis(1100)), "{span:?}");
+        assert!(into.last().is_none_or(|&t| t - died <= Duration::from_millis(2100)), "{into:?}");
+    }
+}

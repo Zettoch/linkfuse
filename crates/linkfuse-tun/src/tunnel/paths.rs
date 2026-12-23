@@ -18,6 +18,11 @@ pub const KEEPALIVE_STANDBY: Duration = Duration::from_secs(1);
 /// Their answers time the path's queue (the one-way delay rise in path reports).
 pub const KEEPALIVE_BONDING: Duration = Duration::from_millis(100);
 
+/// Keep-alive interval on a path of the bonding set with a daily cap (the phone) that carries
+/// nothing (0.9): bonded traffic flows, but none of it went over this path in the last second.
+/// Never on the active path.
+pub const KEEPALIVE_WAITING: Duration = Duration::from_secs(1);
+
 /// A path is dead once this long passed since the first unanswered datagram sent on it.
 pub const DEAD_AFTER: Duration = Duration::from_secs(1);
 
@@ -29,6 +34,9 @@ pub(crate) enum Role {
     /// In the bonding set while bonded or copied traffic flows: timed every 100 ms, also
     /// while traffic arrives on it.
     Bonding,
+    /// Like `Bonding`, but with a daily cap, not the active path and carrying nothing: timed
+    /// every second only, to save its data.
+    Waiting,
 }
 
 impl Role {
@@ -38,6 +46,7 @@ impl Role {
             Role::Standby { capped: true } => KEEPALIVE_STANDBY_CAPPED,
             Role::Standby { capped: false } => KEEPALIVE_STANDBY,
             Role::Bonding => KEEPALIVE_BONDING,
+            Role::Waiting => KEEPALIVE_WAITING,
         }
     }
 }
@@ -116,7 +125,7 @@ impl Health {
                 let idle = self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE);
                 by_interval.max(idle)
             }
-            Role::Standby { .. } | Role::Bonding => by_interval,
+            Role::Standby { .. } | Role::Bonding | Role::Waiting => by_interval,
         }
     }
 

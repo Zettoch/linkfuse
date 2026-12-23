@@ -187,11 +187,18 @@ struct Path<S> {
     owds: OneWaySamples,
     /// Bytes sent and received on it, for the shares the window shows (0.8).
     carried: u64,
+    /// When a bonded or copied packet last went or came on it (0.9).
+    last_spread: Option<Instant>,
 }
 
 impl<S> Path<S> {
     fn usable(&self, now: Instant) -> bool {
         self.sock.is_some() && !self.health.is_dead(now)
+    }
+
+    /// A bonded or copied packet went or came on it in the last `FLOW_WINDOW`.
+    fn carries(&self, now: Instant) -> bool {
+        self.last_spread.is_some_and(|t| now < t + FLOW_WINDOW)
     }
 }
 
@@ -802,7 +809,14 @@ impl<N: Net> Client<N> {
             || self.copies.contains(&p.id)
             || (active && p.health.srtt().is_none());
         if self.flowing(now) && timed {
-            Role::Bonding
+            // A capped path that is not the active one only takes overflow and copies: while
+            // none goes over it, it is timed once a second. Being chosen for copies is not
+            // enough: with one other line it always is.
+            if !active && p.link.data_cap().is_some() && !p.carries(now) {
+                Role::Waiting
+            } else {
+                Role::Bonding
+            }
         } else if active && self.downloading(now) {
             // A round-trip sample for each download report, also while data comes.
             Role::Bonding
@@ -867,6 +881,7 @@ impl<N: Net> Client<N> {
                 rtts: RttSamples::default(),
                 owds: OneWaySamples::default(),
                 carried: 0,
+                last_spread: None,
             });
             self.next_choose = now;
         }
@@ -1363,6 +1378,9 @@ impl<N: Net> Client<N> {
                 {
                     let id = self.paths[i].id;
                     self.down.count_second_copy(h.session, h.counter, datagram, id);
+                    // It went over this path too. It is not opened, so this is not proven:
+                    // only the keep-alive rate depends on it.
+                    self.paths[i].last_spread = Some(now);
                 }
                 debug!("dropped a tunnel datagram: a replay or the second copy");
                 return true;
@@ -1397,6 +1415,7 @@ impl<N: Net> Client<N> {
                 // means it does not (a `PathActive` was lost): tell it again. Bonded data and
                 // copies come on other paths by design.
                 if spread {
+                    self.paths[i].last_spread = Some(now);
                     self.note_flowing(now);
                 } else if Some(self.paths[i].link.id) == self.active {
                     self.path_confirmed = true;
@@ -1607,9 +1626,15 @@ impl<N: Net> Client<N> {
             if !self.seal_flagged(Kind::Data, id, flags, &packet) {
                 continue;
             }
+            let spread = flags.contains(Flags::BONDED) || flags.contains(Flags::TWICE);
             let mut sent = false;
             for i in targets {
-                sent |= self.send_out(i, now) == Sent::Yes;
+                if self.send_out(i, now) == Sent::Yes {
+                    sent = true;
+                    if spread {
+                        self.paths[i].last_spread = Some(now);
+                    }
+                }
             }
             if sent {
                 self.shared.bytes.add_up(packet.len() as u64);

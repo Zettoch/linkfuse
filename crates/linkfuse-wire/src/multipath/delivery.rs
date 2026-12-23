@@ -9,7 +9,7 @@
 //!   intervals are added up until they are enough. It is never more than the speed at which
 //!   this side sent lately, so a peer that lies can't make it as high as it likes.
 //! - *Busy*: the sender sent at least 80 % of what the rate allowed. A report that is not busy
-//!   never lowers the rate, but for the two cases below.
+//!   never lowers the rate, but for the cases below.
 //! - *Normal loss*: the lowest share of loss of the busy reports of the last 10 s, at most 5 %.
 //! - *Full*: clearly more loss than 2 points above the normal (`SIGMAS`: a few lost packets are
 //!   chance). Or a queue: the delay rose in all of the last reports, and in the same time less
@@ -31,6 +31,27 @@
 //!   arrived shows nothing, because that loss was not the probe's: it comes again at once.
 //! - *Slower*: three full reports in a row under 80 % of the top are the new top. One or two
 //!   are not: after an outage one report has the time of the whole outage in it.
+//!
+//! Often TCP slows down before a report is full. But a line that drops what is over its speed,
+//! without a queue, tells its speed in another way: what was sent *between two losses* is what it
+//! carries, however unevenly TCP sent it. This counts when it took 0.5 s or more, and leaves out
+//! the time in which the delay limit held the sender:
+//!
+//! - *Clearly less than the rate allowed* went out, and the path was busy, or its top is *unsure*:
+//!   that speed is the top. Unsure is a climb, a guess (below), and what a probe's climb found,
+//!   until the next probe: a policed line may have let a burst through. When the line turns out to
+//!   be the one from before that climb, the rate goes back to the old top.
+//! - *As much as the rate allowed* went out: the rate may be a little over the line's speed. The
+//!   losses then keep TCP from filling the path, and a second line with a daily cap never gets to
+//!   help. So the rate takes a *step* of 1.5 % down, and one more with each loss, as long as each
+//!   step takes away half of the loss. Else the loss is not the rate's: the steps are taken back,
+//!   and the next one waits twice as long, up to 40 s.
+//!
+//! A line with a long queue (20 ms and more) loses nothing for a long time. There a top that is
+//! unsure, or the start rate, gives way when much less than the rate arrives. And a loss counts for
+//! every top, busy or not: a line that got slower may never be busy again, as TCP sends less. But
+//! it may be the queue of other traffic on the line. So this is a *trial*: a queue of our own is
+//! gone within 2 s. If not, the rate goes back up, and the next trial waits as the steps do.
 //!
 //! TCP can't fill a rate that is far over the line's speed: the losses hold it back. No report
 //! would be busy then, and both the rate and the losses would stay. But light traffic on a good
@@ -181,6 +202,23 @@ const UNPACED: f64 = 1.25;
 /// this share of what it was allowed to send, as in `PathRate`.
 const FOUND_SHARE: f64 = 0.25;
 
+/// A report with this many lost datagrams is a loss. One or two may be chance.
+const LOST: u32 = 3;
+
+/// What was sent between two losses shows the line's speed when it took at least this long.
+const RUN_FOR: Duration = Duration::from_millis(500);
+
+/// It is clearly less than the rate below this share of it.
+const RUN_SHARE: f64 = 0.98;
+
+/// A step down is to this share of the rate. It helps when less than `HELPS` of the loss is left.
+const STEP: f64 = 0.985;
+const HELPS: f64 = 0.5;
+
+/// A queue longer than this may lower the rate when less than `FOLLOWS` of the rate arrives, or at
+/// a loss. That trial is over after `SETTLE_FOR`.
+const LONG_QUEUE_US: u32 = 20_000;
+
 /// A pause in sending longer than this ends the measurement. It starts again at the next send.
 const IDLE: Duration = Duration::from_secs(1);
 
@@ -214,12 +252,67 @@ pub struct DeliveryRate {
     probed: f64,
     /// A probe of this top failed.
     failed: bool,
+    /// The top before the last climb, and `probe_every` then, until a probe of the new top starts.
+    /// The climb may have ended on a burst that a policed line let through.
+    old: Option<(f64, Duration)>,
     last_sent: Option<Instant>,
     sending: Sending,
     arrived: Arrived,
     loss: Loss,
     /// The delays of the last reports, in microseconds, and when they came.
     rises: VecDeque<(Instant, u32)>,
+    /// Since the last loss. `None`: there was none at this rate.
+    run: Option<Run>,
+    /// The rate may be a little over the line's speed: the top before the first step down, and the
+    /// share that was lost before the last one.
+    step: Option<(f64, f64)>,
+    next_step: Later,
+    /// The rate went down because of a long queue. That may be the queue of other traffic.
+    trial: Option<Trial>,
+    next_trial: Later,
+}
+
+/// What was sent since the last loss, and what was lost of it, in bits.
+#[derive(Debug, Clone, Copy, Default)]
+struct Run {
+    sent: Sent,
+    lost: f64,
+}
+
+/// A lower rate that goes back up when the queue stays long until `until`.
+#[derive(Debug, Clone, Copy)]
+struct Trial {
+    until: Instant,
+    /// The rate before, and whether it was one of a climb.
+    from: f64,
+    climb: bool,
+}
+
+/// When to try again to go down, and how long the wait was. It doubles each time that did not help.
+#[derive(Debug, Clone, Copy)]
+struct Later {
+    at: Option<Instant>,
+    wait: Duration,
+}
+
+impl Later {
+    const NEW: Self = Self {
+        at: None,
+        wait: PROBE_EVERY,
+    };
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.at.is_none_or(|at| now >= at)
+    }
+
+    fn wait(&mut self, now: Instant) {
+        self.at = now.checked_add(self.wait);
+    }
+
+    fn wait_longer(&mut self, now: Instant) {
+        self.wait = (self.wait * 2).min(MAX_PROBE_EVERY);
+        self.wait(now);
+    }
 }
 
 /// The reports that `on_too_fast` counts: fewer than `TOO_FAST`.
@@ -478,11 +571,17 @@ impl DeliveryRate {
             probe_every: PROBE_EVERY,
             probed: f64::INFINITY,
             failed: false,
+            old: None,
             last_sent: None,
             sending: Sending::default(),
             arrived: Arrived::default(),
             loss: Loss::default(),
             rises: VecDeque::new(),
+            run: None,
+            step: None,
+            next_step: Later::NEW,
+            trial: None,
+            next_trial: Later::NEW,
         }
     }
 
@@ -500,6 +599,7 @@ impl DeliveryRate {
             self.arrived = Arrived::default();
             (self.loss.packets, self.loss.lost) = (0, 0);
             self.rises.clear();
+            self.run = None;
         }
         self.last_sent = Some(now);
         self.end_probe(now);
@@ -516,6 +616,16 @@ impl DeliveryRate {
         now: Instant,
     ) {
         self.sending.pass(self.rate, now);
+        if limit_bps.is_some_and(|bps| bps < self.rate) {
+            // The delay limit held the sender: what was sent says nothing about the line.
+            self.run = None;
+        }
+        if let Some(run) = &mut self.run {
+            run.sent = run.sent.plus(&self.sending.current);
+            // The lost ones are as long as the mean of what arrived.
+            let len = r.bytes as f64 * 8.0 / f64::from(r.packets.max(1));
+            run.lost += f64::from(r.lost) * len;
+        }
         let measured = self.arrived.add(r, &self.sending.current);
         self.sending.end(now);
         self.end_probe(now);
@@ -532,13 +642,12 @@ impl DeliveryRate {
         let sent_bps = self.sending.best_bps();
         let speed = |reports| Some(self.arrived.bps(reports)?.min(sent_bps?));
         // Jitter moves packets from one report to another: it evens out over a few.
+        let arrives = speed(QUEUE_REPORTS).filter(|_| measured);
         let short = queue.is_some()
-            && measured
-            && speed(QUEUE_REPORTS).is_some_and(|bps| {
-                bps < SHORT * self.arrived.sent(QUEUE_REPORTS).bps()
-            });
+            && arrives.is_some_and(|bps| bps < SHORT * self.arrived.sent(QUEUE_REPORTS).bps());
         self.full = lossy || short;
-        let speed = speed(if lossy { 1 } else { QUEUE_REPORTS }).filter(|_| measured && self.full);
+        let speed = if lossy { speed(1) } else { arrives };
+        let speed = speed.filter(|_| measured && self.full);
         let last = self.arrived.bps(1).filter(|_| measured);
         let last = last.and_then(|bps| Some(bps.min(sent_bps?)));
 
@@ -548,6 +657,26 @@ impl DeliveryRate {
         self.found |= shown && sends && sent.bits >= FOUND_SHARE * sent.allowed.min(held);
 
         self.on_clean(r, now);
+        let long_queue = queue.is_some_and(|us| us > LONG_QUEUE_US);
+        if !long_queue {
+            // It was this path's queue, and it is gone. Or there was none.
+            self.trial = None;
+        } else if let Some(trial) = self.trial.filter(|trial| now >= trial.until) {
+            self.take_back(trial, now);
+        }
+        let long_queue = long_queue && self.next_trial.is_due(now);
+        if r.lost >= LOST && self.on_loss(long_queue, now) {
+            return;
+        }
+        if long_queue
+            && !self.full
+            && (self.is_unsure() || matches!(self.phase, Phase::Climb(_)))
+            && let Some(bps) = arrives.filter(|bps| *bps < FOLLOWS * self.rate as f64)
+        {
+            self.start_trial(now);
+            self.on_less(bps, false, now);
+            return;
+        }
         if self.full {
             let clean = self.clean_bps();
             let near = |bps: f64| self.best > 0.0 && bps >= NEAR_BEST * self.best;
@@ -598,28 +727,163 @@ impl DeliveryRate {
             && (self.speeds.len() >= SPEEDS || self.top_since.is_some_and(long))
     }
 
+    /// True in a climb, and until a busy path showed the top after it. After a probe's climb: until
+    /// the next probe.
+    fn is_unsure(&self) -> bool {
+        let climbs = matches!(self.phase, Phase::Climb(_)) && self.best > 0.0;
+        climbs || self.old.is_some() || (self.guess.is_some() && self.speeds.is_empty())
+    }
+
+    /// Datagrams were lost. Judges what was sent since the loss before (see the module text). True
+    /// when that says enough about the rate.
+    fn on_loss(&mut self, long_queue: bool, now: Instant) -> bool {
+        let run = self.run.get_or_insert_default();
+        if run.sent.time < RUN_FOR {
+            return false;
+        }
+        let Run { sent, lost } = std::mem::take(run);
+        let busy = sent.is_busy();
+        // Of what the rate allowed then: it was lower while a queue emptied.
+        let share = sent.bits / sent.allowed.max(1.0);
+        let steady = busy && !self.full && matches!(self.phase, Phase::Top);
+        if (steady || long_queue || self.is_unsure()) && share < RUN_SHARE {
+            if long_queue {
+                self.start_trial(now);
+            }
+            self.on_less(share * self.rate as f64, busy, now);
+            return true;
+        }
+        if steady {
+            self.step_down(lost / sent.bits.max(1.0), now);
+        }
+        steady
+    }
+
+    /// The share `lost` was lost although the rate looks right. Takes the rate a little down, or
+    /// back up when the step before did not help.
+    fn step_down(&mut self, lost: f64, now: Instant) {
+        let top = match self.step.take() {
+            Some((from, before)) if lost > HELPS * before => {
+                self.next_step.wait_longer(now);
+                from
+            }
+            None if !self.next_step.is_due(now) => return,
+            step => {
+                if step.is_none() {
+                    self.next_step.wait(now);
+                }
+                self.step = Some((step.map_or(self.top(), |s| s.0), lost));
+                STEP * self.rate as f64
+            }
+        };
+        self.guess = None;
+        self.speeds = VecDeque::from([top]);
+        self.set_rate(top, now);
+    }
+
+    /// The rate is about to go down because of a long queue.
+    fn start_trial(&mut self, now: Instant) {
+        if self.trial.is_none() {
+            self.trial = Some(Trial {
+                until: now + SETTLE_FOR,
+                from: self.rate as f64,
+                climb: matches!(self.phase, Phase::Climb(_)),
+            });
+        }
+    }
+
+    /// The queue of this path would be gone by now. It is the queue of other traffic: the rate goes
+    /// back up.
+    fn take_back(&mut self, trial: Trial, now: Instant) {
+        self.trial = None;
+        self.next_trial.wait_longer(now);
+        self.run = None;
+        // What waited now goes out at once. With the delay that is there, it would look like a full
+        // line: a queue counts again after a few reports.
+        self.rises.clear();
+        self.guess = None;
+        self.speeds.clear();
+        if trial.climb {
+            self.climb(None, self.best, trial.from, now);
+        } else {
+            self.speeds.push_back(trial.from);
+            self.follow_top(now);
+        }
+    }
+
+    /// The line carries `bps`, clearly less than the rate. When the path was not `busy` that is a
+    /// guess.
+    fn on_less(&mut self, bps: f64, busy: bool, now: Instant) {
+        // What was sent at the old rate says nothing about the new one.
+        self.run = None;
+        if self.end_climb(bps, now) {
+            return;
+        }
+        if let Some((old, wait)) = self.old.take()
+            && bps <= SAME * old
+        {
+            // It is the line from before the climb.
+            self.guess = None;
+            self.speeds = VecDeque::from([old]);
+            (self.probed, self.probe_every) = (old, wait);
+            self.probe_failed();
+            self.follow_top(now);
+            return;
+        }
+        self.speeds.clear();
+        self.guess = None;
+        self.too_fast = None;
+        self.step = None;
+        if busy {
+            self.speeds.push_back(bps);
+        } else {
+            self.guess = Some(bps);
+        }
+        self.top_since = Some(now);
+        self.follow_top(now);
+        self.probe_new_top(now);
+    }
+
+    /// Ends a climb, if there is one, on a line that carried `bps`. True when that is the line from
+    /// before the climb: the rate is back at its top.
+    fn end_climb(&mut self, bps: f64, now: Instant) -> bool {
+        let Phase::Climb(before) = self.phase else {
+            return false;
+        };
+        if before.is_some_and(|before| bps <= SAME * before) {
+            self.probe_failed();
+            self.follow_top(now);
+            return true;
+        }
+        self.speeds.clear();
+        self.guess = None;
+        self.step = None;
+        self.old = before.map(|before| (before, self.probe_every));
+        self.top_since = Some(now);
+        self.probe_every = PROBE_EVERY;
+        self.probed = f64::INFINITY;
+        self.failed = false;
+        false
+    }
+
     /// The full line carried `bps`. When the path was not `busy` that is a guess.
     fn on_full(&mut self, bps: f64, busy: bool, now: Instant) {
         let settled = self.is_settled(now);
+        if self.end_climb(bps, now) {
+            return;
+        }
         match self.phase {
-            Phase::Climb(Some(before)) if bps <= SAME * before => self.probe_failed(),
-            Phase::Climb(_) => {
-                self.speeds.clear();
-                self.guess = None;
-                self.top_since = Some(now);
-                self.probe_every = PROBE_EVERY;
-                self.probed = f64::INFINITY;
-                self.failed = false;
-            }
             // Less than the top arrived: that loss was not the probe's. The probe comes again.
             Phase::Probe { .. } if FASTER * bps < self.top() => self.probed = f64::INFINITY,
             Phase::Probe { .. } => self.probe_failed(),
-            Phase::Top => {}
+            Phase::Climb(_) | Phase::Top => {}
         }
         if settled && bps < SLOWER * self.top() {
             self.slower.push(bps);
             if self.slower.len() == SPEEDS {
                 self.speeds = self.slower.drain(..).collect();
+                self.step = None;
+                self.old = None;
                 self.probe_every = PROBE_EVERY;
             }
         } else if !busy && self.speeds.is_empty() {
@@ -719,9 +983,11 @@ impl DeliveryRate {
     fn on_room(&mut self, bps: Option<f64>, sent: &Sent, queued: bool, now: Instant) {
         let busy = sent.is_busy();
         // Far more than the rate went out: nothing paced the path, so the rate says nothing.
-        let paced = busy && sent.bits <= UNPACED * sent.allowed;
+        let paced = sent.bits <= UNPACED * sent.allowed;
         let rate = self.rate as f64;
+        // More than the rate can arrive on a paced path too: from a queue that empties.
         if let Some(bps) = bps
+            && !paced
             && bps > CATCH_UP * rate
         {
             self.climb(None, bps, bps, now);
@@ -730,11 +996,13 @@ impl DeliveryRate {
         match self.phase {
             Phase::Climb(before) => {
                 if let Some(bps) = bps
+                    && busy
                     && paced
                     && bps >= FOLLOWS * rate
                 {
                     let by = before.map_or(CLIMB, |_| CLIMB_AGAIN);
                     self.best = self.best.max(bps);
+                    self.run = None;
                     self.set_rate(rate * by, now);
                 }
             }
@@ -776,6 +1044,9 @@ impl DeliveryRate {
     /// probe found too low.
     fn climb(&mut self, before: Option<f64>, bps: f64, rate: f64, now: Instant) {
         self.phase = Phase::Climb(before);
+        self.old = None;
+        self.run = None;
+        self.trial = None;
         self.best = bps;
         self.set_rate(rate, now);
     }
@@ -806,6 +1077,7 @@ impl DeliveryRate {
     /// The rate goes over the top for a short time. What arrived before does not count.
     fn start_probe(&mut self, now: Instant) {
         let top = self.top();
+        self.old = None;
         self.probed = top;
         let least = Duration::from_secs_f64(LEAST_PROBE_BITS / top.max(MIN_RATE_BPS as f64));
         self.phase = Phase::Probe {
@@ -903,12 +1175,18 @@ mod tests {
 
         /// Sends the share `sent` of the rate, and takes `report` for it.
         fn step(&mut self, sent: f64, report: ReportInterval) {
+            self.step_held(sent, report, None);
+        }
+
+        /// The same, with the sender's delay limit in Mbit/s.
+        fn step_held(&mut self, sent: f64, report: ReportInterval, limit: Option<f64>) {
             let part = self.rate.rate_bps() as f64 * sent / 80.0 / 10.0;
             for _ in 0..10 {
                 self.now += 10 * MS;
                 self.rate.on_sent(part as usize, self.now);
             }
-            self.rate.on_report_limited(&report, None, self.now);
+            let limit = limit.map(|mbit| (mbit * MBIT) as u64);
+            self.rate.on_report_limited(&report, limit, self.now);
         }
 
         fn mbit(&self) -> f64 {
@@ -956,6 +1234,8 @@ mod tests {
         assert!(rate.loss.lowest.len() <= 102);
         assert!(rate.clean.len() <= MAX_REPORTS && rate.clean.iter().all(|c| c.1.is_finite()));
         assert!(rate.too_fast.as_ref().is_none_or(|t| t.speeds.len() < TOO_FAST));
+        assert!(rate.run.is_none_or(|r| r.lost.is_finite() && r.sent.bits.is_finite()));
+        assert!(rate.step.is_none_or(|f| f.0.is_finite() && f.1.is_finite()));
     }
 
     #[test]
@@ -1267,6 +1547,186 @@ mod tests {
             path.rate.on_report_limited(&arrived(1e9, u32::MAX, 0), Some(0), at);
             check_bounds(&path.rate);
         }
+    }
+
+    #[test]
+    fn a_queue_that_empties_is_not_a_faster_line() {
+        let mut path = Path::at_100();
+        let late = |mbit: f64| ReportInterval {
+            owd_rise_us: 150_000,
+            ..arrived(mbit, 900, 0)
+        };
+        for _ in 0..3 {
+            path.step(1.0, late(100.0));
+        }
+        // The rate is down to half, so that the queue empties. It does so at the line's speed.
+        for _ in 0..5 {
+            assert_eq!(path.mbit(), 50.0);
+            path.step(1.0, late(100.0));
+        }
+    }
+
+    /// A path in a first climb, at 160 Mbit/s.
+    fn at_160() -> Path {
+        let mut path = Path::new();
+        while path.mbit() < 160.0 {
+            path.step(1.0, arrived(path.mbit(), 500, 0));
+        }
+        path
+    }
+
+    #[test]
+    fn what_was_sent_between_two_losses_ends_a_climb() {
+        let mut path = at_160();
+        // TCP sends 60 of the 160 Mbit/s, and a few packets are lost now and then.
+        for i in 0..12 {
+            let lost = if i % 6 == 0 { 5 } else { 0 };
+            path.step(60.0 / path.mbit(), arrived(60.0, 600, lost));
+            // The first loss only starts the count.
+            let rate = path.mbit();
+            let right = if i < 6 { 160.0..=160.0 } else { 59.0..=64.0 };
+            assert!(right.contains(&rate), "{i}: {rate}");
+        }
+    }
+
+    #[test]
+    fn a_long_queue_ends_a_climb() {
+        let late = |us| ReportInterval {
+            owd_rise_us: us,
+            ..arrived(60.0, 600, 0)
+        };
+        for (us, rates) in [(15_000, 160.0..=160.0), (40_000, 50.0..=60.0)] {
+            let mut path = at_160();
+            for _ in 0..4 {
+                path.step(60.0 / path.mbit(), late(us));
+            }
+            assert!(rates.contains(&path.mbit()), "{us}: {}", path.mbit());
+        }
+    }
+
+    #[test]
+    fn a_long_queue_lowers_the_start_rate_too() {
+        // The line takes 5 Mbit/s, half the start rate, and TCP keeps its queue full.
+        let mut path = Path::new();
+        for _ in 0..10 {
+            let report = ReportInterval {
+                owd_rise_us: 90_000,
+                ..arrived(5.0, 45, 0)
+            };
+            path.step(5.0 / path.mbit(), report);
+        }
+        assert!(path.mbit() <= 5.0, "{}", path.mbit());
+    }
+
+    /// A report of a path that sends 25 Mbit/s, with a queue of `ms`.
+    fn at_25(ms: u32, lost: u32) -> ReportInterval {
+        ReportInterval {
+            owd_rise_us: ms * 1_000,
+            ..arrived(25.0, 250, lost)
+        }
+    }
+
+    #[test]
+    fn a_line_that_got_slower_is_not_busy_and_still_lowers_the_rate() {
+        // TCP sends the 25 Mbit/s that the line takes now. Its queue is full now and then.
+        let mut path = Path::at_100();
+        for i in 0..18 {
+            let sent = 25.0 / path.mbit();
+            path.step(sent, at_25(80, if i % 6 == 5 { 5 } else { 0 }));
+        }
+        assert!((23.0..=27.0).contains(&path.mbit()), "{}", path.mbit());
+        // The queue empties. The rate stays, also when a probe fills the queue again.
+        for i in 0..30 {
+            path.step(1.0, at_25(if i < 15 { 0 } else { 30 }, 0));
+            assert!(path.mbit() <= 27.0, "{i}: {}", path.mbit());
+        }
+    }
+
+    #[test]
+    fn a_queue_of_other_traffic_does_not_keep_the_rate_down() {
+        // Light traffic on a new path. Something else on the line keeps a queue of 30 ms.
+        let mut path = Path::new();
+        let (mut low, mut waits, mut before) = (0, 0.0, 4.0);
+        for _ in 0..200 {
+            // What waited goes out as fast as the rate allows, and a part of it arrives later.
+            waits += 4.0;
+            let mbit = path.mbit().min(waits);
+            waits -= mbit;
+            let report = ReportInterval {
+                owd_rise_us: 30_000,
+                ..arrived(0.6 * mbit + 0.4 * before, 40, 0)
+            };
+            before = mbit;
+            path.step(mbit / path.mbit(), report);
+            low += u32::from(path.mbit() < 10.0);
+        }
+        // Two trials of 2 s in 20 s: the second one waits 10 s.
+        assert!((20..=50).contains(&low), "{low}");
+    }
+
+    #[test]
+    fn a_climb_on_a_burst_goes_back_to_the_old_top() {
+        let mut path = Path::at_100();
+        while path.mbit() <= 150.0 {
+            path.step(1.0, arrived(path.mbit(), 1_000, 0));
+        }
+        // The burst is over, and that was a busy report. TCP then sends what the line takes.
+        path.step(1.0, arrived(150.0, 1_500, 300));
+        assert_eq!(path.mbit(), 150.0);
+        for i in 0..12 {
+            path.step(99.0 / path.mbit(), arrived(98.0, 980, if i % 6 == 0 { 10 } else { 0 }));
+        }
+        assert_eq!(path.mbit(), 100.0);
+    }
+
+    #[test]
+    fn time_in_which_the_delay_limit_held_says_nothing_about_the_line() {
+        let mut path = at_160();
+        for i in 0..20 {
+            let lost = if i % 6 == 0 { 5 } else { 0 };
+            path.step_held(60.0 / path.mbit(), arrived(60.0, 600, lost), Some(60.0));
+            assert_eq!(path.mbit(), 160.0, "{i}");
+        }
+    }
+
+    #[test]
+    fn time_in_which_a_queue_emptied_does_not_lower_the_top() {
+        let mut path = Path::at_100();
+        for i in 0..20 {
+            // A few are lost in each report. For 0.6 s there is a queue.
+            let report = ReportInterval {
+                owd_rise_us: if (2..8).contains(&i) { 60_000 } else { 0 },
+                ..arrived(path.mbit(), 990, 4)
+            };
+            path.step(1.0, report);
+        }
+        // At most a step down, which is 1.5 %.
+        assert!(path.mbit() >= 98.0, "{}", path.mbit());
+    }
+
+    #[test]
+    fn a_rate_a_little_over_the_line_steps_down() {
+        // The line takes 98 Mbit/s. That is too little loss for a full report.
+        let mut path = Path::at_100();
+        for _ in 0..40 {
+            let sent = path.mbit();
+            let lost = ((sent - 98.0) * 10.0).max(0.0) as u32;
+            path.step(1.0, arrived(sent.min(98.0), 980, lost));
+        }
+        assert!((96.0..98.5).contains(&path.mbit()), "{}", path.mbit());
+    }
+
+    #[test]
+    fn a_step_down_that_does_not_help_is_taken_back() {
+        // One percent is lost, whatever the rate is.
+        let mut path = Path::at_100();
+        let (mut low, mut reports) = (0, 0);
+        for _ in 0..600 {
+            path.step(1.0, arrived(0.99 * path.mbit().min(100.0), 990, 10));
+            low += u32::from(path.mbit() < 99.0);
+            reports += 1;
+        }
+        assert!(low > 0 && low <= reports / 10, "{low}");
     }
 
     #[test]

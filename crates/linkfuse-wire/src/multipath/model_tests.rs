@@ -6,9 +6,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::delivery::DeliveryRate;
+use super::limit::DelayLimit;
 use super::rate::{PathRate, ReportInterval};
-use super::scheduler::{PathView, Scheduler, Send};
+use super::scheduler::{Class, PathView, Scheduler, Send};
 use crate::frame::Flags;
+
+mod grid;
 
 /// The bytes of each packet.
 const LEN: usize = 1400;
@@ -327,6 +330,8 @@ type Acks = VecDeque<(f64, usize, bool, f64)>;
 struct Carried {
     home: f64,
     phone: f64,
+    /// The mean queue that the packets found on each line, in ms.
+    queues: [f64; 2],
     /// What the home line delivered in each 100 ms, from the start on, in Mbit/s.
     home_steps: Vec<f64>,
 }
@@ -348,6 +353,10 @@ struct Phone {
     capped: bool,
     /// Its speed changes: at this time in s, to this in Mbit/s.
     turns: Option<(f64, f64)>,
+    /// The longest queue it keeps, in ms.
+    queue: f64,
+    /// The share of the packets that is lost at a time in ms.
+    lost: fn(f64) -> f64,
 }
 
 /// A phone with a quiet line.
@@ -359,6 +368,8 @@ const QUIET: Phone = Phone {
     joins: 0.0,
     capped: true,
     turns: None,
+    queue: 50.0,
+    lost: |_| 0.0,
 };
 
 /// A phone as measured. It joins a home line that is already full.
@@ -370,6 +381,8 @@ const JITTERY: Phone = Phone {
     joins: 5.0,
     capped: true,
     turns: None,
+    queue: 50.0,
+    lost: |_| 0.0,
 };
 
 /// The PC's end of a line: what its next report says.
@@ -430,26 +443,38 @@ impl Receiver {
     }
 }
 
-/// The home line: a policer.
+/// The home line.
 struct Home {
     /// Mbit/s.
     speed: f64,
     /// The share of the packets that is lost at a time in ms.
     lost: fn(f64) -> f64,
+    /// The longest queue it keeps, in ms. `None`: it is a policer.
+    queue: Option<f64>,
+    /// What a policer lets through at once, in bytes.
+    bucket: f64,
+    /// Its speed changes, as `Phone::turns`.
+    turns: Option<(f64, f64)>,
+    /// The server has the delay limits on.
+    limits: bool,
 }
 
 impl From<f64> for Home {
-    /// A home line that loses only what is too much.
+    /// A policed home line that loses only what is too much.
     fn from(speed: f64) -> Home {
         Home {
             speed,
             lost: |_| 0.0,
+            queue: None,
+            bucket: 20e6,
+            turns: None,
+            limits: true,
         }
     }
 }
 
-/// Sends `load` for `seconds` over both lines, the limits on, as the server does. The reports
-/// start `phase` ms into their pattern.
+/// Sends `load` for `seconds` over both lines, as the server does. The reports start `phase` ms
+/// into their pattern.
 fn run<E: Estimator>(
     mut load: Load,
     home: impl Into<Home>,
@@ -471,14 +496,18 @@ fn run<E: Estimator>(
         copies: false,
         copies_only: false,
     };
-    let mut scheduler = Scheduler::new(true);
-    scheduler.set_limits(true);
+    let mut scheduler = Scheduler::new(home.limits);
+    scheduler.set_limits(home.limits);
     scheduler.set_paths(Some(0), &[view(0, false)], t0);
     let mut rates = [E::new(), E::new()];
     // The rates that the scheduler paces at.
     let mut paced = [0; 2];
     let mut joined = false;
-    let mut lines = [Line::policer(home.speed, 20e6), Line::queue(phone.speed, 50.0)];
+    let first = match home.queue {
+        Some(ms) => Line::queue(home.speed, ms),
+        None => Line::policer(home.speed, home.bucket),
+    };
+    let mut lines = [first, Line::queue(phone.speed, phone.queue)];
     // Per line, and one for what the server's own queue dropped.
     let mut acks: [Acks; 3] = Default::default();
     // Per line: what is on its way to the PC, and what its next report says.
@@ -492,14 +521,20 @@ fn run<E: Estimator>(
     // Reports on their way back to the server: when they come, the line, what they say.
     let mut coming: VecDeque<(f64, u8, ReportInterval)> = VecDeque::new();
     let mut carried = [0.0f64; 2];
+    // Per line: the packets after the warm-up, and the sum of the queues they found.
+    let mut queues = [(0.0f64, 0.0f64); 2];
     let mut home_steps = vec![0.0; (seconds * 10.0) as usize + 1];
     for i in 0..(seconds * 1000.0 / STEP) as u64 {
         let now = i as f64 * STEP;
+        let time = at(now);
         lines[0].random = (home.lost)(now);
-        if let Some((from, speed)) = phone.turns
-            && now >= from * 1000.0
-        {
-            lines[1].speed = bytes_per_ms(speed);
+        lines[1].random = (phone.lost)(now);
+        for (line, turns) in lines.iter_mut().zip([home.turns, phone.turns]) {
+            if let Some((from, speed)) = turns
+                && now >= from * 1000.0
+            {
+                line.speed = bytes_per_ms(speed);
+            }
         }
         if let Load::Downloads(flows) = &mut load {
             for queue in &mut acks {
@@ -512,7 +547,7 @@ fn run<E: Estimator>(
             let mut packet = vec![0u8; LEN];
             packet[0] = 0x45;
             packet[1] = id as u8;
-            if !scheduler.enqueue(packet, Flags::BONDED, at(now)) {
+            if !scheduler.enqueue(packet, Flags::BONDED, time) {
                 acks[2].push_back((now + RTT, id, true, 0.0));
             }
         };
@@ -538,13 +573,17 @@ fn run<E: Estimator>(
                 }
             }
         }
-        while let Some((packet, _, send)) = scheduler.dequeue(at(now)) {
+        while let Some((packet, _, send)) = scheduler.dequeue(time) {
             let Send::One(path) = send else {
                 panic!("a bonded packet goes on one path");
             };
             let line = usize::from(path);
-            rates[line].on_sent(LEN, at(now));
+            rates[line].on_sent(LEN, time);
             let passed = lines[line].pass(now);
+            if now >= warm_up * 1000.0 {
+                queues[line].0 += 1.0;
+                queues[line].1 += passed.queue;
+            }
             if !passed.lost {
                 if now >= warm_up * 1000.0 {
                     carried[line] += LEN as f64;
@@ -557,19 +596,19 @@ fn run<E: Estimator>(
         }
         if !joined && now >= phone.joins * 1000.0 {
             joined = true;
-            scheduler.set_paths(Some(0), &[view(0, false), view(1, phone.capped)], at(now));
+            scheduler.set_paths(Some(0), &[view(0, false), view(1, phone.capped)], time);
         }
         while let Some((_, path, report)) = coming.pop_front_if(|r| r.0 <= now) {
             let held = scheduler.limit_bps(path);
-            rates[usize::from(path)].on_report_limited(&report, held, at(now));
-            scheduler.on_report(path, &report, at(now));
+            rates[usize::from(path)].on_report_limited(&report, held, time);
+            scheduler.on_report(path, &report, time);
             // The scheduler's own rate took the report too: replace it again.
             paced[usize::from(path)] = 0;
         }
         for (path, rate) in rates.iter().enumerate() {
             if paced[path] != rate.rate_bps()
                 && let Some(own) = scheduler.rate_mut(path as u8)
-                && let Some(stand_in) = rate.stand_in(at(now))
+                && let Some(stand_in) = rate.stand_in(time)
             {
                 *own = stand_in;
                 paced[path] = rate.rate_bps();
@@ -598,6 +637,7 @@ fn run<E: Estimator>(
     Carried {
         home: mbit(carried[0]),
         phone: mbit(carried[1]),
+        queues: queues.map(|(packets, sum)| sum / packets.max(1.0)),
         home_steps,
     }
 }
@@ -633,6 +673,7 @@ fn mean_of_starts<E: Estimator>(phone: impl Fn(usize) -> Phone + Sync, seconds: 
     Carried {
         home: mean(&all, |c| c.home),
         phone: mean(&all, |c| c.phone),
+        queues: [0, 1].map(|line| mean(&all, |c| c.queues[line])),
         home_steps: Vec::new(),
     }
 }
@@ -742,6 +783,54 @@ fn a_faster_policer_and_a_second_line_add_up() {
     assert!(gain >= 40.0, "{gain}");
 }
 
+/// What `flows` downloads get from a home line and a phone with a cap and jitter, on average over
+/// every fourth start phase.
+fn with_a_cap<E: Estimator>(home: impl Fn() -> Home + Sync, flows: usize) -> Carried {
+    let all = each(PHASES / 4, |i| {
+        let i = 4 * i;
+        let phone = Phone {
+            capped: true,
+            queue: 100.0,
+            ..second_line(i)
+        };
+        let load = Load::Downloads((0..flows).map(|_| Cubic::new()).collect());
+        run::<E>(load, home(), &phone, phase(i), 8.0, 20.0)
+    });
+    let got = Carried {
+        home: mean(&all, |c| c.home),
+        phone: mean(&all, |c| c.phone),
+        queues: [0, 1].map(|line| mean(&all, |c| c.queues[line])),
+        home_steps: Vec::new(),
+    };
+    eprintln!("{got:.1?}");
+    got
+}
+
+/// The home line is full, and that is what the phone is for. `PathRate` gives 126 Mbit/s in
+/// the same runs.
+#[test]
+fn a_phone_with_a_cap_helps_a_full_line_as_much_as_before() {
+    let line = || Home {
+        bucket: 20e6 * 100.0 / HOME,
+        ..Home::from(100.0)
+    };
+    let got = with_a_cap::<DeliveryRate>(line, 8);
+    assert!(got.home + got.phone >= 126.0, "{got:?}");
+}
+
+/// Nothing holds the queue of the home line, and the many downloads fill it before the path is
+/// busy. The rate must not stay far over the line's speed: then the phone would never help.
+#[test]
+fn a_queue_without_a_limit_does_not_keep_the_phone_out() {
+    let line = || Home {
+        queue: Some(100.0),
+        limits: false,
+        ..Home::from(50.0)
+    };
+    let got = with_a_cap::<DeliveryRate>(line, 16);
+    assert!(got.phone >= 40.0 && got.queues[0] <= 20.0, "{got:?}");
+}
+
 /// A second line that joins a full home line. Before that nothing paces the home line: its rate
 /// is a guess, and far too high.
 fn joins_later(i: usize) -> Phone {
@@ -809,6 +898,8 @@ struct Alone<'a> {
     rise: fn(f64) -> f64,
     /// How late report `i` comes, in ms. `None`: it is lost.
     late: fn(usize) -> Option<f64>,
+    /// The path has a delay limit.
+    limited: bool,
     seconds: f64,
 }
 
@@ -820,6 +911,7 @@ impl Default for Alone<'_> {
             offered: &|_| f64::INFINITY,
             rise: |_| 0.0,
             late: |_| Some(0.0),
+            limited: false,
             seconds: 15.0,
         }
     }
@@ -875,6 +967,7 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
     let t0 = Instant::now();
     let at = |ms: f64| t0 + Duration::from_nanos((ms * 1e6) as u64);
     let mut rate = E::new();
+    let mut limit = DelayLimit::new();
     let (mut tokens, mut waiting) = (0.0f64, 0.0f64);
     let mut arriving: VecDeque<Passed> = VecDeque::new();
     let mut receiver = Receiver::new();
@@ -888,7 +981,10 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
         let step = &mut steps[(now / 100.0) as usize];
         (model.change)(now / 1000.0, &mut model.line);
         while let Some((_, report)) = coming.pop_front_if(|r| r.0 <= now) {
-            rate.on_report_limited(&report, None, at(now));
+            rate.on_report_limited(&report, limit.limit_bps(), at(now));
+            if model.limited {
+                limit.on_report(&report, at(now));
+            }
         }
         let speed = rate.rate_bps() as f64 / 8000.0;
         let len = LEN as f64;
@@ -896,10 +992,16 @@ fn alone<E: Estimator>(mut model: Alone<'_>) -> Steps {
         let offered = bytes_per_ms((model.offered)(now / 1000.0));
         // At most 1,024 packets wait, as in the scheduler.
         waiting = (waiting + offered * STEP).min(1024.0 * len);
-        while tokens >= len && waiting >= len {
+        while tokens >= len
+            && waiting >= len
+            && limit.ready_at(LEN, Class::Bulk, at(now)) <= at(now)
+        {
             tokens -= len;
             waiting -= len;
             rate.on_sent(LEN, at(now));
+            if model.limited {
+                limit.on_sent(LEN, at(now));
+            }
             let passed = model.line.pass(now);
             if !passed.lost {
                 step.got += len * 8.0 / 1e5;
@@ -969,6 +1071,26 @@ fn a_queue_is_not_filled() {
     assert!(queue <= 15.0, "{queue}");
     // Nor is it bought with speed.
     assert!(got >= 90.0, "{got}");
+}
+
+/// The mean queue of a line of `mbit` with room for 300 ms and a phone's jitter, in ms, and its
+/// speed. Nothing but the estimator holds the queue.
+fn long_queue_left<E: Estimator>(mbit: f64) -> (f64, f64) {
+    let steps = alone::<E>(Alone {
+        line: Line::queue(mbit, 300.0),
+        rise: |s| f64::from(PHONE_RISES[(s * 10.0) as usize % 120]) / 1000.0,
+        seconds: 25.0,
+        ..Alone::default()
+    });
+    (steps.queue(5.0, 25.0), steps.got(5.0, 25.0))
+}
+
+#[test]
+fn a_long_queue_is_not_filled_again_and_again() {
+    for mbit in [20.0, 100.0] {
+        let (queue, got) = long_queue_left::<DeliveryRate>(mbit);
+        assert!(queue <= 15.0 && got >= 0.95 * mbit, "{mbit}: {queue}, {got}");
+    }
 }
 
 /// 10 s of full load, then nothing, then 2 Mbit/s, then full load again: the rate before and
@@ -1289,7 +1411,10 @@ fn spills_for<E: Estimator>(
 ) -> (f64, f64) {
     let from = full_until + 2.0;
     let all = each(PHASES, |i| {
-        let home = Home { speed: HOME, lost };
+        let home = Home {
+            lost,
+            ..Home::from(HOME)
+        };
         run::<E>(steady(mbit, full_until), home, &QUIET, phase(i), from, from + seconds).phone
     });
     (all[0], mean(&all, |&phone| phone))

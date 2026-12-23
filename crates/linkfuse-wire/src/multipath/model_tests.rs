@@ -9,11 +9,12 @@ use super::delivery::DeliveryRate;
 use super::limit::DelayLimit;
 use super::rate::{PathRate, ReportInterval};
 use super::scheduler::{Class, PathView, Scheduler, Send};
-use crate::frame::Flags;
+use crate::frame::{Flags, HEADER_LEN};
+use crate::session::TAG_LEN;
 
 mod grid;
 
-/// The bytes of each packet.
+/// The bytes of each packet, as both ends count it.
 const LEN: usize = 1400;
 
 /// The round-trip time without any queue, in ms.
@@ -47,16 +48,16 @@ pub(super) const PHONE_RISES: [u32; 120] = [
 
 /// An estimator of a line's speed, so that the models can run with either.
 trait Estimator {
+    /// What the scheduler needs to use it (`Scheduler::set_timed`).
+    const TIMED: bool;
     fn new() -> Self;
     fn on_sent(&mut self, bytes: usize, now: Instant);
     fn on_report_limited(&mut self, r: &ReportInterval, limit_bps: Option<u64>, now: Instant);
     fn rate_bps(&self) -> u64;
-    /// What takes the place of the scheduler's own `PathRate`, so that it paces at this
-    /// estimator's rate. `None`: nothing, because its own one is this estimator.
-    fn stand_in(&self, now: Instant) -> Option<PathRate>;
 }
 
 impl Estimator for PathRate {
+    const TIMED: bool = false;
     fn new() -> PathRate {
         PathRate::new()
     }
@@ -69,12 +70,10 @@ impl Estimator for PathRate {
     fn rate_bps(&self) -> u64 {
         self.rate_bps()
     }
-    fn stand_in(&self, _: Instant) -> Option<PathRate> {
-        None
-    }
 }
 
 impl Estimator for DeliveryRate {
+    const TIMED: bool = true;
     fn new() -> DeliveryRate {
         DeliveryRate::new()
     }
@@ -87,50 +86,6 @@ impl Estimator for DeliveryRate {
     fn rate_bps(&self) -> u64 {
         self.rate_bps()
     }
-    fn stand_in(&self, now: Instant) -> Option<PathRate> {
-        Some(path_rate_at(self.rate_bps(), self.is_found(), now))
-    }
-}
-
-/// A `PathRate` with the rate `bps`, brought there with reports that end at `now`.
-fn path_rate_at(bps: u64, found: bool, now: Instant) -> PathRate {
-    const EVERY: Duration = Duration::from_millis(100);
-    let mut rate = PathRate::new();
-    let mut at = now - 40 * EVERY;
-    // `sent` and `got` in bits per second.
-    let mut report = |rate: &mut PathRate, sent: f64, got: f64, lost: u32, rise: u32| {
-        at += EVERY;
-        rate.on_sent((sent / 80.0) as usize, at);
-        let r = ReportInterval {
-            bytes: (got / 80.0).round() as u64,
-            packets: 50,
-            lost,
-            owd_rise_us: rise,
-            span: None,
-        };
-        rate.on_report(&r, at);
-    };
-    let rise = if found { 6_000 } else { 0 };
-    report(&mut rate, 0.0, 0.0, 0, 0);
-    // What arrives takes the rate up to 0.97 times itself.
-    let up = |bps: f64| bps / 0.97;
-    if bps as f64 > 15e6 {
-        report(&mut rate, up(bps as f64), up(bps as f64), 0, rise);
-    } else if bps != rate.rate_bps() {
-        report(&mut rate, up(15.2e6), up(15.2e6), 0, rise);
-        while rate.rate_bps() > bps + 1_000 {
-            // A full report takes it down to 0.9 times what arrived.
-            let now = rate.rate_bps() as f64;
-            report(&mut rate, now, bps as f64 / 0.9, 1, rise);
-        }
-    } else if found {
-        report(&mut rate, 0.4 * bps as f64, 0.4 * bps as f64, 0, rise);
-    }
-    // On the way down from 15 it is found in any case.
-    assert!(rate.is_found() || !found, "{bps}");
-    let got = rate.rate_bps();
-    assert!(got.abs_diff(bps) <= bps / 1_000 + 1_000, "{got}, wanted {bps}");
-    rate
 }
 
 /// `mbit` Mbit/s in bytes per ms.
@@ -587,10 +542,10 @@ fn run<E: Estimator>(
     };
     let mut scheduler = Scheduler::new(home.limits);
     scheduler.set_limits(home.limits);
+    scheduler.set_timed(E::TIMED);
+    // Timed, both ends count the whole datagram.
+    let inner = LEN - if E::TIMED { HEADER_LEN + TAG_LEN } else { 0 };
     scheduler.set_paths(Some(0), &[view(0, false)], t0);
-    let mut rates = [E::new(), E::new()];
-    // The rates that the scheduler paces at.
-    let mut paced = [0; 2];
     let mut joined = false;
     let first = match home.queue {
         Some(ms) => Line::queue(home.speed, ms),
@@ -636,7 +591,7 @@ fn run<E: Estimator>(
         }
         load.turn_pages(now / 1000.0);
         let mut send = |id: usize| {
-            let mut packet = vec![0u8; LEN];
+            let mut packet = vec![0u8; inner];
             packet[0] = 0x45;
             packet[1] = id as u8;
             packet[100..108].copy_from_slice(&now.to_le_bytes());
@@ -665,7 +620,6 @@ fn run<E: Estimator>(
                 let wait = now - f64::from_le_bytes(came);
                 waits = (waits.0 + 1.0, waits.1 + wait, waits.2.max(wait));
             }
-            rates[line].on_sent(LEN, time);
             let passed = lines[line].pass(now);
             if now >= warm_up * 1000.0 {
                 queues[line].0 += 1.0;
@@ -686,20 +640,7 @@ fn run<E: Estimator>(
             scheduler.set_paths(Some(0), &[view(0, false), view(1, phone.capped)], time);
         }
         while let Some((_, path, report)) = coming.pop_front_if(|r| r.0 <= now) {
-            let held = scheduler.limit_bps(path);
-            rates[usize::from(path)].on_report_limited(&report, held, time);
             scheduler.on_report(path, &report, time);
-            // The scheduler's own rate took the report too: replace it again.
-            paced[usize::from(path)] = 0;
-        }
-        for (path, rate) in rates.iter().enumerate() {
-            if paced[path] != rate.rate_bps()
-                && let Some(own) = scheduler.rate_mut(path as u8)
-                && let Some(stand_in) = rate.stand_in(time)
-            {
-                *own = stand_in;
-                paced[path] = rate.rate_bps();
-            }
         }
         let report_now = REPORTS.contains(&((now + phase) % 400.0));
         for line in 0..2 {

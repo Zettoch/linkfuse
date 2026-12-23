@@ -45,14 +45,21 @@
 //! The limit starts new when the path becomes the active one. The server's plain downloads leave
 //! from the device's queues, not from these: `plain_ready_at` says when one may go and
 //! `charge_plain` counts it. Without limits, those two change nothing, as in 0.7.
+//!
+//! Timed (`set_timed`, 0.9: the server's downloads, for a client that sends timed reports): each
+//! path's rate is the speed at which it delivers (`DeliveryRate`), not the one that loss allows
+//! (`PathRate`). Then every size counts as the whole datagram, as the receiver counts it.
+//! Otherwise the size of the packet in it counts, as in 0.8.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use super::delivery::DeliveryRate;
 use super::limit::DelayLimit;
 use super::rate::{PathRate, ReportInterval};
 use crate::MAX_PATHS;
-use crate::frame::{Flags, MAX_DATAGRAM};
+use crate::frame::{Flags, HEADER_LEN, MAX_DATAGRAM};
+use crate::session::TAG_LEN;
 
 /// The most interactive packets that wait. Over it, new ones are dropped, as on a full link.
 pub const INTERACTIVE_QUEUE: usize = 256;
@@ -100,6 +107,9 @@ const LOAD_BUCKET: Duration = Duration::from_millis(100);
 
 /// The whole buckets in the offered load's window.
 const LOAD_BUCKETS: u64 = 10;
+
+/// What a datagram holds besides its packet.
+const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
 /// A packet's priority class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +177,56 @@ pub enum Send {
     Twice(u8, u8),
 }
 
+/// A path's rate, with the estimator that `Scheduler::set_timed` chose.
+enum Rate {
+    /// From the loss, as in 0.8.
+    Loss(PathRate),
+    /// From the times in the receiver's reports. It is much bigger, so it has its own memory.
+    Timed(Box<DeliveryRate>),
+}
+
+impl Rate {
+    fn new(timed: bool) -> Rate {
+        if timed {
+            Rate::Timed(Box::default())
+        } else {
+            Rate::Loss(PathRate::new())
+        }
+    }
+
+    fn on_sent(&mut self, bytes: usize, now: Instant) {
+        match self {
+            Rate::Loss(rate) => rate.on_sent(bytes, now),
+            Rate::Timed(rate) => rate.on_sent(bytes, now),
+        }
+    }
+
+    fn on_report_limited(&mut self, r: &ReportInterval, limit_bps: Option<u64>, now: Instant) {
+        match self {
+            Rate::Loss(rate) => rate.on_report_limited(r, limit_bps, now),
+            Rate::Timed(rate) => rate.on_report_limited(r, limit_bps, now),
+        }
+    }
+
+    fn rate_bps(&self) -> u64 {
+        match self {
+            Rate::Loss(rate) => rate.rate_bps(),
+            Rate::Timed(rate) => rate.rate_bps(),
+        }
+    }
+
+    fn is_found(&self) -> bool {
+        match self {
+            Rate::Loss(rate) => rate.is_found(),
+            Rate::Timed(rate) => rate.is_found(),
+        }
+    }
+}
+
 /// One path's state.
 struct PathState {
     view: PathView,
-    rate: PathRate,
+    rate: Rate,
     /// The token bucket, in bytes. Below zero after plain packets or copies (debt).
     tokens: f64,
     /// When `tokens` was last filled up.
@@ -186,10 +242,10 @@ struct PathState {
 }
 
 impl PathState {
-    fn new(view: PathView, now: Instant) -> PathState {
+    fn new(view: PathView, timed: bool, now: Instant) -> PathState {
         let mut state = PathState {
             view,
-            rate: PathRate::new(),
+            rate: Rate::new(timed),
             tokens: 0.0,
             filled: now,
             current: 0,
@@ -274,6 +330,8 @@ pub struct Scheduler {
     priority: bool,
     /// The delay limit is on (`set_limits`).
     limits: bool,
+    /// The rates go by the times in the reports (`set_timed`).
+    timed: bool,
     active: Option<u8>,
     paths: Vec<PathState>,
     /// Indexes into `paths` of the bondable paths.
@@ -308,6 +366,7 @@ impl std::fmt::Debug for Scheduler {
         f.debug_struct("Scheduler")
             .field("priority", &self.priority)
             .field("limits", &self.limits)
+            .field("timed", &self.timed)
             .field("active", &self.active)
             .field("bonding_set", &self.bonding_set())
             .field("interactive", &self.interactive.len())
@@ -322,6 +381,7 @@ impl Scheduler {
         Scheduler {
             priority,
             limits: false,
+            timed: false,
             active: None,
             paths: Vec::new(),
             bondable: Vec::new(),
@@ -354,7 +414,7 @@ impl Scheduler {
                     view: *view,
                     ..old.swap_remove(i)
                 },
-                None => PathState::new(*view, now),
+                None => PathState::new(*view, self.timed, now),
             };
             self.paths.push(state);
         }
@@ -412,13 +472,27 @@ impl Scheduler {
         self.watch(now);
     }
 
-    /// The rate of `path`, to feed its reports. `None` if the path is not in the last
-    /// `set_paths`. The scheduler counts the sends itself.
-    pub fn rate_mut(&mut self, path: u8) -> Option<&mut PathRate> {
+    /// Whether the receiver's reports are timed, and the rates go by that (see the module text).
+    /// Only for the server's downloads, to a client that offered `TIMED` and `PRIORITY`: the
+    /// PC's uploads keep the 0.8 rate, because light uploads got worse with the other one. A
+    /// change starts every rate over. The same value again (a rekey) changes nothing.
+    pub fn set_timed(&mut self, on: bool) {
+        if self.timed == on {
+            return;
+        }
+        self.timed = on;
+        for s in &mut self.paths {
+            s.rate = Rate::new(on);
+            s.tokens = s.burst();
+        }
+    }
+
+    /// The rate of `path` in bits per second. `None` if the path is not in the last `set_paths`.
+    pub fn rate_bps(&self, path: u8) -> Option<u64> {
         self.paths
-            .iter_mut()
+            .iter()
             .find(|s| s.view.path == path)
-            .map(|s| &mut s.rate)
+            .map(|s| s.rate.rate_bps())
     }
 
     /// Turns the delay limit on or off (see the module text). Off, every path forgets its
@@ -461,17 +535,17 @@ impl Scheduler {
     /// When a packet of `len` bytes and `class` that does not go through the queues may go on
     /// `path`, from `now` on: at once without limits or without a limit on the path.
     pub fn plain_ready_at(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {
-        self.limit_of(path)
-            .map_or(now, |limit| limit.ready_at(len, class, now))
+        self.limit_ready(path, self.counted(len, 1), class, now)
     }
 
-    /// Counts a packet of `len` bytes sent on `path` at `now` that did not go through the
-    /// queues (the server's plain downloads): against the path's rate, its bucket and its
-    /// limit. Only with limits on: without them, nothing changes.
-    pub fn charge_plain(&mut self, path: u8, len: usize, now: Instant) {
+    /// Counts `packets` packets of `len` bytes in all, sent on `path` at `now`, that did not go
+    /// through the queues (the server's plain downloads): against the path's rate, its bucket
+    /// and its limit. Only with limits on: without them, nothing changes.
+    pub fn charge_plain(&mut self, path: u8, len: usize, packets: usize, now: Instant) {
         if !self.limits {
             return;
         }
+        let len = self.counted(len, packets);
         self.advance(now);
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             s.fill(now);
@@ -490,10 +564,22 @@ impl Scheduler {
             .and_then(|s| s.limit(self.limits))
     }
 
-    /// When a queued packet of `len` bytes and `class` may go on `path` as its limit allows:
-    /// `now` without limits.
+    /// When a packet that counts as `len` bytes (`counted`) and has `class` may go on `path` as
+    /// its limit allows: `now` without limits.
     fn limit_ready(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {
-        self.plain_ready_at(path, len, class, now)
+        self.limit_of(path)
+            .map_or(now, |limit| limit.ready_at(len, class, now))
+    }
+
+    /// The bytes that `packets` packets of `len` bytes in all count as, for the rates, the
+    /// buckets, the limits and the offered load: timed, those of their datagrams, as in the
+    /// receiver's reports.
+    fn counted(&self, len: usize, packets: usize) -> usize {
+        if self.timed {
+            len.saturating_add(packets.saturating_mul(OVERHEAD))
+        } else {
+            len
+        }
     }
 
     /// Queues `packet`. Returns false when its queue is full: the packet is dropped.
@@ -501,7 +587,7 @@ impl Scheduler {
         self.advance(now);
         if flags.contains(Flags::BONDED) && !flags.contains(Flags::TWICE) {
             // Offered load, also when the queue is full.
-            self.offer(packet.len(), now);
+            self.offer(self.counted(packet.len(), 1), now);
         }
         let interactive = self.priority && classify(&packet, flags) == Class::Interactive;
         let (queue, bound) = if interactive {
@@ -533,7 +619,7 @@ impl Scheduler {
             let Some((packet, flags, _)) = queue.front() else {
                 continue;
             };
-            let (len, flags) = (packet.len(), *flags);
+            let (len, flags) = (self.counted(packet.len(), 1), *flags);
             let Some(send) = self.choose(len, flags, class_of(interactive), now) else {
                 continue;
             };
@@ -565,7 +651,7 @@ impl Scheduler {
             .into_iter()
             .filter_map(|(interactive, queue)| Some((class_of(interactive), queue.front()?)))
             .filter_map(|(class, (packet, flags, _))| {
-                self.ready_at(packet.len(), *flags, class, now)
+                self.ready_at(self.counted(packet.len(), 1), *flags, class, now)
             })
             .min()
     }
@@ -813,9 +899,9 @@ impl Scheduler {
         Some(t.max(on))
     }
 
-    /// Where a packet of `len` bytes with `flags`, from the queue of `class`, goes at `now`
-    /// (`watch` ran). `None`: it must wait. With limits on, it also waits for its path's limit,
-    /// unless it is a copy.
+    /// Where a packet that counts as `len` bytes, with `flags`, from the queue of `class`, goes
+    /// at `now` (`watch` ran). `None`: it must wait. With limits on, it also waits for its
+    /// path's limit, unless it is a copy.
     fn choose(&mut self, len: usize, flags: Flags, class: Class, now: Instant) -> Option<Send> {
         if flags.contains(Flags::TWICE) {
             return match self.twice {
@@ -844,8 +930,8 @@ impl Scheduler {
         }
     }
 
-    /// When a packet of `len` bytes with `flags`, from the queue of `class`, may go: what
-    /// `choose` would wait for.
+    /// When a packet that counts as `len` bytes, with `flags`, from the queue of `class`, may
+    /// go: what `choose` would wait for.
     fn ready_at(&self, len: usize, flags: Flags, class: Class, now: Instant) -> Option<Instant> {
         let limit = |path: u8| self.limit_ready(path, len, class, now);
         if flags.contains(Flags::TWICE) {
@@ -875,9 +961,10 @@ impl Scheduler {
         }
     }
 
-    /// A bondable path for a bonded packet of `len` bytes and `class`, by smooth weighted
-    /// round robin on the rates among the uncapped paths whose bucket (and limit) allows it;
-    /// if there are none and `overflow`, among the capped ones. `None`: none allows it yet.
+    /// A bondable path for a bonded packet that counts as `len` bytes, of `class`, by smooth
+    /// weighted round robin on the rates among the uncapped paths whose bucket (and limit)
+    /// allows it; if there are none and `overflow`, among the capped ones. `None`: none allows
+    /// it yet.
     fn pick_bonded(
         &mut self,
         len: usize,
@@ -914,8 +1001,8 @@ impl Scheduler {
         None
     }
 
-    /// Counts a packet of `len` bytes sent on `path` (`tick` ran): against its rate and
-    /// bucket, and its limit if it has one.
+    /// Counts a packet of `len` bytes (`counted`) sent on `path` (`tick` ran): against its rate
+    /// and bucket, and its limit if it has one.
     fn charge(&mut self, path: u8, len: usize, now: Instant) {
         let limits = self.limits;
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
@@ -968,7 +1055,10 @@ mod tests {
     /// Sets `path`'s rate to about `bps` with busy 100 ms intervals: reports of a path that is
     /// not full raise the rate to `bps` or more, then full ones (2 % lost) lower it to `bps`.
     fn set_rate(s: &mut Scheduler, path: u8, bps: u64, t: Instant) {
-        let rate = s.rate_mut(path).expect("path is set");
+        let path = s.paths.iter_mut().find(|s| s.view.path == path);
+        let Some(Rate::Loss(rate)) = path.map(|s| &mut s.rate) else {
+            panic!("a path with the 0.8 rate");
+        };
         let report = |bytes, lost| ReportInterval {
             bytes,
             packets: 50,
@@ -1707,6 +1797,9 @@ mod tests {
         );
     }
 
+    /// The tunnel's bytes around each packet, which the receiver counts too.
+    const AROUND: u64 = OVERHEAD as u64;
+
     /// Like `run`, over an uncapped path 1 whose line carries `line_bps`, with its receiver's
     /// report every 100 ms: what is sent above the line's speed queues there.
     fn run_on_line(
@@ -1721,12 +1814,14 @@ mod tests {
             let now = start + 100 * MS * i;
             let got = run(s, now, 100 * MS, offered_bps, 1400, Flags::BONDED);
             let line = line_bps / 80;
+            // A receiver with times: its bytes are those of the datagrams.
+            let sent_1 = got[1] + if s.timed { got[1] / 1400 * AROUND } else { 0 };
             let report = ReportInterval {
-                bytes: got[1].min(line),
-                packets: (got[1].min(line) / 1400) as u32,
+                bytes: sent_1.min(line),
+                packets: (sent_1.min(line) / 1400) as u32,
                 lost: 0,
-                owd_rise_us: if got[1] > line { 10_000 } else { 0 },
-                span: None,
+                owd_rise_us: if sent_1 > line { 10_000 } else { 0 },
+                span: s.timed.then_some(100 * MS),
             };
             s.on_report(1, &report, now + 100 * MS);
             for (all, n) in sent.iter_mut().zip(got) {
@@ -2153,11 +2248,10 @@ mod tests {
         s.set_paths(Some(1), &[view(1, 10), view(2, 10)], t0);
         set_rate(&mut s, 2, 3 * MBIT, t0);
         s.set_paths(Some(2), &[view(2, 15), view(3, 10)], t0);
-        let rate = |s: &mut Scheduler, p| s.rate_mut(p).map(|r| r.rate_bps());
-        assert!(rate(&mut s, 2).is_some_and(|r| r.abs_diff(3 * MBIT) < 1_000));
-        assert_eq!(rate(&mut s, 1), None);
+        assert!(s.rate_bps(2).is_some_and(|r| r.abs_diff(3 * MBIT) < 1_000));
+        assert_eq!(s.rate_bps(1), None);
         assert_eq!(
-            rate(&mut s, 3),
+            s.rate_bps(3),
             Some(crate::multipath::rate::START_RATE_BPS)
         );
     }
@@ -2189,7 +2283,7 @@ mod tests {
     fn plain_interval(s: &mut Scheduler, path: u8, t: Instant, rise_us: u32) -> Instant {
         for i in 0..100u32 {
             for _ in 0..27 {
-                s.charge_plain(path, 1400, t + MS * i);
+                s.charge_plain(path, 1400, 1, t + MS * i);
             }
         }
         let at = t + 100 * MS;
@@ -2207,8 +2301,7 @@ mod tests {
             t = plain_interval(&mut s, 1, t, 30_000);
         }
         // Not counted: the rate saw no send, and there is no limit.
-        let rate = s.rate_mut(1).map(|r| r.rate_bps());
-        assert_eq!(rate, Some(crate::multipath::rate::START_RATE_BPS));
+        assert_eq!(s.rate_bps(1), Some(crate::multipath::rate::START_RATE_BPS));
         assert_eq!(s.limit_bps(1), None);
         for class in [Class::Bulk, Class::Interactive] {
             assert_eq!(s.plain_ready_at(1, 1400, class, t), t);
@@ -2233,7 +2326,7 @@ mod tests {
         assert_eq!(s.limit_bps(1), None);
         assert_eq!(s.plain_ready_at(1, 1400, Class::Bulk, t), t);
         // The rate saw the busy path: it rose.
-        let rate = s.rate_mut(1).map(|r| r.rate_bps()).expect("a path");
+        let rate = s.rate_bps(1).expect("a path");
         assert!(rate > crate::multipath::rate::START_RATE_BPS, "{rate}");
     }
 
@@ -2250,7 +2343,7 @@ mod tests {
         // Plain packets outside the queues: the bucket's 5 ms, then bulk waits.
         let mut bulk = 0;
         while s.plain_ready_at(1, 1400, Class::Bulk, t) <= t {
-            s.charge_plain(1, 1400, t);
+            s.charge_plain(1, 1400, 1, t);
             bulk += 1;
         }
         assert_eq!(bulk, 120, "5 ms at 270 Mbit/s");
@@ -2370,7 +2463,7 @@ mod tests {
         let t = plain_interval(&mut s, 2, t, 10_000);
         assert_eq!(s.limit_bps(2), Some(270_000_000));
         assert!(s.limit_binds(2, t));
-        s.charge_plain(2, 1_000_000, t);
+        s.charge_plain(2, 1_000_000, 700, t);
         assert!(s.plain_ready_at(2, 1400, Class::Bulk, t) > t);
     }
 
@@ -2453,6 +2546,141 @@ mod tests {
         }
         assert!(limited, "home never had a limit");
         assert!(went[1] > 500 && went[2] > 500, "packets per path: {went:?}");
+    }
+
+    // ---- Timed reports (the server's downloads, 0.9) ----
+
+    /// 100 ms of bonded load on the paths 1 and 2, then the report about each. The line of path
+    /// 1 carries `line_bps`, queues nothing and loses one packet in 50. Path 2 has no limit.
+    fn lossy_interval(s: &mut Scheduler, now: Instant, line_bps: u64) {
+        let got = run(s, now, 100 * MS, 100 * MBIT, 1368, Flags::BONDED);
+        for path in [1u8, 2] {
+            let sent = got[usize::from(path)] / 1368;
+            let fits = if path == 1 { (sent - sent / 50).min(line_bps / 80 / 1400) } else { sent };
+            let report = ReportInterval {
+                bytes: fits * 1400,
+                packets: fits as u32,
+                lost: (sent - fits) as u32,
+                owd_rise_us: 0,
+                span: Some(100 * MS),
+            };
+            s.on_report(path, &report, now + 100 * MS);
+        }
+    }
+
+    #[test]
+    fn a_timed_path_goes_at_the_speed_it_delivers() {
+        // Loss alone takes the 0.8 rate far down on a line of 20 Mbit/s that always loses 2 %.
+        let t0 = Instant::now();
+        let rates = [false, true].map(|timed| {
+            let mut s = Scheduler::new(true);
+            s.set_timed(timed);
+            s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t0);
+            for i in 0..60 {
+                lossy_interval(&mut s, t0 + 100 * MS * i, 20 * MBIT);
+            }
+            s.rate_bps(1).expect("a path") as f64 / MBIT as f64
+        });
+        assert!(rates[0] < 10.0, "loss alone: {rates:?}");
+        assert!((18.0..=24.0).contains(&rates[1]), "timed: {rates:?}");
+    }
+
+    #[test]
+    fn only_a_change_of_timed_starts_the_rates_over() {
+        let start = Some(crate::multipath::rate::START_RATE_BPS);
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t0);
+        set_rate(&mut s, 1, 3 * MBIT, t0);
+        let found = s.rate_bps(1);
+        s.set_timed(false);
+        assert_eq!(s.rate_bps(1), found, "off as before");
+        s.set_timed(true);
+        assert_eq!(s.rate_bps(1), start, "turned on");
+        for i in 0..20 {
+            lossy_interval(&mut s, t0 + 100 * MS * i, 20 * MBIT);
+        }
+        let found = s.rate_bps(1);
+        assert_ne!(found, start);
+        // As after a rekey.
+        s.set_timed(true);
+        assert_eq!(s.rate_bps(1), found, "on as before");
+        s.set_timed(false);
+        assert_eq!(s.rate_bps(1), start, "turned off");
+    }
+
+    /// The bytes of packets of 100 bytes that go in a second at the start rate on path 1.
+    fn small_packets_in_a_second(timed: bool) -> u64 {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(false);
+        s.set_timed(timed);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t0);
+        // The first packets empty the bucket.
+        run(&mut s, t0, 100 * MS, 40 * MBIT, 100, Flags::BONDED);
+        run(&mut s, t0 + 100 * MS, Duration::from_secs(1), 40 * MBIT, 100, Flags::BONDED)[1]
+    }
+
+    #[test]
+    fn a_timed_path_counts_the_bytes_that_its_receiver_counts() {
+        // The receiver counts whole datagrams. 0.8 paced the packets in them.
+        let line = crate::multipath::rate::START_RATE_BPS / 8;
+        let packets = small_packets_in_a_second(true) / 100;
+        assert!((packets * (100 + AROUND)).abs_diff(line) <= line / 100, "{packets} packets");
+        let packets = small_packets_in_a_second(false) / 100;
+        assert!((packets * 100).abs_diff(line) <= line / 100, "0.8: {packets} packets");
+    }
+
+    #[test]
+    fn a_timed_path_counts_plain_packets_as_its_receiver_does() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_timed(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        let mut t = plain_interval(&mut s, 1, t0, 10_000);
+        t = plain_interval(&mut s, 1, t, 10_000);
+        assert_eq!(s.limit_bps(1), Some(270_000_000));
+        // 5 ms at 270 Mbit/s are 120 datagrams of 1,400 bytes: one by one, or in one go.
+        let mut one_by_one = 0;
+        while s.plain_ready_at(1, 1368, Class::Bulk, t) <= t {
+            s.charge_plain(1, 1368, 1, t);
+            one_by_one += 1;
+        }
+        assert_eq!(one_by_one, 120);
+        t += 5 * MS;
+        s.charge_plain(1, 119 * 1368, 119, t);
+        assert_eq!(s.plain_ready_at(1, 1368, Class::Bulk, t), t);
+        s.charge_plain(1, 1368, 1, t);
+        assert!(s.plain_ready_at(1, 1368, Class::Bulk, t) > t);
+    }
+
+    #[test]
+    fn a_timed_home_line_keeps_light_load_off_the_phone() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_timed(true);
+        s.set_limits(true);
+        let phone = server_view(2, true, false);
+        // The second line is not listed: it may carry nothing extra.
+        let other = PathView { extra_ok: false, ..server_view(3, false, false) };
+        s.set_paths(Some(1), &[server_view(1, false, false), phone, other], t0);
+        // The first climb: home carries 100 Mbit/s, and the download wants 60.
+        let sent = run_on_line(&mut s, t0, 40, 60 * MBIT, 100 * MBIT);
+        assert_eq!((sent[2], sent[3]), (0, 0), "during the climb");
+        // Web pages, then a stream.
+        let mut now = t0 + Duration::from_secs(4);
+        for _ in 0..5 {
+            let sent = run_bursts(&mut s, now, Duration::from_secs(1));
+            assert_eq!((sent[2], sent[3]), (0, 0), "web pages");
+            now += Duration::from_secs(1);
+        }
+        let sent = run_on_line(&mut s, now, 50, 30 * MBIT, 100 * MBIT);
+        assert_eq!((sent[2], sent[3]), (0, 0), "a stream");
+        // More than home carries: now the phone helps, and nothing else.
+        now += Duration::from_secs(5);
+        let sent = run_on_line(&mut s, now, 50, 200 * MBIT, 100 * MBIT);
+        assert!(sent[2] > 0, "the phone never helped");
+        assert_eq!(sent[3], 0);
     }
 
     proptest::proptest! {

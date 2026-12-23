@@ -56,8 +56,11 @@
 //! - Bonded uploads go through the session's reorder buffer (a 50 ms hold); every other counter
 //!   is noted in it. A new session releases what the old one held, then starts over.
 //! - `PathPlan` replaces the plan when every path it names is known.
-//! - While bonded or copied uploads came in the last second, a `PathReport` about uploads goes
+//! - While bonded or copied uploads came in the last second, a path report about uploads goes
 //!   out every 100 ms on the path to send on.
+//!   It says how long the bytes took to come (`TimedReport`) only to a client that offered
+//!   `TIMED` (0.9); any other gets a `PathReport`. A `TimedReport` from a client that did not
+//!   offer it is dropped.
 //! - The flags of uploads teach the flow table (`flows`) how to treat the replies.
 //! - A `MeasureRequest`, from a client whose Hello offered `MEASURE`, starts a measurement in a
 //!   task of its own (`measure`), within its limits. The upload loop never waits for it: the
@@ -83,14 +86,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
+use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry, TimedEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keepalive;
 use linkfuse_wire::keys::{PublicKey, StaticKeypair};
 use linkfuse_wire::multipath::scheduler::{
     BULK_QUEUE, Class, INTERACTIVE_QUEUE, PathView, Send as Route, classify,
 };
-use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer, Scheduler, SentLog};
+use linkfuse_wire::multipath::{
+    MAX_HELD, MAX_HOLD, ReorderBuffer, ReportInterval, Scheduler, SentLog,
+};
 use linkfuse_wire::session::{
     HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Opened, Responder, Rotating, Sealer,
     Session, SessionError, TAG_LEN,
@@ -1309,7 +1314,7 @@ impl Server {
             Ok(opened) => opened,
             Err(SessionError::Replayed) if hello => {
                 // The second copy of a send-twice datagram comes here too.
-                self.count_second_copy(datagram, from);
+                self.count_second_copy(datagram, from, now);
                 debug!(%from, "dropped a datagram: a replay or the second copy");
                 return Action::Nothing;
             }
@@ -1345,7 +1350,7 @@ impl Server {
             Some(opened.path)
         };
         if let Some(Control::Hello { features }) = control {
-            self.features = Some(features.intersection(Features::ALL_08));
+            self.features = Some(features.intersection(Features::ALL_09));
             if !self.hello_in(opened.session) {
                 self.hello_sessions = [self.hello_sessions[1], Some(opened.session)];
             }
@@ -1353,7 +1358,7 @@ impl Server {
         if self.features.is_some() {
             self.uploads.enter(opened.session, &mut self.released);
             if let Some(path) = arrived {
-                self.uploads.count(path, datagram.len(), opened.counter);
+                self.uploads.count(path, datagram.len(), opened.counter, now);
             }
             if copy {
                 self.uploads
@@ -1488,7 +1493,7 @@ impl Server {
             Control::Hello { .. } => {
                 self.control.clear();
                 Control::Hello {
-                    features: Features::ALL_08,
+                    features: Features::ALL_09,
                 }
                 .encode(&mut self.control);
                 if seal(
@@ -1545,8 +1550,15 @@ impl Server {
                 debug!("ignored a measure result: only the server sends them");
                 Action::Nothing
             }
-            Control::TimedReport(_) => {
-                debug!("dropped a timed path report: this server does not offer them");
+            Control::TimedReport(entries) => {
+                if self.timed() {
+                    self.tell(Feedback::TimedReport {
+                        session: opened.session,
+                        entries,
+                    });
+                } else {
+                    debug!("dropped a timed path report: the client did not offer them");
+                }
                 Action::Nothing
             }
         }
@@ -1606,7 +1618,7 @@ impl Server {
     /// A datagram the replay window refused: when it is the second copy of a delivered copy,
     /// it counts on the path it came on. Its bytes must be those of the first copy, which
     /// authenticated.
-    fn count_second_copy(&mut self, datagram: &[u8], from: SocketAddr) {
+    fn count_second_copy(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) {
         let Ok((header, _)) = Header::parse_flagged(datagram) else {
             return;
         };
@@ -1615,7 +1627,7 @@ impl Server {
         }
         if let Some(path) = self.path_at(from) {
             self.uploads
-                .count_second_copy(header.counter, datagram, path);
+                .count_second_copy(header.counter, datagram, path, now);
         }
     }
 
@@ -1654,8 +1666,14 @@ impl Server {
         if self.uploads.session != Some(sending) || !self.hello_in(sending) {
             return None;
         }
+        let entries = self.uploads.take_report();
+        let report = if self.timed() {
+            Control::TimedReport(entries)
+        } else {
+            Control::PathReport(entries.into_iter().map(|e| e.entry).collect())
+        };
         self.control.clear();
-        Control::PathReport(self.uploads.take_report()).encode(&mut self.control);
+        report.encode(&mut self.control);
         let sealed = seal(
             &mut self.sessions,
             now,
@@ -1704,6 +1722,11 @@ impl Server {
                 counter: header.counter,
             });
         }
+    }
+
+    /// True when the client offered reports with times (`TIMED`): it sends them, and gets them.
+    fn timed(&self) -> bool {
+        self.features.is_some_and(|f| f.contains(Features::TIMED))
     }
 
     /// True when a `Hello` came in `session`.
@@ -1806,7 +1829,7 @@ impl Server {
 }
 
 /// The client's uploads in one session, once it said `Hello`: the reorder buffer for bonded
-/// packets, and what each path got, for the path reports (`ReportEntry`).
+/// packets, and what each path got, for the path reports (`TimedEntry`).
 struct Uploads {
     /// The session counted now. `None` before the first datagram and after `stop`.
     session: Option<u32>,
@@ -1833,6 +1856,10 @@ struct PathCount {
     packets: u32,
     /// The highest counter so far. The lowest one is the path used least recently.
     highest: u64,
+    /// When the last one came.
+    last: Instant,
+    /// `last` at the last report. `None` before the first.
+    reported: Option<Instant>,
 }
 
 /// A delivered copy: its counter, the hash of its bytes, and the paths it was counted on.
@@ -1901,8 +1928,8 @@ impl Uploads {
         }
     }
 
-    /// Counts a datagram of `len` bytes with `counter` on `path`.
-    fn count(&mut self, path: u8, len: usize, counter: u64) {
+    /// Counts a datagram of `len` bytes with `counter` on `path`, received at `now`.
+    fn count(&mut self, path: u8, len: usize, counter: u64, now: Instant) {
         let i = match self.counts.iter().position(|c| c.path == path) {
             Some(i) => i,
             None => {
@@ -1923,6 +1950,8 @@ impl Uploads {
                     bytes: 0,
                     packets: 0,
                     highest: 0,
+                    last: now,
+                    reported: None,
                 });
                 self.counts.len() - 1
             }
@@ -1931,6 +1960,7 @@ impl Uploads {
         c.bytes = c.bytes.saturating_add(len as u64);
         c.packets = c.packets.wrapping_add(1);
         c.highest = c.highest.max(counter);
+        c.last = now;
     }
 
     /// Remembers a delivered copy, counted on `arrived`, so its second copy can be counted.
@@ -1947,7 +1977,7 @@ impl Uploads {
 
     /// Counts the second copy of a delivered one on `path`, the path it came on: once, and
     /// only when its bytes are those of the first copy.
-    fn count_second_copy(&mut self, counter: u64, datagram: &[u8], path: u8) {
+    fn count_second_copy(&mut self, counter: u64, datagram: &[u8], path: u8, now: Instant) {
         let Some(seen) = self.copies.iter_mut().find(|c| c.counter == counter) else {
             return;
         };
@@ -1961,20 +1991,27 @@ impl Uploads {
             return;
         }
         *free = Some(path);
-        self.count(path, datagram.len(), counter);
+        self.count(path, datagram.len(), counter, now);
     }
 
-    /// The report about every counted path. Its byte counts start again at 0.
-    fn take_report(&mut self) -> Vec<ReportEntry> {
+    /// The report about every counted path. Its byte counts and its times start again at 0.
+    fn take_report(&mut self) -> Vec<TimedEntry> {
         self.counts
             .iter_mut()
-            .map(|c| ReportEntry {
-                path: c.path,
-                bytes: std::mem::take(&mut c.bytes),
-                packets: c.packets,
-                highest: c.highest,
-                // The server cannot measure it: the PC adds its own rise (ruling R5).
-                owd_rise_us: 0,
+            .map(|c| {
+                let before = c.reported.replace(c.last);
+                let span = before.map_or(Duration::ZERO, |t| c.last.saturating_duration_since(t));
+                TimedEntry {
+                    entry: ReportEntry {
+                        path: c.path,
+                        bytes: std::mem::take(&mut c.bytes),
+                        packets: c.packets,
+                        highest: c.highest,
+                        // The server cannot measure it: the PC adds its own rise (ruling R5).
+                        owd_rise_us: 0,
+                    },
+                    span_us: u32::try_from(span.as_micros()).unwrap_or(u32::MAX),
+                }
             })
             .collect()
     }
@@ -2085,6 +2122,11 @@ enum Feedback {
     Report {
         session: u32,
         entries: Vec<ReportEntry>,
+    },
+    /// The same with times, from a client that offered `TIMED`.
+    TimedReport {
+        session: u32,
+        entries: Vec<TimedEntry>,
     },
 }
 
@@ -2197,6 +2239,10 @@ impl Download {
     /// With the client's `PRIORITY` the scheduler's delay limits are on, and the path to send
     /// on is always one of its paths, in the plan or not: its limit holds the plain downloads
     /// too (`limited`).
+    ///
+    /// With `TIMED` as well, each path goes at the speed that the client's reports show it
+    /// delivers (`Scheduler::set_timed`). That is for the server's downloads. When the features
+    /// change, every rate starts over; a rekey that keeps them keeps the rates.
     fn update_paths(&mut self) {
         let hello = self.side.features_now().is_some();
         if self.side.features.is_none() && !self.planned && self.scheduled == 0 {
@@ -2220,6 +2266,8 @@ impl Download {
         }
         let limits = self.limits_on();
         self.sched.set_limits(limits);
+        let timed = self.side.features.is_some_and(|f| f.contains(Features::TIMED));
+        self.sched.set_timed(limits && timed);
         if limits
             && let Some((path, _)) = self.side.to
             && !self.views.iter().any(|v| v.path == path)
@@ -2458,7 +2506,7 @@ impl Download {
             (Some(path), Some(now)) => self.sched.limit_binds(path, now).then_some(path),
             _ => None,
         };
-        let mut unpaced = 0;
+        let (mut unpaced, mut packets) = (0, 0);
         if let (Some(path), Some(now)) = (binding, now) {
             while datagrams < BATCH
                 && let Some((packet, flags)) = self.next_limited(path, now)
@@ -2471,6 +2519,7 @@ impl Download {
                 let n = queue.len().min(BATCH.saturating_sub(datagrams));
                 self.chunk.extend(queue.drain(..n).map(|(packet, flags)| {
                     unpaced += packet.len;
+                    packets += 1;
                     Item::Device(packet, flags)
                 }));
                 datagrams += n;
@@ -2479,7 +2528,7 @@ impl Download {
         if let (Some(path), Some(now), None) = (limited, now, binding)
             && unpaced > 0
         {
-            self.sched.charge_plain(path, unpaced, now);
+            self.sched.charge_plain(path, unpaced, packets, now);
         }
         let Some(now) = now.filter(|_| self.scheduled > 0) else {
             return;
@@ -2513,7 +2562,7 @@ impl Download {
             return None;
         };
         let (packet, flags) = queue.pop_front()?;
-        self.sched.charge_plain(path, packet.len, now);
+        self.sched.charge_plain(path, packet.len, 1, now);
         Some((packet, flags))
     }
 
@@ -2596,13 +2645,25 @@ impl Download {
             Feedback::Report { session, entries } => {
                 let now = (self.clock)();
                 for entry in &entries {
-                    let Some(interval) = self.log.on_report(session, entry) else {
-                        continue;
-                    };
-                    // The rate, and with `PRIORITY` the delay limit.
-                    self.sched.on_report(entry.path, &interval, now);
+                    let interval = self.log.on_report(session, entry);
+                    self.on_interval(entry.path, interval, now);
                 }
             }
+            Feedback::TimedReport { session, entries } => {
+                let now = (self.clock)();
+                for timed in &entries {
+                    let interval = self.log.on_timed_report(session, timed);
+                    self.on_interval(timed.entry.path, interval, now);
+                }
+            }
+        }
+    }
+
+    /// What a report says about `path`, if anything: for its rate, and with `PRIORITY` for its
+    /// delay limit.
+    fn on_interval(&mut self, path: u8, interval: Option<ReportInterval>, now: Instant) {
+        if let Some(interval) = interval {
+            self.sched.on_report(path, &interval, now);
         }
     }
 

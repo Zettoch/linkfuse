@@ -3332,7 +3332,7 @@ async fn a_panic_in_the_download_loop_makes_run_threads_fail() {
 mod features {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry};
+    use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry, TimedEntry};
     use linkfuse_wire::frame::Flags;
     use linkfuse_wire::session::Opened;
 
@@ -3589,11 +3589,12 @@ mod features {
         // Before Hello a flagged datagram is refused.
         let bonded = b.data(0, Flags::BONDED, &ipv4(1));
         assert_eq!(b.feed(&bonded, A), (Action::Nothing, vec![]));
-        // A Hello on path 1 from B: answered there with every 0.8 feature, and the path is set.
+        // A Hello on path 1 from B: answered there with every 0.9 feature, and the path is set.
+        // The client offered only those of 0.8.
         assert_eq!(
             b.hello(B, 1),
             Control::Hello {
-                features: Features::ALL_08
+                features: Features::ALL_09
             }
         );
         assert_eq!(b.server.paths[1], Some(B));
@@ -3607,7 +3608,7 @@ mod features {
         let d = b.control(
             0,
             &Control::Hello {
-                features: Features(0xF1),
+                features: Features(0xE1),
             },
         );
         assert_eq!(b.server.on_datagram(&d, A), Action::Send(A));
@@ -3988,7 +3989,7 @@ mod features {
         assert_eq!(
             Control::decode(&plain),
             Ok(Control::Hello {
-                features: Features::ALL_08
+                features: Features::ALL_09
             })
         );
         // Bonded data on two paths. Then one datagram is lost: the next one waits for it.
@@ -4198,7 +4199,7 @@ mod features {
         // Path 1 was busy and lost nothing: its rate rises by 10 %. Path 0 lost one in about
         // fifty, more than 1 %: it is full, and its rate does not rise.
         let rate =
-            |down: &mut Download, path| down.sched.rate_mut(path).expect("a path").rate_bps();
+            |down: &mut Download, path| down.sched.rate_bps(path).expect("a path");
         assert_eq!(rate(&mut down, 1), 11_000_000);
         assert!(rate(&mut down, 0) < 10_000_000, "{}", rate(&mut down, 0));
     }
@@ -4247,7 +4248,7 @@ mod features {
             down.on_feedback(note);
         }
         let rate =
-            |down: &mut Download, path| down.sched.rate_mut(path).expect("a path").rate_bps();
+            |down: &mut Download, path| down.sched.rate_bps(path).expect("a path");
         let both = |down: &mut Download| (rate(down, 0), rate(down, 1));
         assert_eq!(both(&mut down), (11_000_000, 11_000_000));
 
@@ -4363,8 +4364,7 @@ mod features {
 
     /// Path 0's line was full once, at about 10 Mbit/s: without that, no path takes overflow.
     fn home_was_full(b: &Bare, down: &mut Download) {
-        let rate = down.sched.rate_mut(0).expect("path 0");
-        rate.on_sent(125_000, b.start);
+        down.sched.charge_plain(0, 125_000, 90, b.start);
         let full = linkfuse_wire::multipath::ReportInterval {
             bytes: 138_889,
             packets: 100,
@@ -4372,8 +4372,7 @@ mod features {
             owd_rise_us: 6_000,
             span: None,
         };
-        rate.on_report(&full, b.start + ms(100));
-        assert!(rate.is_found());
+        down.sched.on_report(0, &full, b.start + ms(100));
     }
 
     /// The phone's cap runs out during a bonded download (Review Focus 3): the PC's next plan
@@ -4484,6 +4483,241 @@ mod features {
         let sent = pump(&mut down, &packets);
         check(&mut b, sent);
         assert_eq!(down.scheduled, 0);
+    }
+
+    // ---- Reports with times (0.9) ----
+
+    /// A client of 0.9 gets its reports with times: each says how long its bytes took to come.
+    /// With its priority off too.
+    #[test]
+    fn a_0_9_client_gets_reports_with_times() {
+        for features in [Features::ALL_09, Features::ALL_09.without(Features::PRIORITY)] {
+            let mut b = Bare::new();
+            let answer = Control::Hello { features: Features::ALL_09 };
+            assert_eq!(b.hello_with(features), answer);
+            assert_eq!(b.server.features, Some(features));
+            let mut packets = 1;
+            let mut bytes = HELLO_LEN as u64;
+            let mut upload = |b: &mut Bare, at: u64| {
+                b.at(at);
+                let d = b.data(0, Flags::BONDED, &ipv4(1));
+                b.feed(&d, A);
+                packets += 1;
+                bytes += d.len() as u64;
+                (std::mem::take(&mut bytes), packets, counter_of(&d))
+            };
+            let report = |b: &mut Bare, at: u64| {
+                b.at(at);
+                assert_eq!(b.timer().0, Some(A));
+                b.open_reply().1
+            };
+            let timed = |(bytes, packets, highest): (u64, u32, u64), span_ms: u32| {
+                let entry = ReportEntry { path: 0, bytes, packets, highest, owd_rise_us: 0 };
+                Some(Control::TimedReport(vec![TimedEntry { entry, span_us: span_ms * 1000 }]))
+            };
+            // No report before: no time to start from.
+            let got = upload(&mut b, 1_000);
+            assert_eq!(report(&mut b, 1_100), timed(got, 0));
+            // From the last datagram of the report before, not from that report.
+            let got = upload(&mut b, 1_190);
+            assert_eq!(report(&mut b, 1_200), timed(got, 190));
+            // Nothing came: no bytes and no time.
+            assert_eq!(report(&mut b, 1_300), timed((0, got.1, got.2), 0));
+            let got = upload(&mut b, 1_350);
+            assert_eq!(report(&mut b, 1_400), timed(got, 160));
+        }
+    }
+
+    /// What the upload side told the download side about reports.
+    fn reports_told(link: &mut DownloadLink) -> usize {
+        let rx = link.feedback.as_mut().expect("the channel");
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|note| !matches!(note, Feedback::Sent { .. }))
+            .count()
+    }
+
+    /// Only a client that offered them may send reports with times.
+    #[test]
+    fn a_report_with_times_that_was_not_offered_is_dropped() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        let entry = ReportEntry { path: 0, bytes: 1, packets: 1, highest: 0, owd_rise_us: 0 };
+        let timed = Control::TimedReport(vec![TimedEntry { entry, span_us: 5 }]);
+        for (features, told) in [(Features::ALL_08, 0), (Features::ALL_09, 1)] {
+            b.hello_with(features);
+            let d = b.control(0, &timed);
+            assert_eq!(b.feed(&d, A).0, Action::Nothing);
+            assert_eq!(reports_told(&mut link), told, "{features:?}");
+            // The one without times is always fine: a 0.9 client sends it right after a rekey.
+            let d = b.control(0, &Control::PathReport(vec![entry]));
+            assert_eq!(b.feed(&d, A).0, Action::Nothing);
+            assert_eq!(reports_told(&mut link), 1, "{features:?}");
+        }
+    }
+
+    /// After a rekey no report goes out before the Hello in the new session, and the Hello says
+    /// which kind the client takes: it may be 0.8 now.
+    #[test]
+    fn a_rekey_asks_again_which_reports_the_client_takes() {
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_09);
+        for (n, features) in [(1u64, Features::ALL_09), (2, Features::ALL_08)] {
+            let now = b.now();
+            b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+            b.at(n * 1_000);
+            let bonded = b.data(0, Flags::BONDED, &ipv4(1));
+            b.feed(&bonded, A);
+            b.at(n * 1_000 + 100);
+            assert_eq!(b.timer().0, None, "before the Hello");
+            b.hello_with(features);
+            b.at(n * 1_000 + 200);
+            assert_eq!(b.timer().0, Some(A));
+            let timed = matches!(b.open_reply().1, Some(Control::TimedReport(_)));
+            assert_eq!(timed, features == Features::ALL_09);
+        }
+    }
+
+    /// A client with two lines of 20 Mbit/s. The one on path 0 always loses one datagram in 50 as
+    /// well. It reports every 100 ms, with times if it offered them.
+    struct Lossy {
+        b: Bare,
+        link: DownloadLink,
+        down: Download,
+        /// Per path: the datagrams that came and the highest counter.
+        got: [(u32, u64); 2],
+        t: u64,
+    }
+
+    impl Lossy {
+        fn new(features: Features) -> Lossy {
+            let mut b = Bare::new();
+            let link = b.server.link();
+            b.path_b();
+            b.hello_with(features);
+            b.learn(Flags::BONDED, 5000, 443);
+            b.plan(vec![plan_entry(0, 500, false, false), plan_entry(1, 500, false, false)]);
+            let down = b.download();
+            Lossy { b, link, down, got: [(0, 0); 2], t: 0 }
+        }
+
+        /// 100 ms of a bonded download of about 45 Mbit/s, and the client's report about it.
+        fn interval(&mut self) {
+            let mut bytes = [0u64; 2];
+            let mut sent = 0;
+            for _ in 0..100 {
+                self.b.at(self.t);
+                self.t += 1;
+                let packets: Vec<_> = (0..4).map(|_| reply(5000, 443, 1400, 0)).collect();
+                for (to, d) in pump(&mut self.down, &packets) {
+                    let path = usize::from(to == B);
+                    sent += usize::from(path == 0);
+                    let full = bytes[path] + d.len() as u64 > 20_000_000 / 80;
+                    if full || (path == 0 && sent % 50 == 0) {
+                        continue;
+                    }
+                    bytes[path] += d.len() as u64;
+                    self.got[path] = (self.got[path].0 + 1, counter_of(&d));
+                }
+            }
+            self.b.at(self.t);
+            let timed = self.b.server.features.is_some_and(|f| f.contains(Features::TIMED));
+            let entries = [0u8, 1].map(|path| {
+                let (packets, highest) = self.got[usize::from(path)];
+                let bytes = bytes[usize::from(path)];
+                ReportEntry { path, bytes, packets, highest, owd_rise_us: 0 }
+            });
+            let report = if timed {
+                let entry = |entry| TimedEntry { entry, span_us: 100_000 };
+                Control::TimedReport(entries.map(entry).to_vec())
+            } else {
+                Control::PathReport(entries.to_vec())
+            };
+            let d = self.b.control(0, &report);
+            assert_eq!(self.b.feed(&d, A).0, Action::Nothing);
+            let rx = self.link.feedback.as_mut().expect("the channel");
+            while let Ok(note) = rx.try_recv() {
+                self.down.on_feedback(note);
+            }
+        }
+
+        /// The rate of path 0 in Mbit/s.
+        fn rate(&self) -> f64 {
+            self.down.sched.rate_bps(0).expect("path 0") as f64 / 1e6
+        }
+
+        /// A handshake with no Hello yet, and an upload in the new session.
+        fn rekey(&mut self) {
+            let now = self.b.now();
+            let b = &mut self.b;
+            b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+            let d = self.b.data(0, Flags::NONE, &ipv4(9));
+            assert_eq!(self.b.feed(&d, A).0, Action::Device);
+            self.down.set_side(self.b.server.send_side());
+        }
+
+        fn hello(&mut self, features: Features) {
+            self.b.hello_with(features);
+            self.down.set_side(self.b.server.send_side());
+        }
+    }
+
+    /// Downloads to a client with `TIMED` and `PRIORITY` go at the speed the path delivers. Any
+    /// other client gets the rate of 0.8, which goes by the loss (rulings R28 and R35).
+    #[test]
+    fn downloads_go_at_the_speed_they_deliver_only_with_times_and_priority() {
+        let off = Features::PRIORITY;
+        let (v09, v08) = (Features::ALL_09, Features::ALL_08);
+        let offers = [v09, v08, v09.without(off), v08.without(off)];
+        let rates = offers.map(|features| {
+            let mut l = Lossy::new(features);
+            for _ in 0..30 {
+                l.interval();
+            }
+            l.rate()
+        });
+        assert!((18.0..=24.0).contains(&rates[0]), "{rates:?}");
+        assert!(rates[1..].iter().all(|&rate| rate < 10.0), "{rates:?}");
+        // Exactly what 0.8 does: the times change nothing there.
+        assert_eq!(rates[2], rates[3]);
+    }
+
+    /// A rekey keeps the speeds that were found. A client that comes back as 0.8 starts over.
+    #[test]
+    fn found_speeds_survive_a_rekey_but_not_a_change_of_the_features() {
+        let mut l = Lossy::new(Features::ALL_09);
+        for _ in 0..30 {
+            l.interval();
+        }
+        let found = l.rate();
+        assert!(found > 12.0, "{found}");
+        l.rekey();
+        assert_eq!(l.rate(), found, "before the Hello");
+        l.hello(Features::ALL_09);
+        assert_eq!(l.rate(), found);
+        l.rekey();
+        l.hello(Features::ALL_08);
+        assert_eq!(l.rate(), 10.0, "the start rate");
+    }
+
+    /// The client counts whole datagrams in its reports. A path is paced by the same bytes with
+    /// a client of 0.9, and by those of the packets with one of 0.8.
+    #[test]
+    fn a_0_9_download_is_paced_by_the_bytes_the_client_counts() {
+        for (features, around) in [(Features::ALL_09, 0), (Features::ALL_08, HEADER_LEN + TAG_LEN)] {
+            let mut l = Lossy::new(features);
+            let mut on_a = 0;
+            for t in 0..1_100u64 {
+                l.b.at(t);
+                // 32 Mbit/s of small packets, for two paths at 10 Mbit/s each.
+                let packets: Vec<_> = (0..20).map(|_| reply(5000, 443, 200, 0)).collect();
+                let sent = pump(&mut l.down, &packets);
+                if t >= 100 {
+                    let to_a = sent.iter().filter(|(to, _)| *to == A);
+                    on_a += to_a.map(|(_, d)| d.len() - around).sum::<usize>();
+                }
+            }
+            assert!(on_a.abs_diff(1_250_000) <= 12_500, "{features:?}: {on_a} bytes in a second");
+        }
     }
 
     // ---- The delay limit on downloads (Task 12) ----
@@ -4727,7 +4961,7 @@ mod features {
         assert_eq!(
             b.hello_with(Features::ALL_08),
             Control::Hello {
-                features: Features::ALL_08
+                features: Features::ALL_09
             }
         );
         let mut down = b.download();
@@ -4737,7 +4971,7 @@ mod features {
         let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 100, 10_000);
         assert_eq!(sent.len(), 2_700);
         assert_eq!(down.sched.limit_bps(0), None, "one rising report is not enough");
-        let rate = down.sched.rate_mut(0).expect("the return path").rate_bps();
+        let rate = down.sched.rate_bps(0).expect("the return path");
         assert!(rate > 10_000_000, "plain packets count: {rate}");
         // The delay rose in two reports in a row: a limit just under what the path delivered.
         let sent = plain_interval(&mut b, &mut link, &mut down, &mut total, 200, 10_000);
@@ -4830,7 +5064,7 @@ mod features {
         assert_eq!((down.urgent.len(), given_back), (HELD_MAX + 40, 0));
         // The share is used up (more than 100 ms at the limit): now the limit holds them.
         let now = b.now();
-        down.sched.charge_plain(0, 8_000_000, now);
+        down.sched.charge_plain(0, 8_000_000, 1, now);
         assert!(!down.ready());
         down.trim_held(|_| given_back += 1);
         assert_eq!((down.urgent.len(), given_back), (HELD_MAX, 40));
@@ -4846,7 +5080,7 @@ mod features {
         assert_eq!(
             b.hello_with(offered),
             Control::Hello {
-                features: Features::ALL_08
+                features: Features::ALL_09
             }
         );
         let mut down = b.download();
@@ -4856,7 +5090,7 @@ mod features {
             assert_eq!(sent.len(), 2_700);
         }
         assert_eq!(down.sched.limit_bps(0), None);
-        assert!(down.sched.rate_mut(0).is_none(), "no plan, no path state");
+        assert!(down.sched.rate_bps(0).is_none(), "no plan, no path state");
         b.at(310);
         assert_eq!(burst_now(&mut down, 200).len(), 200, "all at once");
         assert_eq!(down.next_wake(), None);
@@ -4908,7 +5142,7 @@ mod features {
                 (
                     Kind::Control,
                     Ok(Control::Hello {
-                        features: Features::ALL_08
+                        features: Features::ALL_09
                     })
                 )
             );

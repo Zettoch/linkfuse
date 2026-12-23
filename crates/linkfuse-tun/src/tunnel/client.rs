@@ -7,7 +7,10 @@
 //!
 //! 0.8: the 0.8 features are only used once the server answered `Hello`. Until then every
 //! datagram is sealed and opened exactly as in 0.7.1: no flags, no control messages but the
-//! `Hello`, no path scheduler and no reorder buffer.
+//! `Hello`, no path scheduler and no reorder buffer (it only notes which counters came).
+//!
+//! 0.9: path reports with times go to a server that offered them (`TIMED`), in a session in
+//! which it answered `Hello`. Uploads keep the rates of 0.8, which don't use the times.
 
 use std::collections::VecDeque;
 use std::io;
@@ -20,7 +23,7 @@ use linkfuse_wire::control::{Control, Features, PlanEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keepalive;
 use linkfuse_wire::multipath::scheduler::{PathView, Send as Route};
-use linkfuse_wire::multipath::{Scheduler, SentLog};
+use linkfuse_wire::multipath::{ReportInterval, Scheduler, SentLog};
 use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, SessionError, TAG_LEN};
 use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
 use tokio::sync::{mpsc, oneshot};
@@ -215,6 +218,9 @@ struct HelloTry {
     next: Instant,
     /// Every try went unanswered: from now on it is sent every `HELLO_AGAIN`.
     silent: bool,
+    /// The server has it (a datagram with flags came), so its answers were lost. The features
+    /// stay, and only the reports with times still need the answer.
+    heard: bool,
 }
 
 /// A measurement that waits for the server's answer.
@@ -360,9 +366,12 @@ struct Client<N: Net> {
 
     // 0.8.
     options: ClientOptions,
-    /// What the server answered to the first answered `Hello` since the last full handshake.
+    /// What the server answered to the last answered `Hello` since the last full handshake.
     /// `None` before: then everything works as in 0.7.1.
     features: Option<Features>,
+    /// The last session in which the server answered `Hello`. After a rekey it may be another
+    /// version, so path reports with times wait for its answer in the new session.
+    answered: Option<u32>,
     hello: Option<HelloTry>,
     /// A Hello since the last full handshake got no answer in any of its tries, and no answer
     /// came later: the server lacks the features (0.7). With `features`, whether the features
@@ -440,6 +449,7 @@ pub(crate) async fn run<N: Net>(
         scheduler: Scheduler::new(options.priority),
         options,
         features: None,
+        answered: None,
         hello: None,
         hello_unanswered: false,
         queued: 0,
@@ -1205,6 +1215,7 @@ impl<N: Net> Client<N> {
             sent: 0,
             next: now,
             silent: false,
+            heard: false,
         });
         self.send_hello(now);
         self.update_paths(now);
@@ -1212,8 +1223,8 @@ impl<N: Net> Client<N> {
     }
 
     /// Sends the `Hello` of this session on the active path. After `HELLO_TRIES` sends it gives
-    /// up: the features go then, also those found in an earlier session. It still asks every
-    /// `HELLO_AGAIN`.
+    /// up: the features go then, also those found in an earlier session, unless the server showed
+    /// that it has the `Hello`. It still asks every `HELLO_AGAIN`.
     fn send_hello(&mut self, now: Instant) {
         let Some(h) = self.hello.as_mut() else {
             return;
@@ -1221,6 +1232,9 @@ impl<N: Net> Client<N> {
         if !h.silent && h.sent >= HELLO_TRIES {
             h.silent = true;
             h.next = now + HELLO_AGAIN;
+            if h.heard {
+                return;
+            }
             if self.features.take().is_some() {
                 // Found in an earlier session, but not answered in this one: the server came
                 // back as 0.7 just before the rekey. It must not get flags.
@@ -1247,13 +1261,14 @@ impl<N: Net> Client<N> {
         }
     }
 
-    /// The features this PC offers in its `Hello`: all of 0.8's, but `PRIORITY` only with
-    /// priority on (the server then holds downloads by their delay).
+    /// The features this PC offers in its `Hello`: all of 0.9's, but `PRIORITY` only with
+    /// priority on (the server then holds downloads by their delay, and paces bonded ones at
+    /// the speed that each path delivers).
     fn offered(&self) -> Features {
         if self.options.priority {
-            Features::ALL_08
+            Features::ALL_09
         } else {
-            Features::ALL_08.without(Features::PRIORITY)
+            Features::ALL_09.without(Features::PRIORITY)
         }
     }
 
@@ -1377,7 +1392,7 @@ impl<N: Net> Client<N> {
                     && h.flags.contains(Flags::COPY)
                 {
                     let id = self.paths[i].id;
-                    self.down.count_second_copy(h.session, h.counter, datagram, id);
+                    self.down.count_second_copy(h.session, h.counter, datagram, id, now.into_std());
                     // It went over this path too. It is not opened, so this is not proven:
                     // only the keep-alive rate depends on it.
                     self.paths[i].last_spread = Some(now);
@@ -1396,14 +1411,21 @@ impl<N: Net> Client<N> {
         self.last_valid = Some(now);
         if opened.flags != Flags::NONE && opened.session == sending {
             // The server sends flags only in a session it has a Hello in. So it has this one,
-            // also when every answer was lost.
-            self.hello = None;
+            // also when every answer was lost. One that offered reports with times is still
+            // asked: only its answer says that it takes them in this session.
+            if self.timed() {
+                if let Some(h) = self.hello.as_mut() {
+                    h.heard = true;
+                }
+            } else {
+                self.hello = None;
+            }
         }
         let spread = opened.flags.contains(Flags::BONDED)
             || opened.flags.contains(Flags::COPY)
             || opened.flags.contains(Flags::TWICE);
         if flags_ok && opened.session == sending {
-            self.down.count(opened.session, id, datagram.len(), opened.counter);
+            self.down.count(opened.session, id, datagram.len(), opened.counter, now.into_std());
             if opened.flags.contains(Flags::COPY) {
                 self.down.remember_copy(opened.counter, datagram, id);
             }
@@ -1431,6 +1453,7 @@ impl<N: Net> Client<N> {
                     self.to_adapter.mark(&self.delivered, self.reorder.waited());
                 } else {
                     self.to_adapter.send(self.plain.clone(), false);
+                    self.note_counter(opened.session, opened.counter, now);
                 }
             }
             Kind::Keepalive => {
@@ -1461,12 +1484,12 @@ impl<N: Net> Client<N> {
         true
     }
 
-    /// A counter that carried no data packet fills its gap in the reorder buffer.
+    /// A counter whose datagram gave the reorder buffer no packet fills its gap there. Also
+    /// before the server answered Hello: what comes on a faster path than the answer must not
+    /// leave a gap for bonded packets to wait for. Until then the buffer holds nothing.
     fn note_counter(&mut self, session: u32, counter: u64, now: Instant) {
-        if self.features.is_some() {
-            self.reorder.note(session, counter, now.into_std(), &mut self.delivered);
-            self.to_adapter.mark(&self.delivered, self.reorder.waited());
-        }
+        self.reorder.note(session, counter, now.into_std(), &mut self.delivered);
+        self.to_adapter.mark(&self.delivered, self.reorder.waited());
     }
 
     /// Hands what the reorder buffer let out to the adapter.
@@ -1490,25 +1513,20 @@ impl<N: Net> Client<N> {
             Control::Hello { .. } if self.sessions.as_ref().is_none_or(|s| s.sending().id() != session) => {
                 debug!("ignored an answer to the Hello of an earlier session");
             }
-            Control::Hello { features } => self.on_hello(features, now),
+            Control::Hello { features } => self.on_hello(features, session, now),
             _ if self.features.is_none() => {
                 debug!("dropped a control message: the server has not answered Hello");
             }
             Control::PathReport(entries) => {
-                let at = now.into_std();
-                let since = at.checked_sub(UP_RISE_WINDOW).unwrap_or(at);
-                for e in entries {
-                    let Some(mut interval) = self.sent_log.on_report(session, &e) else {
-                        continue;
-                    };
-                    // The server cannot time the queue; our keep-alives can.
-                    let own = self
-                        .index_of_id(e.path)
-                        .map_or(0, |i| self.paths[i].rtts.rise_us(since, at));
-                    interval.owd_rise_us = interval.owd_rise_us.max(own);
-                    if let Some(rate) = self.scheduler.rate_mut(e.path) {
-                        rate.on_report(&interval, at);
-                    }
+                for e in &entries {
+                    let interval = self.sent_log.on_report(session, e);
+                    self.on_interval(e.path, interval, now);
+                }
+            }
+            Control::TimedReport(entries) if self.timed() => {
+                for e in &entries {
+                    let interval = self.sent_log.on_timed_report(session, e);
+                    self.on_interval(e.entry.path, interval, now);
                 }
             }
             Control::MeasureResult { id, rtt_us } => {
@@ -1524,21 +1542,45 @@ impl<N: Net> Client<N> {
                 debug!("ignored a control message that only the PC sends");
             }
             Control::TimedReport(_) => {
-                debug!("dropped a timed path report: this PC does not offer them");
+                debug!("dropped a timed path report: the server did not offer them");
             }
         }
     }
 
-    /// The server's `Hello`: the first answer since the last full handshake sets the features.
-    fn on_hello(&mut self, features: Features, now: Instant) {
+    /// What a report of the server says about our uploads on `path`, if anything: for its rate.
+    fn on_interval(&mut self, path: u8, interval: Option<ReportInterval>, now: Instant) {
+        let Some(mut interval) = interval else {
+            return;
+        };
+        // The server cannot time the queue; our keep-alives can.
+        let at = now.into_std();
+        let since = at.checked_sub(UP_RISE_WINDOW).unwrap_or(at);
+        let own = self.index_of_id(path).map_or(0, |i| self.paths[i].rtts.rise_us(since, at));
+        interval.owd_rise_us = interval.owd_rise_us.max(own);
+        self.scheduler.on_report(path, &interval, at);
+    }
+
+    /// True when the server offered reports with times (`TIMED`), and this PC did too.
+    fn timed(&self) -> bool {
+        self.features.is_some_and(|f| f.contains(Features::TIMED))
+    }
+
+    /// The server's `Hello`, an answer in `session`, sets the features. After a rekey they are
+    /// mostly the same, and nothing changes. When they are not, the server is another version
+    /// now, and everything that was learned with the one before starts over.
+    fn on_hello(&mut self, features: Features, session: u32, now: Instant) {
         self.hello = None;
         // Also after the tries: the server does answer.
         self.hello_unanswered = false;
-        if self.features.is_some() {
-            return;
-        }
+        self.answered = Some(session);
         // Only what this PC offered: a server answers with all it has.
         let features = features.intersection(self.offered());
+        if self.features == Some(features) {
+            return;
+        }
+        if self.features.is_some() {
+            self.reset_multipath();
+        }
         info!(features = features.0, "the tunnel server answered Hello");
         self.features = Some(features);
         self.shared.set_features(features);
@@ -1874,7 +1916,8 @@ impl<N: Net> Client<N> {
         }
     }
 
-    /// Sends what each path received since the last report, in the session that seals now.
+    /// Sends what each path received since the last report, in the session that seals now: with
+    /// times once the server offered them in this session, else as 0.8 does.
     /// With `PRIORITY` each path's rise is that of its one-way samples (the download direction
     /// alone), else that of its round trips. Only samples that came since the last report
     /// count: none, no rise.
@@ -1899,10 +1942,15 @@ impl<N: Net> Client<N> {
         if entries.is_empty() {
             return;
         }
+        let report = if self.timed() && self.answered == Some(sending) {
+            Control::TimedReport(entries)
+        } else {
+            Control::PathReport(entries.into_iter().map(|e| e.entry).collect())
+        };
         #[cfg(test)]
-        self.shared.sent_reports.lock().expect("lock").push(entries.clone());
+        self.shared.sent_reports.lock().expect("lock").push(report.clone());
         if let Some(i) = self.active_index() {
-            self.send_control(i, &Control::PathReport(entries), now);
+            self.send_control(i, &report, now);
         }
     }
 

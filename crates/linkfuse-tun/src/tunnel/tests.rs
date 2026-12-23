@@ -20,7 +20,7 @@ use std::time::Duration;
 use linkfuse_core::{Config, Link, LinkKind, LinkTable, Treatment, link::LinkAddrs};
 use linkfuse_server::testing::{FakeDeviceHandle, fake_device};
 use linkfuse_server::{DEFAULT_CLIENT_INNER, ServerConfig};
-use linkfuse_wire::control::{Control, Features, PlanEntry};
+use linkfuse_wire::control::{Control, Features, PlanEntry, ReportEntry, TimedEntry};
 use linkfuse_wire::frame::{Flags, Header, Kind};
 use linkfuse_wire::keys::StaticKeypair;
 use tokio::net::UdpSocket;
@@ -621,6 +621,15 @@ fn seq_of(p: &[u8]) -> u32 {
 // The rig.
 // ---------------------------------------------------------------------------------------------
 
+/// The entries of a path report, with times or without.
+fn entries_of(report: &Control) -> Vec<ReportEntry> {
+    match report {
+        Control::PathReport(entries) => entries.clone(),
+        Control::TimedReport(entries) => entries.iter().map(|e| e.entry).collect(),
+        other => panic!("not a report: {other:?}"),
+    }
+}
+
 struct Rig {
     // Dropped last, so time stays frozen while the rest shuts down.
     client: Option<TunnelClient>,
@@ -733,9 +742,10 @@ impl Rig {
         }
     }
 
-    /// The path reports the client sent so far.
-    fn reports(&self) -> Vec<Vec<linkfuse_wire::control::ReportEntry>> {
-        self.client().shared.sent_reports.lock().expect("lock").clone()
+    /// The path reports the client sent so far, of both kinds.
+    fn reports(&self) -> Vec<Vec<ReportEntry>> {
+        let sent = self.client().shared.sent_reports.lock().expect("lock");
+        sent.iter().map(entries_of).collect()
     }
 
     /// The path plans the client sent so far.
@@ -1724,6 +1734,12 @@ struct FloodState {
     burst_opened: AtomicU64,
     /// When each handshake init arrived.
     inits: Mutex<Vec<Instant>>,
+    /// Answers keep-alives, so that time may pass (`FloodRig::run_for`).
+    echo: AtomicBool,
+    /// What it answers to a `Hello`. `None`: nothing.
+    offers: Mutex<Option<Features>>,
+    /// The control messages the client sent.
+    controls: Mutex<Vec<Control>>,
 }
 
 /// When (the read number), into which queue, and what.
@@ -1753,6 +1769,9 @@ impl FloodNet {
             burst: Mutex::new(None),
             burst_opened: AtomicU64::new(0),
             inits: Mutex::new(Vec::new()),
+            echo: AtomicBool::new(false),
+            offers: Mutex::new(None),
+            controls: Mutex::new(Vec::new()),
         }))
     }
 
@@ -1807,22 +1826,37 @@ impl FloodNet {
 
     /// Seals `packet` as the server would, with `flags`. The caller makes it ready.
     fn seal(&self, flags: Flags, packet: &[u8]) -> Vec<u8> {
+        self.seal_kind(Kind::Data, flags, packet)
+    }
+
+    fn seal_kind(&self, kind: Kind, flags: Flags, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let session = self.0.session.lock().expect("lock");
         let sealer = session.as_ref().expect("a session").sealer();
-        sealer.seal_flagged(Kind::Data, 0, flags, packet, &mut out).expect("seal");
+        sealer.seal_flagged(kind, 0, flags, payload, &mut out).expect("seal");
         out
     }
 
     /// Seals `control` as the server would and makes it ready at once.
     fn push_control(&self, control: &Control) {
+        self.push_raw(vec![self.seal_control(control)]);
+    }
+
+    fn seal_control(&self, control: &Control) -> Vec<u8> {
         let mut payload = Vec::new();
         control.encode(&mut payload);
-        let mut out = Vec::new();
-        let mut session = self.0.session.lock().expect("lock");
-        session.as_mut().expect("a session").seal(Kind::Control, 0, &payload, &mut out).expect("seal");
-        drop(session);
-        self.push_raw(vec![out]);
+        self.seal_kind(Kind::Control, Flags::NONE, &payload)
+    }
+
+    /// From now on the server answers keep-alives, and a `Hello` with `offers`.
+    fn serve(&self, offers: Option<Features>) {
+        self.0.echo.store(true, Ordering::SeqCst);
+        *self.0.offers.lock().expect("lock") = offers;
+    }
+
+    /// The control messages the client sent since the last call.
+    fn take_controls(&self) -> Vec<Control> {
+        std::mem::take(&mut *self.0.controls.lock().expect("lock"))
     }
 
     /// Datagrams not read yet.
@@ -1832,6 +1866,14 @@ impl FloodNet {
 }
 
 impl FloodState {
+    /// What `datagram` of the client holds, if the session of now opens it.
+    fn open(&self, datagram: &[u8]) -> Option<Vec<u8>> {
+        let mut plain = Vec::new();
+        let mut session = self.session.lock().expect("lock");
+        session.as_mut()?.open(datagram, &mut plain).ok()?;
+        Some(plain)
+    }
+
     fn next(&self) -> Option<Vec<u8>> {
         let d = self.queue.lock().expect("lock").pop_front()?;
         let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1882,6 +1924,22 @@ impl PathSocket for FloodSocket {
                 {
                     let opened = s.counters.down() / DOWN_LEN;
                     s.uploads.lock().expect("lock").push((seq_of(&plain), opened));
+                }
+            }
+            Kind::Keepalive if s.echo.load(Ordering::SeqCst) => {
+                if let Some(plain) = s.open(datagram) {
+                    let net = FloodNet(s.clone());
+                    net.push_raw(vec![net.seal_kind(Kind::Keepalive, Flags::NONE, &plain)]);
+                }
+            }
+            Kind::Control => {
+                if let Some(plain) = s.open(datagram) {
+                    let control = Control::decode(&plain).expect("a control message");
+                    let offers = *s.offers.lock().expect("lock");
+                    if let (Control::Hello { .. }, Some(features)) = (&control, offers) {
+                        FloodNet(s.clone()).push_control(&Control::Hello { features });
+                    }
+                    s.controls.lock().expect("lock").push(control);
                 }
             }
             _ => {}
@@ -1955,6 +2013,54 @@ impl FloodRig {
             tokio::task::yield_now().await;
         }
         cond(self)
+    }
+
+    fn features(&self) -> Option<Features> {
+        match self.client.state() {
+            TunnelState::Up { features, .. } => Some(features),
+            _ => None,
+        }
+    }
+
+    /// Lets `time` pass, 50 ms at a time.
+    async fn run_for(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// Lets time pass until the client makes a new session. It took the answer already.
+    async fn next_session(&self) {
+        let before = self.net.inits().len();
+        for _ in 0..130 * 20 {
+            self.run_for(Duration::from_millis(50)).await;
+            if self.net.inits().len() > before {
+                return;
+            }
+        }
+        panic!("no new session");
+    }
+
+    /// Bonded downloads for half a second. Returns for each path report the client sent about
+    /// them whether it has times.
+    async fn reports_with_times(&self) -> Vec<bool> {
+        self.net.take_controls();
+        for seq in 0..10 {
+            self.net.push_raw(vec![self.net.seal(Flags::BONDED, &flow_down(seq, 200))]);
+            self.run_for(Duration::from_millis(50)).await;
+        }
+        let sent = self.net.take_controls();
+        sent.iter()
+            .filter_map(|c| match c {
+                Control::PathReport(_) => Some(false),
+                Control::TimedReport(_) => Some(true),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Waits until the client has handled every datagram.
@@ -2393,10 +2499,10 @@ fn listing(name: &'static str) -> ClientOptions {
 }
 
 impl Rig {
-    /// Up on home with the 0.8 features, and every path has its round-trip time.
+    /// Up on home with the 0.9 features, and every path has its round-trip time.
     async fn ready(&mut self) {
         self.wait_up_on("home", 2 * SEC).await;
-        self.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+        self.wait_until(SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
         self.run_for(2 * SEC, Duration::from_millis(50)).await;
     }
 
@@ -2470,19 +2576,19 @@ async fn the_features_are_known_only_once_the_hello_settles() {
     }
     assert!(r.net.handshakes() > handshakes, "a rekey happened");
 
-    // A 0.8 server: known with its answer.
+    // A 0.9 server: known with its answer.
     let mut r = Rig::new().await;
     r.wait_up_on("home", 2 * SEC).await;
     let took = r.wait_until(SEC, |r| r.features_known() == Some(true)).await.expect("settled");
     assert!(took < SEC / 2, "settled after {took:?}");
-    assert_eq!(r.features(), Some(Features::ALL_08));
+    assert_eq!(r.features(), Some(Features::ALL_09));
 }
 
 #[tokio::test(start_paused = true)]
 async fn hello_answer_turns_features_on() {
     let mut r = Rig::new().await;
     r.wait_up_on("home", 2 * SEC).await;
-    let took = r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    let took = r.wait_until(SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     assert!(took < SEC / 2, "features after {took:?}");
     r.run_for(5 * SEC, Duration::from_millis(50)).await;
     assert_eq!(r.net.sent(HOME, Kind::Control), 1, "one Hello, answered at once");
@@ -2494,7 +2600,7 @@ async fn hello_answer_turns_features_on() {
     let start = Instant::now();
     while start.elapsed() < 120 * SEC {
         r.step(Duration::from_millis(50)).await;
-        assert_eq!(r.features(), Some(Features::ALL_08), "{:?}", r.state());
+        assert_eq!(r.features(), Some(Features::ALL_09), "{:?}", r.state());
     }
     assert_eq!(r.net.handshakes(), handshakes + 1, "one rekey");
     let hellos = r.net.sent_of(HOME, Kind::Control);
@@ -2616,7 +2722,7 @@ async fn a_game_that_never_pauses_still_gets_copies_when_the_first_keepalive_was
     // Home's keep-alives are lost from the start; the phone's are answered.
     r.net.lose_kind_on(HOME, Kind::Keepalive, true);
     r.wait_up_on("home", 2 * SEC).await;
-    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     r.device_packets().await;
     r.adapter_packets();
     let copies = |r: &Rig, ip| {
@@ -2838,7 +2944,7 @@ async fn a_queue_on_the_phone_keeps_it_in_bonding_but_a_slow_line_leaves() {
 async fn a_server_back_as_0_7_after_no_path_answers_turns_features_off() {
     let mut r = Rig::new().await;
     r.ready().await;
-    assert_eq!(r.features(), Some(Features::ALL_08));
+    assert_eq!(r.features(), Some(Features::ALL_09));
     // The server restarts as 0.7: no path answers, and the new handshake is a full one.
     r.restart_server().await;
     r.net.lose_kind(Kind::Control);
@@ -2954,7 +3060,7 @@ async fn a_control_message_before_the_hello_answer_is_dropped_unopened() {
         other => panic!("{other:?}"),
     };
     assert_eq!(features(&r), Features(0));
-    r.net.push_control(&Control::PathReport(vec![linkfuse_wire::control::ReportEntry {
+    r.net.push_control(&Control::PathReport(vec![ReportEntry {
         path: 0,
         bytes: 1,
         packets: 1,
@@ -3011,7 +3117,7 @@ async fn priority_on_offers_the_priority_feature() {
     let options = ClientOptions { priority: false, ..ClientOptions::default() };
     let mut r = Rig::build_with(true, options, false).await;
     r.wait_up_on("home", 2 * SEC).await;
-    let want = Features::ALL_08.without(Features::PRIORITY);
+    let want = Features::ALL_09.without(Features::PRIORITY);
     r.wait_until(SEC, |r| r.features() == Some(want)).await.expect("the features without priority");
 }
 
@@ -3122,7 +3228,7 @@ async fn a_restarted_server_brings_no_false_download_rise() {
     let handshakes = r.net.handshakes();
     assert!(r.both_ways(2, 5 * SEC).await, "{:?}", r.state());
     assert!(r.net.handshakes() > handshakes, "a new handshake");
-    r.wait_until(10 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("features back");
+    r.wait_until(10 * SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("features back");
     r.run_for(SEC, Duration::from_millis(50)).await;
     let before = r.reports().len();
     r.plain_download(2 * SEC, 4).await;
@@ -3189,7 +3295,7 @@ async fn a_restarted_client_replaces_the_plan_of_the_one_before() {
     r.net.drop_link(HOME, true);
     r.restart_client(ClientOptions::default());
     r.wait_up_on("phone", 20 * SEC).await;
-    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     let down = r.bonded_both_ways(1000, 1000).await;
     assert!(down >= 950, "{down} of 1,000 bonded downloads arrived; plans {:?}", r.plans());
     assert_eq!(r.plans().first(), Some(&Vec::new()), "the first plan is sent though it is empty");
@@ -3209,7 +3315,7 @@ async fn a_full_handshake_sends_the_plan_again_also_when_it_is_empty() {
     r.wait_until(60 * SEC, |r| r.net.last_transport_session() != session).await.expect("a new session");
     r.net.lose_kind_on(PHONE, Kind::Keepalive, false);
     r.wait_up_on("phone", 5 * SEC).await;
-    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(5 * SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     let down = r.bonded_both_ways(1000, 1000).await;
     assert!(down >= 950, "{down} of 1,000 bonded downloads arrived; plans {:?}", &r.plans()[before..]);
     assert_eq!(r.plans().get(before), Some(&Vec::new()), "the first plan is sent though it is empty");
@@ -3241,7 +3347,7 @@ async fn a_server_back_as_0_7_just_before_a_rekey_turns_features_off() {
     r.net.lose_kind(Kind::Control);
     r.wait_until(5 * SEC, |r| r.net.handshakes() > handshakes).await.expect("a rekey");
     r.step(Duration::from_millis(50)).await;
-    assert_eq!(r.features(), Some(Features::ALL_08), "a rekey keeps them while the Hello is asked");
+    assert_eq!(r.features(), Some(Features::ALL_09), "a rekey keeps them while the Hello is asked");
     r.wait_until(8 * SEC, |r| r.features() == Some(Features(0))).await.expect("features off");
     assert_eq!(r.features_known(), Some(true), "settled: the window says the server lacks them");
     let from = Instant::now();
@@ -3264,10 +3370,10 @@ async fn lost_answers_at_a_rekey_do_not_switch_the_features_off() {
     r.net.lose_kind_on(HOME, Kind::Control, true);
     r.wait_until(125 * SEC, |r| r.net.handshakes() > handshakes).await.expect("a rekey");
     r.run_for(Duration::from_millis(3500), Duration::from_millis(50)).await;
-    assert_eq!(r.features(), Some(Features::ALL_08));
+    assert_eq!(r.features(), Some(Features::ALL_09));
     r.net.lose_kind_on(HOME, Kind::Control, false);
     r.run_for(10 * SEC, Duration::from_millis(50)).await;
-    assert_eq!(r.features(), Some(Features::ALL_08), "the last try was answered");
+    assert_eq!(r.features(), Some(Features::ALL_09), "the last try was answered");
     assert!(r.bonded_both_ways(0, 100).await >= 95);
 }
 
@@ -3289,7 +3395,7 @@ async fn a_server_that_answers_hello_late_turns_features_on() {
     assert_eq!(r.features_known(), Some(true));
     let last = r.net.sent_of(HOME, Kind::Control).last().expect("a Hello").at;
     r.net.lose_kind_on(HOME, Kind::Control, false);
-    r.wait_until(31 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(31 * SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     assert!(last.elapsed() <= 31 * SEC + SEC / 10, "{:?}", last.elapsed());
     assert_eq!(r.net.handshakes(), 1, "without a new handshake");
     // Answered: asked no more.
@@ -3358,7 +3464,7 @@ async fn an_answer_to_an_earlier_sessions_hello_is_ignored() {
     // The new session's own answer counts.
     r.net.hold_kind(Kind::Keepalive, false);
     r.net.hold_kind(Kind::Control, false);
-    r.wait_until(40 * SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(40 * SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3628,7 +3734,7 @@ async fn a_capped_phone_that_is_the_active_path_keeps_10_checks_a_second() {
     r.phone.set_data_cap(Some(1 << 30));
     r.wait_up_on("phone", 2 * SEC).await;
     r.home.set_data_cap(Some(1 << 30));
-    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_08)).await.expect("the features");
+    r.wait_until(SEC, |r| r.features() == Some(Features::ALL_09)).await.expect("the features");
     r.run_for(2 * SEC, Duration::from_millis(50)).await;
     // The server sends this flow's replies twice. Its copies are held back, and later only
     // those of home get through: traffic flows, and none of it goes over the phone.
@@ -3699,4 +3805,137 @@ async fn one_bonded_packet_from_the_server_on_a_capped_phone_brings_10_checks_a_
     r.net.inject(PHONE, reply);
     r.bonded_load(3 * SEC, 1, 200).await;
     assert_checked_while_carrying(&r, t0, t0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path reports with times (0.9).
+// ---------------------------------------------------------------------------------------------
+
+const NOT_OFFERED: &str = "dropped a timed path report";
+
+fn timed_report() -> Control {
+    let entry = ReportEntry { path: 0, bytes: 1, packets: 1, highest: 0, owd_rise_us: 0 };
+    Control::TimedReport(vec![TimedEntry { entry, span_us: 5 }])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_0_9_server_gets_reports_with_times() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.plain_download(SEC, 4).await;
+    let before = r.reports().len();
+    r.plain_download(2 * SEC, 4).await;
+    let sent = r.client().shared.sent_reports.lock().expect("lock")[before..].to_vec();
+    assert!(sent.len() >= 15, "{} reports", sent.len());
+    let active = r.reports()[before][0].path;
+    for report in &sent {
+        let Control::TimedReport(entries) = report else {
+            panic!("without times: {report:?}");
+        };
+        // A packet each 10 ms, a report each 100 ms.
+        let download = entries.iter().find(|e| e.entry.path == active).expect("the active path");
+        let span = Duration::from_micros(u64::from(download.span_us));
+        assert!(near(span, Duration::from_millis(100), Duration::from_millis(20)), "{report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_0_8_server_gets_reports_without_times() {
+    let log = crate::testlog::record();
+    let r = FloodRig::up().await;
+    r.net.serve(Some(Features::ALL_08));
+    r.run_for(2 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
+    // It never offered them, so one from it is dropped.
+    r.net.push_control(&timed_report());
+    r.all_read().await;
+    assert_eq!(log.matching(tracing::Level::DEBUG, NOT_OFFERED).len(), 1);
+}
+
+/// After a rekey the server may be another version. Reports with times go out again only once
+/// it has offered them in the new session, however long that takes.
+#[tokio::test(start_paused = true)]
+async fn a_rekey_asks_again_before_reports_with_times() {
+    let log = crate::testlog::record();
+    let r = FloodRig::up().await;
+    r.net.serve(Some(Features::ALL_09));
+    r.run_for(2 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_09));
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| timed), "{reports:?}");
+    r.net.push_control(&timed_report());
+    r.all_read().await;
+    assert_eq!(log.matching(tracing::Level::DEBUG, NOT_OFFERED).len(), 0, "a 0.9 server may send it");
+
+    // Every answer of the new session is lost. The bonded downloads show that the server has
+    // the Hello, so the features stay.
+    r.net.serve(None);
+    r.next_session().await;
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
+    r.run_for(10 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_09));
+    // The client still asks.
+    r.net.serve(Some(Features::ALL_09));
+    r.run_for(31 * SEC).await;
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| timed), "{reports:?}");
+
+    // The server comes back as 0.8 just before the next rekey.
+    r.net.serve(Some(Features::ALL_08));
+    r.next_session().await;
+    r.run_for(SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
+    r.net.push_control(&timed_report());
+    r.all_read().await;
+    assert_eq!(log.matching(tracing::Level::DEBUG, NOT_OFFERED).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_restarts_as_0_8_gets_reports_without_times() {
+    let r = FloodRig::up().await;
+    r.net.serve(Some(Features::ALL_09));
+    r.run_for(2 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_09));
+    // No keep-alive is answered for a while: the next handshake is a full one.
+    r.net.serve(Some(Features::ALL_08));
+    r.net.0.echo.store(false, Ordering::SeqCst);
+    r.next_session().await;
+    r.net.0.echo.store(true, Ordering::SeqCst);
+    r.run_for(2 * SEC).await;
+    assert_eq!(r.features(), Some(Features::ALL_08));
+    let reports = r.reports_with_times().await;
+    assert!(reports.len() >= 3 && reports.iter().all(|&timed| !timed), "{reports:?}");
+}
+
+/// What comes just before the server's Hello takes counters too. A bonded packet after it never
+/// waits for them.
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_for_what_came_before_the_hello() {
+    for kind in [Kind::Keepalive, Kind::Data] {
+        let mut r = FloodRig::up_with(2, 1024).await;
+        let net = r.net.clone();
+        let first = net.seal_kind(Kind::Keepalive, Flags::NONE, &[]);
+        let hello = net.seal_control(&Control::Hello { features: Features::ALL_08 });
+        let payload = if kind == Kind::Data { flow_down(0, 200) } else { Vec::new() };
+        let second = net.seal_kind(kind, Flags::NONE, &payload);
+        // The other path is faster: the second one overtakes the Hello, and the first one is
+        // the last of them.
+        for d in [second, hello, first] {
+            net.push_raw(vec![d]);
+            r.all_read().await;
+        }
+        assert_eq!(r.features(), Some(Features::ALL_08));
+        while r.adapter.try_recv().is_ok() {}
+        // Bonded data on both paths.
+        for seq in 1..=4 {
+            net.push_raw(vec![net.seal(Flags::BONDED, &flow_down(seq, 200))]);
+            r.all_read().await;
+            assert_eq!(udp_seq(&r.adapter.try_recv().expect("not held")), seq, "after {kind:?}");
+        }
+    }
 }

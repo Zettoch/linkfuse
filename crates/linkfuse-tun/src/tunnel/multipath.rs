@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use linkfuse_wire::MAX_PATHS;
-use linkfuse_wire::control::{PlanEntry, ReportEntry};
+use linkfuse_wire::control::{PlanEntry, ReportEntry, TimedEntry};
 use linkfuse_wire::frame::HEADER_LEN;
 use linkfuse_wire::multipath::{MAX_HELD, MAX_HOLD, ReorderBuffer};
 use linkfuse_wire::session::{Opened, TAG_LEN};
@@ -130,6 +130,10 @@ struct PathCount {
     packets: u32,
     /// The highest counter so far.
     highest: u64,
+    /// When the last one came.
+    last: Instant,
+    /// `last` at the last report. `None` before the first.
+    reported: Option<Instant>,
 }
 
 /// A delivered copy: its counter, what identifies its bytes, and the paths it was counted on.
@@ -155,7 +159,7 @@ impl SeenCopy {
 }
 
 /// What each path received from the server in the current session, for the download reports
-/// (`ReportEntry`). Every authenticated datagram counts, of any kind; a copy counts on the
+/// (`TimedEntry`). Every authenticated datagram counts, of any kind; a copy counts on the
 /// path it arrived on, the second one too.
 #[derive(Debug, Default)]
 pub(crate) struct DownCounts {
@@ -180,8 +184,8 @@ impl DownCounts {
         }
     }
 
-    /// Counts a datagram of `len` bytes with `counter`, of `session`, received on `path`.
-    pub(crate) fn count(&mut self, session: u32, path: u8, len: usize, counter: u64) {
+    /// Counts a datagram of `len` bytes with `counter`, of `session`, received on `path` at `now`.
+    pub(crate) fn count(&mut self, session: u32, path: u8, len: usize, counter: u64, now: Instant) {
         self.enter(session);
         let i = match self.counts.iter().position(|c| c.path == path) {
             Some(i) => i,
@@ -193,7 +197,14 @@ impl DownCounts {
                         self.counts.remove(oldest);
                     }
                 }
-                self.counts.push(PathCount { path, bytes: 0, packets: 0, highest: 0 });
+                self.counts.push(PathCount {
+                    path,
+                    bytes: 0,
+                    packets: 0,
+                    highest: 0,
+                    last: now,
+                    reported: None,
+                });
                 self.counts.len() - 1
             }
         };
@@ -201,6 +212,7 @@ impl DownCounts {
         c.bytes = c.bytes.saturating_add(len as u64);
         c.packets = c.packets.wrapping_add(1);
         c.highest = c.highest.max(counter);
+        c.last = now;
     }
 
     /// Remembers a delivered copy (already counted on `path`), so its second copy is counted.
@@ -216,7 +228,14 @@ impl DownCounts {
 
     /// A datagram the replay window refused: when it is the second copy of a delivered copy of
     /// `session`, it counts on `path`, the path it came on. Once per path.
-    pub(crate) fn count_second_copy(&mut self, session: u32, counter: u64, datagram: &[u8], path: u8) {
+    pub(crate) fn count_second_copy(
+        &mut self,
+        session: u32,
+        counter: u64,
+        datagram: &[u8],
+        path: u8,
+        now: Instant,
+    ) {
         if self.session != Some(session) {
             return;
         }
@@ -233,20 +252,27 @@ impl DownCounts {
             return;
         };
         *free = Some(path);
-        self.count(session, path, datagram.len(), counter);
+        self.count(session, path, datagram.len(), counter, now);
     }
 
     /// The report about every counted path, with `rise(path)` as its delay rise. The byte
-    /// counts start again at 0.
-    pub(crate) fn take_report(&mut self, rise: impl Fn(u8) -> u32) -> Vec<ReportEntry> {
+    /// counts and the times start again at 0.
+    pub(crate) fn take_report(&mut self, rise: impl Fn(u8) -> u32) -> Vec<TimedEntry> {
         self.counts
             .iter_mut()
-            .map(|c| ReportEntry {
-                path: c.path,
-                bytes: std::mem::take(&mut c.bytes),
-                packets: c.packets,
-                highest: c.highest,
-                owd_rise_us: rise(c.path),
+            .map(|c| {
+                let before = c.reported.replace(c.last);
+                let span = before.map_or(Duration::ZERO, |t| c.last.saturating_duration_since(t));
+                TimedEntry {
+                    entry: ReportEntry {
+                        path: c.path,
+                        bytes: std::mem::take(&mut c.bytes),
+                        packets: c.packets,
+                        highest: c.highest,
+                        owd_rise_us: rise(c.path),
+                    },
+                    span_us: u32::try_from(span.as_micros()).unwrap_or(u32::MAX),
+                }
             })
             .collect()
     }
@@ -533,35 +559,73 @@ mod tests {
     #[test]
     fn down_counts_report_per_path_and_restart_with_a_session() {
         let mut c = DownCounts::default();
-        c.count(7, 0, 100, 1);
-        c.count(7, 1, 50, 2);
-        c.count(7, 0, 100, 3);
-        let r = c.take_report(|p| u32::from(p) * 5);
+        let now = Instant::now();
+        let entries = |c: &mut DownCounts, rise: u32| {
+            let report = c.take_report(|p| u32::from(p) * rise);
+            report.into_iter().map(|e| e.entry).collect::<Vec<_>>()
+        };
+        c.count(7, 0, 100, 1, now);
+        c.count(7, 1, 50, 2, now);
+        c.count(7, 0, 100, 3, now);
+        let r = entries(&mut c, 5);
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].path, r[0].bytes, r[0].packets, r[0].highest, r[0].owd_rise_us), (0, 200, 2, 3, 0));
         assert_eq!((r[1].path, r[1].bytes, r[1].packets, r[1].highest, r[1].owd_rise_us), (1, 50, 1, 2, 5));
         // Bytes per interval, packets and the highest counter for the session.
-        c.count(7, 0, 10, 4);
-        let r = c.take_report(|_| 0);
+        c.count(7, 0, 10, 4, now);
+        let r = entries(&mut c, 0);
         assert_eq!((r[0].bytes, r[0].packets, r[0].highest), (10, 3, 4));
         assert_eq!((r[1].bytes, r[1].packets), (0, 1));
         // A new session starts over.
-        c.count(8, 1, 10, 0);
+        c.count(8, 1, 10, 0, now);
         assert_eq!(c.session(), Some(8));
-        let r = c.take_report(|_| 0);
+        let r = entries(&mut c, 0);
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].path, r[0].packets), (1, 1));
+    }
+
+    /// Each path's time goes from its last datagram in the report before to its last one in
+    /// this report.
+    #[test]
+    fn down_counts_time_each_path() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut c = DownCounts::default();
+        let spans = |c: &mut DownCounts| {
+            c.take_report(|_| 0).iter().map(|e| (e.entry.path, e.span_us)).collect::<Vec<_>>()
+        };
+        c.count(7, 0, 100, 1, at(0));
+        c.count(7, 0, 100, 2, at(20));
+        assert_eq!(spans(&mut c), [(0, 0)], "nothing before it");
+        c.count(7, 0, 100, 3, at(50));
+        c.count(7, 1, 100, 4, at(60));
+        c.count(7, 0, 100, 5, at(115));
+        assert_eq!(spans(&mut c), [(0, 95_000), (1, 0)]);
+        // Nothing came on path 0. Then the time covers both reports, as nothing was counted.
+        c.count(7, 1, 100, 6, at(200));
+        assert_eq!(spans(&mut c), [(0, 0), (1, 140_000)]);
+        // A second copy counts as any other datagram.
+        let d = datagram(7, 60);
+        c.count(7, 1, d.len(), 7, at(210));
+        c.remember_copy(7, &d, 1);
+        c.count_second_copy(7, 7, &d, 0, at(315));
+        assert_eq!(spans(&mut c), [(0, 200_000), (1, 10_000)]);
+        // Longer than the field: the most it holds. A new session starts over.
+        c.count(7, 0, 100, 8, at(5_000_000));
+        assert_eq!(spans(&mut c), [(0, u32::MAX), (1, 0)]);
+        c.count(8, 0, 100, 0, at(5_000_010));
+        assert_eq!(spans(&mut c), [(0, 0)]);
     }
 
     #[test]
     fn down_counts_keep_at_most_max_paths() {
         let mut c = DownCounts::default();
         for path in 0..20u8 {
-            c.count(1, path, 1, u64::from(path));
+            c.count(1, path, 1, u64::from(path), Instant::now());
         }
         let r = c.take_report(|_| 0);
         assert_eq!(r.len(), MAX_PATHS);
-        assert!(r.iter().any(|e| e.path == 19), "the newest path is kept");
+        assert!(r.iter().any(|e| e.entry.path == 19), "the newest path is kept");
     }
 
     fn datagram(counter: u8, len: usize) -> Vec<u8> {
@@ -571,18 +635,19 @@ mod tests {
     #[test]
     fn a_second_copy_counts_once_on_its_own_path() {
         let mut c = DownCounts::default();
+        let now = Instant::now();
         let d = datagram(9, 60);
-        c.count(1, 0, d.len(), 9);
+        c.count(1, 0, d.len(), 9, now);
         c.remember_copy(9, &d, 0);
-        c.count_second_copy(1, 9, &d, 0);
-        c.count_second_copy(1, 9, &d, 1);
-        c.count_second_copy(1, 9, &d, 1);
+        c.count_second_copy(1, 9, &d, 0, now);
+        c.count_second_copy(1, 9, &d, 1, now);
+        c.count_second_copy(1, 9, &d, 1, now);
         let mut other = d.clone();
         other[3] ^= 1;
-        c.count_second_copy(1, 9, &other, 2);
-        c.count_second_copy(2, 9, &d, 3);
+        c.count_second_copy(1, 9, &other, 2, now);
+        c.count_second_copy(2, 9, &d, 3, now);
         let r = c.take_report(|_| 0);
-        let packets: Vec<(u8, u32)> = r.iter().map(|e| (e.path, e.packets)).collect();
+        let packets: Vec<(u8, u32)> = r.iter().map(|e| (e.entry.path, e.entry.packets)).collect();
         assert_eq!(packets, vec![(0, 1), (1, 1)]);
     }
 

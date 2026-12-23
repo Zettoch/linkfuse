@@ -174,7 +174,7 @@ pub(crate) struct Shared {
     pub(crate) sent_plans: Mutex<Vec<Vec<linkfuse_wire::control::PlanEntry>>>,
     /// The path reports sent, for the tests.
     #[cfg(test)]
-    pub(crate) sent_reports: Mutex<Vec<Vec<linkfuse_wire::control::ReportEntry>>>,
+    pub(crate) sent_reports: Mutex<Vec<linkfuse_wire::control::Control>>,
 }
 
 impl Shared {

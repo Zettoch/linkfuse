@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod address;
 mod datapath;
 pub mod dll;
 pub mod dns;
@@ -43,6 +45,10 @@ pub const ADAPTER_NAME: &str = "LinkFuse";
 /// Contains "Wintun", so LinkFuse's own adapter discovery classifies it as virtual and never
 /// uses it as a link.
 pub const ADAPTER_DESCRIPTION: &str = "LinkFuse Wintun adapter";
+/// The virtual adapter's Windows id, always the same. With a new one at each start, Windows takes
+/// it for a new network each time and keeps a profile for every one.
+#[cfg(windows)]
+const ADAPTER_GUID: u128 = 0x097d12a4_c422_46aa_8680_8a74ec5eb310;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SystemError {

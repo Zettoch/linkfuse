@@ -273,6 +273,8 @@ is ignored on purpose.
   listed* and add the site, both `example.com` and `*.example.com`.
 - **"Tunnel unavailable".** Check that the server runs (`systemctl status linkfuse-server`) and
   that UDP port 443 is open at its provider. Everything goes direct meanwhile.
+- **"The tunnel needs the address 198.18.0.1".** Another program with a virtual adapter, such as
+  Clash, uses it. Close that program and restart LinkFuse. Without the tunnel both can run.
 - **"Update your server to use bonding and send twice."** The server is older than 0.8: see
   [Update](server.md#update).
 - **A part of LinkFuse stops.** LinkFuse restarts itself once. If that happens again within 10

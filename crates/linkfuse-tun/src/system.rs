@@ -12,7 +12,7 @@ use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
 use crate::strong_host::{self, CloseOnDrop, HostNotes, Notice, StrongHost};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
 use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
-use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
+use crate::{ADAPTER_DESCRIPTION, ADAPTER_GUID, ADAPTER_NAME, SystemError, address, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
 use linkfuse_core::config::{Ipv6Mode, SystemConfig};
@@ -320,7 +320,20 @@ pub async fn start(
     notes: Option<Arc<dyn HostNotes>>,
 ) -> Result<SystemMode, SystemError> {
     let cfg = table.config().clone();
-    let sys = &cfg.system;
+    let mut sys = cfg.system.clone();
+    let mut moved_for = None;
+    match linkfuse_core::iface::list() {
+        Ok(adapters) => {
+            let chosen = address::choose(&sys, &adapters)?;
+            sys.address = chosen.address;
+            moved_for = chosen.instead_of;
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot check whether the virtual adapter's address is free"),
+    }
+    if let Some(other) = &moved_for {
+        tracing::warn!(address = %sys.address, "{other} is in the way of LinkFuse's usual address; using another one");
+    }
+    let sys = &sys;
 
     // Refuse an address range that overlaps a real link: traffic to it would be ambiguous.
     for l in table.links() {
@@ -331,7 +344,14 @@ pub async fn start(
         }
     }
 
-    let plan = datapath::plan(sys, tunnel);
+    let mut plan = datapath::plan(sys, tunnel);
+    if let (Some(why), Some(other)) = (&mut plan.warning, &moved_for) {
+        *why = format!(
+            "the tunnel needs the address {}, but another network adapter is in the way: {other}. Close the program \
+             it belongs to, then restart LinkFuse. Running without the tunnel",
+            cfg.system.address
+        );
+    }
     if let Some(why) = &plan.warning {
         tracing::warn!("{why}");
     }
@@ -349,6 +369,7 @@ pub async fn start(
     let builder = DeviceBuilder::new()
         .name(ADAPTER_NAME)
         .description(ADAPTER_DESCRIPTION)
+        .device_guid(ADAPTER_GUID)
         .ipv4(sys.address, sys.prefix_len, None)
         .mtu(mtu)
         .wintun_file(dll_str);

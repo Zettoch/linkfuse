@@ -32,6 +32,10 @@ Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a
   LinkFuse keeps such connections alive with small checks: every 30 s, or every 2 minutes on a phone
   or a link with a cap. A dead connection closes within minutes. If your settings file has
   `idle_timeout_secs = 300`, change or remove that line.
+- **LinkFuse makes room for programs that use the same address**, such as Clash. Whole-system mode
+  didn't check whether its address was free. It now takes another one if needed. The tunnel needs
+  the usual address, so it stays off then, and LinkFuse says which adapter is in the way.
+- **Windows sees one LinkFuse network** instead of a new one each time whole-system mode starts.
 
 ## 0.8.2 (2026-12-23)
 

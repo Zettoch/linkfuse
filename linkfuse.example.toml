@@ -68,6 +68,8 @@ data_saver = "backup"
 [system]
 # Whole-system mode (`linkfuse run --system`): address of the LinkFuse virtual adapter.
 # 198.18.0.0/15 is reserved for benchmarking, so it doesn't clash with home/office networks.
+# If another adapter already uses this default, LinkFuse takes a free 198.19.x.1 instead (without
+# the tunnel, which needs 198.18.0.1). An address you set yourself is never changed.
 address = "198.18.0.1"
 prefix_len = 30
 mtu = 1500

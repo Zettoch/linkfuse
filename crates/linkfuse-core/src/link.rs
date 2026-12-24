@@ -161,6 +161,11 @@ impl Link {
         }
     }
 
+    /// Bytes received per second, at the last sample.
+    fn down_bps(&self) -> u64 {
+        self.down_bps.load(Relaxed)
+    }
+
     /// Whether its data or battery is precious: a phone, or a link with a daily cap.
     pub fn is_sparing(&self) -> bool {
         self.phone || self.data_cap().is_some()
@@ -505,6 +510,9 @@ impl Link {
     }
 }
 
+/// A link on standby receives less than this per second: room for the tunnel's keep-alives.
+const STANDBY_BPS: u64 = 2_000;
+
 /// A connection that moved no data for this long is not load (see [`Link::load`]).
 pub const IDLE_AFTER: Duration = Duration::from_secs(2);
 
@@ -848,6 +856,17 @@ impl LinkTable {
     pub fn game_link(&self) -> Option<usize> {
         let id = self.game_link.load(Relaxed);
         (id != NO_LINK).then_some(id)
+    }
+
+    /// Whether `link` is a phone or has a daily cap, works, and carries nothing, while a healthy
+    /// link without either is there. Then the health monitor probes it less often.
+    pub(crate) fn is_on_standby(&self, link: &Link) -> bool {
+        let quiet = link.active() == 0 && link.udp_active() == 0 && link.down_bps() < STANDBY_BPS;
+        link.is_sparing()
+            && quiet
+            && link.is_healthy()
+            && !link.wants_fast_probe()
+            && self.links().iter().any(|l| !l.is_sparing() && l.is_healthy())
     }
 
     /// Choose the lowest, most stable latency link for a latency-sensitive flow (game mode).
@@ -2103,6 +2122,47 @@ data_saver = \"{m}\"")).expect("valid"))
         let phone = t.add_static("phone", LinkKind::Usb, v4, 10);
         phone.set_data_cap(Some(1 << 30));
         (home, phone)
+    }
+
+    #[test]
+    fn a_phone_is_on_standby_only_while_it_is_idle_and_home_is_healthy() {
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        assert!(t.is_on_standby(&phone));
+        assert!(!t.is_on_standby(&home), "a link without a cap never is");
+        // In use: a connection, a UDP flow, or the tunnel's traffic.
+        let connection = phone.begin();
+        assert!(!t.is_on_standby(&phone));
+        drop(connection);
+        let flow = phone.begin_udp();
+        assert!(!t.is_on_standby(&phone));
+        drop(flow);
+        phone.note_down_rate(50_000.0);
+        assert!(!t.is_on_standby(&phone));
+        phone.note_down_rate(400.0);
+        assert!(t.is_on_standby(&phone), "the tunnel's keep-alives don't count");
+        // The phone must be ready as soon as home isn't healthy.
+        degrade(&home);
+        assert!(!t.is_on_standby(&phone));
+        home.record_probe(None, 1);
+        assert!(!t.is_on_standby(&phone));
+    }
+
+    #[test]
+    fn a_troubled_phone_or_one_that_is_alone_is_not_on_standby() {
+        let t = mode("backup");
+        let (_home, phone) = home_and_phone(&t);
+        degrade(&phone);
+        assert!(!t.is_on_standby(&phone));
+        phone.record_probe(None, 1);
+        assert!(!t.is_on_standby(&phone), "down: checked at the normal pace until it is back");
+        phone.mark_pending();
+        assert!(!t.is_on_standby(&phone));
+        // Only a phone and another link with a cap: neither rests.
+        let t = mode("backup");
+        let (home, phone) = home_and_phone(&t);
+        home.set_data_cap(Some(1 << 30));
+        assert!(!t.is_on_standby(&phone) && !t.is_on_standby(&home));
     }
 
     #[test]

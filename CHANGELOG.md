@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-Four fixes for cases where LinkFuse picked the wrong link, or lost an answer.
+Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a connection.
 
 ### Changed
 
+- **An idle phone is checked every 2 minutes instead of every 5 seconds**, to spare its battery and
+  data. This also goes for other links with a daily cap. It only happens while a link without a cap
+  works well. When that one gets trouble, LinkFuse checks the phone at once.
 - **Mobile Hotspot and internet sharing don't work while whole-system mode runs.** With them on,
   connections left over the wrong adapter. LinkFuse puts the Windows setting back when it stops,
   if Windows still shares the internet then. The Overview and the console say when this happens.

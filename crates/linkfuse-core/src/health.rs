@@ -6,6 +6,9 @@
 //!   is noticed in about 0-1 s.
 //! - Each link gets a normal probe every `health.interval_secs` (default 5 s): one TCP connect
 //!   to one target (a handshake, no data), rotating through the targets.
+//! - A phone, or a link with a daily cap, that carries nothing while another link is healthy gets
+//!   one only every 2 minutes, to spare its battery and data. It is probed at once when the
+//!   healthy link isn't any more.
 //! - If a probe fails, a *confirmation* probe runs 1 s later against all targets at once; a
 //!   second failure marks the link down.
 //! - If traffic shows a problem (connections failing, or a link sending without receiving
@@ -32,6 +35,23 @@ const CONFIRM_DELAY: Duration = Duration::from_secs(1);
 /// Delay before the next probe while a link is watched closely (after a failed or slow probe,
 /// see `degraded`).
 const FAST_PROBE: Duration = Duration::from_secs(1);
+
+/// How often a link on standby is probed (see [`LinkTable::is_on_standby`]).
+const STANDBY_PROBE: Duration = Duration::from_secs(120);
+
+/// Whether to start the probe that `due` holds for a link now, and which kind. `last`: when its
+/// last probe ended. A normal probe of a link on `standby` waits longer, but stays due: it starts
+/// as soon as the standby ends.
+fn starts_now(
+    now: Instant,
+    due: Option<(Instant, ProbeKind)>,
+    last: Option<Instant>,
+    standby: bool,
+) -> Option<ProbeKind> {
+    let Some((at, kind)) = due else { return Some(ProbeKind::Normal) };
+    let rests = standby && kind == ProbeKind::Normal && last.is_some_and(|l| now.duration_since(l) < STANDBY_PROBE);
+    (at <= now && !rests).then_some(kind)
+}
 
 /// When to probe a link next, and how, after a probe finished (`ok`) on a link that is now `up`.
 /// `fast`: the link is being watched closely after a bad probe.
@@ -98,8 +118,10 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_refresh = Instant::now();
-        // Per link id: when it's due and which kind of probe; and which probes are running.
+        // Per link id: when it's due and which kind of probe; when its last probe ended; and which
+        // probes are running.
         let mut due: HashMap<usize, (Instant, ProbeKind)> = HashMap::new();
+        let mut ended: HashMap<usize, Instant> = HashMap::new();
         let mut running: HashSet<usize> = HashSet::new();
         let mut probes: JoinSet<(Arc<Link>, ProbeKind, Option<Duration>)> = JoinSet::new();
         let mut rotate = 0usize;
@@ -133,6 +155,7 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
                         next_due(now, interval, rtt.is_some(), kind, link.is_up(), link.wants_fast_probe())
                     };
                     due.insert(link.id, next);
+                    ended.insert(link.id, now);
                 }
             }
 
@@ -154,10 +177,10 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
                 } else if link.is_pending() {
                     ProbeKind::Normal // new or reconnected: probe right away
                 } else {
-                    match due.get(&link.id) {
-                        Some((at, k)) if *at <= now => *k,
-                        None => ProbeKind::Normal,
-                        Some(_) => continue,
+                    let (due, last) = (due.get(&link.id).copied(), ended.get(&link.id).copied());
+                    match starts_now(now, due, last, table.is_on_standby(&link)) {
+                        Some(kind) => kind,
+                        None => continue,
                     }
                 };
                 running.insert(link.id);
@@ -209,6 +232,23 @@ mod tests {
         let start = Instant::now();
         assert!(probe(&lo_link(), &[v6_only], Duration::from_secs(5), true, 0).await.is_none());
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_link_on_standby_is_probed_every_two_minutes_and_at_once_when_that_ends() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let normal = Some((at(5), ProbeKind::Normal));
+        assert_eq!(starts_now(at(5), normal, Some(t0), false), Some(ProbeKind::Normal), "every 5 s, as before");
+        assert_eq!(starts_now(at(4), normal, Some(t0), false), None);
+        assert_eq!(starts_now(at(119), normal, Some(t0), true), None);
+        assert_eq!(starts_now(at(120), normal, Some(t0), true), Some(ProbeKind::Normal));
+        assert_eq!(starts_now(at(60), normal, Some(t0), false), Some(ProbeKind::Normal), "standby ended: at once");
+        // A failed probe is confirmed soon, also on standby.
+        let confirm = Some((at(1), ProbeKind::Confirm));
+        assert_eq!(starts_now(at(1), confirm, Some(t0), true), Some(ProbeKind::Confirm));
+        // Never probed.
+        assert_eq!(starts_now(t0, None, None, true), Some(ProbeKind::Normal));
     }
 
     #[test]

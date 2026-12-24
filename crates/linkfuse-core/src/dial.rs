@@ -91,7 +91,7 @@ pub async fn resolve(target: &Target, timeout: Duration) -> io::Result<Vec<Socke
 pub struct Dialed {
     pub stream: TcpStream,
     pub link: Arc<Link>,
-    /// Keeps the link's active-connection count up while the connection lives.
+    /// Counts the connection on its link while it lives, and notes when it moves data.
     pub guard: ActiveGuard,
 }
 
@@ -187,6 +187,7 @@ impl LinkTable {
                 res = set.join_next() => match res {
                     Some(Ok((link, guard, Ok(stream)))) => {
                         link.record_connect();
+                        guard.connected();
                         let now = std::time::Instant::now();
                         link.record_connect_outcome(now, true);
                         for f in failed.iter().filter(|f| f.id != link.id) {
@@ -390,6 +391,36 @@ mod tests {
         drop(d);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(slow.active(), 0, "the cancelled attempt released its count");
+    }
+
+    /// A link that just died silently has only silent connections, so it looks free and is tried
+    /// first. The race still gets a new connection through.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_link_full_of_silent_connections_does_not_stop_new_ones() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = Target::Addr(listener.local_addr().expect("addr"));
+        let (t, slow, fast) = race_table();
+        let open: Vec<ActiveGuard> = (0..50).map(|_| slow.begin()).collect();
+        for g in &open {
+            g.activity().set_silent_for(Duration::from_secs(3));
+        }
+        let ready = Arc::new(std::sync::Mutex::new(Some(connected_to(&listener).await)));
+        let connector = move |local: IpAddr, _remote: SocketAddr, _timeout: Duration| {
+            let ready = Arc::clone(&ready);
+            async move {
+                if local == DEAD_SOURCE {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "never answers"))
+                } else {
+                    Ok(ready.lock().expect("lock").take().expect("one connect"))
+                }
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let d = t.dial_with(&target, Duration::from_secs(10), connector).await.expect("dial");
+        assert_eq!(d.link.id, fast.id);
+        assert_eq!(start.elapsed(), RACE_DELAY);
+        assert!(d.guard.activity().idle_for().is_some(), "the winner is connected");
     }
 
     #[tokio::test(start_paused = true)]

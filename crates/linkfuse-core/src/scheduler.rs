@@ -7,6 +7,7 @@
 pub struct Candidate {
     pub id: usize,
     pub weight: u32,
+    /// Connections that use the link now (for TCP without the silent ones, see `Link::load`).
     pub active: usize,
     pub eligible: bool,
 }

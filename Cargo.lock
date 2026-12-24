@@ -2083,6 +2083,7 @@ dependencies = [
  "base64",
  "linkfuse-wire",
  "serde",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "toml",

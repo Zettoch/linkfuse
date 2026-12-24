@@ -22,17 +22,18 @@ pub struct ProxyCtx {
     pub limits: Arc<Semaphore>,
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
-    pub idle_timeout: Duration,
+    pub idle: relay::IdleRule,
 }
 
 impl ProxyCtx {
     pub fn from_table(table: Arc<LinkTable>) -> Self {
         let p = &table.config().proxy;
+        let limits = Arc::new(Semaphore::new(p.max_connections));
         Self {
-            limits: Arc::new(Semaphore::new(p.max_connections)),
+            idle: relay::IdleRule::new(p.idle_timeout(), Arc::clone(&limits), p.max_connections),
+            limits,
             connect_timeout: p.connect_timeout(),
             handshake_timeout: p.handshake_timeout(),
-            idle_timeout: p.idle_timeout(),
             table: Arc::clone(&table),
         }
     }

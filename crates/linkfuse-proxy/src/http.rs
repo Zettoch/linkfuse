@@ -262,7 +262,7 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
                 dialed.stream.write_all(&rest).await?;
                 dialed.link.add_up(rest.len() as u64);
             }
-            relay::run(sock, dialed, ctx.idle_timeout).await;
+            relay::run(sock, dialed, &ctx.idle).await;
         }
         Some((head, body_len)) => {
             dialed.stream.write_all(&head).await?;
@@ -273,7 +273,7 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
             if rest.len() > first {
                 tracing::debug!(dropped = rest.len() - first, "discarded bytes after the request body");
             }
-            relay::run_forward(sock, dialed, body_len - first as u64, ctx.idle_timeout).await;
+            relay::run_forward(sock, dialed, body_len - first as u64, &ctx.idle).await;
         }
     }
     Ok(())

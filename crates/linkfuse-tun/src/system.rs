@@ -16,6 +16,7 @@ use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
 use linkfuse_core::config::{Ipv6Mode, SystemConfig};
+use linkfuse_proxy::relay::{IdleRule, MAX_TICK};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -288,6 +289,13 @@ impl std::fmt::Debug for SystemMode {
     }
 }
 
+/// The stack closes a connection that its relay left alone for this long. The relay looks at each
+/// one every [`MAX_TICK`] at most, which starts this over, so silent connections stay open and
+/// [`IdleRule`] decides. It is also how long the stack waits for a program that doesn't finish
+/// closing.
+const STACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const _: () = assert!(MAX_TICK.as_secs() * 4 <= STACK_TIMEOUT.as_secs());
+
 fn adapter_error(e: std::io::Error) -> SystemError {
     let denied = e.kind() == std::io::ErrorKind::PermissionDenied
         || e.raw_os_error() == Some(5) // ERROR_ACCESS_DENIED
@@ -431,15 +439,15 @@ pub async fn start(
     ip_cfg.mtu(mtu).map_err(|e| SystemError::Stack(e.to_string()))?;
     ip_cfg.udp_timeout(sys.udp_idle_timeout());
     let mut tcp_cfg = TcpConfig::default();
-    tcp_cfg.timeout = cfg.proxy.idle_timeout(); // default 60 s would drop quiet SSH/chat sessions
+    tcp_cfg.timeout = STACK_TIMEOUT;
     ip_cfg.with_tcp_config(tcp_cfg);
     let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx));
 
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
-        limits,
         connect_timeout: timeout,
-        idle: cfg.proxy.idle_timeout(),
+        idle: IdleRule::new(cfg.proxy.idle_timeout(), Arc::clone(&limits), cfg.proxy.max_connections),
+        limits,
         udp_idle: sys.udp_idle_timeout(),
         own_net,
         move_back_hold: crate::flows::MOVE_BACK_HOLD,
@@ -1233,7 +1241,7 @@ mod tests {
             table,
             limits: Arc::clone(&limits),
             connect_timeout: std::time::Duration::from_secs(1),
-            idle: std::time::Duration::from_secs(60),
+            idle: IdleRule::new(std::time::Duration::from_secs(60), Arc::clone(&limits), 1),
             udp_idle: std::time::Duration::from_secs(60),
             own_net: (Ipv4Addr::new(198, 18, 0, 0), 30),
             move_back_hold: crate::flows::MOVE_BACK_HOLD,

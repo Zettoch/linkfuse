@@ -24,6 +24,11 @@ Four fixes for cases where LinkFuse picked the wrong link, or lost an answer.
   closed the connection too early, so Windows often threw the answer away.
 - **Whole-system mode no longer cuts off an answer** when a program closes its sending side and then
   waits for it, as `nc` and some backup and database tools do. The program got nothing.
+- **Quiet connections stay open.** LinkFuse closed every connection after 5 minutes without data,
+  for example an SSH window or a chat you left alone. The limit is now 2 hours 4 minutes, and
+  LinkFuse keeps such connections alive with small checks: every 30 s, or every 2 minutes on a phone
+  or a link with a cap. A dead connection closes within minutes. If your settings file has
+  `idle_timeout_secs = 300`, change or remove that line.
 
 ## 0.8.2 (2026-12-23)
 

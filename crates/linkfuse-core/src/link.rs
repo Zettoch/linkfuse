@@ -161,6 +161,11 @@ impl Link {
         }
     }
 
+    /// Whether its data or battery is precious: a phone, or a link with a daily cap.
+    pub fn is_sparing(&self) -> bool {
+        self.phone || self.data_cap().is_some()
+    }
+
     pub fn is_weight_manual(&self) -> bool {
         self.manual_weight.is_some()
     }

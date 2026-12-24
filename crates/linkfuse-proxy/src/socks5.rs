@@ -147,7 +147,7 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), SocksErro
         Ok(dialed) => {
             let bound = dialed.stream.local_addr().ok();
             reply(&mut sock, REP_OK, bound).await?;
-            relay::run(sock, dialed, ctx.idle_timeout).await;
+            relay::run(sock, dialed, &ctx.idle).await;
             Ok(())
         }
         Err(e) => {

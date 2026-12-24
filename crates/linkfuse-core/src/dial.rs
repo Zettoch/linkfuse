@@ -68,6 +68,28 @@ pub async fn connect_from(local: IpAddr, remote: SocketAddr, timeout: Duration) 
     Ok(stream)
 }
 
+/// How often a silent connection is checked with a TCP keep-alive packet. Often enough for home
+/// routers, which forget silent connections after some minutes.
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
+/// The same on a phone or a link with a daily cap: less often, to spare its battery and data.
+const KEEP_ALIVE_SPARING: Duration = Duration::from_secs(120);
+/// The time between checks once one had no answer. Windows gives up after 10, so a line may drop
+/// out for about 2.5 minutes before its silent connections are closed.
+const KEEP_ALIVE_RETRY: Duration = Duration::from_secs(15);
+
+fn keep_alive_every(link: &Link) -> Duration {
+    if link.is_sparing() { KEEP_ALIVE_SPARING } else { KEEP_ALIVE }
+}
+
+/// Lets Windows check the connection while it is silent: routers on the way keep it, and a dead
+/// one is noticed and closed. The checks carry no data and programs don't see them.
+fn keep_alive(stream: &TcpStream, link: &Link) {
+    let checks = socket2::TcpKeepalive::new().with_time(keep_alive_every(link)).with_interval(KEEP_ALIVE_RETRY);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&checks) {
+        tracing::debug!(link = %link.name, error = %e, "cannot switch TCP keep-alive on");
+    }
+}
+
 /// Resolve a target to socket addresses using the system resolver.
 pub async fn resolve(target: &Target, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
     match target {
@@ -188,6 +210,7 @@ impl LinkTable {
                     Some(Ok((link, guard, Ok(stream)))) => {
                         link.record_connect();
                         guard.connected();
+                        keep_alive(&stream, &link);
                         let now = std::time::Instant::now();
                         link.record_connect_outcome(now, true);
                         for f in failed.iter().filter(|f| f.id != link.id) {
@@ -305,8 +328,23 @@ mod tests {
         assert_eq!(d.link.id, link.id);
         assert_eq!(link.active(), 1);
         assert_eq!(link.snapshot().total, 1);
+        assert!(socket2::SockRef::from(&d.stream).keepalive().expect("option"), "a silent connection is kept alive");
         drop(d);
         assert_eq!(link.active(), 0);
+    }
+
+    #[test]
+    fn a_phone_or_a_capped_link_gets_fewer_keep_alives() {
+        let link = |phone| {
+            let mut l = Link::new(0, "x".into(), LinkKind::Ethernet, LinkAddrs::default(), None);
+            l.phone = phone;
+            l
+        };
+        assert_eq!(keep_alive_every(&link(false)), Duration::from_secs(30));
+        assert_eq!(keep_alive_every(&link(true)), Duration::from_secs(120));
+        let capped = link(false);
+        capped.set_data_cap(Some(1));
+        assert_eq!(keep_alive_every(&capped), Duration::from_secs(120));
     }
 
     #[tokio::test]

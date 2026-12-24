@@ -22,6 +22,8 @@ Four fixes for cases where LinkFuse picked the wrong link, or lost an answer.
   5 failed checks in a row are ignored. A link that receives nothing is judged as before.
 - **When a proxy refuses a connection, the program gets the reason.** The SOCKS5 and HTTP proxies
   closed the connection too early, so Windows often threw the answer away.
+- **Whole-system mode no longer cuts off an answer** when a program closes its sending side and then
+  waits for it, as `nc` and some backup and database tools do. The program got nothing.
 
 ## 0.8.2 (2026-12-23)
 

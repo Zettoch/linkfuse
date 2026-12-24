@@ -9,6 +9,7 @@
 //!   game (non-bulk) UDP flows use the lowest, most stable latency link.
 //! - Anything else (ICMP, ...) is dropped.
 
+use crate::pipe::Broken;
 use crate::predial::PreDial;
 use linkfuse_core::config::{DataSaver, Ipv6Mode};
 use linkfuse_core::link::{FlowKind, UdpGuard};
@@ -42,6 +43,8 @@ pub(crate) struct FlowCtx {
     /// Where TCP flows find the connection dialed before their SYN was answered. `None`: each
     /// flow dials itself.
     pub(crate) predial: Option<Arc<PreDial>>,
+    /// Connections that must end with a reset for the program; shared with the stack's pipe.
+    pub(crate) broken: Arc<Broken>,
 }
 
 /// See [`FlowCtx::move_back_hold`].
@@ -78,22 +81,35 @@ pub(crate) fn claim_tcp(
     Some((permit, None))
 }
 
-/// Relay one captured TCP connection to `dst`, over `dialed` (dialed before its SYN was
-/// answered, see [`claim_tcp`]). Without one, it dials itself first.
+/// Relay one captured TCP connection from the program's `src` to `dst`, over `dialed` (dialed
+/// before its SYN was answered, see [`claim_tcp`]). Without one, it dials itself first. If it
+/// doesn't end normally, the program sees that too: a download that broke off isn't whole.
 pub(crate) async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(
-    app: S,
+    mut app: S,
+    src: SocketAddr,
     dst: SocketAddr,
     dialed: Option<Dialed>,
     ctx: &FlowCtx,
 ) {
+    ctx.broken.forget(src, dst);
     let dialed = match dialed {
-        Some(dialed) => dialed,
+        Some(dialed) => Some(dialed),
         None => match ctx.table.dial(&Target::Addr(dst), ctx.connect_timeout).await {
-            Ok(dialed) => dialed,
-            Err(e) => return tracing::debug!(%dst, error = %e, "system-mode TCP connect failed"),
+            Ok(dialed) => Some(dialed),
+            Err(e) => {
+                tracing::debug!(%dst, error = %e, "system-mode TCP connect failed");
+                None
+            }
         },
     };
-    relay::run(app, dialed, &ctx.idle).await;
+    let whole = match dialed {
+        Some(dialed) => relay::run(&mut app, dialed, &ctx.idle).await,
+        None => false,
+    };
+    if !whole {
+        // Before `app` is dropped: that closes the program's side.
+        ctx.broken.add(src, dst, std::time::Instant::now());
+    }
 }
 
 /// How often a UDP flow checks for idleness and for its link going down.
@@ -296,6 +312,9 @@ mod tests {
         assert!(in_net(net, net, 32));
     }
 
+    /// The program's address in these tests.
+    const PROGRAM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 50_000);
+
     fn ctx(policy: DestPolicy) -> FlowCtx {
         let table = Arc::new(LinkTable::new(Config::default()).with_dest_policy(policy));
         table.add_static("lo", LinkKind::Ethernet, LinkAddrs { v4: Some(Ipv4Addr::LOCALHOST), v6: None }, 1);
@@ -308,6 +327,7 @@ mod tests {
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
             predial: None,
+            broken: Arc::default(),
         }
     }
 
@@ -397,6 +417,7 @@ mod tests {
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
             predial: None,
+            broken: Arc::default(),
         };
         (c, a, b)
     }
@@ -484,7 +505,7 @@ mod tests {
         let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
         let (mut app, stack_side) = tokio::io::duplex(4096);
         let table = Arc::clone(&c.table);
-        tokio::spawn(async move { tcp_flow(stack_side, dst, None, &c).await });
+        tokio::spawn(async move { tcp_flow(stack_side, PROGRAM, dst, None, &c).await });
         app.write_all(b"hello").await.expect("write");
         let mut buf = [0u8; 5];
         app.read_exact(&mut buf).await.expect("read");
@@ -540,7 +561,7 @@ mod tests {
             let c = Arc::clone(&c);
             async move {
                 let _permit = permit;
-                tcp_flow(stack_side, dst, dialed, &c).await;
+                tcp_flow(stack_side, src, dst, dialed, &c).await;
             }
         });
         app.write_all(b"hello").await.expect("write");
@@ -681,6 +702,8 @@ mod tests {
         got: Vec<u8>,
         /// The site closed its side.
         closed: bool,
+        /// The connection was reset.
+        reset: bool,
     }
 
     impl Program {
@@ -694,16 +717,17 @@ mod tests {
             let mut tcp_cfg = ipstack::TcpConfig::default();
             tcp_cfg.timeout = stack_timeout;
             ip_cfg.with_tcp_config(tcp_cfg);
-            let mut stack = ipstack::IpStack::new(ip_cfg, crate::pipe::PacketPipe::new(in_rx, out_tx));
+            let broken = Arc::<Broken>::default();
+            let mut stack = ipstack::IpStack::new(ip_cfg, crate::pipe::PacketPipe::new(in_rx, out_tx, Arc::clone(&broken)));
             tokio::spawn(async move {
-                let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+                let c = FlowCtx { broken, ..ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() }) };
                 let c = FlowCtx { idle: relay::IdleRule::new(idle, Arc::clone(&c.limits), 16), ..c };
                 if let Ok(ipstack::IpStackStream::Tcp(app)) = stack.accept().await {
-                    tcp_flow(app, dst, None, &c).await;
+                    tcp_flow(app, PROGRAM, dst, None, &c).await;
                 }
                 std::future::pending::<()>().await; // the stack lives on
             });
-            let mut program = Self { to_stack, from_stack, dst, seq: 1_000, want: 0, got: Vec::new(), closed: false };
+            let mut program = Self { to_stack, from_stack, dst, seq: 1_000, want: 0, got: Vec::new(), closed: false, reset: false };
             program.send(true, false, &[]).await;
             program.receive().await; // SYN-ACK
             program
@@ -727,7 +751,12 @@ mod tests {
             let pkt = tokio::time::timeout(wait, self.from_stack.recv()).await.expect("a packet").expect("open");
             let sliced = etherparse::SlicedPacket::from_ip(&pkt).expect("valid");
             let Some(etherparse::TransportSlice::Tcp(tcp)) = sliced.transport else { panic!("not TCP") };
-            assert!(!tcp.rst(), "reset after {} bytes", self.got.len());
+            if tcp.rst() {
+                // Windows takes a reset only with exactly the next sequence number.
+                assert_eq!(tcp.sequence_number(), self.want);
+                self.reset = true;
+                return;
+            }
             if tcp.syn() {
                 self.want = tcp.sequence_number().wrapping_add(1);
             } else if tcp.sequence_number() == self.want {
@@ -762,9 +791,35 @@ mod tests {
         program.send(false, true, b"question").await;
         while !program.closed {
             program.receive().await;
+            assert!(!program.reset);
         }
         assert_eq!(program.got.len(), ANSWER);
         assert!(program.got.iter().all(|b| *b == 7));
+    }
+
+    // A download that breaks off must not look finished, or the program keeps half a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_the_site_resets_is_reset_for_the_program_too() {
+        const PART: usize = 30_000;
+        for half_closed in [false, true] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let dst = l.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.expect("accept");
+                let mut request = [0u8; 8];
+                s.read_exact(&mut request).await.expect("request");
+                s.write_all(&[7u8; PART]).await.expect("a part of the answer");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                s.set_zero_linger().expect("reset on drop");
+            });
+            let mut program = Program::connect(dst, Duration::from_secs(60), Duration::from_secs(60)).await;
+            program.send(false, half_closed, b"question").await;
+            while !program.reset {
+                program.receive().await;
+                assert!(!program.closed, "a normal end after {} bytes", program.got.len());
+            }
+            assert_eq!(program.got.len(), PART);
+        }
     }
 
     // Only the relay's limit ends a silent connection: each look of the relay (here every 2 s)

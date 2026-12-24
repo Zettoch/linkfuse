@@ -5,7 +5,7 @@ use crate::datapath::{
 };
 use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
-use crate::pipe::PacketPipe;
+use crate::pipe::{Broken, PacketPipe};
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
 use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
@@ -462,7 +462,8 @@ pub async fn start(
     let mut tcp_cfg = TcpConfig::default();
     tcp_cfg.timeout = STACK_TIMEOUT;
     ip_cfg.with_tcp_config(tcp_cfg);
-    let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx));
+    let broken = Arc::<Broken>::default();
+    let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, Arc::clone(&broken)));
 
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
@@ -473,6 +474,7 @@ pub async fn start(
         own_net,
         move_back_hold: crate::flows::MOVE_BACK_HOLD,
         predial: Some(predial),
+        broken,
     });
     let dns_front = path.as_ref().map(|p| Arc::clone(&p.front));
     tasks.spawn("the TCP/IP stack", serve(stack, ctx, dns_front));
@@ -669,7 +671,7 @@ async fn serve(mut stack: IpStack, ctx: Arc<FlowCtx>, dns: Option<Arc<DnsFront>>
                 let ctx = Arc::clone(&ctx);
                 running.spawn(async move {
                     let _permit = permit;
-                    flows::tcp_flow(tcp, dst, dialed, &ctx).await;
+                    flows::tcp_flow(tcp, src, dst, dialed, &ctx).await;
                 });
             }
             IpStackStream::Udp(udp) => {
@@ -1232,7 +1234,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(16);
         let mut ip_cfg = IpStackConfig::default();
         ip_cfg.mtu(1500).expect("mtu");
-        let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx));
+        let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, Arc::default()));
         // The "destination": a local listener. Each dial connects to it.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let remote = listener.local_addr().expect("addr");
@@ -1267,6 +1269,7 @@ mod tests {
             own_net: (Ipv4Addr::new(198, 18, 0, 0), 30),
             move_back_hold: crate::flows::MOVE_BACK_HOLD,
             predial: Some(Arc::clone(&predial)),
+            broken: Arc::default(),
         });
         let serving = tokio::spawn(serve(stack, ctx, None).with_subscriber(log.dispatch()));
         // A packet of the program, from port `port` to the site's port 443.

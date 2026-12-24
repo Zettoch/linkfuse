@@ -27,6 +27,8 @@ Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a
   closed the connection too early, so Windows often threw the answer away.
 - **Whole-system mode no longer cuts off an answer** when a program closes its sending side and then
   waits for it, as `nc` and some backup and database tools do. The program got nothing.
+- **A connection that breaks off is reset for the program too** in whole-system mode, as it would be
+  without LinkFuse. The program was left waiting.
 - **Quiet connections stay open.** LinkFuse closed every connection after 5 minutes without data,
   for example an SSH window or a chat you left alone. The limit is now 2 hours 4 minutes, and
   LinkFuse keeps such connections alive with small checks: every 30 s, or every 2 minutes on a phone

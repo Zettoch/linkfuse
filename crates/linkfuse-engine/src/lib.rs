@@ -25,8 +25,8 @@ use anyhow::{Context, Result, bail};
 use linkfuse_core::backup::{BackupEpisode, BackupEvent};
 use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
-use linkfuse_tun::strong_host::{self, HostNotes, Notice, StrongHost};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
+use linkfuse_tun::strong_host::{self, HostNotes, Notice, StrongHost};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -706,6 +706,7 @@ mod tests {
         assert!(!o.system && o.usage_path.is_none() && o.history_path.is_none() && o.config_path.is_none());
         assert!(o.tunnel_key_path.is_none(), "no tunnel key in tests");
         assert!(o.pairing.is_none(), "no pairing record in tests: the real registry is never read");
+        assert!(o.host_notes.is_none(), "nor written");
         let dir = tmp_dir("options");
         let file = dir.join("linkfuse.toml");
         std::fs::write(&file, "").expect("write");

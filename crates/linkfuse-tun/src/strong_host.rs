@@ -6,11 +6,14 @@
 //! works; in proxy mode everything uses one link. Mobile Hotspot turns forwarding on.
 //!
 //! Whole-system mode turns both off on the adapters it uses ([`StrongHost::check`]) and puts the
-//! old values back when it stops ([`StrongHost::close`]). The change is active-only, so a restart
+//! old values back when it stops ([`StrongHost::close`]). Forwarding comes back only while Windows
+//! still shares the internet: the user may have turned the hotspot off meanwhile, and a PC that
+//! still forwards would let others on its network reach through it. The change is active-only, so a restart
 //! of Windows undoes it too. The old values are also noted outside the process ([`HostNotes`]),
 //! for the next start after a crash. Proxy mode has no administrator rights: it only says so.
 
-use crate::routes::run_netsh;
+use crate::routes::all_at_once;
+use linkfuse_core::hardening::{ToolRun, run_system_tool};
 use linkfuse_core::iface::{self, HostSettings};
 use linkfuse_core::LinkTable;
 use std::io;
@@ -18,7 +21,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often the settings are read again (a hotspot can be turned on at any time).
-pub const CHECK_EVERY: Duration = Duration::from_secs(5);
+pub const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A netsh run still going after this is stopped, so it can't hold up the stop of LinkFuse.
+const NETSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait before trying again to turn off a setting that stayed on.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -71,8 +76,28 @@ impl Notice {
     }
 }
 
-type ReadFn = Box<dyn Fn(&str) -> io::Result<Vec<HostSettings>> + Send>;
-type RunFn = Box<dyn Fn(&[String]) -> io::Result<()> + Send>;
+type ReadFn = Box<dyn Fn(&str) -> io::Result<Vec<HostSettings>> + Send + Sync>;
+type RunFn = Box<dyn Fn(&[String]) -> io::Result<()> + Send + Sync>;
+/// The ids of all adapters that are up, also those LinkFuse doesn't use.
+type AllFn = Box<dyn Fn() -> Vec<String> + Send + Sync>;
+
+fn all_adapters() -> Vec<String> {
+    let found = iface::list().unwrap_or_default();
+    found.into_iter().filter(|i| i.up).filter_map(|i| i.adapter_id).collect()
+}
+
+/// Runs netsh with `args`, without the user's environment variables: other programs can set those.
+fn run_netsh(args: &[String]) -> io::Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let how = ToolRun { timeout: NETSH_TIMEOUT, max_read: 4096, clean_env: true };
+    let out = run_system_tool("netsh.exe", &args, how).map_err(|e| io::Error::other(format!("netsh: {e:?}")))?;
+    if out.success {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    let said: String = said.chars().filter(|c| !c.is_control()).take(300).collect();
+    Err(io::Error::other(format!("netsh {} failed: {}", args.join(" "), said.trim())))
+}
 
 /// Arguments that turn the given settings of interface `if_index` on or off until the next
 /// restart of Windows.
@@ -91,7 +116,7 @@ fn set_args(v6: bool, if_index: u32, weak_send: bool, forwarding: bool, on: bool
     args
 }
 
-/// A setting that stayed on.
+/// What stayed on.
 #[derive(Debug)]
 struct Stuck {
     adapter: Adapter,
@@ -104,6 +129,7 @@ pub struct StrongHost {
     read: ReadFn,
     /// Runs one netsh command; `None`: only warn (proxy mode).
     run: Option<RunFn>,
+    all: AllFn,
     notes: Option<Arc<dyn HostNotes>>,
     /// What was turned off, with the adapter's name (none for a note left by a crash).
     held: Vec<(Option<String>, Note)>,
@@ -122,17 +148,17 @@ impl std::fmt::Debug for StrongHost {
 impl StrongHost {
     /// For whole-system mode: turns the settings off, and keeps the old values in `notes` too.
     pub fn changing(notes: Option<Arc<dyn HostNotes>>) -> Self {
-        Self::with(Box::new(iface::host_settings), Some(Box::new(run_netsh)), notes)
+        Self::with(Box::new(iface::host_settings), Some(Box::new(run_netsh)), Box::new(all_adapters), notes)
     }
 
     /// For proxy mode: changes nothing, only tells the user.
     pub fn warning_only() -> Self {
-        Self::with(Box::new(iface::host_settings), None, None)
+        Self::with(Box::new(iface::host_settings), None, Box::new(all_adapters), None)
     }
 
-    fn with(read: ReadFn, run: Option<RunFn>, notes: Option<Arc<dyn HostNotes>>) -> Self {
+    fn with(read: ReadFn, run: Option<RunFn>, all: AllFn, notes: Option<Arc<dyn HostNotes>>) -> Self {
         let (held, stuck) = (Vec::new(), Vec::new());
-        StrongHost { read, run, notes, held, stuck, notice: Notice::default(), closed: false }
+        StrongHost { read, run, all, notes, held, stuck, notice: Notice::default(), closed: false }
     }
 
     pub fn notice(&self) -> Notice {
@@ -170,25 +196,20 @@ impl StrongHost {
             }
         }
         if self.run.is_none() {
+            // With one adapter there is nothing to pick.
             let text = still_on_text(on.iter().map(|(a, s)| (a.name.as_str(), s)), true);
-            self.tell(text);
+            self.tell(text.filter(|_| adapters.len() > 1));
             return;
         }
         self.forget_gone();
         let mut stuck = Vec::new();
         for (adapter, settings) in on {
             let tried = self.stuck.iter().find(|s| s.adapter.id == adapter.id && s.settings == settings);
-            let retry_at = match tried {
-                Some(s) if now < s.retry_at => Some(s.retry_at),
-                _ => match self.turn_off(&adapter, &settings) {
-                    Ok(()) => None,
-                    Err(e) => {
-                        tracing::warn!(adapter = %adapter.name, error = %e, "can't turn off a setting of the adapter");
-                        Some(now + RETRY_AFTER)
-                    }
-                },
+            let left = match tried {
+                Some(s) if now < s.retry_at => Some((settings, s.retry_at)),
+                _ => self.turn_off(&adapter, &settings).map(|left| (left, now + RETRY_AFTER)),
             };
-            stuck.extend(retry_at.map(|retry_at| Stuck { adapter, settings, retry_at }));
+            stuck.extend(left.map(|(settings, retry_at)| Stuck { adapter, settings, retry_at }));
         }
         self.stuck = stuck;
         let text = self.changed_text();
@@ -202,10 +223,14 @@ impl StrongHost {
         self.notice.set(None);
     }
 
-    /// Turns off what is on in `settings`. The old values are noted first, so a crash right after
-    /// can't lose them.
-    fn turn_off(&mut self, adapter: &Adapter, settings: &HostSettings) -> io::Result<()> {
-        let HostSettings { v6, if_index, weak_send, forwarding } = *settings;
+    /// Turns off what is on in `settings`, and returns what stayed on. The old values are noted
+    /// first, so a crash right after can't lose them.
+    fn turn_off(&mut self, adapter: &Adapter, settings: &HostSettings) -> Option<HostSettings> {
+        let run = self.run.as_ref()?;
+        let v6 = settings.v6;
+        let read_again = || Some((self.read)(&adapter.id).ok()?.into_iter().find(|s| s.v6 == v6));
+        // Once more right before the change: an interface index can go to another adapter.
+        let HostSettings { if_index, weak_send, forwarding, .. } = read_again().flatten()?;
         let at = self.held.iter().position(|(_, n)| n.is_for(&adapter.id, v6)).unwrap_or_else(|| {
             let note = Note { adapter_id: adapter.id.clone(), v6, weak_send: false, forwarding: false };
             self.held.push((None, note));
@@ -215,17 +240,31 @@ impl StrongHost {
         *name = Some(adapter.name.clone());
         note.weak_send |= weak_send;
         note.forwarding |= forwarding;
-        if let Some(notes) = &self.notes
-            && let Err(e) = notes.save(note)
-        {
-            // Still turned off: this process puts it back, and else a restart of Windows does.
-            tracing::warn!(error = %e, "can't note the adapter's settings for after a crash");
+        save_note(self.notes.as_deref(), note);
+        let result = run(&set_args(v6, if_index, weak_send, forwarding, false));
+        // netsh doesn't always report a failure. What can't be read now counts as still on.
+        let after = match read_again() {
+            None => *settings,
+            Some(None) => return None, // the adapter is gone
+            Some(Some(after)) => {
+                // What stayed on is not LinkFuse's to put back.
+                note.weak_send &= !after.weak_send;
+                note.forwarding &= !after.forwarding;
+                after
+            }
+        };
+        if !after.weak_send && !after.forwarding {
+            return None;
         }
-        let Some(run) = &self.run else { return Ok(()) };
-        run(&set_args(v6, if_index, weak_send, forwarding, false))?;
-        // netsh doesn't always report a failure.
-        let still_on = (self.read)(&adapter.id)?.iter().any(|s| s.v6 == v6 && (s.weak_send || s.forwarding));
-        if still_on { Err(io::Error::other("the setting is still on")) } else { Ok(()) }
+        let error = result.err().map_or_else(|| "it is still on".to_string(), |e| e.to_string());
+        tracing::warn!(adapter = %adapter.name, error, "can't turn off a setting of the adapter");
+        if note.weak_send || note.forwarding {
+            save_note(self.notes.as_deref(), note);
+        } else {
+            remove_note(self.notes.as_deref(), note);
+            self.held.remove(at);
+        }
+        Some(after)
     }
 
     /// Forgets the notes of adapters that are gone: Windows starts them with their own settings.
@@ -240,21 +279,44 @@ impl StrongHost {
         });
     }
 
-    /// Turns on again what LinkFuse turned off. What fails stays noted, for the next start.
+    /// Whether Windows shares the internet now: then it forwards on another adapter too, such as
+    /// the hotspot's own one, which LinkFuse doesn't touch.
+    fn is_sharing(&self) -> bool {
+        let untouched = |id: &String| self.held.iter().all(|(_, n)| n.adapter_id != *id);
+        let forwards = |id: String| (self.read)(&id).is_ok_and(|found| found.iter().any(|s| s.forwarding));
+        (self.all)().into_iter().filter(untouched).any(forwards)
+    }
+
+    /// Turns on again what LinkFuse turned off, all at once (forwarding: see the module notes).
+    /// What fails stays noted, for the next start.
     fn restore(&mut self) {
-        let (read, notes) = (&self.read, &self.notes);
         let Some(run) = &self.run else { return };
-        self.held.retain(|(_, note)| {
-            let done = read(&note.adapter_id).and_then(|found| match found.iter().find(|s| s.v6 == note.v6) {
-                Some(s) => run(&set_args(note.v6, s.if_index, note.weak_send, note.forwarding, true)),
-                None => Ok(()),
-            });
-            match &done {
-                Ok(()) => remove_note(notes.as_deref(), note),
-                Err(e) => tracing::warn!(error = %e, "can't put an adapter's setting back; a restart of Windows does"),
+        let shared = self.held.iter().any(|(_, n)| n.forwarding);
+        let sharing = shared && self.is_sharing();
+        if shared && !sharing {
+            tracing::info!("Windows no longer shares the internet, so forwarding stays off");
+        }
+        let results = all_at_once(&self.held, |(_, note)| {
+            // Read now: the interface index may be another one than before.
+            let Some(s) = (self.read)(&note.adapter_id)?.into_iter().find(|s| s.v6 == note.v6) else {
+                return Ok(()); // the adapter is gone
+            };
+            let forwarding = note.forwarding && sharing;
+            if !note.weak_send && !forwarding {
+                return Ok(());
             }
-            done.is_err()
+            run(&set_args(note.v6, s.if_index, note.weak_send, forwarding, true))
         });
+        let held = std::mem::take(&mut self.held);
+        for (kept, result) in held.into_iter().zip(results) {
+            match result {
+                Ok(()) => remove_note(self.notes.as_deref(), &kept.1),
+                Err(e) => {
+                    tracing::warn!(error = %e, "can't put an adapter's setting back; a restart of Windows does");
+                    self.held.push(kept);
+                }
+            }
+        }
     }
 
     /// Shows `text` to the user, and logs it when it is new.
@@ -269,9 +331,7 @@ impl StrongHost {
     /// The text for whole-system mode: what is off, and what could not be turned off.
     fn changed_text(&self) -> Option<String> {
         let off = |pick: fn(&Note) -> bool| {
-            // Not the ones that stayed on: the other text has them.
-            let stayed = |n: &Note| self.stuck.iter().any(|s| n.is_for(&s.adapter.id, s.settings.v6));
-            names(self.held.iter().filter(|(_, n)| pick(n) && !stayed(n)).filter_map(|(name, _)| name.as_deref()))
+            names(self.held.iter().filter(|(_, n)| pick(n)).filter_map(|(name, _)| name.as_deref()))
         };
         let mut parts = Vec::new();
         if let Some(names) = off(|n| n.forwarding) {
@@ -288,6 +348,15 @@ impl StrongHost {
         }
         parts.extend(still_on_text(self.stuck.iter().map(|s| (s.adapter.name.as_str(), &s.settings)), false));
         (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn save_note(notes: Option<&dyn HostNotes>, note: &Note) {
+    if let Some(notes) = notes
+        && let Err(e) = notes.save(note)
+    {
+        // Still turned off: this process puts it back, and else a restart of Windows does.
+        tracing::warn!(error = %e, "can't note the adapter's settings for after a crash");
     }
 }
 
@@ -377,6 +446,8 @@ mod tests {
 
     const A: &str = "AAAAAAAA-0000-4000-8000-000000000001";
     const B: &str = "BBBBBBBB-0000-4000-8000-000000000002";
+    /// The hotspot's own adapter: LinkFuse never uses it.
+    const HOTSPOT: &str = "CCCCCCCC-0000-4000-8000-000000000003";
 
     /// A made-up Windows: adapters with settings, the notes, and everything that was done, in order.
     #[derive(Default)]
@@ -452,8 +523,10 @@ mod tests {
         let (r, w) = (Arc::clone(shared), Arc::clone(shared));
         let read: ReadFn = Box::new(move |id| Ok(pc(&r).settings.get(id).cloned().unwrap_or_default()));
         let run: RunFn = Box::new(move |args| netsh(&mut pc(&w), args));
+        let a = Arc::clone(shared);
+        let all: AllFn = Box::new(move || pc(&a).settings.keys().cloned().collect());
         let notes: Arc<dyn HostNotes> = Arc::new(Notes(Arc::clone(shared)));
-        StrongHost::with(read, changes.then_some(run), changes.then_some(notes))
+        StrongHost::with(read, changes.then_some(run), all, changes.then_some(notes))
     }
 
     fn adapter(name: &str, id: &str) -> Adapter {
@@ -485,7 +558,7 @@ mod tests {
     fn stopping_puts_back_exactly_the_old_values() {
         let six = HostSettings { v6: true, ..v4(6, false, true) };
         let before = [v4(5, true, false), six];
-        let shared = made_up(&[(A, &before)]);
+        let shared = made_up(&[(A, &before), (HOTSPOT, &[v4(20, false, true)])]);
         let mut h = host(&shared, true);
         h.check(&ethernet(), Instant::now());
         assert!(pc(&shared).settings[A].iter().all(|s| !s.weak_send && !s.forwarding));
@@ -506,6 +579,7 @@ mod tests {
         let mut h = host(&shared, true);
         h.check(&ethernet(), Instant::now());
         pc(&shared).settings.insert(A.into(), vec![v4(5, false, true)]); // Mobile Hotspot
+        pc(&shared).settings.insert(HOTSPOT.into(), vec![v4(20, false, true)]);
         h.check(&ethernet(), Instant::now());
         assert_eq!(pc(&shared).settings[A], [v4(5, false, false)]);
         assert_eq!(pc(&shared).notes.len(), 1);
@@ -515,7 +589,7 @@ mod tests {
 
     #[test]
     fn after_a_crash_the_next_start_puts_the_old_values_back() {
-        let shared = made_up(&[(A, &[v4(5, false, true)])]);
+        let shared = made_up(&[(A, &[v4(5, false, true)]), (HOTSPOT, &[v4(20, false, true)])]);
         let mut crashed = host(&shared, true);
         crashed.check(&ethernet(), Instant::now());
         drop(crashed); // without `close`
@@ -570,8 +644,8 @@ mod tests {
             let text = h.notice().get().expect("a notice");
             assert!(text.contains("could not turn it off") && !text.contains("is off while"), "{text}");
             let runs = pc(&shared).log.len();
-            h.check(&ethernet(), start + Duration::from_secs(5));
-            assert_eq!(pc(&shared).log.len(), runs, "not every 5 s");
+            h.check(&ethernet(), start + CHECK_EVERY);
+            assert_eq!(pc(&shared).log.len(), runs, "not at every check");
             assert_eq!(h.notice().get(), Some(text));
             {
                 let mut p = pc(&shared);
@@ -585,13 +659,70 @@ mod tests {
 
     #[test]
     fn without_notes_it_still_works_until_the_stop() {
-        let shared = made_up(&[(A, &[v4(5, false, true)])]);
+        let shared = made_up(&[(A, &[v4(5, true, false)])]);
         pc(&shared).no_notes = true;
         let mut h = host(&shared, true);
         h.check(&ethernet(), Instant::now());
         assert_eq!(pc(&shared).settings[A], [v4(5, false, false)]);
         h.close();
-        assert_eq!(pc(&shared).settings[A], [v4(5, false, true)]);
+        assert_eq!(pc(&shared).settings[A], [v4(5, true, false)]);
+    }
+
+    /// Otherwise the PC would forward, with nothing on screen to turn off.
+    #[test]
+    fn forwarding_stays_off_once_sharing_has_ended() {
+        for crash in [false, true] {
+            let shared = made_up(&[(A, &[v4(5, true, true)]), (HOTSPOT, &[v4(20, false, true)])]);
+            let mut h = host(&shared, true);
+            h.check(&ethernet(), Instant::now());
+            pc(&shared).settings.remove(HOTSPOT); // the user turned the hotspot off
+            if crash {
+                drop(h);
+                host(&shared, true).restore_leftover();
+            } else {
+                h.close();
+            }
+            assert_eq!(pc(&shared).settings[A], [v4(5, true, false)]);
+            assert_eq!(pc(&shared).notes, []);
+        }
+    }
+
+    #[test]
+    fn what_the_user_turned_off_stays_off() {
+        let shared = made_up(&[(A, &[v4(5, true, false)])]);
+        pc(&shared).refuses = true;
+        let mut h = host(&shared, true);
+        h.check(&ethernet(), Instant::now());
+        assert_eq!(pc(&shared).notes, [], "LinkFuse changed nothing");
+        pc(&shared).refuses = false;
+        pc(&shared).settings.insert(A.into(), vec![v4(5, false, false)]); // the user, by hand
+        h.check(&ethernet(), Instant::now());
+        assert_eq!(h.notice().get(), None);
+        h.close();
+        assert_eq!(pc(&shared).settings[A], [v4(5, false, false)]);
+    }
+
+    #[test]
+    fn a_failed_restore_stays_noted_for_the_next_start() {
+        let shared = made_up(&[(A, &[v4(5, true, false)])]);
+        let mut h = host(&shared, true);
+        h.check(&ethernet(), Instant::now());
+        pc(&shared).refuses = true;
+        h.close();
+        assert_eq!(pc(&shared).notes.len(), 1);
+        pc(&shared).refuses = false;
+        host(&shared, true).restore_leftover();
+        assert_eq!(pc(&shared).settings[A], [v4(5, true, false)]);
+        assert_eq!(pc(&shared).notes, []);
+    }
+
+    #[test]
+    fn dropping_the_guard_puts_the_settings_back() {
+        let shared = made_up(&[(A, &[v4(5, true, false)])]);
+        let h = Arc::new(Mutex::new(host(&shared, true)));
+        lock(&h).check(&ethernet(), Instant::now());
+        drop(CloseOnDrop(Arc::clone(&h)));
+        assert_eq!(pc(&shared).settings[A], [v4(5, true, false)]);
     }
 
     #[test]
@@ -602,8 +733,10 @@ mod tests {
         let text = h.notice().get().expect("a notice");
         assert!(text.contains("internet of Ethernet") && text.contains("on for Wi-Fi"), "{text}");
         assert!(text.contains("whole-system mode"), "{text}");
-        pc(&shared).settings.clear();
         h.check(&ethernet(), Instant::now());
+        assert_eq!(h.notice().get(), None, "one adapter: nothing to pick");
+        pc(&shared).settings.clear();
+        h.check(&[adapter("Ethernet", A), adapter("Wi-Fi", B)], Instant::now());
         assert_eq!(h.notice().get(), None, "turned off: nothing to say");
         h.close();
         assert_eq!(pc(&shared).log, Vec::<String>::new());

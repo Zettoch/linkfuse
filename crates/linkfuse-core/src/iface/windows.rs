@@ -2,9 +2,9 @@
 //! `IcmpSendEcho2Ex`, and an adapter's host settings via `GetIpInterfaceEntry` (all iphlpapi).
 //!
 //! One of the six small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
-//! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads what the OS wrote into our own,
-//! correctly sized and aligned buffer, and that buffer stays alive for the whole parse. The ping
-//! is synchronous (no event, no callback), and its ICMP handle is always closed.
+//! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads what the OS wrote
+//! into our own, correctly sized and aligned buffer, and that buffer stays alive for the whole
+//! parse. The ping is synchronous (no event, no callback), and its ICMP handle is always closed.
 #![allow(unsafe_code)]
 
 use super::{
@@ -87,7 +87,8 @@ pub(super) fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSetting
     for (family, v6) in [(AF_INET, false), (AF_INET6, true)] {
         let mut row = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: luid, ..Default::default() };
         // SAFETY: `row` is our own, zeroed but for the family and LUID that say which entry to
-        // read, and alive for the call. Windows only fills it in.
+        // read, and alive for the call. Windows only fills it in; its BOOLEAN fields, `bool` in
+        // the `windows` crate, are documented as TRUE or FALSE (1 or 0).
         let ret = unsafe { GetIpInterfaceEntry(&mut row) };
         if is_gone(ret) {
             continue; // the adapter doesn't have this IP version

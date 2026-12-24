@@ -333,7 +333,8 @@ impl Link {
     /// [`IDLE_AFTER`]. Programs keep many connections open that do nothing; counting those would
     /// send new connections to a slower link.
     pub fn load(&self) -> usize {
-        rd(&self.activities).iter().filter(|a| a.idle_for().is_none_or(|idle| idle < IDLE_AFTER)).count()
+        let now = now_ms();
+        rd(&self.activities).iter().filter(|a| a.idle_at(now).is_none_or(|idle| idle < IDLE_AFTER)).count()
     }
 
     /// Count a TCP connection on this link until the guard is dropped. It counts as connecting
@@ -367,7 +368,8 @@ impl Link {
         self.total.fetch_add(1, Relaxed);
     }
 
-    /// Whether the last probe failed but was set aside, so the link needs another one soon.
+    /// Whether a failed probe was set aside since the last good one, so the link needs another one
+    /// soon.
     pub fn is_set_aside(&self) -> bool {
         self.is_up() && self.set_aside.load(Relaxed) > 0
     }
@@ -523,8 +525,11 @@ impl Activity {
     }
     /// How long the connection has been silent; `None` while it is still connecting.
     pub fn idle_for(&self) -> Option<Duration> {
+        self.idle_at(now_ms())
+    }
+    fn idle_at(&self, now: u64) -> Option<Duration> {
         let last = self.0.load(Relaxed);
-        (last != CONNECTING).then(|| Duration::from_millis(now_ms().saturating_sub(last)))
+        (last != CONNECTING).then(|| Duration::from_millis(now.saturating_sub(last)))
     }
     #[cfg(test)]
     pub(crate) fn set_silent_for(&self, silent: Duration) {
@@ -1186,14 +1191,14 @@ impl LinkTable {
         self.passes(links, false).find_map(|pass| {
             let cands: Vec<Candidate> = links
                 .iter()
-                .map(|l| Candidate {
-                    id: l.id,
-                    weight: l.weight(),
-                    active: match kind {
+                .map(|l| {
+                    let eligible = pass.allows(l, want_v4, want_v6, exclude);
+                    let active = match kind {
+                        _ if !eligible => 0, // not looked at
                         FlowKind::Tcp => l.load(),
                         FlowKind::Udp => l.udp_active(),
-                    },
-                    eligible: pass.allows(l, want_v4, want_v6, exclude),
+                    };
+                    Candidate { id: l.id, weight: l.weight(), active, eligible }
                 })
                 .collect();
             scheduler::choose(&cands, rr).and_then(|id| links.get(id).cloned()).map(|l| (l, pass.saver != Saver::Off))

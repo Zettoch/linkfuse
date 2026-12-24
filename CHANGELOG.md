@@ -7,18 +7,19 @@ Four fixes for cases where LinkFuse picked the wrong link, or lost an answer.
 ### Changed
 
 - **Mobile Hotspot and internet sharing don't work while whole-system mode runs.** With them on,
-  connections left over the wrong adapter. LinkFuse puts the Windows setting back when it stops.
-  The Overview and the console say when this happens. Proxy mode changes nothing and only warns you.
+  connections left over the wrong adapter. LinkFuse puts the Windows setting back when it stops,
+  if Windows still shares the internet then. The Overview and the console say when this happens.
+  Proxy mode changes nothing and only warns you.
 
 ### Fixed
 
 - **Connections stay on the link LinkFuse picked** when an adapter has the Windows settings *weak
-  host send* or *forwarding* on. LinkFuse turns them off while whole-system mode runs, checks every
-  5 seconds, and puts the old values back.
+  host send* or *forwarding* on. LinkFuse turns them off while whole-system mode runs, and checks
+  every second.
 - **Idle connections no longer make a link look busy.** 30 open connections that did nothing could
   send every new connection to a slower link.
 - **A full link is no longer marked down.** While a link receives at least 50 KB per second, up to
-  5 failed checks in a row are ignored. A dead link is still found as fast as before.
+  5 failed checks in a row are ignored. A link that receives nothing is judged as before.
 - **When a proxy refuses a connection, the program gets the reason.** The SOCKS5 and HTTP proxies
   closed the connection too early, so Windows often threw the answer away.
 

@@ -8,8 +8,8 @@ use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
-use crate::strong_host::{self, CloseOnDrop, HostNotes, Notice, StrongHost};
 use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
+use crate::strong_host::{self, CloseOnDrop, HostNotes, Notice, StrongHost};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
 use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, SystemError, dll, v6block};
@@ -105,8 +105,8 @@ impl Drop for Tasks {
     }
 }
 
-/// Running whole-system mode. Dropping it removes the routes, then the adapter's DNS server,
-/// then the adapter.
+/// Running whole-system mode. Dropping it removes the routes, puts the real adapters' settings
+/// back, and removes the adapter's DNS server and the adapter.
 pub struct SystemMode {
     // Field order is drop order: routes first, then the adapters' own settings, the DNS setting,
     // the tasks (aborted), and the adapter last. The tunnel slot is shared with tasks and the engine (as an `Arc`);

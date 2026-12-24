@@ -83,7 +83,7 @@ pub(crate) fn run_netsh(args: &[String]) -> io::Result<()> {
 }
 
 /// Run `run` for every item at the same time (one thread each); results in the items' order.
-fn all_at_once<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn all_at_once<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
     std::thread::scope(|scope| {
         let run = &run;
         let running: Vec<_> = items.iter().map(|item| scope.spawn(move || run(item))).collect();

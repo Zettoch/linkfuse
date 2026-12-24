@@ -233,3 +233,83 @@ async fn http_forward_sends_one_request_with_url_host() {
     );
     assert!(!got.contains("secret"), "pipelined request leaked to the wrong origin");
 }
+
+// ---- Refusals ------------------------------------------------------------------------------
+
+/// Sends `req` to `proxy`, reads only after a short pause (a program is not always waiting for
+/// the answer already), and returns the first `len` bytes of the answer.
+async fn answer_after_a_pause(s: &mut TcpStream, req: &[u8], len: usize) -> std::io::Result<Vec<u8>> {
+    s.write_all(req).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let mut answer = vec![0u8; len];
+    s.read_exact(&mut answer).await?;
+    Ok(answer)
+}
+
+/// A proxy that refuses every loopback destination, so nothing is dialed.
+async fn refusing_proxy(proto: Protocol) -> SocketAddr {
+    let (_t, ctx) = setup_with(Config::default(), DestPolicy::default());
+    bind_and_serve("127.0.0.1:0".parse().expect("addr"), proto, ctx).await.expect("serve")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_socks_command_gets_its_answer() {
+    let proxy = refusing_proxy(Protocol::Socks5).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect");
+    socks_greet(&mut s).await;
+    // UDP ASSOCIATE: refused before its address is read.
+    let rep = answer_after_a_pause(&mut s, &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0], 10).await.expect("the answer arrives");
+    assert_eq!(rep[1], linkfuse_proxy::socks5::REP_CMD_UNSUPPORTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_socks_dial_with_early_data_gets_its_answer() {
+    let proxy = refusing_proxy(Protocol::Socks5).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect");
+    socks_greet(&mut s).await;
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1, 0, 9];
+    req.extend_from_slice(b"data sent before the answer");
+    let rep = answer_after_a_pause(&mut s, &req, 10).await.expect("the answer arrives");
+    assert_eq!(rep[1], linkfuse_proxy::socks5::REP_NOT_ALLOWED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_post_with_a_body_gets_its_answer() {
+    let proxy = refusing_proxy(Protocol::Http).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect");
+    let mut req = b"POST http://127.0.0.1:9/ HTTP/1.1\r\nContent-Length: 20000\r\n\r\n".to_vec();
+    req.resize(req.len() + 20_000, b'x');
+    let rep = answer_after_a_pause(&mut s, &req, 12).await.expect("the answer arrives");
+    assert_eq!(rep, b"HTTP/1.1 403");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_large_headers_get_their_answer() {
+    let proxy = refusing_proxy(Protocol::Http).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect");
+    let req = format!("GET http://127.0.0.1:9/ HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(40_000));
+    let rep = answer_after_a_pause(&mut s, req.as_bytes(), 12).await.expect("the answer arrives");
+    assert_eq!(rep, b"HTTP/1.1 431");
+}
+
+/// The proxy waits for the program to close, but not for ever: its connection slot is free again
+/// after 2 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_never_closes_is_let_go() {
+    let mut cfg = Config::default();
+    cfg.proxy.max_connections = 1;
+    let (_t, ctx) = setup_with(cfg, DestPolicy::default());
+    let limits = Arc::clone(&ctx.limits);
+    let proxy = bind_and_serve("127.0.0.1:0".parse().expect("addr"), Protocol::Socks5, ctx).await.expect("serve");
+    let mut s = TcpStream::connect(proxy).await.expect("connect");
+    socks_greet(&mut s).await;
+    let start = std::time::Instant::now();
+    answer_after_a_pause(&mut s, &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0], 10).await.expect("the answer arrives");
+    assert_eq!(limits.available_permits(), 0, "still waiting for the program to close");
+    while limits.available_permits() == 0 && start.elapsed() < std::time::Duration::from_secs(10) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let took = start.elapsed();
+    assert!(took >= std::time::Duration::from_millis(1900) && took < std::time::Duration::from_secs(5), "took {took:?}");
+    drop(s);
+}

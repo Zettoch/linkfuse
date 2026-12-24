@@ -669,4 +669,91 @@ mod tests {
         assert_eq!((home.udp_active(), phone.udp_active()), (0, 1), "stays on the phone");
         flow.abort();
     }
+
+    /// The program's end of one TCP connection through the stack, driven packet by packet.
+    struct Program {
+        to_stack: tokio::sync::mpsc::Sender<Vec<u8>>,
+        from_stack: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        dst: SocketAddr,
+        seq: u32,
+        /// The next byte expected from the site.
+        want: u32,
+        got: Vec<u8>,
+        /// The site closed its side.
+        closed: bool,
+    }
+
+    impl Program {
+        async fn send(&mut self, syn: bool, fin: bool, data: &[u8]) {
+            let std::net::IpAddr::V4(dst) = self.dst.ip() else { panic!("IPv4 only") };
+            let step = etherparse::PacketBuilder::ipv4([198, 18, 0, 1], dst.octets(), 64)
+                .tcp(50_000, self.dst.port(), self.seq, 64_240);
+            let step = if syn { step.syn() } else { step.ack(self.want) };
+            let step = if fin { step.fin() } else { step };
+            let mut pkt = Vec::new();
+            step.write(&mut pkt, data).expect("build");
+            self.seq = self.seq.wrapping_add(data.len() as u32 + u32::from(syn) + u32::from(fin));
+            self.to_stack.send(pkt).await.expect("to the stack");
+        }
+
+        /// Takes one packet of the site and acknowledges what it brought.
+        async fn receive(&mut self) {
+            let wait = Duration::from_secs(5);
+            let pkt = tokio::time::timeout(wait, self.from_stack.recv()).await.expect("a packet").expect("open");
+            let sliced = etherparse::SlicedPacket::from_ip(&pkt).expect("valid");
+            let Some(etherparse::TransportSlice::Tcp(tcp)) = sliced.transport else { panic!("not TCP") };
+            assert!(!tcp.rst(), "reset after {} bytes", self.got.len());
+            if tcp.syn() {
+                self.want = tcp.sequence_number().wrapping_add(1);
+            } else if tcp.sequence_number() == self.want {
+                self.got.extend_from_slice(tcp.payload());
+                self.want = self.want.wrapping_add(tcp.payload().len() as u32 + u32::from(tcp.fin()));
+                self.closed |= tcp.fin();
+            }
+            if tcp.syn() || tcp.fin() || !tcp.payload().is_empty() {
+                self.send(false, false, &[]).await;
+            }
+        }
+    }
+
+    // A program may close its sending side and then wait for the answer (`nc`, `ssh host cmd <
+    // file`, some database and backup tools). The answer must still arrive whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_still_arrives_after_the_program_closed_its_sending_side() {
+        const ANSWER: usize = 50_000;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dst = l.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.expect("accept");
+            let mut request = Vec::new();
+            s.read_to_end(&mut request).await.expect("the request and its end");
+            assert_eq!(request, b"question");
+            for chunk in vec![7u8; ANSWER].chunks(10_000) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                s.write_all(chunk).await.expect("answer");
+            }
+        });
+        let (to_stack, in_rx) = tokio::sync::mpsc::channel(64);
+        let (out_tx, from_stack) = tokio::sync::mpsc::channel(64);
+        let mut ip_cfg = ipstack::IpStackConfig::default();
+        ip_cfg.mtu(1500).expect("mtu");
+        let mut stack = ipstack::IpStack::new(ip_cfg, crate::pipe::PacketPipe::new(in_rx, out_tx));
+        tokio::spawn(async move {
+            let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+            if let Ok(ipstack::IpStackStream::Tcp(app)) = stack.accept().await {
+                tcp_flow(app, dst, None, &c).await;
+            }
+            std::future::pending::<()>().await; // the stack lives on
+        });
+
+        let mut program = Program { to_stack, from_stack, dst, seq: 1_000, want: 0, got: Vec::new(), closed: false };
+        program.send(true, false, &[]).await;
+        program.receive().await; // SYN-ACK
+        program.send(false, true, b"question").await;
+        while !program.closed {
+            program.receive().await;
+        }
+        assert_eq!(program.got.len(), ANSWER);
+        assert!(program.got.iter().all(|b| *b == 7));
+    }
 }

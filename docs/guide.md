@@ -100,9 +100,10 @@ local network (router, printers) isn't affected. When LinkFuse stops, both are r
 **Mobile Hotspot and internet sharing don't work while whole-system mode runs.** Windows turns on
 *forwarding* to share an adapter's internet. Connections then leave over the wrong adapter, and
 the setting *weak host send* does the same. LinkFuse turns both off on the adapters it uses and
-says so on the Overview. When it stops, it puts the old settings back. After a crash, the next
-start of whole-system mode or a restart of Windows does. Proxy mode changes nothing. It only warns
-you.
+says so on the Overview. When it stops, it puts the old settings back, but forwarding only if
+Windows still shares the internet. After a crash, the next start of whole-system mode or a restart
+of Windows does. If the hotspot doesn't work afterwards, turn it off and on again. Proxy mode
+changes nothing. It only warns you.
 
 **IPv6** (*Settings → Traffic*):
 

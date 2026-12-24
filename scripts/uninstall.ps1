@@ -98,10 +98,20 @@ try {
     try {
         $record = $hklm.OpenSubKey('SOFTWARE\LinkFuse')
         if ($null -ne $record) {
+            # Left only by a LinkFuse that didn't stop cleanly (see docs/guide.md, Mobile Hotspot).
+            $settings = $record.OpenSubKey('HostSettings')
+            $changed = $false
+            if ($null -ne $settings) {
+                $changed = $settings.ValueCount -gt 0
+                $settings.Close()
+            }
             $record.Close()
             $hklm.DeleteSubKeyTree('SOFTWARE\LinkFuse')
             Write-Host '  removed the pairing records (HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse)'
             Write-Host '  (after a new install, each Windows user confirms their pairing again: Settings > Tunnel)'
+            if ($changed) {
+                Write-Host '  Restart Windows if Mobile Hotspot does not work: LinkFuse did not stop cleanly last time.'
+            }
         }
     } finally {
         $hklm.Close()

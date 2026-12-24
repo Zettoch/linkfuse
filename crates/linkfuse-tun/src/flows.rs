@@ -736,15 +736,26 @@ mod tests {
 
         /// A new connection from the same port.
         async fn reconnect(&mut self) {
-            (self.seq, self.closed, self.reset) = (9_000_000, false, false);
+            (self.closed, self.reset) = (false, false);
             self.got.clear();
-            self.send(true, false, &[]).await;
-            // The answer; a last packet of the connection before may come first, as Windows allows.
             let before = self.want;
-            while self.want == before {
-                self.receive().await;
-                assert!(!self.reset);
+            // The stack may still be ending the connection before, and lose the first packet of
+            // this one with it. Windows sends that again after a second, so this does too.
+            for _ in 0..3 {
+                self.seq = 9_000_000;
+                self.send(true, false, &[]).await;
+                // A last packet of the connection before may come first, as Windows allows.
+                let answer = async {
+                    while self.want == before {
+                        self.receive().await;
+                        assert!(!self.reset);
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(1), answer).await.is_ok() {
+                    break;
+                }
             }
+            assert_ne!(self.want, before, "no answer to the new connection");
             self.send(false, false, &[]).await;
         }
 

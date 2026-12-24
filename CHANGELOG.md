@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.3 (not released yet)
 
-Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a connection.
+Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a connection. Only
+the PC needs the update: the server is the same as in 0.8.2.
 
 ### Changed
 

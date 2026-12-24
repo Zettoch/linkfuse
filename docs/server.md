@@ -67,14 +67,14 @@ LinkFuse: they go direct, at full speed.
 
    **A. From a download** (no Rust needed; Ubuntu 22.04 or newer). Take the package for the VM's
    processor from the [Releases](https://github.com/Zettoch/linkfuse/releases) page: `uname -m`
-   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.8.2 on ARM:
+   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.8.3 on ARM:
 
    ```bash
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.2/linkfuse-server-0.8.2-linux-aarch64.tar.gz
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.2/SHA256SUMS
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.3/linkfuse-server-0.8.3-linux-aarch64.tar.gz
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.8.3/SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS &&
-       tar -xzf linkfuse-server-0.8.2-linux-aarch64.tar.gz &&
-       cd linkfuse-server-0.8.2-linux-aarch64 &&
+       tar -xzf linkfuse-server-0.8.3-linux-aarch64.tar.gz &&
+       cd linkfuse-server-0.8.3-linux-aarch64 &&
        sudo bash server-install.sh
    ```
 
@@ -238,6 +238,8 @@ It reinstalls the server (from the source, it rebuilds it first) and restarts it
 from the source to a package, or back, the same way. Check the version with
 `linkfuse-server version` (0.8.1 and newer). The key and the config are kept, so you
 don't pair the PC again.
+
+**From 0.8.2 to 0.8.3.** The server has no changes and needs no update.
 
 **From 0.8.1 to 0.8.2.** Worth it if you use bonding: when a connection dies, bonded uploads now
 stay in order. The install script also checks more, and may refuse a folder it took before (see

@@ -39,16 +39,23 @@ pub struct Broken {
 struct State {
     /// The flow that has each pair now. A program may use a pair again while the relay of the
     /// connection before still runs.
-    flows: HashMap<Pair, u64>,
+    flows: HashMap<Pair, Live>,
     next: u64,
     ended: HashMap<Pair, Ended>,
 }
 
 #[derive(Debug)]
+struct Live {
+    id: u64,
+    /// The stack's last packet, the site's normal end, already left for the program.
+    fin_left: bool,
+}
+
+#[derive(Debug)]
 struct Ended {
     since: Instant,
-    /// The program already got the site's normal end.
-    closed: bool,
+    /// As in [`Live`].
+    fin_left: bool,
 }
 
 /// A TCP connection of a program, while it is relayed.
@@ -62,7 +69,7 @@ pub struct Flow {
 impl Drop for Flow {
     fn drop(&mut self) {
         let mut state = self.broken.state();
-        if state.flows.get(&self.pair) == Some(&self.id) {
+        if state.flows.get(&self.pair).is_some_and(|live| live.id == self.id) {
             state.flows.remove(&self.pair);
         }
     }
@@ -70,18 +77,18 @@ impl Drop for Flow {
 
 impl Flow {
     /// This connection must end with a reset. Call it before the stack's stream is dropped.
-    /// `closed`: the program already got the site's normal end.
-    pub fn broke_off(self, closed: bool) {
+    pub fn broke_off(self) {
         let mut state = self.broken.state();
-        if state.flows.get(&self.pair) != Some(&self.id) {
+        let Some(fin_left) = state.flows.get(&self.pair).filter(|live| live.id == self.id).map(|live| live.fin_left) else {
             return; // The program already uses the pair for a new connection.
-        }
-        state.ended.insert(self.pair, Ended { since: Instant::now(), closed });
+        };
+        state.ended.insert(self.pair, Ended { since: Instant::now(), fin_left });
         drop(state);
-        // The stack has nothing left to send then, and would accept and lose what the program
-        // still sends. This packet fits no open connection: the stack answers it with a bare ACK,
-        // which has the right numbers for a reset.
-        if closed && let Some(pkt) = tcp_packet(self.pair.0, self.pair.1, |tcp| tcp.syn().ack(0), 0) {
+        // Once its last packet left, the stack has nothing more to send, and would accept and lose
+        // what the program still sends. This packet fits no open connection: the stack answers it
+        // with a bare ACK, which has the right numbers for a reset. If it already forgot the
+        // connection, as after a reset of the program, it answers with a reset.
+        if let Some(pkt) = tcp_packet(self.pair.0, self.pair.1, |tcp| tcp.syn().ack(0), 0) {
             let _ = self.broken.to_stack.send(pkt);
         }
     }
@@ -129,16 +136,74 @@ impl Broken {
         state.ended.remove(&pair);
         state.next += 1;
         let id = state.next;
-        state.flows.insert(pair, id);
+        state.flows.insert(pair, Live { id, fin_left: false });
         drop(state);
         Flow { broken: Arc::clone(self), pair, id }
     }
 
-    /// If `pkt` from the stack belongs to a connection that broke off and may end it: the same
-    /// packet as a reset, and the reset that ends the connection in the stack.
-    fn reset(&self, pkt: &[u8]) -> Option<Reset> {
+    /// Sends `pkt` from the stack to the adapter. If it ends a connection that broke off, it goes
+    /// as a reset.
+    fn send(&self, pkt: &[u8], to_adapter: &mpsc::Sender<Vec<u8>>) -> Result<(), TrySendError<Vec<u8>>> {
+        // The lock is held until the packet left, so that `broke_off` knows whether it did.
         let mut state = self.state();
-        if state.ended.is_empty() {
+        let Some((pair, what)) = state.look_at(pkt, self.keep) else {
+            drop(state);
+            return to_adapter.try_send(pkt.to_vec());
+        };
+        match what {
+            What::NewOrGone => {
+                state.ended.remove(&pair);
+                to_adapter.try_send(pkt.to_vec())
+            }
+            What::Fin => {
+                to_adapter.try_send(pkt.to_vec())?;
+                if let Some(live) = state.flows.get_mut(&pair) {
+                    live.fin_left = true;
+                }
+                Ok(())
+            }
+            What::Reset { to_program, to_stack } => {
+                to_adapter.try_send(to_program)?;
+                // Windows doesn't answer a reset, so the stack hears here that the connection is
+                // over. Otherwise it would repeat its last packet for minutes, and a new
+                // connection from the same port would wait for that.
+                state.ended.remove(&pair);
+                let _ = self.to_stack.send(to_stack);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What a packet of the stack means for its connection.
+#[derive(Debug, PartialEq, Eq)]
+enum What {
+    /// The answer to a new connection, or the stack doesn't know the connection any more.
+    NewOrGone,
+    /// The normal end.
+    Fin,
+    /// The connection broke off: the packet as a reset, and the reset that ends the connection in
+    /// the stack.
+    Reset { to_program: Vec<u8>, to_stack: Vec<u8> },
+}
+
+/// The byte with a TCP packet's flags. The stack sends no IPv6 extension headers.
+fn tcp_flags(pkt: &[u8]) -> Option<u8> {
+    let tcp_at = match pkt.first()? >> 4 {
+        4 if *pkt.get(9)? == 6 => usize::from(pkt.first()? & 15) * 4,
+        6 if *pkt.get(6)? == 6 => 40,
+        _ => return None,
+    };
+    pkt.get(tcp_at + 13).copied()
+}
+
+const FIN: u8 = 1;
+
+impl State {
+    /// `None` for all packets that need nothing special.
+    fn look_at(&self, pkt: &[u8], keep: Duration) -> Option<(Pair, What)> {
+        let flags = tcp_flags(pkt)?;
+        if self.ended.is_empty() && flags & FIN == 0 {
             return None;
         }
         let sliced = SlicedPacket::from_ip(pkt).ok()?;
@@ -149,14 +214,16 @@ impl Broken {
             _ => return None,
         };
         let pair = (SocketAddr::new(program, tcp.destination_port()), SocketAddr::new(site, tcp.source_port()));
-        if tcp.syn() {
-            state.ended.remove(&pair); // The answer to a new connection.
-            return None;
+        if tcp.syn() || tcp.rst() {
+            return Some((pair, What::NewOrGone));
         }
-        // The stack closes a connection once the program confirmed all data. So this packet, and
-        // any after it, has exactly the sequence number the program expects next, as a reset needs.
-        let closed = state.ended.get(&pair).filter(|ended| ended.since.elapsed() < self.keep)?.closed;
-        if !tcp.fin() && !(closed && tcp.payload().is_empty()) {
+        let Some(ended) = self.ended.get(&pair).filter(|ended| ended.since.elapsed() < keep) else {
+            return tcp.fin().then_some((pair, What::Fin));
+        };
+        // The stack closes a connection once the program confirmed all data. So its last packet,
+        // and any after it, has exactly the sequence number the program expects next, as a reset
+        // needs.
+        if !tcp.fin() && !(ended.fin_left && tcp.payload().is_empty()) {
             return None;
         }
         let mut header = tcp.to_header();
@@ -172,23 +239,8 @@ impl Broken {
         let mut to_program = pkt.to_vec();
         to_program.get_mut(at..at + header.header_len())?.copy_from_slice(&header.to_bytes());
         let to_stack = tcp_packet(pair.0, pair.1, |tcp| tcp.rst(), tcp.acknowledgment_number())?;
-        Some(Reset { pair, to_program, to_stack })
+        Some((pair, What::Reset { to_program, to_stack }))
     }
-
-    /// The program's reset is on its way. Windows doesn't answer it, so the stack hears here that
-    /// the connection is over. Otherwise it would repeat its last packet for minutes, and a new
-    /// connection from the same port would wait for that.
-    fn done(&self, pair: Pair, to_stack: Vec<u8>) {
-        self.state().ended.remove(&pair);
-        let _ = self.to_stack.send(to_stack);
-    }
-}
-
-#[derive(Debug)]
-struct Reset {
-    pair: Pair,
-    to_program: Vec<u8>,
-    to_stack: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -238,19 +290,9 @@ impl AsyncRead for PacketPipe {
 
 impl AsyncWrite for PacketPipe {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let (pkt, reset) = match self.broken.reset(buf) {
-            Some(Reset { pair, to_program, to_stack }) => (to_program, Some((pair, to_stack))),
-            None => (buf.to_vec(), None),
-        };
-        match self.to_adapter.try_send(pkt) {
-            Ok(()) => {
-                if let Some((pair, to_stack)) = reset {
-                    self.broken.done(pair, to_stack);
-                }
-                Poll::Ready(Ok(buf.len()))
-            }
+        match self.broken.send(buf, &self.to_adapter) {
             // Full: dropped, like a congested router.
-            Err(TrySendError::Full(_)) => Poll::Ready(Ok(buf.len())),
+            Ok(()) | Err(TrySendError::Full(_)) => Poll::Ready(Ok(buf.len())),
             Err(TrySendError::Closed(_)) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
@@ -311,12 +353,29 @@ mod tests {
                 pkt
             };
             let (broken, mut to_stack) = Broken::new(Duration::from_secs(300));
+            let (to_adapter, mut adapter) = mpsc::channel(1);
+            let mut sent = |pkt: &[u8]| {
+                broken.send(pkt, &to_adapter).expect("room");
+                adapter.try_recv().expect("sent")
+            };
+            let (fin, ack) = (packet(50_000, true), packet(50_000, false));
             let flow = broken.flow(program, site);
-            assert!(broken.reset(&packet(50_000, true)).is_none(), "still open");
-            flow.broke_off(false);
-            assert!(broken.reset(&packet(50_000, false)).is_none(), "not its last packet");
-            assert!(broken.reset(&packet(50_001, true)).is_none(), "another connection");
-            let Reset { to_program: reset, to_stack: other, .. } = broken.reset(&packet(50_000, true)).expect("a reset");
+            flow.broke_off();
+            to_stack.try_recv().expect("the question");
+            assert_eq!(sent(&ack), ack, "not its last packet");
+            let another = packet(50_001, true);
+            assert_eq!(sent(&another), another);
+            // While the adapter is behind, nothing left: the stack repeats it.
+            to_adapter.try_send(Vec::new()).expect("fill");
+            assert!(broken.send(&fin, &to_adapter).is_err());
+            assert!(to_stack.try_recv().is_err());
+            adapter.try_recv().expect("empty again");
+            let mut sent = |pkt: &[u8]| {
+                broken.send(pkt, &to_adapter).expect("room");
+                adapter.try_recv().expect("sent")
+            };
+            let reset = sent(&fin);
+            let other = to_stack.try_recv().expect("the stack hears of it");
             // The stack's side: from the program, with the number the stack expects next.
             let sliced = SlicedPacket::from_ip(&other).expect("valid");
             let Some(TransportSlice::Tcp(tcp)) = &sliced.transport else { panic!("not TCP") };
@@ -340,36 +399,34 @@ mod tests {
                 want[tcp_at + at] = reset[tcp_at + at];
             }
             assert_eq!(reset, want);
-            // The stack repeats it until one really left; then it is over.
-            assert!(broken.reset(&packet(50_000, true)).is_some());
-            assert!(to_stack.try_recv().is_err());
-            broken.done((program, site), other.clone());
-            assert_eq!(to_stack.try_recv().expect("the stack hears of it"), other);
-            assert!(broken.reset(&packet(50_000, true)).is_none());
+            assert_eq!(sent(&fin), fin, "used up");
 
-            // After the site's normal end the stack has no last packet left: it is asked for one,
-            // and any without data will do.
-            broken.flow(program, site).broke_off(true);
-            to_stack.try_recv().expect("the question");
-            assert!(broken.reset(&packet(50_000, false)).is_some());
+            // The normal end left before: any packet without data will do.
+            let flow = broken.flow(program, site);
+            assert_eq!(sent(&fin), fin);
+            flow.broke_off();
+            assert_ne!(sent(&ack), ack);
 
             // The program uses the port again: that connection isn't touched.
             let old = broken.flow(program, site);
             let new = broken.flow(program, site);
-            assert!(broken.reset(&packet(50_000, true)).is_none());
-            old.broke_off(false);
-            assert!(broken.reset(&packet(50_000, true)).is_none(), "the old one's relay ended late");
-            new.broke_off(false);
-            assert!(broken.reset(&packet(50_000, true)).is_some());
-            let syn_ack = tcp_packet(site, program, |tcp| tcp.syn().ack(1), 0).expect("build");
-            assert!(broken.reset(&syn_ack).is_none());
-            assert!(broken.reset(&packet(50_000, true)).is_none(), "a new one was answered");
+            old.broke_off();
+            assert_eq!(sent(&fin), fin, "the old one's relay ended late");
+            new.broke_off();
+            assert!(!broken.state().ended.is_empty());
+            for flags in [|tcp: PacketBuilderStep<TcpHeader>| tcp.syn().ack(1), |tcp: PacketBuilderStep<TcpHeader>| tcp.rst()] {
+                let pkt = tcp_packet(site, program, flags, 0).expect("build");
+                broken.flow(program, site).broke_off();
+                assert_eq!(sent(&pkt), pkt);
+                assert!(broken.state().ended.is_empty(), "a new one was answered, or the stack forgot it");
+            }
             assert!(broken.state().flows.is_empty(), "nothing is kept of flows that ended");
 
             // Old ones go.
             let (broken, _to_stack) = Broken::new(Duration::ZERO);
-            broken.flow(program, site).broke_off(false);
-            assert!(broken.reset(&packet(50_000, true)).is_none());
+            broken.flow(program, site).broke_off();
+            broken.send(&fin, &to_adapter).expect("room");
+            assert_eq!(adapter.try_recv().expect("sent"), fin);
             drop(broken.flow(site, program));
             assert!(broken.state().ended.is_empty());
         }

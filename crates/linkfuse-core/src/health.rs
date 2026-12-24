@@ -11,6 +11,9 @@
 //! - If traffic shows a problem (connections failing, or a link sending without receiving
 //!   anything for 2 s: see `rates`), a confirmation probe runs immediately, and a single failure
 //!   marks the link down. A link that dies silently while in use is caught in about 2-4 s.
+//! - A failed probe doesn't count while the link is receiving data: a full link answers too late.
+//!   It is probed again 1 s later. After 5 in a row they count, so a line that carries an old
+//!   download but takes no new connection is still found.
 //! - New and reconnected links are probed at once and carry traffic only after passing.
 
 use crate::dial::connect_from;
@@ -41,6 +44,12 @@ fn next_due(now: Instant, interval: Duration, ok: bool, kind: ProbeKind, up: boo
         // Down (or failed confirmation): keep checking for recovery.
         (false, _, _) => (now + interval, ProbeKind::Normal),
     }
+}
+
+/// When to probe a link next after a failed probe that was set aside, because data was arriving
+/// (see `Link::is_set_aside`).
+fn after_set_aside(now: Instant) -> (Instant, ProbeKind) {
+    (now + CONFIRM_DELAY, ProbeKind::Confirm)
 }
 
 /// Probe a link: time a TCP connect (no data is sent). With `race`, all targets of a family the
@@ -117,7 +126,12 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
                         }
                         None => {}
                     }
-                    let next = next_due(Instant::now(), interval, rtt.is_some(), kind, link.is_up(), link.wants_fast_probe());
+                    let now = Instant::now();
+                    let next = if link.is_set_aside() {
+                        after_set_aside(now)
+                    } else {
+                        next_due(now, interval, rtt.is_some(), kind, link.is_up(), link.wants_fast_probe())
+                    };
                     due.insert(link.id, next);
                 }
             }
@@ -208,5 +222,6 @@ mod tests {
         assert_eq!(next_due(now, every, false, ProbeKind::Normal, true, true), (now + CONFIRM_DELAY, ProbeKind::Confirm));
         // A down link is checked at the normal pace.
         assert_eq!(next_due(now, every, false, ProbeKind::Confirm, false, true), (now + every, ProbeKind::Normal));
+        assert_eq!(after_set_aside(now), (now + CONFIRM_DELAY, ProbeKind::Confirm), "a full link: soon, all targets");
     }
 }

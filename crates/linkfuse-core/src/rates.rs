@@ -142,6 +142,7 @@ pub fn sample(table: &LinkTable, dt_secs: f64) {
         l.set_peak_bps(peak as u64);
         l.set_volume(volume as u64);
         l.note_rate_sample(current, dt_secs);
+        l.note_down_rate(l.take_received() as f64 / dt_secs.max(0.001));
         loads.push(LinkLoad { peak_bps: peak, volume_bytes: volume });
         // Sending but hearing nothing back for a couple of seconds: have it checked now.
         if l.is_up() && l.note_traffic_sample(STALL_SAMPLES) {
@@ -169,6 +170,7 @@ pub fn spawn(table: Arc<LinkTable>) -> JoinHandle<()> {
         // Start counting from now, so traffic before the sampler started isn't one big spike.
         for l in table.links() {
             l.swap_last_bytes(l.total_bytes());
+            l.take_received();
         }
         let mut last = Instant::now();
         loop {
@@ -365,5 +367,29 @@ mod tests {
         s.add_down(5_000_000);
         sample(&t, 1.0);
         assert_eq!(s.weight(), 4);
+    }
+
+    /// Only received data shows that a link works: sent bytes may still wait in Windows.
+    #[test]
+    fn a_download_sets_a_failed_probe_aside_and_an_upload_does_not() {
+        for (down, up, stays) in [(37_500_000, 0, true), (0, 37_500_000, false)] {
+            let t = LinkTable::new(crate::config::Config::default());
+            let v4 = Some(std::net::Ipv4Addr::LOCALHOST);
+            let l = t.add_static("x", crate::iface::LinkKind::Ethernet, crate::link::LinkAddrs { v4, v6: None }, 1);
+            l.add_down(down);
+            l.add_up(up);
+            sample(&t, 1.0);
+            l.record_probe(None, 1);
+            assert_eq!(l.is_up(), stays, "down {down}, up {up}");
+        }
+        // The data stopped before the probe ended.
+        let t = LinkTable::new(crate::config::Config::default());
+        let v4 = Some(std::net::Ipv4Addr::LOCALHOST);
+        let l = t.add_static("x", crate::iface::LinkKind::Ethernet, crate::link::LinkAddrs { v4, v6: None }, 1);
+        l.add_down(37_500_000);
+        sample(&t, 1.0);
+        sample(&t, 1.0);
+        l.record_probe(None, 1);
+        assert!(!l.is_up());
     }
 }

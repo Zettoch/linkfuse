@@ -17,6 +17,11 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 const RTT_UNKNOWN: u32 = u32::MAX;
+/// A link that received at least this much in the last second (bytes/s) works, whatever a probe
+/// says.
+const FULL_LINK_BPS: u64 = 50_000;
+/// How many failed probes in a row are set aside for that.
+const MAX_SET_ASIDE: u32 = 5;
 const NO_CAP: u64 = u64::MAX;
 
 // Lock poisoning only happens if a thread panicked while holding the lock; the data inside
@@ -86,6 +91,11 @@ pub struct Link {
     /// and the decaying peak (bytes/s).
     last_bytes: AtomicU64,
     peak_bps: AtomicU64,
+    /// Bytes received at the last sample, and per second between the last two samples.
+    last_down: AtomicU64,
+    down_bps: AtomicU64,
+    /// Failed probes in a row that were set aside because the link was receiving data.
+    set_aside: AtomicU32,
     /// Decaying amount of data carried (bytes); tells "untried" apart from "slow".
     volume: AtomicU64,
     /// Whether the link is busy (running near its best speed), and the samples that say so;
@@ -137,6 +147,9 @@ impl Link {
             bytes_down: AtomicU64::new(0),
             last_bytes: AtomicU64::new(0),
             peak_bps: AtomicU64::new(0),
+            last_down: AtomicU64::new(0),
+            down_bps: AtomicU64::new(0),
+            set_aside: AtomicU32::new(0),
             volume: AtomicU64::new(0),
             saturation: RwLock::new(Saturation::default()),
             busy: AtomicBool::new(false),
@@ -161,6 +174,7 @@ impl Link {
         self.probed.store(false, Relaxed);
         self.up.store(false, Relaxed);
         self.failures.store(0, Relaxed);
+        self.set_aside.store(0, Relaxed);
         self.suspect.store(false, Relaxed);
     }
     /// Flag the link for an immediate health check. Returns true if it wasn't flagged already.
@@ -216,6 +230,15 @@ impl Link {
     pub(crate) fn swap_last_bytes(&self, total: u64) -> u64 {
         self.last_bytes.swap(total, Relaxed)
     }
+    /// Remember the bytes received so far and return how many came since the last call.
+    pub(crate) fn take_received(&self) -> u64 {
+        let down = self.bytes_down.load(Relaxed);
+        down.saturating_sub(self.last_down.swap(down, Relaxed))
+    }
+    /// Record how fast the link received data in the last second (bytes/s).
+    pub(crate) fn note_down_rate(&self, bps: f64) {
+        self.down_bps.store(bps as u64, Relaxed);
+    }
     pub(crate) fn set_peak_bps(&self, peak_bps: u64) {
         self.peak_bps.store(peak_bps, Relaxed);
     }
@@ -232,6 +255,7 @@ impl Link {
     pub(crate) fn reset_rates(&self) {
         self.set_peak_bps(0);
         self.set_volume(0);
+        self.note_down_rate(0.0);
         *wr(&self.saturation) = Saturation::default();
         self.busy.store(false, Relaxed);
     }
@@ -343,11 +367,30 @@ impl Link {
         self.total.fetch_add(1, Relaxed);
     }
 
-    /// Apply a health probe result. Returns `Some(new_state)` if up/down changed.
+    /// Whether the last probe failed but was set aside, so the link needs another one soon.
+    pub fn is_set_aside(&self) -> bool {
+        self.is_up() && self.set_aside.load(Relaxed) > 0
+    }
+
+    /// Whether to set a failed probe aside: a full link answers too late to pass a probe, but data
+    /// that arrives shows that it works. Only so often in a row, because a line can also carry an
+    /// old download while it takes no new connection.
+    fn sets_failure_aside(&self) -> bool {
+        let working = self.is_up() && self.down_bps.load(Relaxed) >= FULL_LINK_BPS;
+        if !working || self.set_aside.load(Relaxed) >= MAX_SET_ASIDE {
+            return false;
+        }
+        self.set_aside.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// Apply a health probe result. Returns `Some(new_state)` if up/down changed. A failed probe
+    /// on a link that is receiving data changes nothing (see [`Link::is_set_aside`]).
     pub fn record_probe(&self, rtt: Option<Duration>, failures_before_down: u32) -> Option<bool> {
         self.probed.store(true, Relaxed);
         match rtt {
             Some(d) => {
+                self.set_aside.store(0, Relaxed);
                 let ms = u32::try_from(d.as_millis()).unwrap_or(RTT_UNKNOWN - 1).min(RTT_UNKNOWN - 1);
                 self.rtt_ms.store(ms, Relaxed);
                 {
@@ -358,6 +401,10 @@ impl Link {
                 let change = wr(&self.degraded).probe(Instant::now(), Some(d), self.is_busy());
                 self.log_degraded(change);
                 (!self.up.swap(true, Relaxed)).then_some(true)
+            }
+            None if self.sets_failure_aside() => {
+                tracing::debug!(link = %self.name, "check failed while data arrives: the link is full, not down");
+                None
             }
             None => {
                 let f = self.failures.fetch_add(1, Relaxed).saturating_add(1);
@@ -1882,6 +1929,74 @@ data_saver = \"when_full\"").expect("valid"));
         assert!(!l.is_up());
         assert_eq!(l.record_probe(Some(Duration::from_millis(30)), 2), Some(true));
         assert_eq!(l.snapshot().rtt_ms, Some(30));
+    }
+
+    const FULL: f64 = 37_500_000.0; // 300 Mbit/s
+
+    /// A link that received data at `bps` in the last second.
+    fn receiving(bps: f64) -> Link {
+        let l = Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), None);
+        l.note_down_rate(bps);
+        l
+    }
+
+    #[test]
+    fn a_failed_probe_on_a_receiving_link_is_set_aside() {
+        let l = receiving(FULL);
+        for _ in 0..MAX_SET_ASIDE {
+            assert_eq!(l.record_probe(None, 2), None);
+            assert!(l.is_set_aside());
+        }
+        // Not unreliable either: in "backup" mode that would open the phone.
+        assert!(l.is_up() && !l.is_degraded());
+        // Also when traffic asked for the check, where one failure is enough.
+        assert_eq!(receiving(FULL).record_probe(None, 1), None);
+        // From 50 KB/s on.
+        assert_eq!(receiving(50_000.0).record_probe(None, 1), None);
+        assert_eq!(receiving(49_999.0).record_probe(None, 1), Some(false));
+    }
+
+    /// A line that carries an old download but takes no new connection is still found.
+    #[test]
+    fn the_sixth_failure_in_a_row_counts() {
+        let l = receiving(FULL);
+        for _ in 0..MAX_SET_ASIDE + 1 {
+            assert_eq!(l.record_probe(None, 2), None);
+        }
+        assert!(l.is_up());
+        assert_eq!(l.record_probe(None, 2), Some(false), "5 set aside, then 2 that count");
+        assert!(!l.is_set_aside(), "it is down now");
+    }
+
+    #[test]
+    fn a_good_probe_starts_the_count_over() {
+        let l = receiving(FULL);
+        for _ in 0..3 {
+            for _ in 0..MAX_SET_ASIDE {
+                assert_eq!(l.record_probe(None, 1), None);
+            }
+            l.record_probe(Some(Duration::from_millis(900)), 1);
+            assert!(!l.is_set_aside());
+        }
+        assert!(l.is_up());
+    }
+
+    #[test]
+    fn a_link_that_receives_nothing_goes_down_as_before() {
+        let l = receiving(FULL);
+        assert_eq!(l.record_probe(None, 2), None);
+        l.note_down_rate(0.0); // the data stopped: the link died, it wasn't full
+        assert_eq!(l.record_probe(None, 2), None);
+        assert_eq!(l.record_probe(None, 2), Some(false));
+        assert_eq!(receiving(0.0).record_probe(None, 1), Some(false));
+    }
+
+    #[test]
+    fn a_pending_link_must_pass_a_probe_first() {
+        let l = receiving(FULL);
+        l.mark_pending();
+        l.record_probe(None, 2);
+        assert!(!l.is_up() && !l.is_set_aside());
     }
 
     #[test]

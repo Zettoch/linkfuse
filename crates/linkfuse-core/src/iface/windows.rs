@@ -1,5 +1,5 @@
-//! Windows adapter listing via `GetAdaptersAddresses`, and one ping over a link via
-//! `IcmpSendEcho2Ex` (both iphlpapi).
+//! Windows adapter listing via `GetAdaptersAddresses`, one ping over a link via
+//! `IcmpSendEcho2Ex`, and an adapter's host settings via `GetIpInterfaceEntry` (all iphlpapi).
 //!
 //! One of the six small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
 //! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads what the OS wrote into our own,
@@ -8,17 +8,21 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Error, Interface, PING_PAYLOAD, PingReply, classify, dns_servers, parse_adapter_guid, reply_rtt, sanitize_label,
+    Error, HostSettings, Interface, PING_PAYLOAD, PingReply, classify, dns_servers, parse_adapter_guid, reply_rtt, sanitize_label,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
-use windows::core::{PSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS, HANDLE};
-use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, ICMP_ECHO_REPLY,
-    IP_ADAPTER_ADDRESSES_LH, IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
+use windows::core::{GUID, PSTR, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_DATA, ERROR_NOT_FOUND,
+    ERROR_SUCCESS, HANDLE, WIN32_ERROR,
 };
-use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceGuidToLuid, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetIpInterfaceEntry, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH, IP_SUCCESS, IcmpCloseHandle,
+    IcmpCreateFile, IcmpSendEcho2Ex, MIB_IPINTERFACE_ROW,
+};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, IpSuffixOriginRandom, NL_DAD_STATE,
@@ -57,6 +61,48 @@ pub fn list() -> Result<Vec<Interface>, Error> {
         return Ok(unsafe { parse(ptr) });
     }
     Err(Error::Os(ERROR_BUFFER_OVERFLOW.0))
+}
+
+/// Whether Windows says the adapter, or its IPv4 or IPv6 side, doesn't exist.
+fn is_gone(code: WIN32_ERROR) -> bool {
+    code == ERROR_FILE_NOT_FOUND || code == ERROR_NOT_FOUND
+}
+
+/// See `super::host_settings`.
+pub(super) fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSettings>> {
+    let os_error = |code: WIN32_ERROR| std::io::Error::from_raw_os_error(code.0 as i32);
+    let guid = GUID::try_from(adapter_id)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an adapter id"))?;
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: both point to our own values of the right type, alive for the call.
+    let ret = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) };
+    // An id that no adapter has any more is an "invalid parameter" here.
+    if is_gone(ret) || ret == ERROR_INVALID_PARAMETER {
+        return Ok(Vec::new());
+    }
+    if ret != ERROR_SUCCESS {
+        return Err(os_error(ret));
+    }
+    let mut out = Vec::new();
+    for (family, v6) in [(AF_INET, false), (AF_INET6, true)] {
+        let mut row = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: luid, ..Default::default() };
+        // SAFETY: `row` is our own, zeroed but for the family and LUID that say which entry to
+        // read, and alive for the call. Windows only fills it in.
+        let ret = unsafe { GetIpInterfaceEntry(&mut row) };
+        if is_gone(ret) {
+            continue; // the adapter doesn't have this IP version
+        }
+        if ret != ERROR_SUCCESS {
+            return Err(os_error(ret));
+        }
+        out.push(HostSettings {
+            v6,
+            if_index: row.InterfaceIndex,
+            weak_send: row.WeakHostSend,
+            forwarding: row.ForwardingEnabled,
+        });
+    }
+    Ok(out)
 }
 
 /// The 8 more bytes `IcmpSendEcho2Ex` asks for: the size of an ICMP error message.
@@ -298,6 +344,20 @@ unsafe fn sockaddr_to_ip(sa: &SOCKET_ADDRESS) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads this PC's own adapters; changes nothing.
+    #[test]
+    fn host_settings_are_read_by_adapter_id() {
+        let adapters = list().expect("adapters");
+        for a in adapters.iter().filter(|a| a.up) {
+            let Some(id) = &a.adapter_id else { continue };
+            let found = host_settings(id).expect("settings");
+            assert!(!found.is_empty() && found.iter().all(|s| s.if_index != 0), "{}: {found:?}", a.name);
+        }
+        let gone = host_settings("0BADC0DE-0000-4000-8000-00000000DEAD").expect("a gone adapter is no error");
+        assert_eq!(gone, []);
+        assert!(host_settings("x").is_err());
+    }
 
     #[test]
     fn the_reply_buffer_is_sized_as_documented() {

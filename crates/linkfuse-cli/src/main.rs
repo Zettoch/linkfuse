@@ -396,10 +396,18 @@ async fn run(
     // Watchdog: if a part of LinkFuse stops, restart it once; a second failure soon after stops it.
     let mut watchdog = Watchdog::default();
     let mut check = tokio::time::interval(Duration::from_secs(1));
+    let mut host_notice = None;
     let reason = loop {
         tokio::select! {
             reason = stop.recv() => break reason,
             _ = check.tick() => {
+                let notice = engine.host_notice();
+                if notice != host_notice {
+                    if let Some(text) = &notice {
+                        println!("Note: {text}\n");
+                    }
+                    host_notice = notice;
+                }
                 let Some(part) = engine.stopped_task() else { continue };
                 tracing::error!(part, "a part of LinkFuse stopped working");
                 match watchdog.failed(Instant::now()) {

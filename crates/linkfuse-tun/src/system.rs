@@ -8,6 +8,7 @@ use crate::flows::{self, FlowCtx, in_net};
 use crate::pipe::PacketPipe;
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
+use crate::strong_host::{self, CloseOnDrop, HostNotes, Notice, StrongHost};
 use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
 use crate::tunnel::{StartClient, TunnelClient, TunnelCounters, TunnelSlot};
 use crate::v6capture::{ADAPTER_V6, AddressFn, OFF_AFTER, OffDelay, Switched, V6Capture, V6Error};
@@ -107,12 +108,15 @@ impl Drop for Tasks {
 /// Running whole-system mode. Dropping it removes the routes, then the adapter's DNS server,
 /// then the adapter.
 pub struct SystemMode {
-    // Field order is drop order: routes first, then the DNS setting, then the tasks (aborted),
-    // then the adapter last. The tunnel slot is shared with tasks and the engine (as an `Arc`);
+    // Field order is drop order: routes first, then the adapters' own settings, the DNS setting,
+    // the tasks (aborted), and the adapter last. The tunnel slot is shared with tasks and the engine (as an `Arc`);
     // the client in it is dropped (its task aborted) at once on drop, see `Drop` below. The
     // IPv6 capture is shared with its watch task; its routes are removed first of all, in
     // `Drop` below.
     _routes: RouteGuard,
+    /// Puts the real adapters' settings back.
+    _host: CloseOnDrop,
+    host_notice: Notice,
     v6: Arc<Mutex<V6Capture>>,
     _dns: Option<DnsGuard>,
     tasks: Tasks,
@@ -159,6 +163,11 @@ impl SystemMode {
     /// next time, so that text says to restart LinkFuse.
     pub fn tunnel_refused(&self) -> Option<&str> {
         self.tunnel_refused.as_deref()
+    }
+
+    /// What to tell the user about settings of the adapters that LinkFuse turned off.
+    pub fn host_notice(&self) -> Notice {
+        self.host_notice.clone()
     }
 
     /// The listed games of the live flows and the addresses they talk to, from the splitter
@@ -295,7 +304,13 @@ fn adapter_error(e: std::io::Error) -> SystemError {
 /// (through [`SystemMode::tunnel`]'s slot). Without it (or when the adapter's address can't use it),
 /// everything is as before, except that a DNS server left on the adapter by a crash is always
 /// cleared.
-pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result<SystemMode, SystemError> {
+///
+/// `notes` keeps the adapters' settings that LinkFuse turns off, for the next start after a crash.
+pub async fn start(
+    table: Arc<LinkTable>,
+    tunnel: Option<TunnelSetup>,
+    notes: Option<Arc<dyn HostNotes>>,
+) -> Result<SystemMode, SystemError> {
     let cfg = table.config().clone();
     let sys = &cfg.system;
 
@@ -445,6 +460,16 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
         None => None,
     };
 
+    // Before the routes: with them, a connection that Windows sends through another adapter than
+    // the one it is bound to would come back into LinkFuse. Dropping `host` puts it all back.
+    let mut host = StrongHost::changing(notes);
+    host.restore_leftover();
+    let host_notice = host.notice();
+    let host = Arc::new(Mutex::new(host));
+    let close_host = CloseOnDrop(Arc::clone(&host));
+    strong_host::check_now(&table, &host);
+    tasks.spawn("checking the adapters' settings", strong_host::watch(Arc::clone(&table), host));
+
     // Routes last, once everything above is ready to carry traffic.
     let routes = RouteGuard::add_split_default_v4(if_index).map_err(SystemError::Routes)?;
     // IPv6 too, if a connection has internet IPv6 now. A failure here stops the start, as
@@ -483,6 +508,8 @@ pub async fn start(table: Arc<LinkTable>, tunnel: Option<TunnelSetup>) -> Result
 
     Ok(SystemMode {
         _routes: routes,
+        _host: close_host,
+        host_notice,
         v6,
         _dns: dns,
         tasks,

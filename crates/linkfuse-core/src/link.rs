@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 const RTT_UNKNOWN: u32 = u32::MAX;
@@ -67,8 +67,11 @@ pub struct Link {
     /// Smoothed RTT and jitter from health probes (game mode).
     latency: RwLock<Option<Latency>>,
     failures: AtomicU32,
-    /// Active TCP connections (what the scheduler balances bulk traffic by).
+    /// Open TCP connections.
     active: AtomicUsize,
+    /// When each open TCP connection last moved data (what the scheduler balances bulk traffic
+    /// by, see `load`).
+    activities: RwLock<Vec<Arc<Activity>>>,
     /// Active UDP flows (system mode); balanced separately from TCP.
     udp_active: AtomicUsize,
     /// Stall detection: byte counters at the last sample and how many samples in a row the link
@@ -124,6 +127,7 @@ impl Link {
             latency: RwLock::new(None),
             failures: AtomicU32::new(0),
             active: AtomicUsize::new(0),
+            activities: RwLock::new(Vec::new()),
             udp_active: AtomicUsize::new(0),
             stall_last_up: AtomicU64::new(0),
             stall_last_down: AtomicU64::new(0),
@@ -297,14 +301,24 @@ impl Link {
     pub fn weight(&self) -> u32 {
         self.weight.load(Relaxed)
     }
+    /// Open TCP connections, also the silent ones.
     pub fn active(&self) -> usize {
         self.active.load(Relaxed)
     }
+    /// The TCP connections that use the link now: still connecting, or with data in the last
+    /// [`IDLE_AFTER`]. Programs keep many connections open that do nothing; counting those would
+    /// send new connections to a slower link.
+    pub fn load(&self) -> usize {
+        rd(&self.activities).iter().filter(|a| a.idle_for().is_none_or(|idle| idle < IDLE_AFTER)).count()
+    }
 
-    /// Mark a connection as in use on this link until the guard is dropped.
+    /// Count a TCP connection on this link until the guard is dropped. It counts as connecting
+    /// until [`ActiveGuard::connected`].
     pub fn begin(self: &Arc<Self>) -> ActiveGuard {
         self.active.fetch_add(1, Relaxed);
-        ActiveGuard(Arc::clone(self))
+        let activity = Arc::new(Activity(AtomicU64::new(CONNECTING)));
+        wr(&self.activities).push(Arc::clone(&activity));
+        ActiveGuard { link: Arc::clone(self), activity }
     }
 
     /// Busy: the link has run near its best speed for the last three seconds, so it has little
@@ -437,13 +451,65 @@ impl Link {
     }
 }
 
-/// Decrements the link's active-connection count when dropped.
+/// A connection that moved no data for this long is not load (see [`Link::load`]).
+pub const IDLE_AFTER: Duration = Duration::from_secs(2);
+
+/// The value of an [`Activity`] whose connection isn't open yet.
+const CONNECTING: u64 = u64::MAX;
+
+/// Milliseconds on a clock that never goes back. It starts at one day, so that tests can set a
+/// time before the first call.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let since = START.get_or_init(Instant::now).elapsed().as_millis();
+    86_400_000 + u64::try_from(since).unwrap_or(u64::MAX / 2)
+}
+
+/// When a connection last moved data, in either direction.
 #[derive(Debug)]
-pub struct ActiveGuard(Arc<Link>);
+pub struct Activity(AtomicU64);
+
+impl Activity {
+    /// The connection moved data just now.
+    pub fn touch(&self) {
+        self.0.store(now_ms(), Relaxed);
+    }
+    /// How long the connection has been silent; `None` while it is still connecting.
+    pub fn idle_for(&self) -> Option<Duration> {
+        let last = self.0.load(Relaxed);
+        (last != CONNECTING).then(|| Duration::from_millis(now_ms().saturating_sub(last)))
+    }
+    #[cfg(test)]
+    pub(crate) fn set_silent_for(&self, silent: Duration) {
+        self.0.store(now_ms() - silent.as_millis() as u64, Relaxed);
+    }
+}
+
+/// Takes a connection off the link's counts when dropped.
+#[derive(Debug)]
+pub struct ActiveGuard {
+    link: Arc<Link>,
+    activity: Arc<Activity>,
+}
+
+impl ActiveGuard {
+    /// The connection is open: from now on it counts as load only while it moves data.
+    pub fn connected(&self) {
+        self.activity.touch();
+    }
+    /// Where whoever carries the connection notes its data.
+    pub fn activity(&self) -> Arc<Activity> {
+        Arc::clone(&self.activity)
+    }
+}
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Relaxed);
+        self.link.active.fetch_sub(1, Relaxed);
+        let mut all = wr(&self.link.activities);
+        if let Some(i) = all.iter().position(|a| Arc::ptr_eq(a, &self.activity)) {
+            all.swap_remove(i);
+        }
     }
 }
 
@@ -1077,7 +1143,7 @@ impl LinkTable {
                     id: l.id,
                     weight: l.weight(),
                     active: match kind {
-                        FlowKind::Tcp => l.active(),
+                        FlowKind::Tcp => l.load(),
                         FlowKind::Udp => l.udp_active(),
                     },
                     eligible: pass.allows(l, want_v4, want_v6, exclude),
@@ -1425,7 +1491,7 @@ mod tests {
 
         let g1 = t.pick(true, false, &[]).expect("link").begin();
         let second = t.pick(true, false, &[]).expect("link");
-        assert_ne!(g1.0.id, second.id, "second connection goes to the idle link");
+        assert_ne!(g1.link.id, second.id, "second connection goes to the idle link");
 
         assert!(t.pick(false, true, &[]).is_none(), "no link has IPv6");
         assert_eq!(t.pick(true, false, &[a.id]).map(|l| l.id), Some(b.id));
@@ -1827,6 +1893,60 @@ data_saver = \"when_full\"").expect("valid"));
         drop(g);
         drop(g2);
         assert_eq!(l.active(), 0);
+        assert_eq!(l.load(), 0);
+    }
+
+    /// A fast link (weight 10) with `silent` open connections that moved no data for 3 s, and a
+    /// slow one (weight 3). Returns where the next new connection goes, and the open ones.
+    fn fast_link_with_silent_connections(silent: usize) -> (LinkTable, Arc<Link>, Vec<ActiveGuard>) {
+        let t = LinkTable::new(Config::default());
+        let v4 = |n| LinkAddrs { v4: Some(Ipv4Addr::new(10, 0, 0, n)), v6: None };
+        let fast = t.add_static("fast", LinkKind::Ethernet, v4(1), 10);
+        t.add_static("slow", LinkKind::Wifi, v4(2), 3);
+        let open: Vec<ActiveGuard> = (0..silent).map(|_| fast.begin()).collect();
+        for g in &open {
+            g.activity().set_silent_for(Duration::from_secs(3));
+        }
+        (t, fast, open)
+    }
+
+    #[test]
+    fn silent_connections_are_not_load() {
+        let (t, fast, _open) = fast_link_with_silent_connections(30);
+        assert_eq!(fast.load(), 0);
+        for _ in 0..20 {
+            assert_eq!(t.pick(true, false, &[]).map(|l| l.id), Some(fast.id));
+        }
+    }
+
+    #[test]
+    fn data_makes_a_connection_count_again() {
+        let (t, fast, open) = fast_link_with_silent_connections(30);
+        for g in &open {
+            g.activity().touch();
+        }
+        assert_eq!(fast.load(), 30);
+        assert_ne!(t.pick(true, false, &[]).map(|l| l.id), Some(fast.id), "30 working connections are load");
+    }
+
+    #[test]
+    fn a_connecting_one_always_counts() {
+        let l = Arc::new(Link::new(0, "x".into(), LinkKind::Wifi, LinkAddrs::default(), None));
+        let g = l.begin();
+        assert_eq!(g.activity().idle_for(), None, "still connecting");
+        assert_eq!(l.load(), 1);
+        g.connected();
+        assert_eq!(l.load(), 1, "it just connected");
+        g.activity().set_silent_for(IDLE_AFTER);
+        assert_eq!(l.load(), 0);
+    }
+
+    #[test]
+    fn active_still_counts_every_connection() {
+        let (_t, fast, open) = fast_link_with_silent_connections(30);
+        assert_eq!((fast.active(), fast.snapshot().active), (30, 30));
+        drop(open);
+        assert_eq!((fast.active(), fast.load()), (0, 0));
     }
 
     #[test]

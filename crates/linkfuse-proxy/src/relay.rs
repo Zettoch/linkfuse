@@ -1,25 +1,20 @@
 //! Bidirectional copy between client and upstream, with per-link byte counters and an idle timeout.
 
+use linkfuse_core::link::Activity;
 use linkfuse_core::{Dialed, Link};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-
-fn now_secs() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs()
-}
 
 /// Wraps the upstream stream: reads count as download, writes as upload.
 struct Counted<S> {
     inner: S,
     link: Arc<Link>,
-    last_activity: Arc<AtomicU64>,
+    activity: Arc<Activity>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
@@ -30,7 +25,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
             let n = (buf.filled().len() - before) as u64;
             if n > 0 {
                 self.link.add_down(n);
-                self.last_activity.store(now_secs(), Relaxed);
+                self.activity.touch();
             }
         }
         res
@@ -44,7 +39,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
             && n > 0
         {
             self.link.add_up(n as u64);
-            self.last_activity.store(now_secs(), Relaxed);
+            self.activity.touch();
         }
         res
     }
@@ -64,8 +59,8 @@ fn idle_ticker(idle: Duration) -> tokio::time::Interval {
     tokio::time::interval((idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(30)))
 }
 
-fn is_idle(last: &AtomicU64, idle: Duration) -> bool {
-    now_secs().saturating_sub(last.load(Relaxed)) >= idle.as_secs()
+fn is_idle(activity: &Activity, idle: Duration) -> bool {
+    activity.idle_for().is_some_and(|silent| silent >= idle)
 }
 
 /// Relay both directions until either side closes or nothing moves for `idle`.
@@ -73,8 +68,9 @@ fn is_idle(last: &AtomicU64, idle: Duration) -> bool {
 /// connection.
 pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Dialed, idle: Duration) {
     let Dialed { stream, link, guard } = dialed;
-    let last = Arc::new(AtomicU64::new(now_secs()));
-    let mut upstream = Counted { inner: stream, link: Arc::clone(&link), last_activity: Arc::clone(&last) };
+    let activity = guard.activity();
+    activity.touch(); // the idle time starts now
+    let mut upstream = Counted { inner: stream, link: Arc::clone(&link), activity: Arc::clone(&activity) };
 
     let copy = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, BUF, BUF);
     tokio::pin!(copy);
@@ -90,7 +86,7 @@ pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Diale
                 break;
             }
             _ = check.tick() => {
-                if is_idle(&last, idle) {
+                if is_idle(&activity, idle) {
                     tracing::debug!(link = %link.name, "closing idle connection");
                     break;
                 }
@@ -105,11 +101,12 @@ pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Diale
 /// closes. Nothing the client sends after the body reaches this upstream.
 pub async fn run_forward(client: TcpStream, dialed: Dialed, body_remaining: u64, idle: Duration) {
     let Dialed { stream, link, guard } = dialed;
-    let last = Arc::new(AtomicU64::new(now_secs()));
+    let activity = guard.activity();
+    activity.touch(); // the idle time starts now
     let (ur, uw) = stream.into_split();
     let (cr, mut cw) = client.into_split();
-    let mut up_r = Counted { inner: ur, link: Arc::clone(&link), last_activity: Arc::clone(&last) };
-    let mut up_w = Counted { inner: uw, link: Arc::clone(&link), last_activity: Arc::clone(&last) };
+    let mut up_r = Counted { inner: ur, link: Arc::clone(&link), activity: Arc::clone(&activity) };
+    let mut up_w = Counted { inner: uw, link: Arc::clone(&link), activity: Arc::clone(&activity) };
 
     let body = async {
         let mut limited = tokio::io::BufReader::with_capacity(BUF, cr.take(body_remaining));
@@ -136,7 +133,7 @@ pub async fn run_forward(client: TcpStream, dialed: Dialed, body_remaining: u64,
             () = &mut response => break,
             () = &mut body => {}
             _ = check.tick() => {
-                if is_idle(&last, idle) {
+                if is_idle(&activity, idle) {
                     tracing::debug!(link = %link.name, "closing idle connection");
                     break;
                 }

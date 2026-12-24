@@ -231,6 +231,9 @@ impl StrongHost {
         let read_again = || Some((self.read)(&adapter.id).ok()?.into_iter().find(|s| s.v6 == v6));
         // Once more right before the change: an interface index can go to another adapter.
         let HostSettings { if_index, weak_send, forwarding, .. } = read_again().flatten()?;
+        if !weak_send && !forwarding {
+            return None; // turned off meanwhile
+        }
         let at = self.held.iter().position(|(_, n)| n.is_for(&adapter.id, v6)).unwrap_or_else(|| {
             let note = Note { adapter_id: adapter.id.clone(), v6, weak_send: false, forwarding: false };
             self.held.push((None, note));

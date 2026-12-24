@@ -88,6 +88,10 @@ installs nothing.
   latency. A game keeps its link until that link goes down. It can't make your best ping lower.
 - **Idle connections don't count.** Many programs keep connections open that do nothing. Only
   those that moved data in the last 2 seconds make a link busier.
+- **Quiet connections stay open**, up to 2 hours 4 minutes without data. LinkFuse checks them with
+  tiny packets, so routers don't drop them. `idle_timeout_secs` in the settings file changes the
+  limit. A connection with one side already closed ends after 5 quiet minutes. When the
+  connection slots are nearly all taken, so does every quiet connection.
 - **A full link isn't a dead one.** While a link receives data, a few failed checks in a row are
   ignored. A link that only sends, such as during a large upload, can still be marked down.
 - **One line, two links.** Links with the same public IP share one internet line, for example
@@ -283,7 +287,8 @@ Still stuck? Open an [issue](https://github.com/Zettoch/linkfuse/issues).
 Found a security problem? Please report it privately: see [SECURITY.md](../SECURITY.md).
 
 **What LinkFuse asks the internet for by itself**
-- A test connection to 1.1.1.1 or 8.8.8.8 on each link, about every 5 seconds, without data.
+- A test connection to 1.1.1.1 or 8.8.8.8 on each link, about every 5 seconds, without data. An
+  idle phone or other link with a cap gets one every 2 minutes while another link works well.
 - Each link's public IP from `api.ipify.org`, at the start and every 10 minutes. To turn it off,
   set `public_ip_check = false` under `[health]`. The first-run setup asks once.
 - With the tunnel: your server, and pings to a listed game's servers to measure its route.

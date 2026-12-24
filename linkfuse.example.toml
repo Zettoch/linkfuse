@@ -93,6 +93,8 @@ enabled = true
 bulk_udp_ports = [443]
 
 [health]
+# A phone or a link with a cap that carries nothing is checked every 2 minutes instead, while a link
+# without a cap works well.
 interval_secs = 5
 timeout_secs = 2
 failures_before_down = 2

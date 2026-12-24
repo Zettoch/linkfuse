@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -99,7 +99,7 @@ const BUF: usize = 64 * 1024;
 
 /// Relay both directions until both sides closed, one fails, or `idle` closes it. Returns whether
 /// both sides closed normally.
-/// `client` is the app side: a proxy client socket (CONNECT, SOCKS) or a captured system-mode
+/// `client` is the app side: a proxy client socket ([`run_proxied`]) or a captured system-mode
 /// connection.
 pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Dialed, idle: &IdleRule) -> bool {
     let Dialed { stream, link, guard } = dialed;
@@ -138,60 +138,152 @@ pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Diale
     whole
 }
 
+/// How long a program that is cut off can still read the last data it was sent. Windows throws away
+/// what a program has not read when a reset arrives, and some sites reset right after a whole
+/// answer.
+const TIME_TO_READ: Duration = Duration::from_secs(1);
+
+/// How often to look whether that program is gone.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+
+/// A program's connection to the proxy. Until the site's normal end was passed on, closing it is a
+/// reset: a normal end would make a download that broke off look complete. This also goes for a
+/// relay that is stopped.
+pub(crate) struct Program {
+    sock: TcpStream,
+    /// The site ended normally, and the program was told.
+    ended: bool,
+    /// When it was last sent something; `None` once it is gone.
+    last_sent: Option<Instant>,
+}
+
+impl Program {
+    /// The program was just sent the proxy's answer, if any.
+    pub(crate) fn new(sock: TcpStream) -> Self {
+        Self { sock, ended: false, last_sent: Some(Instant::now()) }
+    }
+
+    /// Closes the connection. Unless both sides ended normally (`whole`), Windows may reset it, so
+    /// a program that is still there first gets time to read. What it sends meanwhile is not read
+    /// (only looked at), so that it notices that this goes nowhere.
+    pub(crate) async fn close(self, whole: bool) {
+        if let Some(sent) = self.last_sent
+            && !whole
+        {
+            let gone = async {
+                while self.sock.peek(&mut [0u8; 1]).await.is_ok() {
+                    tokio::time::sleep(LOOK_AGAIN).await;
+                }
+            };
+            let _ = tokio::time::timeout(TIME_TO_READ.saturating_sub(sent.elapsed()), gone).await;
+        }
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.sock.set_zero_linger();
+        }
+    }
+}
+
+impl AsyncRead for Program {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.sock).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Err(_))) {
+            self.last_sent = None;
+        }
+        res
+    }
+}
+
+impl AsyncWrite for Program {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.sock).poll_write(cx, buf);
+        if let Poll::Ready(sent) = &res {
+            self.last_sent = sent.is_ok().then(Instant::now);
+        }
+        res
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.sock).poll_flush(cx)
+    }
+    /// The relays call this only after the site's normal end, when everything was sent to the program.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.sock).poll_shutdown(cx);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.ended = true;
+        }
+        res
+    }
+}
+
+/// [`run`] for a program that uses a proxy (CONNECT, SOCKS).
+pub(crate) async fn run_proxied(mut program: Program, dialed: Dialed, idle: &IdleRule) {
+    let whole = run(&mut program, dialed, idle).await;
+    program.close(whole).await;
+}
+
 /// Plain-HTTP forwarding of a single request: send at most `body_remaining` more bytes from
 /// the client (the rest of this request's body), and relay the response until the origin
 /// closes. Nothing the client sends after the body reaches this upstream.
-pub async fn run_forward(client: TcpStream, dialed: Dialed, body_remaining: u64, idle: &IdleRule) {
+pub(crate) async fn run_forward(mut program: Program, dialed: Dialed, body_remaining: u64, idle: &IdleRule) {
     let Dialed { stream, link, guard } = dialed;
     let activity = guard.activity();
     activity.touch(); // the idle time starts now
     let (ur, uw) = stream.into_split();
-    let (cr, mut cw) = client.into_split();
-    // The response's end is the connection's end, so this only means that the client closed its
-    // side: it may still wait for the response, or be gone.
-    let half_closed = Arc::new(AtomicBool::new(false));
-    let mut up_r =
-        Counted { inner: ur, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
-    let mut up_w =
-        Counted { inner: uw, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
+    {
+        let (cr, mut cw) = tokio::io::split(&mut program);
+        // The response's end is the connection's end, so this only means that the client closed its
+        // side: it may still wait for the response, or be gone.
+        let half_closed = Arc::new(AtomicBool::new(false));
+        let mut up_r =
+            Counted { inner: ur, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
+        let mut up_w =
+            Counted { inner: uw, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
 
-    let body = async {
-        let mut limited = tokio::io::BufReader::with_capacity(BUF, cr.take(body_remaining));
-        if let Err(e) = tokio::io::copy_buf(&mut limited, &mut up_w).await {
-            tracing::trace!(error = %e, "request body copy ended");
-        }
-        // Only to notice when the client goes away.
-        let mut cr = limited.into_inner().into_inner();
-        let _ = tokio::io::copy(&mut cr, &mut tokio::io::sink()).await;
-        half_closed.store(true, Ordering::Relaxed);
-        // Keep the upstream write half open: dropping it would half-close the connection,
-        // which some servers treat as an aborted request.
-        std::future::pending::<()>().await;
-    };
-    let response = async {
-        let mut reader = tokio::io::BufReader::with_capacity(BUF, &mut up_r);
-        if let Err(e) = tokio::io::copy_buf(&mut reader, &mut cw).await {
-            tracing::trace!(error = %e, "response copy ended");
-        }
-        let _ = cw.shutdown().await;
-    };
-    tokio::pin!(body, response);
-    let mut check = idle.ticker();
-    check.tick().await;
+        let body = async {
+            let mut limited = tokio::io::BufReader::with_capacity(BUF, cr.take(body_remaining));
+            if let Err(e) = tokio::io::copy_buf(&mut limited, &mut up_w).await {
+                tracing::trace!(error = %e, "request body copy ended");
+            }
+            // Only to notice when the client goes away.
+            let mut cr = limited.into_inner().into_inner();
+            let _ = tokio::io::copy(&mut cr, &mut tokio::io::sink()).await;
+            half_closed.store(true, Ordering::Relaxed);
+            // Keep the upstream write half open: dropping it would half-close the connection,
+            // which some servers treat as an aborted request.
+            std::future::pending::<()>().await;
+        };
+        let response = async {
+            let mut reader = tokio::io::BufReader::with_capacity(BUF, &mut up_r);
+            if let Err(e) = tokio::io::copy_buf(&mut reader, &mut cw).await {
+                tracing::debug!(link = %link.name, error = %e, "a connection broke off");
+                return;
+            }
+            let _ = cw.shutdown().await;
+        };
+        tokio::pin!(body, response);
+        let mut check = idle.ticker();
+        check.tick().await;
 
-    loop {
-        tokio::select! {
-            () = &mut response => break,
-            () = &mut body => {}
-            _ = check.tick() => {
-                if activity.idle_for().is_some_and(|silent| idle.closes(silent, half_closed.load(Ordering::Relaxed))) {
-                    tracing::debug!(link = %link.name, "closing idle connection");
-                    break;
+        loop {
+            tokio::select! {
+                () = &mut response => break,
+                () = &mut body => {}
+                _ = check.tick() => {
+                    if activity.idle_for().is_some_and(|silent| idle.closes(silent, half_closed.load(Ordering::Relaxed))) {
+                        tracing::debug!(link = %link.name, "closing idle connection");
+                        break;
+                    }
                 }
             }
         }
     }
     drop(guard);
+    let whole = program.ended;
+    program.close(whole).await;
 }
 
 #[cfg(test)]
@@ -199,7 +291,6 @@ mod tests {
     use super::*;
     use linkfuse_core::link::LinkAddrs;
     use linkfuse_core::{Config, DestPolicy, LinkKind, LinkTable, Target};
-    use std::time::Instant;
     use tokio::net::TcpListener;
 
     const S: Duration = Duration::from_secs(1);
@@ -254,7 +345,7 @@ mod tests {
             let (sock, _) = l.accept().await.expect("accept");
             let (dialed, mut site) = dialed().await;
             let idle = IdleRule { always_allowed: S, ..rule(8, 0) };
-            let relay = tokio::spawn(async move { run_forward(sock, dialed, 4, &idle).await });
+            let relay = tokio::spawn(async move { run_forward(Program::new(sock), dialed, 4, &idle).await });
             client.write_all(b"bodymore").await.expect("body");
             let mut body = [0u8; 4];
             site.read_exact(&mut body).await.expect("body");
@@ -277,6 +368,31 @@ mod tests {
         rest.clear();
         let _ = from_site.read_to_end(&mut rest).await;
         assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_idle_close_is_a_normal_end_only_after_the_sites_end() {
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        for site_ends in [true, false] {
+            let mut client = TcpStream::connect(l.local_addr().expect("addr")).await.expect("connect");
+            let (sock, _) = l.accept().await.expect("accept");
+            let (dialed, mut site) = dialed().await;
+            let idle = IdleRule { always_allowed: S, limit: 2 * S, ..rule(8, 0) };
+            let relay = tokio::spawn(async move { run_proxied(Program::new(sock), dialed, &idle).await });
+            site.write_all(b"data").await.expect("data");
+            if site_ends {
+                site.shutdown().await.expect("shutdown");
+            }
+            // The program reads nothing until the relay has given up.
+            tokio::time::timeout(10 * S, relay).await.expect("closed").expect("join");
+            let mut got = Vec::new();
+            let end = client.read_to_end(&mut got).await;
+            if site_ends {
+                assert_eq!((got.as_slice(), end.expect("a normal end")), (b"data".as_slice(), 4));
+            } else {
+                assert_eq!(end.expect_err("cut off").kind(), io::ErrorKind::ConnectionReset);
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! They only accept clients on this computer.
 
 pub mod http;
+mod refuse;
 pub mod relay;
 pub mod socks5;
 

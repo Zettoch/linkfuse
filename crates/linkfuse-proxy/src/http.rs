@@ -7,7 +7,7 @@
 //! client sends after that (a pipelined request, possibly for another site) is never sent to
 //! this upstream, so one site can't receive another site's request or cookies.
 
-use crate::{ProxyCtx, relay, with_timeout};
+use crate::{ProxyCtx, refuse, relay, with_timeout};
 use linkfuse_core::Target;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -207,9 +207,12 @@ pub fn parse(head: &[u8]) -> Result<Request, HttpError> {
     Ok(Request::Forward { target, head: out.into_bytes(), body_len: body_len.unwrap_or(0) })
 }
 
+/// Refuse the request with `status` and end the connection.
 async fn respond(sock: &mut TcpStream, status: &str) {
     let msg = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    let _ = sock.write_all(msg.as_bytes()).await;
+    if sock.write_all(msg.as_bytes()).await.is_ok() {
+        refuse::finish(sock).await;
+    }
 }
 
 pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError> {

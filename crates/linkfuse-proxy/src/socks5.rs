@@ -1,7 +1,7 @@
 //! Minimal SOCKS5 server (RFC 1928): CONNECT only, IPv4/IPv6/domain targets, "no
 //! authentication" (it only accepts programs on this computer).
 
-use crate::{ProxyCtx, relay, with_timeout};
+use crate::{ProxyCtx, refuse, relay, with_timeout};
 use linkfuse_core::Target;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -133,7 +133,16 @@ pub fn rep_for(e: &io::Error) -> u8 {
 }
 
 pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), SocksError> {
-    let target = with_timeout(ctx.handshake_timeout, negotiate(&mut sock)).await?;
+    let target = match with_timeout(ctx.handshake_timeout, negotiate(&mut sock)).await {
+        Ok(target) => target,
+        Err(e) => {
+            // `negotiate` answered these. After an I/O error or a timeout there was no answer.
+            if !matches!(e, SocksError::Io(_) | SocksError::Version(_)) {
+                refuse::finish(&mut sock).await;
+            }
+            return Err(e);
+        }
+    };
     match ctx.table.dial(&target, ctx.connect_timeout).await {
         Ok(dialed) => {
             let bound = dialed.stream.local_addr().ok();
@@ -143,7 +152,9 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), SocksErro
         }
         Err(e) => {
             // Best effort: the client may already be gone.
-            let _ = reply(&mut sock, rep_for(&e), None).await;
+            if reply(&mut sock, rep_for(&e), None).await.is_ok() {
+                refuse::finish(&mut sock).await;
+            }
             Err(e.into())
         }
     }

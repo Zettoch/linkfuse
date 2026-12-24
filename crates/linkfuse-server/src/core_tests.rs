@@ -4523,16 +4523,18 @@ mod features {
     // ---- Reports with times (0.9) ----
 
     /// A client of 0.9 gets its reports with times: each says how long its bytes took to come.
-    /// With its priority off too.
+    /// With its priority off too. With priority on, the first one leaves out what came before the
+    /// upload (the Hello here): the client holds its uploads by these bytes.
     #[test]
     fn a_0_9_client_gets_reports_with_times() {
-        for features in [Features::ALL_09, Features::ALL_09.without(Features::PRIORITY)] {
+        let without = Features::ALL_09.without(Features::PRIORITY);
+        for (features, before) in [(Features::ALL_09, 0), (without, HELLO_LEN)] {
             let mut b = Bare::new();
             let answer = Control::Hello { features: Features::ALL_09 };
             assert_eq!(b.hello_with(features), answer);
             assert_eq!(b.server.features, Some(features));
             let mut packets = 1;
-            let mut bytes = HELLO_LEN as u64;
+            let mut bytes = before as u64;
             let mut upload = |b: &mut Bare, at: u64| {
                 b.at(at);
                 let d = b.data(0, Flags::BONDED, &ipv4(1));
@@ -4563,7 +4565,8 @@ mod features {
         }
     }
 
-    /// A flow after a pause: no report has a time from before it. The bytes count as before.
+    /// A flow after a pause: no report has a time from before it, nor bytes (path 1 had only
+    /// keep-alives before the first report).
     #[test]
     fn the_first_report_of_an_upload_leaves_the_idle_time_out() {
         let mut b = Bare::new();
@@ -4592,7 +4595,7 @@ mod features {
             send(&mut b, start - 1_000, 1, Flags::NONE);
             send(&mut b, start - 500, 0, Flags::NONE);
             send(&mut b, start, 0, Flags::BONDED);
-            assert_eq!(report(&mut b, start + 100), [(0, true, 0), (1, true, 0)]);
+            assert_eq!(report(&mut b, start + 100), [(0, true, 0), (1, false, 0)]);
             send(&mut b, start + 110, 1, Flags::BONDED);
             send(&mut b, start + 190, 0, Flags::BONDED);
             assert_eq!(report(&mut b, start + 200), [(0, true, 190), (1, true, 0)]);
@@ -4602,6 +4605,230 @@ mod features {
             b.at(start + 2_000);
             assert_eq!(b.timer().0, None);
         }
+    }
+
+    // ---- Reports about plain uploads (0.9) ----
+
+    /// How far the client's clock is ahead of the server's in these tests, in microseconds.
+    const CLOCKS_APART: u64 = 7_000_000_000;
+
+    impl Bare {
+        /// A keep-alive on `path` with the client's stamp `us`, received now.
+        fn stamp(&mut self, path: u8, us: u64) {
+            let from = if path == 0 { A } else { B };
+            let k = self.seal(Kind::Keepalive, path, Flags::NONE, &us.wrapping_mul(1_000).to_be_bytes());
+            assert_eq!(self.feed(&k, from), (Action::Send(from), vec![]));
+        }
+
+        /// A keep-alive on `path` that took `delay` ms.
+        fn keepalive(&mut self, path: u8, delay: u64) {
+            let now_us = self.offset.load(Ordering::SeqCst) * 1_000;
+            self.stamp(path, now_us + CLOCKS_APART - delay * 1_000);
+        }
+
+        /// The report that is due now, if one is.
+        fn due_report(&mut self) -> Option<Vec<TimedEntry>> {
+            if self.server.next_wake().is_none_or(|at| at > self.now()) {
+                return None;
+            }
+            assert_eq!(self.timer(), (Some(A), vec![]));
+            match self.open_reply().1 {
+                Some(Control::TimedReport(entries)) => Some(entries),
+                other => panic!("no report with times: {other:?}"),
+            }
+        }
+
+        /// 100 ms from `t` on with `packets` uploads of 1,400 bytes with `flags`, then a
+        /// keep-alive that took `delay` ms. Returns the report about it.
+        fn upload(&mut self, t: u64, packets: u64, flags: Flags, delay: u64) -> Option<Vec<TimedEntry>> {
+            for i in 0..packets {
+                self.at(t + i * 100 / packets);
+                let d = self.data(0, flags, &ipv4_from(CLIENT_IP, 1_400, 1));
+                self.feed(&d, A);
+            }
+            self.at(t + 100);
+            self.keepalive(0, delay);
+            self.due_report()
+        }
+    }
+
+    /// The rise of path 0 in a report.
+    fn rise_of(report: Option<Vec<TimedEntry>>) -> Option<u32> {
+        let entry = report?.into_iter().find(|e| e.entry.path == 0)?;
+        Some(entry.entry.owd_rise_us)
+    }
+
+    /// A plain upload of 1 Mbit/s or more is reported each 100 ms, with the keep-alive that times
+    /// it. A slower one is not.
+    #[test]
+    fn a_plain_upload_is_reported_only_from_1_mbit_on() {
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_09);
+        // 8 datagrams of 1,432 bytes in 100 ms: 0.92 Mbit/s.
+        for t in (1_000..2_900).step_by(100) {
+            assert_eq!(b.upload(t, 8, Flags::NONE, 5), None, "at {t} ms");
+            assert_eq!(b.server.next_wake(), None);
+        }
+        // 9 of them: 1.03 Mbit/s. The first 100 ms show that it is an upload.
+        assert_eq!(b.upload(2_900, 9, Flags::NONE, 5), None);
+        for t in (3_000..5_000).step_by(100) {
+            let report = b.upload(t, 9, Flags::NONE, 5).unwrap_or_else(|| panic!("no report at {t} ms"));
+            assert_eq!(report.len(), 1);
+            let bytes = report[0].entry.bytes;
+            // What came before it is left out.
+            assert!((12_500..15_000).contains(&bytes), "{bytes} at {t} ms");
+            assert_eq!(b.server.next_wake(), None, "the next one goes with the next keep-alive");
+        }
+        // The last full window was near 4,990 ms: the reports end a second later.
+        let after: Vec<u64> = (5_000..8_000)
+            .step_by(100)
+            .filter(|&t| b.upload(t, 0, Flags::NONE, 5).is_some())
+            .collect();
+        assert_eq!(after, (5_000..5_900).step_by(100).collect::<Vec<_>>());
+    }
+
+    /// A client that did not offer both `TIMED` and `PRIORITY` gets what a 0.8 server sends: no
+    /// report about plain uploads, and no rise in those about bonded ones.
+    #[test]
+    fn a_plain_upload_brings_no_reports_without_times_and_priority() {
+        let without = |f| Features::ALL_09.without(f);
+        for features in [Features::ALL_08, without(Features::PRIORITY), without(Features::TIMED)] {
+            let mut b = Bare::new();
+            b.hello_with(features);
+            for t in (1_000..3_000).step_by(100) {
+                assert_eq!(b.upload(t, 40, Flags::NONE, t / 100), None, "{features:?}");
+                assert_eq!(b.server.next_wake(), None, "{features:?}");
+            }
+        }
+        let mut b = Bare::new();
+        b.hello_with(without(Features::PRIORITY));
+        let mut rises = Vec::new();
+        for t in (1_000..2_000).step_by(100) {
+            rises.extend(rise_of(b.upload(t, 9, Flags::BONDED, t / 100)));
+        }
+        assert!(rises.len() >= 9 && rises.iter().all(|&us| us == 0), "{rises:?}");
+    }
+
+    /// The rise in a report is how much longer the client's keep-alives take to come than the
+    /// quickest one of the last 10 s: the two clocks need not agree.
+    #[test]
+    fn the_rise_in_an_upload_report_is_the_uploads_own() {
+        for flags in [Flags::NONE, Flags::BONDED] {
+            let mut b = Bare::new();
+            b.hello_with(Features::ALL_09);
+            for t in (500..900).step_by(100) {
+                assert_eq!(b.upload(t, 0, Flags::NONE, 12), None);
+            }
+            // Bonded, the first one goes out at once; plain, the first 100 ms show an upload.
+            b.upload(900, 9, flags, 12);
+            let mut rises = Vec::new();
+            for (i, delay) in [12, 12, 42, 42, 42, 20, 20, 12, 12, 12].into_iter().enumerate() {
+                let report = b.upload(1_000 + 100 * i as u64, 9, flags, delay);
+                rises.push(rise_of(report).expect("a report") / 1_000);
+            }
+            // The reports about bonded uploads go by their own clock, so each looks at the last
+            // two samples: one late keep-alive is no rise.
+            let want = if flags == Flags::NONE {
+                [0, 0, 30, 30, 30, 8, 8, 0, 0, 0]
+            } else {
+                [0, 0, 0, 30, 30, 8, 8, 0, 0, 0]
+            };
+            assert_eq!(rises, want, "{flags:?}");
+        }
+    }
+
+    /// The other path's delay is its own.
+    #[test]
+    fn each_path_has_its_own_rise() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello_with(Features::ALL_09);
+        let active = b.seal(Kind::PathActive, 0, Flags::NONE, &[0]);
+        b.feed(&active, A);
+        b.at(900);
+        b.keepalive(1, 80);
+        b.keepalive(0, 10);
+        b.at(1_000);
+        for _ in 0..9 {
+            let d = b.data(0, Flags::NONE, &ipv4_from(CLIENT_IP, 1_400, 1));
+            b.feed(&d, A);
+        }
+        b.at(1_050);
+        b.keepalive(1, 95);
+        assert_eq!(b.due_report(), None, "only a keep-alive on the path to send on brings one");
+        b.at(1_100);
+        b.keepalive(0, 30);
+        let report = b.due_report().expect("a report");
+        let rises: Vec<_> = report.iter().map(|e| (e.entry.path, e.entry.owd_rise_us)).collect();
+        assert_eq!(rises, [(0, 20_000), (1, 15_000)]);
+    }
+
+    /// The stamp is the client's to choose. Any value is safe, the memory stays bounded, and a
+    /// wrong one is forgotten 10 s later at the latest.
+    #[test]
+    fn any_stamp_of_the_client_is_safe() {
+        let mut b = Bare::new();
+        b.path_b();
+        b.hello_with(Features::ALL_09);
+        b.upload(900, 9, Flags::NONE, 5);
+        let mut t = 1_000;
+        for us in [0, u64::MAX, u64::MAX / 2, 1, u64::MAX / 1_000, i64::MAX as u64, 0, 999_999] {
+            for path in [0, 1] {
+                b.at(t);
+                b.stamp(path, us);
+            }
+            t += 100;
+            b.upload(t, 9, Flags::NONE, 5).expect("a report");
+            t += 100;
+        }
+        // A client that jumps back by less than a second: a rise that is not there, for 10 s.
+        b.upload(t, 9, Flags::NONE, 5).expect("a report");
+        let jumped = t + 100;
+        let rise = |b: &mut Bare, t: u64| rise_of(b.upload(t, 9, Flags::NONE, 905));
+        assert_eq!(rise(&mut b, jumped), Some(900_000));
+        for t in (jumped + 100..jumped + 10_100).step_by(100) {
+            rise(&mut b, t).expect("a report");
+        }
+        t = jumped + 10_100;
+        assert_eq!(rise(&mut b, t), Some(0));
+        // A flood of keep-alives, on more paths than a report holds.
+        for path in 0..=255u8 {
+            for _ in 0..20 {
+                let k = b.seal(Kind::Keepalive, path, Flags::NONE, &[0; 8]);
+                b.server.on_datagram(&k, A);
+            }
+        }
+        for _ in 0..2_000 {
+            b.stamp(0, 5);
+        }
+        let delays = &b.server.uploads.delays;
+        assert!(delays.len() <= MAX_PATHS, "{} paths", delays.len());
+        assert!(delays.iter().all(|d| d.samples.len() <= DELAY_SAMPLES));
+        // Keep-alives that come close together bring one report.
+        b.upload(t + 200, 9, Flags::NONE, 905).expect("a report");
+        b.at(t + 340);
+        b.keepalive(0, 905);
+        assert_eq!(b.due_report(), None);
+    }
+
+    /// A rekey changes neither clock: the rise goes on from the same base. A client that starts
+    /// again counts from a new start: no false rise.
+    #[test]
+    fn the_base_of_the_rise_outlives_a_rekey_but_not_the_client() {
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_09);
+        b.upload(900, 9, Flags::NONE, 10);
+        assert_eq!(rise_of(b.upload(1_000, 9, Flags::NONE, 10)), Some(0));
+        let now = b.now();
+        b.client = bare_handshake(&mut b.server, &b.keys, &b.server_key, A, now);
+        // Nothing before the Hello in the new session.
+        assert_eq!(b.upload(1_100, 9, Flags::NONE, 40), None);
+        b.hello_with(Features::ALL_09);
+        assert_eq!(rise_of(b.upload(1_300, 9, Flags::NONE, 40)), Some(30_000));
+        // The client restarts: its stamps start at 0 again.
+        b.at(1_500);
+        b.stamp(0, 1_000);
+        assert_eq!(rise_of(b.due_report()), Some(0));
     }
 
     /// What the upload side told the download side about reports.

@@ -57,8 +57,12 @@
 //!   counter is noted in it. A new session releases what the old one held, then starts over.
 //! - `PathPlan` replaces the plan when every path it names is known.
 //! - While bonded or copied uploads came in the last second, a path report about uploads goes
-//!   out every 100 ms on the path to send on.
-//!   It says how long the bytes took to come (`TimedReport`) only to a client that offered
+//!   out every 100 ms on the path to send on. A client that offered `TIMED` and `PRIORITY` (0.9)
+//!   gets them about plain uploads of 1 Mbit/s or more too: one with each of its keep-alives on
+//!   that path, which it then sends every 100 ms. Each says how much the delay of the upload
+//!   direction rose (`UploadDelay`), so the client can hold its uploads just under the line's speed.
+//!   For any other client that rise is 0, and it takes its own round trips.
+//!   A report says how long the bytes took to come (`TimedReport`) only to a client that offered
 //!   `TIMED` (0.9); any other gets a `PathReport`. A `TimedReport` from a client that did not
 //!   offer it is dropped.
 //! - The flags of uploads teach the flow table (`flows`) how to treat the replies.
@@ -159,8 +163,29 @@ const UPLOAD_HOLD: Duration = Duration::from_millis(MAX_HOLD.as_millis() as u64 
 /// How often a path report goes out while bonded or copied uploads come.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 
-/// Path reports go out until this long after the last bonded or copied upload.
+/// Path reports go out until this long after the last bonded or copied upload, or the last
+/// `REPORT_EVERY` with a plain upload in it.
 const REPORT_WHILE: Duration = Duration::from_secs(1);
+
+/// This many bytes of plain data within `REPORT_EVERY` (1 Mbit/s) are an upload to report.
+const UPLOAD_BYTES: u64 = 12_500;
+
+/// Reports about plain uploads go out with the client's keep-alives, but at least this far apart.
+const REPORT_GAP: Duration = Duration::from_millis(50);
+
+/// While bonded uploads come, the reports don't wait for keep-alives. So the rise is that of the
+/// samples of this long: mostly two of them.
+const DELAY_LOOKBACK: Duration = Duration::from_millis(200);
+
+/// The base of an upload path's delay: its lowest sample over this long.
+const DELAY_BASE: Duration = Duration::from_secs(10);
+
+/// The most samples kept per path. At one each 100 ms, `DELAY_BASE` holds 100.
+const DELAY_SAMPLES: usize = 256;
+
+/// A client stamp this much (1 s) below the highest one on a path means the client's clock
+/// started again: the samples of before go. Less is a keep-alive that came out of order.
+const STAMP_BACK_US: u64 = 1_000_000;
 
 /// The length of a sealed `Hello`: the only control message opened before the client's
 /// `Hello`.
@@ -1361,6 +1386,13 @@ impl Server {
         }
         if self.features.is_some() {
             self.uploads.enter(opened.session, &mut self.released);
+            let flagged = opened.flags.contains(Flags::BONDED) || copy;
+            let holds = self.holds_uploads();
+            if opened.kind == Kind::Data && flagged {
+                self.uploads.flagged(holds, now);
+            } else if opened.kind == Kind::Data && holds {
+                self.uploads.plain(datagram.len(), now);
+            }
             if let Some(path) = arrived {
                 self.uploads.count(path, datagram.len(), opened.counter, now);
             }
@@ -1368,26 +1400,33 @@ impl Server {
                 self.uploads
                     .remember_copy(opened.counter, datagram, arrived);
             }
-            let flagged = opened.flags.contains(Flags::BONDED) || copy;
-            if opened.kind == Kind::Data && flagged {
-                self.uploads.flagged(now);
-            }
         }
 
         let action = match opened.kind {
             Kind::Data => self.on_data(&opened, arrived, now),
             Kind::Keepalive => {
                 self.note(opened.counter, arrived, now);
+                let us = now.saturating_duration_since(self.epoch).as_micros();
+                let us = u64::try_from(us).unwrap_or(u64::MAX);
+                if self.holds_uploads()
+                    && !copy
+                    && let Some((stamp, None)) = keepalive::read(&self.plain)
+                {
+                    // The client's stamp is in nanoseconds.
+                    self.uploads.timed(opened.path, stamp / 1_000, us, now);
+                    if self.hello_in(opened.session)
+                        && self.return_path().is_some_and(|(path, _)| path == opened.path)
+                    {
+                        self.uploads.report_plain(now);
+                    }
+                }
                 // With `PRIORITY` the answer carries our send time too: the PC times the
                 // download direction alone with it. Only when the Hello came in this
                 // keep-alive's session: after a new handshake the client may be 0.7, whose
                 // keep-alives read only the 8 bytes they sent.
                 let stamped = (self.hello_in(opened.session)
                     && self.features.is_some_and(|f| f.contains(Features::PRIORITY)))
-                .then(|| {
-                    let us = now.saturating_duration_since(self.epoch).as_micros();
-                    keepalive::stamped(&self.plain, u64::try_from(us).unwrap_or(u64::MAX))
-                })
+                .then(|| keepalive::stamped(&self.plain, us))
                 .flatten();
                 let answer = stamped.as_ref().map_or(&self.plain[..], |s| &s[..]);
                 if seal(
@@ -1657,15 +1696,13 @@ impl Server {
         if !self.uploads.next_report.is_some_and(|t| t <= now) {
             return None;
         }
-        let flowing = self
-            .uploads
-            .flagged
-            .is_some_and(|t| now.saturating_duration_since(t) < REPORT_WHILE);
-        if !flowing {
-            self.uploads.next_report = None;
+        // Without bonded uploads, each report has a keep-alive of its own.
+        let bonded = still(self.uploads.flagged, now);
+        let plain = std::mem::take(&mut self.uploads.with_keepalive) && still(self.uploads.plain, now);
+        self.uploads.next_report = bonded.then(|| now + REPORT_EVERY);
+        if !bonded && !plain {
             return None;
         }
-        self.uploads.next_report = Some(now + REPORT_EVERY);
         let (path, to) = self.return_path()?;
         // The counts are about the session the client sends in; report under that one only,
         // and only once the client said Hello in it.
@@ -1673,7 +1710,9 @@ impl Server {
         if self.uploads.session != Some(sending) || !self.hello_in(sending) {
             return None;
         }
-        let entries = self.uploads.take_report();
+        let since = if bonded { now.checked_sub(DELAY_LOOKBACK) } else { self.uploads.last_report };
+        let since = since.filter(|_| self.holds_uploads());
+        let entries = self.uploads.take_report(since, now);
         let report = if self.timed() {
             Control::TimedReport(entries)
         } else {
@@ -1734,6 +1773,13 @@ impl Server {
     /// True when the client offered reports with times (`TIMED`): it sends them, and gets them.
     fn timed(&self) -> bool {
         self.features.is_some_and(|f| f.contains(Features::TIMED))
+    }
+
+    /// True when the client holds its uploads by our reports (0.9, priority on): it gets them
+    /// about plain uploads too, and with the rise of the upload direction's delay.
+    fn holds_uploads(&self) -> bool {
+        let both = Features::TIMED.union(Features::PRIORITY);
+        self.features.is_some_and(|f| f.contains(both))
     }
 
     /// True when a `Hello` came in `session`.
@@ -1850,10 +1896,74 @@ struct Uploads {
     copies: VecDeque<SeenCopy>,
     /// When the last bonded or copied upload came.
     flagged: Option<Instant>,
+    /// The last time `UPLOAD_BYTES` of plain uploads had come within `REPORT_EVERY`.
+    plain: Option<Instant>,
+    /// The current `REPORT_EVERY` of plain uploads: when it started, and the bytes in it.
+    plain_window: Option<(Instant, u64)>,
     /// When the next path report is due. `None` while none is.
     next_report: Option<Instant>,
+    /// A keep-alive came that brings a report about a plain upload.
+    with_keepalive: bool,
+    /// When the last report went out, or when the flow that is reported now started.
+    last_report: Option<Instant>,
     /// When the flow that is reported now started. No report has a time from before it.
     started: Option<Instant>,
+    /// The delay of each path that a stamped keep-alive came on. At most `MAX_PATHS`. It stays
+    /// over a rekey: that changes no clock.
+    delays: Vec<UploadDelay>,
+}
+
+/// How long the client's keep-alives took to come on one path: the time they came on our clock
+/// minus their stamp, the time they left on the client's. The clocks' offset is in every sample,
+/// so only the difference between two of them says something: a queue in the upload direction.
+///
+/// The client chooses the stamps. Any value is safe, and a wrong one only slows its own uploads.
+/// If the client's clock jumps forward, or by more than `STAMP_BACK_US` back, there is no rise.
+/// If it jumps back by less, or ours jumps forward, the rise is wrong for `DELAY_BASE` at most.
+struct UploadDelay {
+    path: u8,
+    /// (When it came, microseconds), oldest first. At most `DELAY_SAMPLES`, none older than
+    /// `DELAY_BASE` at the last one.
+    samples: VecDeque<(Instant, i64)>,
+    /// The highest stamp in `samples`, in microseconds.
+    stamp: u64,
+}
+
+impl UploadDelay {
+    /// A keep-alive that left at `sent_us` on the client's clock came at `came_us` on ours, `now`.
+    fn add(&mut self, sent_us: u64, came_us: u64, now: Instant) {
+        if sent_us.saturating_add(STAMP_BACK_US) < self.stamp {
+            self.samples.clear();
+            self.stamp = 0;
+        }
+        self.stamp = self.stamp.max(sent_us);
+        let old = |at: Instant| now.saturating_duration_since(at) > DELAY_BASE;
+        while self.samples.len() >= DELAY_SAMPLES || self.samples.front().is_some_and(|s| old(s.0)) {
+            self.samples.pop_front();
+        }
+        let signed = |us: u64| i64::try_from(us).unwrap_or(i64::MAX);
+        self.samples.push_back((now, signed(came_us).saturating_sub(signed(sent_us))));
+    }
+
+    /// The rise in microseconds: the lowest sample that came after `since`, minus the lowest one
+    /// of the last `DELAY_BASE`. 0 without a sample since then.
+    fn rise_us(&self, since: Instant, now: Instant) -> u32 {
+        let base = |at: Instant| now.saturating_duration_since(at) <= DELAY_BASE;
+        let lowest = |wanted: &dyn Fn(Instant) -> bool| {
+            let samples = self.samples.iter().filter(|&&(at, _)| wanted(at));
+            samples.map(|&(_, us)| us).min()
+        };
+        match (lowest(&|at| at > since && base(at)), lowest(&base)) {
+            // The base is the lowest of all, so this is never below zero.
+            (Some(recent), Some(base)) => u32::try_from(recent.saturating_sub(base)).unwrap_or(u32::MAX),
+            _ => 0,
+        }
+    }
+}
+
+/// True for `REPORT_WHILE` after `last`.
+fn still(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) < REPORT_WHILE)
 }
 
 /// What one path got in this session.
@@ -1889,8 +1999,13 @@ impl Uploads {
             counts: Vec::new(),
             copies: VecDeque::new(),
             flagged: None,
+            plain: None,
+            plain_window: None,
             next_report: None,
+            with_keepalive: false,
+            last_report: None,
             started: None,
+            delays: Vec::new(),
         }
     }
 
@@ -1927,16 +2042,80 @@ impl Uploads {
         self.session = None;
         self.fresh = false;
         self.flagged = None;
+        self.plain = None;
+        self.plain_window = None;
         self.next_report = None;
+        self.with_keepalive = false;
+        self.last_report = None;
         self.started = None;
+        self.delays.clear();
     }
 
-    /// A bonded or copied upload came: reports go out for the next second.
-    fn flagged(&mut self, now: Instant) {
-        self.flagged = Some(now);
+    /// A bonded or copied upload came: reports go out for the next second. `holds`: the client
+    /// holds its uploads by them. Call it before the datagram is counted.
+    fn flagged(&mut self, holds: bool, now: Instant) {
         if self.next_report.is_none() {
             self.next_report = Some(now + REPORT_EVERY);
-            self.started = Some(now);
+            if !still(self.plain, now) {
+                self.start(holds, now);
+            }
+        }
+        self.flagged = Some(now);
+    }
+
+    /// A plain upload datagram of `len` bytes came, from a client that holds its uploads by our
+    /// reports. Enough of them in one `REPORT_EVERY` are an upload to report.
+    fn plain(&mut self, len: usize, now: Instant) {
+        let window = self.plain_window.filter(|w| now.saturating_duration_since(w.0) < REPORT_EVERY);
+        let (start, bytes) = window.unwrap_or((now, 0));
+        let bytes = bytes.saturating_add(len as u64);
+        self.plain_window = Some((start, bytes));
+        if bytes < UPLOAD_BYTES {
+            return;
+        }
+        if !still(self.plain, now) && !still(self.flagged, now) {
+            self.start(true, now);
+        }
+        self.plain = Some(now);
+    }
+
+    /// The reports start. With `fresh`, the bytes from before are left out of the first one: they
+    /// may be those of minutes, and would look like a very fast line.
+    fn start(&mut self, fresh: bool, now: Instant) {
+        self.started = Some(now);
+        self.last_report = Some(now);
+        if fresh {
+            for c in &mut self.counts {
+                c.bytes = 0;
+            }
+        }
+    }
+
+    /// A keep-alive on `path`, which left at `sent_us` on the client's clock and came at
+    /// `came_us` on ours.
+    fn timed(&mut self, path: u8, sent_us: u64, came_us: u64, now: Instant) {
+        let i = self.delays.iter().position(|d| d.path == path).unwrap_or_else(|| {
+            if self.delays.len() >= MAX_PATHS {
+                // Forget the path timed least recently.
+                let last = |d: &UploadDelay| d.samples.back().map(|s| s.0);
+                let oldest = (0..self.delays.len()).min_by_key(|&i| last(&self.delays[i]));
+                self.delays.swap_remove(oldest.unwrap_or(0));
+            }
+            self.delays.push(UploadDelay { path, samples: VecDeque::new(), stamp: 0 });
+            self.delays.len() - 1
+        });
+        self.delays[i].add(sent_us, came_us, now);
+    }
+
+    /// A keep-alive timed the path to send on. During a plain upload a report goes with it, so
+    /// each has one new sample. Bonded uploads have reports of their own.
+    fn report_plain(&mut self, now: Instant) {
+        let early = self
+            .last_report
+            .is_some_and(|t| now.saturating_duration_since(t) < REPORT_GAP);
+        if self.next_report.is_none() && still(self.plain, now) && !early {
+            self.next_report = Some(now);
+            self.with_keepalive = true;
         }
     }
 
@@ -2007,9 +2186,15 @@ impl Uploads {
     }
 
     /// The report about every counted path. Its byte counts and its times start again at 0. A
-    /// path that was idle before the flow has no time in its first report about the flow.
-    fn take_report(&mut self) -> Vec<TimedEntry> {
-        let started = self.started;
+    /// path that was idle before the flow has no time in its first report about the flow. The
+    /// rise is that of the keep-alives after `rise_since`; `None`: 0, the client adds its own.
+    fn take_report(&mut self, rise_since: Option<Instant>, now: Instant) -> Vec<TimedEntry> {
+        self.last_report = Some(now);
+        let (started, delays) = (self.started, &self.delays);
+        let rise = |path: u8| {
+            let delay = delays.iter().find(|d| d.path == path);
+            delay.zip(rise_since).map_or(0, |(d, since)| d.rise_us(since, now))
+        };
         self.counts
             .iter_mut()
             .map(|c| {
@@ -2021,8 +2206,7 @@ impl Uploads {
                         bytes: std::mem::take(&mut c.bytes),
                         packets: c.packets,
                         highest: c.highest,
-                        // The server cannot measure it: the PC adds its own rise (ruling R5).
-                        owd_rise_us: 0,
+                        owd_rise_us: rise(c.path),
                     },
                     span_us: u32::try_from(span.as_micros()).unwrap_or(u32::MAX),
                 }

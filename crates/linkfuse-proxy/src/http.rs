@@ -257,14 +257,20 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
     match forward {
         None => {
             sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+            let program = relay::Program::new(sock);
             if !rest.is_empty() {
                 // Early bytes (e.g. a TLS ClientHello) the client sent right after CONNECT.
-                dialed.stream.write_all(&rest).await?;
+                if let Err(e) = dialed.stream.write_all(&rest).await {
+                    drop(dialed);
+                    program.close(false).await;
+                    return Err(e.into());
+                }
                 dialed.link.add_up(rest.len() as u64);
             }
-            relay::run(sock, dialed, &ctx.idle).await;
+            relay::run_proxied(program, dialed, &ctx.idle).await;
         }
         Some((head, body_len)) => {
+            let program = relay::Program::new(sock);
             dialed.stream.write_all(&head).await?;
             // Forward only this request's body; extra bytes belong to a later request.
             let first = usize::try_from(body_len).unwrap_or(usize::MAX).min(rest.len());
@@ -273,7 +279,7 @@ pub async fn handle(mut sock: TcpStream, ctx: &ProxyCtx) -> Result<(), HttpError
             if rest.len() > first {
                 tracing::debug!(dropped = rest.len() - first, "discarded bytes after the request body");
             }
-            relay::run_forward(sock, dialed, body_len - first as u64, &ctx.idle).await;
+            relay::run_forward(program, dialed, body_len - first as u64, &ctx.idle).await;
         }
     }
     Ok(())

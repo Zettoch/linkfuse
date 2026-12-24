@@ -24,6 +24,10 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 /// The program's address and the site's.
 type Pair = (SocketAddr, SocketAddr);
 
+/// The most connections that wait for their reset. Normally they are gone at once; a few stay,
+/// such as when the program resets its side at the same moment.
+const MAX_ENDED: usize = 4096;
+
 /// The connections that broke off.
 #[derive(Debug)]
 pub struct Broken {
@@ -82,6 +86,11 @@ impl Flow {
         let Some(fin_left) = state.flows.get(&self.pair).filter(|live| live.id == self.id).map(|live| live.fin_left) else {
             return; // The program already uses the pair for a new connection.
         };
+        if state.ended.len() >= MAX_ENDED
+            && let Some(oldest) = state.ended.iter().min_by_key(|(_, ended)| ended.since).map(|(pair, _)| *pair)
+        {
+            state.ended.remove(&oldest);
+        }
         state.ended.insert(self.pair, Ended { since: Instant::now(), fin_left });
         drop(state);
         // Once its last packet left, the stack has nothing more to send, and would accept and lose
@@ -132,7 +141,8 @@ impl Broken {
     pub fn flow(self: &Arc<Self>, program: SocketAddr, site: SocketAddr) -> Flow {
         let pair = (program, site);
         let mut state = self.state();
-        state.ended.retain(|_, ended| ended.since.elapsed() < self.keep);
+        let now = Instant::now();
+        state.ended.retain(|_, ended| now.duration_since(ended.since) < self.keep);
         state.ended.remove(&pair);
         state.next += 1;
         let id = state.next;
@@ -430,6 +440,19 @@ mod tests {
             drop(broken.flow(site, program));
             assert!(broken.state().ended.is_empty());
         }
+    }
+
+    #[test]
+    fn the_list_of_broken_connections_stays_short() {
+        let (broken, _to_stack) = Broken::new(Duration::from_secs(300));
+        let program = |n: usize| SocketAddr::from(([198, 18, 0, 1], u16::try_from(n).expect("port")));
+        let site = SocketAddr::from(([192, 0, 2, 1], 443));
+        for n in 0..MAX_ENDED + 10 {
+            broken.flow(program(n), site).broke_off();
+        }
+        let state = broken.state();
+        assert_eq!(state.ended.len(), MAX_ENDED);
+        assert!(state.ended.contains_key(&(program(MAX_ENDED + 9), site)), "the newest is there");
     }
 
     #[tokio::test]

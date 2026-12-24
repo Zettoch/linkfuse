@@ -77,6 +77,7 @@ To update, quit LinkFuse from its icon next to the clock, then do the same with 
   share one line, and add no speed. LinkFuse tells you when that is the case.
 - Bonding helps most on slower lines. On a fast one (we measured at about 310 Mbit/s), a phone
   adds little or nothing.
+- Mobile Hotspot doesn't work while whole-system mode runs.
 
 ## Your own server (optional)
 

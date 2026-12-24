@@ -86,12 +86,23 @@ installs nothing.
   Other direct connections on the dead link end, and apps reconnect.
 - **Game mode** (on by default) sends game traffic over the link with the lowest and steadiest
   latency. A game keeps its link until that link goes down. It can't make your best ping lower.
+- **Idle connections don't count.** Many programs keep connections open that do nothing. Only
+  those that moved data in the last 2 seconds make a link busier.
+- **A full link isn't a dead one.** While a link receives data, a few failed checks in a row are
+  ignored. A link that only sends, such as during a large upload, can still be marked down.
 - **One line, two links.** Links with the same public IP share one internet line, for example
   Wi-Fi and Ethernet from the same router. They add no speed, and the window says so.
 
 In whole-system mode, LinkFuse makes a virtual network adapter and two temporary routes. Your
 local network (router, printers) isn't affected. When LinkFuse stops, both are removed. `ping` and
 `tracert` don't go through LinkFuse.
+
+**Mobile Hotspot and internet sharing don't work while whole-system mode runs.** Windows turns on
+*forwarding* to share an adapter's internet. Connections then leave over the wrong adapter, and
+the setting *weak host send* does the same. LinkFuse turns both off on the adapters it uses and
+says so on the Overview. When it stops, it puts the old settings back. After a crash, the next
+start of whole-system mode or a restart of Windows does. Proxy mode changes nothing. It only warns
+you.
 
 **IPv6** (*Settings → Traffic*):
 
@@ -283,6 +294,9 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 - LinkFuse runs as administrator, so it doesn't follow links that other programs plant in its
   folders, and it runs Windows' own tools only by their full path. The window has no web engine
   and no plugins.
+- In whole-system mode it changes two settings of the adapters it uses, *weak host send* and
+  *forwarding*, until it stops. The old values are kept in the registry, under
+  `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse`, where only administrators can write.
 - `wintun.dll` is loaded only when it is the exact 0.14.1 build signed by WireGuard LLC.
 - The log has no web addresses. It does have your public IP addresses and connection names.
 - The tunnel key is encrypted for your Windows account. That doesn't stop malware that runs under
@@ -302,7 +316,7 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 
 **In the code**
 - `unsafe` is denied, except in six small files of `crates/linkfuse-core/src` that call Windows:
-  - `iface/windows.rs`: lists the adapters, and pings from one link;
+  - `iface/windows.rs`: lists the adapters, reads two of their settings, and pings from one link;
   - `clock.rs`: reads the local time;
   - `desktop.rs`: reads whether the taskbar is light or dark;
   - `hardening.rs`: turns on Redirection Guard, and finds the system folder;

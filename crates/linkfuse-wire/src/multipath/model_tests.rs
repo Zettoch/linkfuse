@@ -865,6 +865,31 @@ fn a_phone_with_a_cap_helps_a_full_line_as_much_as_before() {
     assert!(got.home + got.phone >= 126.0, "{got:?}");
 }
 
+/// A fast home line that drops what is over its speed, and a phone with a cap: the phone carries no
+/// less than with `PathRate`, over every start phase. That gives 11 and 30 Mbit/s here.
+#[test]
+fn a_phone_with_a_cap_helps_a_full_fast_line_as_much_as_before() {
+    fn both<E: Estimator>(count: usize) -> (f64, f64) {
+        let all = each(PHASES, |i| {
+            let phone = Phone {
+                capped: true,
+                queue: 100.0,
+                ..second_line(i)
+            };
+            run::<E>(flows(count), HOME, &phone, phase(i), 8.0, 28.0)
+        });
+        (mean(&all, |c| c.home), mean(&all, |c| c.phone))
+    }
+    for count in [8, 16] {
+        let before = both::<PathRate>(count);
+        let now = both::<DeliveryRate>(count);
+        eprintln!("{count}: {before:.1?} -> {now:.1?}");
+        assert!(now.0 >= 0.99 * HOME, "{count}: {now:?}");
+        assert!(now.1 >= before.1, "{count}: {before:?} -> {now:?}");
+        assert!(now.0 + now.1 >= before.0 + before.1, "{count}: {before:?} -> {now:?}");
+    }
+}
+
 /// A home line of 50 Mbit/s that always loses 2 %.
 fn bad_home() -> Home {
     Home {
@@ -893,7 +918,8 @@ fn a_phone_with_a_cap_does_not_slow_a_home_line_with_loss() {
 }
 
 /// Enough downloads fill the same line, and then the phone helps. How much depends on the speed the
-/// first climb reached: overflow pauses while the load fits in the rate.
+/// first climb reached: overflow pauses while the load fits in the rate. When this line was paced
+/// from the start (896cff4), the home line gave 47 and the phone 48 Mbit/s here.
 #[test]
 fn a_phone_with_a_cap_helps_a_full_home_line_with_loss() {
     let got = with_a_cap::<DeliveryRate>(bad_home, 32);

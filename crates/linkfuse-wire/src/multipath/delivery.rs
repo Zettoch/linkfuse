@@ -51,9 +51,14 @@
 //!   and the next one waits twice as long, up to 40 s.
 //!
 //! On a line that always loses a little, TCP may never send as much as the line carries. What was
-//! sent between two losses is then TCP's speed, not the line's. `is_seen_full` tells the two apart:
-//! it is true only while the rate goes by a full report. The scheduler asks it before it paces a line
-//! that has nothing to share.
+//! sent between two losses is then TCP's speed, not the line's. `is_seen_full` tells the two apart.
+//! The scheduler asks it before it paces a line that has nothing to share. It belongs to the top:
+//!
+//! - Losses that a line always has come evenly. What a full line drops comes in a *burst*: clearly
+//!   more is lost in the report that ends the run than its share in the run before. So a top is
+//!   seen full when a full report showed it, or a run that ended with a burst or a full report.
+//! - In a climb nothing is seen yet. When the rate goes back to an old top, that one is as full as
+//!   it was.
 //!
 //! A line with a long queue (20 ms and more) loses nothing for a long time. There a top that is
 //! unsure, or the start rate, gives way when what arrives would not make the path busy (but not when
@@ -253,6 +258,8 @@ pub struct DeliveryRate {
     found: bool,
     /// See `is_seen_full`.
     seen_full: bool,
+    /// `seen_full` of the top before the last climb.
+    seen_before: bool,
     phase: Phase,
     /// The last `SPEEDS` speeds of the full line. The top is their median.
     speeds: VecDeque<f64>,
@@ -305,6 +312,15 @@ struct Run {
     lost: f64,
 }
 
+impl Run {
+    /// Report `r`, which came after this run, says that clearly more was lost than the run's share.
+    fn ends_in_burst(&self, r: &ReportInterval) -> bool {
+        let share = self.lost / self.sent.bits.max(1.0);
+        let usual = share * (f64::from(r.packets) + f64::from(r.lost));
+        f64::from(r.lost) > usual + SIGMAS * usual.sqrt()
+    }
+}
+
 /// A lower rate that goes back up when the queue stays long until `until`, or when the probe after it
 /// shows that the line was not full.
 #[derive(Debug, Clone, Copy)]
@@ -312,9 +328,10 @@ struct Trial {
     until: Instant,
     /// The queue is gone, and the probe is on its way.
     over: bool,
-    /// The rate before, and whether it was one of a climb.
+    /// The rate before, whether it was one of a climb, and `seen_full` then.
     from: f64,
     climb: bool,
+    seen_full: bool,
 }
 
 /// When to try again to go down, and how long the wait was. It doubles each time that did not help.
@@ -589,6 +606,7 @@ impl DeliveryRate {
             full: false,
             found: false,
             seen_full: false,
+            seen_before: false,
             phase: Phase::Climb(None),
             speeds: VecDeque::new(),
             top_since: None,
@@ -656,6 +674,7 @@ impl DeliveryRate {
         if self.sending.current.bits < SMALL * self.sending.current.allowed {
             self.run = None;
         }
+        let burst = self.run.as_ref().is_some_and(|run| run.ends_in_burst(r));
         if let Some(run) = &mut self.run {
             run.sent = run.sent.plus(&self.sending.current);
             // The lost ones are as long as the mean of what arrived.
@@ -705,7 +724,7 @@ impl DeliveryRate {
             }
         }
         let long_queue = long_queue && self.next_trial.is_due(now);
-        if r.lost >= LOST && self.on_loss(long_queue, now) {
+        if r.lost >= LOST && self.on_loss(long_queue, burst, now) {
             return;
         }
         if long_queue
@@ -776,9 +795,9 @@ impl DeliveryRate {
         climbs || self.old.is_some() || (self.guess.is_some() && self.speeds.is_empty())
     }
 
-    /// Datagrams were lost. Judges what was sent since the loss before (see the module text). True
-    /// when that says enough about the rate.
-    fn on_loss(&mut self, long_queue: bool, now: Instant) -> bool {
+    /// Datagrams were lost. Judges what was sent since the loss before (see the module text).
+    /// `burst`: more of them than in the run before. True when that says enough about the rate.
+    fn on_loss(&mut self, long_queue: bool, burst: bool, now: Instant) -> bool {
         let run = self.run.get_or_insert_default();
         if run.sent.time < RUN_FOR {
             return false;
@@ -793,6 +812,7 @@ impl DeliveryRate {
                 self.start_trial(now);
             }
             self.on_less(share * self.rate as f64, busy, now);
+            self.seen_full |= self.full || burst;
             return true;
         }
         if steady {
@@ -831,6 +851,7 @@ impl DeliveryRate {
                 over: false,
                 from: self.rate as f64,
                 climb: matches!(self.phase, Phase::Climb(_)),
+                seen_full: self.seen_full,
             });
         }
     }
@@ -850,6 +871,7 @@ impl DeliveryRate {
             self.climb(None, self.best, trial.from, now);
         } else {
             self.speeds.push_back(trial.from);
+            self.seen_full = trial.seen_full;
             self.follow_top(now);
         }
     }
@@ -867,6 +889,7 @@ impl DeliveryRate {
             && bps <= SAME * old
         {
             // It is the line from before the climb.
+            self.seen_full = self.seen_before;
             self.guess = None;
             self.speeds = VecDeque::from([old]);
             (self.probed, self.probe_every) = (old, wait);
@@ -895,6 +918,7 @@ impl DeliveryRate {
             return false;
         };
         if before.is_some_and(|before| bps <= SAME * before) {
+            self.seen_full |= self.seen_before;
             self.probe_failed();
             self.follow_top(now);
             return true;
@@ -1096,6 +1120,7 @@ impl DeliveryRate {
     /// probe found too low.
     fn climb(&mut self, before: Option<f64>, bps: f64, rate: f64, now: Instant) {
         self.phase = Phase::Climb(before);
+        self.seen_before = self.seen_full;
         self.seen_full = false;
         self.old = None;
         self.run = None;
@@ -1186,8 +1211,9 @@ impl DeliveryRate {
         self.found
     }
 
-    /// True when a full report showed the line's speed, and the rate goes by it. False in a climb,
-    /// and while the rate goes by what was sent between two losses: that may be all that TCP sends.
+    /// True when the rate goes by a speed at which the line was full. False in a climb, and while
+    /// the rate goes by what was sent between losses that the line always has: that may be all that
+    /// TCP sends (see the module text).
     pub fn is_seen_full(&self) -> bool {
         self.seen_full
     }
@@ -1669,6 +1695,101 @@ mod tests {
         }
         assert!(path.mbit() < 90.0, "{}", path.mbit());
         assert!(!path.rate.is_seen_full());
+    }
+
+    #[test]
+    fn a_burst_of_loss_shows_the_line_full_and_even_loss_does_not() {
+        // TCP sends 60 of the 160 Mbit/s of a climb. The first loss starts a run, and the last
+        // report ends it after 0.5 s. What was lost in the four between them says whether its loss
+        // is one that the line always has.
+        for (before, last, full) in [(0, 5, true), (5, 5, false), (5, 11, false), (5, 12, true)] {
+            let mut path = at_160();
+            path.step(60.0 / path.mbit(), arrived(60.0, 600, 3));
+            for _ in 0..4 {
+                path.step(60.0 / path.mbit(), arrived(60.0, 600, before));
+            }
+            assert!(path.mbit() > 150.0, "{before} {last}: {}", path.mbit());
+            path.step(60.0 / path.mbit(), arrived(60.0, 600, last));
+            assert!((55.0..=64.0).contains(&path.mbit()), "{before} {last}: {}", path.mbit());
+            assert_eq!(path.rate.is_seen_full(), full, "{before} {last}");
+        }
+    }
+
+    #[test]
+    fn a_full_report_that_ends_a_run_shows_the_line_full() {
+        // As above, but at the end of the run a queue grew and less arrived than was sent. The loss
+        // stays even.
+        let mut path = at_160();
+        for lost in [3, 5, 5] {
+            path.step(60.0 / path.mbit(), arrived(60.0, 600, lost));
+        }
+        for _ in 0..3 {
+            assert!(path.mbit() > 150.0 && !path.rate.is_seen_full(), "{}", path.mbit());
+            let report = ReportInterval {
+                owd_rise_us: 10_000,
+                ..arrived(40.0, 400, 3)
+            };
+            path.step(60.0 / path.mbit(), report);
+        }
+        assert!(path.mbit() < 70.0, "{}", path.mbit());
+        assert!(path.rate.full && path.rate.is_seen_full());
+    }
+
+    #[test]
+    fn an_old_top_is_as_full_as_it_was() {
+        // A policed line of 100 Mbit/s lets a burst through at a probe, and the rate climbs. In
+        // `ended`, a full report ends that climb at 150 first.
+        let after = |path: &mut Path, ended: bool| {
+            for _ in 0..200 {
+                path.step(1.0, arrived(path.mbit(), 900, 0));
+                if path.mbit() > if ended { 150.0 } else { 110.0 } {
+                    break;
+                }
+            }
+            assert!(path.mbit() > 110.0 && !path.rate.is_seen_full(), "{}", path.mbit());
+            if ended {
+                path.step(1.0, arrived(150.0, 900, 60));
+                assert!((140.0..=151.0).contains(&path.mbit()), "{}", path.mbit());
+                assert!(path.rate.is_seen_full());
+            }
+            // Then it brings 100 again, with a loss now and then: it is the line from before.
+            for i in 0..20 {
+                if path.mbit() < 110.0 {
+                    break;
+                }
+                let lost = if i % 6 == 0 { 3 } else { 1 };
+                path.step(100.0 / path.mbit(), arrived(100.0, 900, lost));
+            }
+            assert!((99.0..=106.0).contains(&path.mbit()), "{}", path.mbit());
+        };
+        for ended in [false, true] {
+            let mut path = Path::at_100();
+            after(&mut path, ended);
+            assert!(path.rate.is_seen_full(), "{ended}");
+            // The same with a top that no full report showed.
+            let mut path = Path::at_100();
+            path.rate.seen_full = false;
+            after(&mut path, ended);
+            assert!(!path.rate.is_seen_full(), "{ended}");
+        }
+    }
+
+    #[test]
+    fn a_queue_of_other_traffic_does_not_hide_that_the_line_was_full() {
+        // TCP sends 25 of 100 Mbit/s, and something else keeps a queue with some loss.
+        let mut path = Path::at_100();
+        let mut low = false;
+        for i in 0..40 {
+            path.step(25.0 / path.mbit(), at_25(80, if i % 6 == 5 { 3 } else { 1 }));
+            if path.mbit() < 50.0 {
+                low = true;
+                assert!(!path.rate.is_seen_full(), "{i}");
+            } else if low {
+                assert!(path.rate.is_seen_full(), "{i}");
+                return;
+            }
+        }
+        panic!("the trial did not end: {}", path.mbit());
     }
 
     #[test]

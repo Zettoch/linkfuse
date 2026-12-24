@@ -9,13 +9,13 @@
 //!   paths marked for copies if any are marked, else the two with the lowest round-trip time.
 //!   With fewer than two such paths, the active path.
 //! - `BONDED`: spread over the bondable paths in proportion to their rates. Each path is paced
-//!   by a token bucket at its rate (one exception is below). A capped path takes only what the uncapped paths cannot
-//!   (overflow). It is used only under sustained load: once the oldest bonded packet at the
-//!   head of a queue has waited more than 5 ms, and that has lasted 200 ms without a break.
-//!   A burst such as a web page, or one full read of the server, stays off it. So does the
-//!   first ramp of the uncapped paths' rates: until a report of real load showed each of them
-//!   full, packets wait for the rate, not for the line. Once on, overflow stays on for at
-//!   least 1 s, and until the bonded bytes offered over the last second fit in 90 % of the
+//!   by a token bucket at its rate (one exception is below). A capped path takes only what the
+//!   uncapped paths cannot (overflow). It is used only under sustained load: once the oldest
+//!   bonded packet at the head of a queue has waited more than 5 ms, and that has lasted 200 ms
+//!   without a break. A burst such as a web page, or one full read of the server, stays off it.
+//!   So does the first ramp of the uncapped paths' rates: until a report of real load showed
+//!   each of them full, packets wait for the rate, not for the line. Once on, overflow stays on
+//!   for at least 1 s, and until the bonded bytes offered over the last second fit in 90 % of the
 //!   uncapped paths' rates. While on, a capped path takes a packet only when such a head has
 //!   waited more than 5 ms and no uncapped bucket has the tokens. With one bondable path there
 //!   is no bonding and no pacing: the packet goes on that path. With no uncapped bondable path
@@ -25,10 +25,10 @@
 //! With timed rates and the delay limit (both below), one uncapped path next to capped ones only is
 //! not paced from the start: it has nothing to share, so its delay limit alone holds it, as with one
 //! bondable path. It is paced once a report showed the line full (`DeliveryRate::is_seen_full`),
-//! until its rate climbs again or goes by what TCP sent. On a line that always loses a little, the
-//! rate is often no more than what TCP sent lately. A pace at that speed slows TCP down, and the
-//! packets that wait for it look like more than the line carries: they would go on the capped path.
-//! There they arrive later, and the whole download waits for them.
+//! until its rate climbs again or goes by no more than what TCP sent. On a line that always loses a
+//! little, the rate is often no more than what TCP sent lately. A pace at that speed slows TCP
+//! down, and the packets that wait for it look like more than the line carries: they would go on
+//! the capped path. There they arrive later, and the whole download waits for them.
 //!
 //! The flags come out as they went in: they tell the other end how to treat the flow.
 //!
@@ -420,6 +420,7 @@ impl Scheduler {
     pub fn set_paths(&mut self, active: Option<u8>, paths: &[PathView], now: Instant) {
         debug_assert!(paths.len() <= MAX_PATHS, "more than MAX_PATHS paths");
         self.tick(now);
+        let unpaced = self.unpaced_path();
         let mut old = std::mem::take(&mut self.paths);
         for view in paths.iter().take(MAX_PATHS) {
             if self.paths.iter().any(|s| s.view.path == view.path) {
@@ -484,6 +485,7 @@ impl Scheduler {
             [(_, _, a), (_, _, b), ..] => Some((a, b)),
             _ => None,
         };
+        self.pace_from_now(unpaced);
         // Bonding may have turned on or off.
         self.watch(now);
     }
@@ -514,19 +516,21 @@ impl Scheduler {
     /// Turns the delay limit on or off (see the module text). Off, every path forgets its
     /// limit.
     pub fn set_limits(&mut self, on: bool) {
+        let unpaced = self.unpaced_path();
         if self.limits && !on {
             for s in &mut self.paths {
                 s.delay_limit = DelayLimit::new();
             }
         }
         self.limits = on;
+        self.pace_from_now(unpaced);
     }
 
     /// Takes the receiver's report about `path`, received at `now`: it sets the path's rate,
     /// and its limit if it has one. A path not in the last `set_paths` is left out.
     pub fn on_report(&mut self, path: u8, r: &ReportInterval, now: Instant) {
         let limits = self.limits;
-        let unpaced = self.unpaced();
+        let unpaced = self.unpaced_path();
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
             // The limit that held while the packets of this report went out.
             let held = s.limit(limits).and_then(DelayLimit::limit_bps);
@@ -535,10 +539,7 @@ impl Scheduler {
                 limit.on_report(r, now);
             }
         }
-        // It is paced from now on. What it sent before that is no debt.
-        if let Some(i) = unpaced.filter(|_| self.unpaced().is_none()) {
-            self.paths[i].tokens = self.paths[i].tokens.max(0.0);
-        }
+        self.pace_from_now(unpaced);
     }
 
     /// The limit of `path` in bits per second. `None`: no limit (or limits off, a path that
@@ -815,11 +816,30 @@ impl Scheduler {
 
     /// The path that needs no tokens while bonding is on (an index into `paths`): the only uncapped
     /// one, until a report showed it full (see the module text). Only with the delay limit, which
-    /// then holds it alone.
+    /// then holds it alone. `None` without bonding: a line on its own is a case of its own.
     fn unpaced(&self) -> Option<usize> {
+        if !matches!(self.bonding(), Bonding::On) {
+            return None;
+        }
         let mut uncapped = self.bondable.iter().copied().filter(|&i| !self.paths[i].view.capped);
         let only = uncapped.next().filter(|_| self.limits)?;
         (uncapped.next().is_none() && !self.paths[only].rate.is_seen_full()).then_some(only)
+    }
+
+    /// The path of `unpaced`.
+    fn unpaced_path(&self) -> Option<u8> {
+        self.unpaced().map(|i| self.paths[i].view.path)
+    }
+
+    /// `before` was `unpaced_path` before a change. If that path is paced now, what it sent without
+    /// a pace is no debt.
+    fn pace_from_now(&mut self, before: Option<u8>) {
+        if before.is_none() || before == self.unpaced_path() {
+            return;
+        }
+        if let Some(s) = self.paths.iter_mut().find(|s| Some(s.view.path) == before) {
+            s.tokens = s.tokens.max(0.0);
+        }
     }
 
     /// When the oldest bonded packet at the head of a queue was queued, while bonding is on.
@@ -2774,6 +2794,50 @@ mod tests {
         assert!(home < 100 && phone == 0, "not paced, or a burst on the phone: {home}, {phone}");
         let ready = s.next_ready().expect("packets wait");
         assert!(ready <= now + 5 * MS, "waits {:?} for a debt", ready - now);
+    }
+
+    #[test]
+    fn a_line_that_gets_a_pace_owes_nothing_for_the_time_before() {
+        type Change = fn(&mut Scheduler, Instant);
+        let changes: [(&str, Change); 3] = [
+            ("a line without a cap joins", |s, now| {
+                let lines = [(1, false), (2, true), (3, false)];
+                s.set_paths(Some(1), &lines.map(|(p, cap)| server_view(p, cap, false)), now);
+            }),
+            ("the phone loses its cap", |s, now| {
+                let lines = [(1, false), (2, false)];
+                s.set_paths(Some(1), &lines.map(|(p, cap)| server_view(p, cap, false)), now);
+            }),
+            ("no delay limit any more", |s, _| s.set_limits(false)),
+        ];
+        for (name, change) in changes {
+            let t0 = Instant::now();
+            let mut s = timed_home_and_phone(t0);
+            assert_eq!(at_once(&mut s, 750, t0), (750, 0), "{name}");
+            change(&mut s, t0);
+            // Its start rate of 10 Mbit/s brings a packet in about 1 ms.
+            let first = (0..200u32).find(|&ms| {
+                let now = t0 + ms * MS;
+                assert!(s.enqueue(packet(1368, 0), Flags::BONDED, now));
+                drain(&mut s, now).iter().any(|(_, _, send)| *send == Send::One(1))
+            });
+            assert!(first.is_some_and(|ms| ms <= 5), "{name}: after {first:?} ms");
+        }
+    }
+
+    #[test]
+    fn lines_without_a_cap_share_as_before() {
+        // A line on its own has no pace either. When a second line without a cap joins, what the
+        // first one sent still counts, as in 0.8. Only a line next to a capped one owes nothing.
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_timed(true);
+        s.set_limits(true);
+        s.set_paths(Some(1), &[server_view(1, false, false)], t0);
+        assert_eq!(at_once(&mut s, 750, t0), (750, 0));
+        let lines = [(1, false), (3, false)].map(|(p, cap)| server_view(p, cap, false));
+        s.set_paths(Some(1), &lines, t0);
+        assert!(s.paths[0].tokens < 0.0, "{}", s.paths[0].tokens);
     }
 
     #[test]

@@ -86,6 +86,37 @@ struct ShimState {
     /// Datagrams of these kinds that would reach the client are kept in `held` instead.
     held_kinds: Mutex<HashSet<u8>>,
     held: Mutex<Vec<(Ipv4Addr, Vec<u8>)>>,
+    /// Keep-alives' answers on these links reach the client this much later.
+    late_answers: Mutex<HashMap<Ipv4Addr, Duration>>,
+    /// The way out of these links has a speed and a queue.
+    lines: Mutex<HashMap<Ipv4Addr, Line>>,
+}
+
+/// The way out of a link: a speed, and a queue in front of it.
+#[derive(Debug)]
+struct Line {
+    bps: u64,
+    /// The longest queue, as time. What comes when it is full is lost.
+    buffer: Duration,
+    /// When it has sent all it took.
+    free: Instant,
+    /// The queue that each datagram found.
+    queues: Vec<Duration>,
+}
+
+impl Line {
+    /// How long a datagram of `len` bytes sent now takes. `None`: it is lost.
+    fn take(&mut self, len: usize) -> Option<Duration> {
+        let now = Instant::now();
+        let queue = self.free.saturating_duration_since(now);
+        self.queues.push(queue);
+        if queue > self.buffer {
+            return None;
+        }
+        let time = queue + Duration::from_nanos(len as u64 * 8 * 1_000_000_000 / self.bps);
+        self.free = now + time;
+        Some(time)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,6 +314,23 @@ impl ShimNet {
         self.state.delays.lock().expect("lock").insert(ip, by);
     }
 
+    /// The way out of `ip` has this speed from now on, and a queue of at most `buffer`.
+    fn line(&self, ip: Ipv4Addr, bps: u64, buffer: Duration) {
+        let line = Line { bps, buffer, free: Instant::now(), queues: Vec::new() };
+        self.state.lines.lock().expect("lock").insert(ip, line);
+    }
+
+    /// The queue that each datagram sent on the line of `ip` found since the last call.
+    fn queues(&self, ip: Ipv4Addr) -> Vec<Duration> {
+        let mut lines = self.state.lines.lock().expect("lock");
+        lines.get_mut(&ip).map(|l| std::mem::take(&mut l.queues)).expect("a line")
+    }
+
+    /// The answers to keep-alives on `ip` come `by` later from now on, as behind a full download.
+    fn answers_late(&self, ip: Ipv4Addr, by: Duration) {
+        self.state.late_answers.lock().expect("lock").insert(ip, by);
+    }
+
     /// Every socket open now fails from now on, the way sockets do after the PC slept.
     fn break_all(&self) {
         let next = self.state.serial.load(Ordering::SeqCst);
@@ -337,8 +385,17 @@ impl ShimSocket {
         lost
     }
 
-    /// Keeps `d` back if its kind is held.
+    /// Keeps `d` back if its kind is held, or for a while if it is an answer that comes late.
     fn hold(&self, d: &[u8]) -> bool {
+        let late = self.state.late_answers.lock().expect("lock").get(&self.local).copied();
+        if let Some(by) = late.filter(|_| d.get(1) == Some(&(Kind::Keepalive as u8))) {
+            let (tx, d) = (self.forged_tx.clone(), d.to_vec());
+            tokio::spawn(async move {
+                tokio::time::sleep(by).await;
+                let _ = tx.send(d);
+            });
+            return true;
+        }
         let held = d.get(1).is_some_and(|k| self.state.held_kinds.lock().expect("lock").contains(k));
         if held {
             self.state.held.lock().expect("lock").push((self.local, d.to_vec()));
@@ -410,7 +467,13 @@ impl PathSocket for ShimSocket {
         let result = if self.is_dropped() || lose {
             Ok(())
         } else {
-            match self.state.delays.lock().expect("lock").get(&self.local).copied() {
+            let line = self.state.lines.lock().expect("lock").get_mut(&self.local).map(|l| l.take(datagram.len()));
+            let delay = match line {
+                Some(None) => return Ok(()),
+                Some(late) => late,
+                None => self.state.delays.lock().expect("lock").get(&self.local).copied(),
+            };
+            match delay {
                 // Late, as on a slower line: the round trip of this link grows by `delay`.
                 Some(delay) => {
                     let (sock, d) = (Arc::clone(&self.inner), datagram.to_vec());
@@ -1902,7 +1965,7 @@ impl Net for FloodNet {
 impl PathSocket for FloodSocket {
     fn try_send(&self, datagram: &[u8]) -> io::Result<()> {
         let s = &self.0;
-        let Ok((header, _)) = Header::parse(datagram) else {
+        let Ok((header, _)) = Header::parse_flagged(datagram) else {
             return Ok(());
         };
         match header.kind {
@@ -1920,7 +1983,7 @@ impl PathSocket for FloodSocket {
                 let mut plain = Vec::new();
                 let mut session = s.session.lock().expect("lock");
                 if let Some(session) = session.as_mut()
-                    && session.open(datagram, &mut plain).is_ok()
+                    && session.open_flagged(datagram, &mut plain, true).is_ok()
                 {
                     let opened = s.counters.down() / DOWN_LEN;
                     s.uploads.lock().expect("lock").push((seq_of(&plain), opened));
@@ -1982,6 +2045,15 @@ impl FloodRig {
     /// Like `up`, with `links` paths, and a queue of `queue` packets to the adapter. The paths
     /// read the same datagrams: when both wait, the one that waits longer gets the next.
     async fn up_with(links: u8, queue: usize) -> FloodRig {
+        FloodRig::build(links, queue, ClientOptions::default()).await
+    }
+
+    /// Like `up`, with `options`.
+    async fn up_options(options: ClientOptions) -> FloodRig {
+        FloodRig::build(1, 1 << 16, options).await
+    }
+
+    async fn build(links: u8, queue: usize, options: ClientOptions) -> FloodRig {
         let frozen = freeze();
         let server_key = StaticKeypair::generate();
         let client_key = StaticKeypair::generate();
@@ -1997,7 +2069,7 @@ impl FloodRig {
             server_key: server_key.public,
             keypair: copy_key(&client_key),
         };
-        let client = TunnelClient::start_with(net.clone(), params, table.clone(), to_adapter, counters);
+        let client = TunnelClient::start_with_options(net.clone(), params, table.clone(), to_adapter, counters, options);
         let r = FloodRig { client, net, adapter, _table: table, _frozen: frozen };
         assert!(r.yield_until(|r| r.client.is_up()).await, "not up: {:?}", r.client.state());
         r.yield_until(|_| false).await;
@@ -3103,6 +3175,24 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// A plain upload for `time`: `per_step` packets of 1,400 bytes in each `step`. Returns how many
+    /// were sent, and how many reached the server's device meanwhile.
+    async fn plain_upload(&mut self, time: Duration, per_step: u32, step: Duration) -> (u32, u32) {
+        let start = Instant::now();
+        let (mut sent, mut came) = (0, 0);
+        while start.elapsed() < time {
+            for _ in 0..per_step {
+                let _ = self.client().send(&flow_up(sent, 1400), Treatment::default());
+                sent += 1;
+            }
+            self.step(step).await;
+            came += u32::try_from(self.device_packets().await.len()).expect("fits");
+        }
+        (sent, came)
+    }
+}
+
 /// The times of the datagrams of `kind` sent on `ip` from `from` on.
 fn times_of(r: &Rig, ip: Ipv4Addr, kind: Kind, from: Instant) -> Vec<Instant> {
     r.net.sent_of(ip, kind).iter().map(|s| s.at).filter(|&at| at >= from).collect()
@@ -4045,4 +4135,425 @@ async fn nothing_waits_for_what_came_before_the_hello() {
             assert_eq!(udp_seq(&r.adapter.try_recv().expect("not held")), seq, "after {kind:?}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Priority: plain uploads are held just under the line's speed (0.9).
+// ---------------------------------------------------------------------------------------------
+
+/// A bulk packet of a plain upload, and a small one, each with its number.
+fn bulk(seq: u32) -> Vec<u8> {
+    sized(seq, 1_400)
+}
+
+fn small(seq: u32) -> Vec<u8> {
+    sized(seq, 100)
+}
+
+fn sized(seq: u32, len: u16) -> Vec<u8> {
+    let mut p = up_packet(seq);
+    p.resize(len.into(), 0);
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p
+}
+
+/// Lets the client take all that was sent to it. The clock does not move.
+async fn let_it_take() {
+    for _ in 0..500 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A plain upload with a flood socket: the tests write the server's reports themselves.
+struct Reported {
+    r: FloodRig,
+    /// The bulk packets sent so far.
+    sent: u32,
+    /// What the last report said.
+    packets: u32,
+}
+
+impl Reported {
+    /// Up, and the server answered `Hello` with `offers`.
+    async fn new(offers: Features, options: ClientOptions) -> Reported {
+        let r = FloodRig::up_options(options).await;
+        r.net.serve(Some(offers));
+        r.run_for(2 * SEC).await;
+        Reported { r, sent: 0, packets: 0 }
+    }
+
+    /// `n` bulk packets, treated as `t`, all at once.
+    async fn send(&mut self, n: u32, t: Treatment) {
+        for _ in 0..n {
+            self.r.client.send(&bulk(self.sent), t).expect("up");
+            self.sent += 1;
+        }
+        let_it_take().await;
+    }
+
+    /// An upload of 50 Mbit/s for 100 ms, less than any limit in these tests.
+    async fn stream(&mut self) {
+        for _ in 0..20 {
+            self.send(22, Treatment::default()).await;
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        let_it_take().await;
+    }
+
+    /// The server's report about the last 100 ms: 85 Mbit/s came, `rise_ms` late.
+    async fn report(&mut self, timed: bool, rise_ms: u32) {
+        self.packets += 900;
+        let highest = self.packets.into();
+        let entry = ReportEntry {
+            path: 0,
+            bytes: 1_062_500,
+            packets: self.packets,
+            highest,
+            owd_rise_us: rise_ms * 1_000,
+        };
+        let report = if timed {
+            Control::TimedReport(vec![TimedEntry { entry, span_us: 100_000 }])
+        } else {
+            Control::PathReport(vec![entry])
+        };
+        self.r.net.push_control(&report);
+        self.r.all_read().await;
+    }
+
+    /// Half a second of upload. Each report says that the delay rose by `rise_ms`.
+    async fn load(&mut self, timed: bool, rise_ms: u32) {
+        for _ in 0..5 {
+            self.stream().await;
+            self.report(timed, rise_ms).await;
+        }
+    }
+
+    /// An upload held at 59.5 Mbit/s: the last two reports showed a rise of 30 ms. Nothing waits yet.
+    async fn held() -> Reported {
+        let mut u = Reported::new(Features::ALL_09, ClientOptions::default()).await;
+        u.load(true, 0).await;
+        for _ in 0..2 {
+            u.stream().await;
+            u.report(true, 30).await;
+        }
+        assert_eq!(u.gone().len(), u.sent as usize, "nothing waits");
+        u
+    }
+
+    /// Lets `time` pass, 1 ms at a time.
+    async fn wait(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let_it_take().await;
+        }
+    }
+
+    /// The numbers of the packets that left, in order.
+    fn gone(&self) -> Vec<u32> {
+        self.r.net.uploads().iter().map(|&(seq, _)| seq).collect()
+    }
+}
+
+/// The line is full: bulk waits here, where small packets can pass it. Every packet still goes,
+/// and those of one flow in their order.
+#[tokio::test(start_paused = true)]
+async fn a_small_packet_passes_the_waiting_upload_and_a_flow_keeps_its_order() {
+    let mut u = Reported::held().await;
+    let before = u.gone().len();
+    u.send(78, Treatment::default()).await;
+    let waiting = 78 - (u.gone().len() - before);
+    assert!((50..78).contains(&waiting), "{waiting} of 78 wait");
+    u.r.client.send(&small(99_999), Treatment::default()).expect("up");
+    let_it_take().await;
+    assert_eq!(u.gone().last(), Some(&99_999), "it passed {waiting} packets");
+    // They need 10 ms.
+    u.wait(Duration::from_millis(5)).await;
+    assert!(u.gone().len() < before + 79, "all went at once");
+    u.wait(Duration::from_millis(8)).await;
+    let flow: Vec<u32> = u.gone().into_iter().filter(|&seq| seq != 99_999).collect();
+    assert_eq!(flow, (0..u.sent).collect::<Vec<_>>());
+}
+
+/// Without a limit nothing waits, also at 300 Mbit/s. So it is with any server or setting that
+/// lacks one of the two features, whatever its reports say.
+#[tokio::test(start_paused = true)]
+async fn without_a_limit_no_upload_waits() {
+    let off = || ClientOptions { priority: false, ..ClientOptions::default() };
+    let without = |f| Features::ALL_09.without(f);
+    for (offers, options, timed, rise_ms) in [
+        (Features::ALL_09, ClientOptions::default(), true, 0),
+        (Features::ALL_08, ClientOptions::default(), false, 30),
+        (without(Features::PRIORITY), ClientOptions::default(), true, 30),
+        (without(Features::TIMED), ClientOptions::default(), false, 30),
+        (Features::ALL_09, off(), true, 30),
+        (Features(0), ClientOptions::default(), false, 30),
+    ] {
+        let mut u = Reported::new(offers, options).await;
+        u.load(timed, rise_ms).await;
+        for _ in 0..50 {
+            u.send(135, Treatment::default()).await;
+            assert_eq!(u.gone().len(), u.sent as usize, "{offers:?}");
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        assert_eq!(u.gone(), (0..u.sent).collect::<Vec<_>>());
+    }
+}
+
+/// What waits is bounded: 10 ms of the limit. More bulk is dropped, the oldest first, so that TCP
+/// slows down soon. A small packet never is.
+#[tokio::test(start_paused = true)]
+async fn a_full_upload_queue_drops_bulk_but_no_small_packet() {
+    let mut u = Reported::held().await;
+    let before = u.gone().len();
+    u.send(500, Treatment::default()).await;
+    let at_once = u.gone().len() - before;
+    for seq in 0..100 {
+        u.r.client.send(&small(100_000 + seq), Treatment::default()).expect("up");
+    }
+    let_it_take().await;
+    let small = u.gone().iter().filter(|&&seq| seq >= 100_000).count();
+    assert_eq!(small, 100, "all went at once");
+    u.wait(Duration::from_millis(30)).await;
+    let flow: Vec<u32> = u.gone()[before..].iter().copied().filter(|&seq| seq < 100_000).collect();
+    // 5 ms at 59.5 Mbit/s went at once, and the last 10 ms (74,375 bytes) were kept.
+    assert!((20..=30).contains(&at_once), "{at_once} went at once");
+    assert_eq!(flow[at_once..], ((u.sent - 53)..u.sent).collect::<Vec<_>>());
+    assert!(flow.is_sorted(), "{flow:?}");
+}
+
+/// The server's word on its rise is final: the client's own round trip has the download's queue
+/// in it too.
+#[tokio::test(start_paused = true)]
+async fn a_download_queue_never_limits_an_upload() {
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.net.answers_late(HOME, Duration::from_millis(40));
+    let rtt = |r: &Rig| match r.state() {
+        TunnelState::Up { rtt_ms, .. } => rtt_ms,
+        other => panic!("not up: {other:?}"),
+    };
+    let (sent, came) = r.plain_upload(3 * SEC, 9, Duration::from_millis(10)).await;
+    assert!(rtt(&r) >= 30, "the round trip grew: {} ms", rtt(&r));
+    assert!(came + 10 >= sent, "{came} of {sent} came");
+}
+
+/// While an upload runs, the active path is timed every 100 ms, also while data comes back. A
+/// second after it ends, the path has its old role again.
+#[tokio::test(start_paused = true)]
+async fn an_uploading_path_is_timed_every_100_ms() {
+    for (priority, fast) in [(true, 19..=21), (false, 0..=9)] {
+        let options = ClientOptions { priority, ..ClientOptions::default() };
+        let mut r = Rig::build_with(false, options, false).await;
+        r.wait_up_on("home", 2 * SEC).await;
+        r.run_for(3 * SEC, Duration::from_millis(50)).await;
+        let from = Instant::now();
+        r.plain_upload(2 * SEC, 4, Duration::from_millis(10)).await;
+        let during = times_of(&r, HOME, Kind::Keepalive, from).len();
+        assert!(fast.contains(&during), "{during} keep-alives in 2 s, priority {priority}");
+        r.run_for(SEC + Duration::from_millis(200), Duration::from_millis(50)).await;
+        let from = Instant::now();
+        // Less than 1 Mbit/s is no upload.
+        r.plain_upload(2 * SEC, 1, Duration::from_millis(20)).await;
+        let after = times_of(&r, HOME, Kind::Keepalive, from).len();
+        assert!(after <= 9, "{after} keep-alives in 2 s, priority {priority}");
+    }
+}
+
+/// The server comes back as another version while packets wait for the limit: they all go, in
+/// order and without flags, and nothing waits after them. The same when it answers no Hello.
+#[tokio::test(start_paused = true)]
+async fn other_features_let_the_waiting_upload_go() {
+    for answer in [Some(Features::ALL_08), None] {
+        let mut u = Reported::held().await;
+        u.r.net.serve(None);
+        u.r.next_session().await;
+        u.packets = 0;
+        let hold = async |u: &mut Reported| {
+            // The limit went in the pause. Set it again.
+            for _ in 0..3 {
+                u.stream().await;
+                u.report(true, 30).await;
+            }
+            u.send(60, Treatment::default()).await;
+            assert!(u.gone().len() < u.sent as usize, "some wait");
+        };
+        if let Some(features) = answer {
+            hold(&mut u).await;
+            u.r.net.push_control(&Control::Hello { features });
+            u.r.all_read().await;
+        } else {
+            // The last of the five tries, a second apart, goes unanswered.
+            u.r.run_for(Duration::from_millis(4_400)).await;
+            hold(&mut u).await;
+            assert_eq!(u.r.features(), Some(Features::ALL_09));
+            let start = Instant::now();
+            while u.r.features() == Some(Features::ALL_09) {
+                assert!(start.elapsed() < SEC);
+                u.send(22, Treatment::default()).await;
+                tokio::time::advance(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(u.r.features(), Some(answer.unwrap_or_default()));
+        u.send(100, Treatment::default()).await;
+        let gone = u.gone();
+        assert!(gone.is_sorted(), "out of order: {gone:?}");
+        assert_eq!(gone[gone.len() - 100..], ((u.sent - 100)..u.sent).collect::<Vec<_>>());
+        if answer.is_some() {
+            assert_eq!(gone.len(), u.sent as usize, "none is lost");
+        }
+    }
+}
+
+/// No report for a second: the limit goes, and what waited goes out in order.
+#[tokio::test(start_paused = true)]
+async fn an_upload_goes_on_when_the_reports_stop() {
+    let mut u = Reported::held().await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1_100) {
+        // 112 Mbit/s: more than the limit.
+        u.send(50, Treatment::default()).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
+    }
+    let before = u.sent;
+    u.send(300, Treatment::default()).await;
+    let gone = u.gone();
+    assert!(gone.is_sorted());
+    assert_eq!(gone[gone.len() - 300..], (before..u.sent).collect::<Vec<_>>());
+}
+
+/// A plain and a bonded upload at once, both faster than the line lets them be: they share it.
+#[tokio::test(start_paused = true)]
+async fn a_plain_and_a_bonded_upload_share_a_held_line() {
+    let mut u = Reported::held().await;
+    let before = u.gone().len();
+    let (mut plain, mut bonded) = (HashSet::new(), HashSet::new());
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..10 {
+        // Each at about 110 Mbit/s, in a random order, into a line held at 59.5 Mbit/s or a little more.
+        for _ in 0..20 {
+            for _ in 0..100 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let (t, seqs) = if x >> 63 == 0 { (Treatment::default(), &mut plain) } else { (BONDED, &mut bonded) };
+                seqs.insert(u.sent);
+                u.r.client.send(&bulk(u.sent), t).expect("up");
+                u.sent += 1;
+            }
+            u.wait(Duration::from_millis(5)).await;
+        }
+        u.report(true, if i % 2 == 0 { 0 } else { 6 }).await;
+    }
+    let gone = u.gone();
+    let share = |seqs: &HashSet<u32>| gone[before..].iter().filter(|seq| seqs.contains(seq)).count();
+    let (plain, bonded) = (share(&plain), share(&bonded));
+    assert!(plain + bonded >= 5_000, "plain {plain}, bonded {bonded}: 59.5 Mbit/s are 5,300 packets a second");
+    assert!(plain * 2 >= bonded && bonded * 2 >= plain, "plain {plain}, bonded {bonded}");
+}
+
+/// A full line of 20 Mbit/s with a queue of 100 ms. The upload keeps nine tenths of it, and the
+/// queue stays short. So it does when each wake-up of the client comes late: a wait of 1 ms
+/// often takes Windows 10 to 20 ms. This clock rounds every way up to a whole step. `ready`
+/// takes steps of 10 ms, so the late ones do too, and the line is there from the start: else the
+/// rounding would look like a queue.
+#[tokio::test(start_paused = true)]
+async fn a_big_upload_keeps_its_speed_and_leaves_the_line_a_short_queue() {
+    for step in [2, 10] {
+        let mut r = Rig::build(false).await;
+        r.net.line(HOME, 20_000_000, Duration::from_millis(100));
+        r.ready().await;
+        let step = Duration::from_millis(step);
+        // 45 Mbit/s offered.
+        let per_step = u32::try_from(step.as_millis() * 4).expect("fits");
+        r.plain_upload(2 * SEC, per_step, step).await;
+        r.net.queues(HOME);
+        let from = Instant::now();
+        let (_, came) = r.plain_upload(4 * SEC, per_step, step).await;
+        // A keep-alive goes before the packets of its instant: behind them it would time those.
+        let log: Vec<Sent> = r.net.log().into_iter().filter(|s| s.at >= from && s.ip == HOME).collect();
+        let behind = log.windows(2).filter(|w| w[1].kind == Kind::Keepalive as u8 && w[0].at == w[1].at).count();
+        assert_eq!(behind, 0, "keep-alives behind other packets, steps of {step:?}");
+        let mbit = f64::from(came) * 1_400.0 * 8.0 / 4e6;
+        let mut queues = r.net.queues(HOME);
+        queues.sort_unstable();
+        let median = queues[queues.len() / 2];
+        println!("steps of {step:?}: {mbit:.1} Mbit/s, median queue {median:?}");
+        assert!(mbit >= 0.9 * 20.0 * 1_400.0 / 1_432.0, "{mbit:.1} Mbit/s, steps of {step:?}");
+        assert!(median <= Duration::from_millis(12), "{median:?}, steps of {step:?}");
+    }
+}
+
+/// Bonded uploads over two full lines, both held by their limits: what waits is bounded too, or
+/// TCP would have a long queue inside the tunnel. A capped phone helps a full line as before.
+#[tokio::test(start_paused = true)]
+async fn bonded_uploads_wait_a_short_time_and_a_capped_phone_still_helps() {
+    let step = Duration::from_millis(2);
+    for capped in [false, true] {
+        let mut r = Rig::build_with(capped, listing("phone"), false).await;
+        for ip in [HOME, PHONE] {
+            r.net.line(ip, 20_000_000, Duration::from_millis(100));
+        }
+        r.ready().await;
+        // 67 Mbit/s offered to 20 and 20.
+        let from = Instant::now();
+        let (mut seq, mut came, mut waits) = (0, 0, Vec::new());
+        while from.elapsed() < 5 * SEC {
+            for _ in 0..12 {
+                let _ = r.client().send(&flow_up(seq, 1400), BONDED);
+                seq += 1;
+            }
+            r.step(step).await;
+            let packets = r.device_packets().await;
+            if from.elapsed() > 2 * SEC {
+                came += packets.len();
+                waits.extend(packets.iter().map(|p| step * (seq - udp_seq(p)) / 12));
+            }
+        }
+        waits.sort_unstable();
+        let late = waits[waits.len() * 95 / 100];
+        let mbit = came as f64 * 1_400.0 * 8.0 / 3e6;
+        let phone = r.net.sent(PHONE, Kind::Data);
+        println!("capped {capped}: {mbit:.1} Mbit/s, 95 % within {late:?}, {phone} on the phone");
+        assert!(mbit >= 33.0, "{mbit:.1} Mbit/s, capped {capped}");
+        // At most 50 ms here and 100 ms in the line's own queue.
+        assert!(late <= Duration::from_millis(150), "95 % within {late:?}, capped {capped}");
+    }
+}
+
+/// A line that loses 2 % at random and has no queue is not held down. Nor is one with a queue that
+/// the upload did not make: the limit lets go once it does not help.
+#[tokio::test(start_paused = true)]
+async fn a_line_without_a_queue_of_ours_is_not_held_down() {
+    let step = Duration::from_millis(10);
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.net.lose_at_random(HOME, 2);
+    // 45 Mbit/s.
+    let (sent, came) = r.plain_upload(4 * SEC, 40, step).await;
+    println!("2 % loss: {came} of {sent}");
+    assert!(f64::from(came) >= 0.96 * f64::from(sent), "2 % loss: {came} of {sent}");
+
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.plain_upload(SEC, 40, step).await;
+    r.net.delay(HOME, Duration::from_millis(30));
+    let (sent, came) = r.plain_upload(9 * SEC, 40, step).await;
+    println!("a foreign queue: {came} of {sent}");
+    assert!(f64::from(came) >= 0.85 * f64::from(sent), "a foreign queue: {came} of {sent}");
+}
+
+/// A short outage: the upload has its speed again right after it.
+#[tokio::test(start_paused = true)]
+async fn an_upload_is_fast_again_after_a_short_outage() {
+    let step = Duration::from_millis(10);
+    let mut r = Rig::build(false).await;
+    r.ready().await;
+    r.plain_upload(2 * SEC, 40, step).await;
+    r.net.drop_link(HOME, true);
+    r.plain_upload(Duration::from_millis(300), 40, step).await;
+    r.net.drop_link(HOME, false);
+    let (sent, came) = r.plain_upload(2 * SEC, 40, step).await;
+    assert_eq!(r.path().as_deref(), Some("home"));
+    assert!(came + 100 >= sent, "{came} of {sent}");
 }

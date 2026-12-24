@@ -11,6 +11,12 @@
 //!
 //! 0.9: path reports with times go to a server that offered them (`TIMED`), in a session in
 //! which it answered `Hello`. Uploads keep the rates of 0.8, which don't use the times.
+//!
+//! 0.9, priority on, with a server that offered `TIMED` and `PRIORITY`: uploads have the delay
+//! limit that downloads have (`linkfuse_wire::multipath::limit`). The server reports how much the
+//! upload direction's delay rose. While a limit holds an upload just under the line's speed, bulk
+//! packets wait in the scheduler and small ones pass them. Without a limit, a plain packet goes
+//! at once, as before.
 
 use std::collections::VecDeque;
 use std::io;
@@ -22,7 +28,7 @@ use linkfuse_core::{Link, LinkTable, Treatment};
 use linkfuse_wire::control::{Control, Features, PlanEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keepalive;
-use linkfuse_wire::multipath::scheduler::{PathView, Send as Route};
+use linkfuse_wire::multipath::scheduler::{Class, PathView, Send as Route, classify};
 use linkfuse_wire::multipath::{ReportInterval, Scheduler, SentLog};
 use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, SessionError, TAG_LEN};
 use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
@@ -93,7 +99,8 @@ const PLAN_REPEAT: Duration = Duration::from_secs(5);
 /// tick only.
 const PLAN_AGAIN: u8 = 2;
 
-/// The PC's own queue time of an upload path: its round-trip samples over this long.
+/// The PC's own queue time of an upload path: its round-trip samples over this long. Not used
+/// with a server that times the uploads itself.
 const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
 
 /// With priority on: plain downloads on the active path of at least this many bytes in
@@ -104,6 +111,28 @@ const UP_RISE_WINDOW: Duration = Duration::from_millis(200);
 /// speed. A download ends `FLOW_WINDOW` after its last such window.
 const DOWNLOAD_BYTES: u64 = 12_500;
 const DOWNLOAD_WINDOW: Duration = Duration::from_millis(100);
+
+/// The same for plain uploads that the server times (`Client::holds_uploads`): with this many
+/// bytes in `UPLOAD_WINDOW` the active path gets the bonding keep-alives, and the server sends a
+/// report with each.
+const UPLOAD_BYTES: u64 = 12_500;
+const UPLOAD_WINDOW: Duration = Duration::from_millis(100);
+
+/// While a limit holds uploads: the most that waits of plain bulk packets, as time at the limit.
+/// More are dropped, the oldest first, so TCP soon sees a full line (the server's `HELD_TIME`, for
+/// its downloads). A limit that is cut to half behind a packet doubles its wait. The same for
+/// bonded ones when there is one path for them. When both kinds wait they take turns, so each
+/// waits up to twice as long.
+const UPLOAD_HELD_TIME: Duration = Duration::from_millis(10);
+
+/// The same for bonded ones with more paths, as time at the limits of all of them. Longer: TCP
+/// needs a longer queue to fill lines of different delays. Here the newest are dropped: a capped
+/// path only helps when the oldest one waits for more than 5 ms all the time.
+const SPREAD_HELD_TIME: Duration = Duration::from_millis(50);
+
+/// While a limit holds uploads: how much of a late wake-up is made up for. The limit saves up
+/// only 5 ms of its speed, but Windows' timers often wake the loop 10 to 20 ms late.
+const CATCH_UP: Duration = Duration::from_millis(25);
 
 /// Download reports come at most this often (two answers that came close together).
 const MIN_REPORT_GAP: Duration = Duration::from_millis(50);
@@ -380,6 +409,9 @@ struct Client<N: Net> {
     scheduler: Scheduler,
     /// Packets in the scheduler's queues.
     queued: usize,
+    /// The bytes of the bulk packets among them: the plain ones, and the bonded or copied ones.
+    held_plain: usize,
+    held_spread: usize,
     /// The counters sent on each path, to work out loss from the server's upload reports.
     sent_log: SentLog,
     /// What each path received, for the download reports.
@@ -394,6 +426,10 @@ struct Client<N: Net> {
     downloading_until: Option<Instant>,
     /// The current `DOWNLOAD_WINDOW`: when it started and the plain download bytes in it.
     download_window: (Instant, u64),
+    /// A plain upload that the server times goes until then (`UPLOAD_BYTES`).
+    uploading_until: Option<Instant>,
+    /// The current `UPLOAD_WINDOW`: when it started and the plain upload bytes in it.
+    upload_window: (Instant, u64),
     next_tick: Instant,
     /// When the last download report went out (its queue times start there).
     last_report: Instant,
@@ -453,6 +489,8 @@ pub(crate) async fn run<N: Net>(
         hello: None,
         hello_unanswered: false,
         queued: 0,
+        held_plain: 0,
+        held_spread: 0,
         sent_log: SentLog::new(),
         down: DownCounts::default(),
         reorder: DownReorder::default(),
@@ -461,6 +499,8 @@ pub(crate) async fn run<N: Net>(
         flowing_until: None,
         downloading_until: None,
         download_window: (now, 0),
+        uploading_until: None,
+        upload_window: (now, 0),
         next_tick: now,
         last_report: now,
         plan: None,
@@ -477,7 +517,9 @@ pub(crate) async fn run<N: Net>(
         c.shared.note_wake();
         c.on_timers(now);
         let wake = c.next_wake(now);
-        match next_pass(&mut in_rx, &mut up, &mut ups, wake).await {
+        let pass = next_pass(&mut in_rx, &mut up, &mut ups, wake).await;
+        c.catch_up(Instant::now());
+        match pass {
             Pass::Work(msg) => {
                 for item in ups.drain(..) {
                     c.on_up(item);
@@ -547,6 +589,27 @@ async fn next_pass<I, U>(
         msg = inbound.recv() => Pass::Work(msg),
         () = tokio::time::sleep_until(wake) => Pass::Timer,
     }
+}
+
+/// Counts `len` bytes in `window` (when it started, its bytes), which starts again after `time`.
+/// Returns its bytes.
+fn count_window(window: &mut (Instant, u64), time: Duration, len: usize, now: Instant) -> u64 {
+    if now.saturating_duration_since(window.0) >= time {
+        *window = (now, 0);
+    }
+    window.1 = window.1.saturating_add(len as u64);
+    window.1
+}
+
+/// A bonded or copied packet: it may go on other paths than the active one.
+fn is_spread(flags: Flags) -> bool {
+    flags.contains(Flags::BONDED) || flags.contains(Flags::TWICE)
+}
+
+/// The bytes of `packet` that count against `UPLOAD_HELD_TIME`: none of a small one, which is
+/// never dropped for it.
+fn bulk_bytes(packet: &[u8], flags: Flags) -> usize {
+    if classify(packet, flags) == Class::Interactive { 0 } else { packet.len() }
 }
 
 /// Reads a path socket: waits for one datagram, then takes what else is ready without waiting,
@@ -677,15 +740,7 @@ impl<N: Net> Client<N> {
             self.send_hello(now);
         }
         self.on_multipath_timers(now);
-
-        if self.sessions.is_some() {
-            for i in 0..self.paths.len() {
-                let role = self.role(i, now);
-                if self.paths[i].sock.is_some() && self.paths[i].health.keepalive_due(role, now) {
-                    self.send_keepalive(i, now);
-                }
-            }
-        }
+        self.send_due_keepalives(now);
 
         if self.shared.is_up()
             && self
@@ -722,10 +777,13 @@ impl<N: Net> Client<N> {
             // The download's reports go with the keep-alives' answers (`on_one_way`).
             self.downloading_until = None;
         }
+        if !self.uploading(now) {
+            self.uploading_until = None;
+        }
         self.reorder.poll(now.into_std(), &mut self.delivered);
         self.deliver();
         if self.queued > 0 {
-            self.drain_scheduler(now);
+            self.drain_scheduler(now, now);
         }
         while let Some(at) = self.measures.iter().position(|m| now >= m.deadline) {
             let m = self.measures.swap_remove(at);
@@ -789,7 +847,7 @@ impl<N: Net> Client<N> {
                     at(self.next_tick);
                 }
             }
-            if let Some(until) = self.downloading_until {
+            for until in [self.downloading_until, self.uploading_until].into_iter().flatten() {
                 at(until);
             }
             if let Some(t) = self.reorder.next_deadline() {
@@ -827,8 +885,9 @@ impl<N: Net> Client<N> {
             } else {
                 Role::Bonding
             }
-        } else if active && self.downloading(now) {
-            // A round-trip sample for each download report, also while data comes.
+        } else if active && (self.downloading(now) || self.uploading(now)) {
+            // A round-trip sample for each download report, also while data comes. And one of
+            // the upload's delay for each report of the server.
             Role::Bonding
         } else if active {
             Role::Active
@@ -1046,6 +1105,19 @@ impl<N: Net> Client<N> {
         !self.path_confirmed && self.sessions.is_some() && self.active.is_some()
     }
 
+    /// Sends a keep-alive on each path that is due one.
+    fn send_due_keepalives(&mut self, now: Instant) {
+        if self.sessions.is_none() {
+            return;
+        }
+        for i in 0..self.paths.len() {
+            let role = self.role(i, now);
+            if self.paths[i].sock.is_some() && self.paths[i].health.keepalive_due(role, now) {
+                self.send_keepalive(i, now);
+            }
+        }
+    }
+
     fn send_keepalive(&mut self, i: usize, now: Instant) {
         // The payload is our send time; the server sends it back, which gives the RTT.
         let stamp = now.saturating_duration_since(self.epoch).as_nanos();
@@ -1181,6 +1253,7 @@ impl<N: Net> Client<N> {
             }
         };
         self.handshake = None;
+        let mut waiting = Vec::new();
         let full = self.full_round || self.sessions.is_none();
         match self.sessions.as_mut() {
             Some(sessions) => sessions.rotate(session),
@@ -1190,6 +1263,7 @@ impl<N: Net> Client<N> {
             // A new client state on the server (no session, or no path answered: it may have
             // restarted as another version), so the features are asked again. Until it
             // answers, 0.7.1's behaviour.
+            waiting = self.take_held();
             self.reset_multipath();
             self.features = None;
             self.hello_unanswered = false;
@@ -1220,6 +1294,7 @@ impl<N: Net> Client<N> {
         self.send_hello(now);
         self.update_paths(now);
         self.set_up();
+        self.send_held(waiting, now);
     }
 
     /// Sends the `Hello` of this session on the active path. After `HELLO_TRIES` sends it gives
@@ -1235,12 +1310,14 @@ impl<N: Net> Client<N> {
             if h.heard {
                 return;
             }
+            let waiting = self.take_held();
             if self.features.take().is_some() {
                 // Found in an earlier session, but not answered in this one: the server came
                 // back as 0.7 just before the rekey. It must not get flags.
                 self.reset_multipath();
                 self.shared.set_features(Features::default());
             }
+            self.send_held(waiting, now);
             if !self.hello_unanswered {
                 info!("the tunnel server does not answer Hello: no bonding, send twice or measuring");
                 // Settled: the window may now say that the server lacks the features.
@@ -1280,18 +1357,22 @@ impl<N: Net> Client<N> {
     }
 
     /// Forgets the multipath state. Held downloads go out; queued uploads are dropped, like on
-    /// a link that went down; waiting measurements get `None`.
+    /// a link that went down (but see `take_held`); waiting measurements get `None`.
     fn reset_multipath(&mut self) {
         self.reorder.stop(&mut self.delivered);
         self.deliver();
         self.scheduler = Scheduler::new(self.options.priority);
         self.queued = 0;
+        self.held_plain = 0;
+        self.held_spread = 0;
         self.sent_log = SentLog::new();
         self.down = DownCounts::default();
         self.shares.clear();
         self.flowing_until = None;
         self.downloading_until = None;
         self.download_window.1 = 0;
+        self.uploading_until = None;
+        self.upload_window.1 = 0;
         self.plan = None;
         self.plan_again = 0;
         self.bonding_ids.clear();
@@ -1517,13 +1598,13 @@ impl<N: Net> Client<N> {
             Control::PathReport(entries) => {
                 for e in &entries {
                     let interval = self.sent_log.on_report(session, e);
-                    self.on_interval(e.path, interval, now);
+                    self.on_interval(e.path, interval, false, now);
                 }
             }
             Control::TimedReport(entries) if self.timed() => {
                 for e in &entries {
                     let interval = self.sent_log.on_timed_report(session, e);
-                    self.on_interval(e.entry.path, interval, now);
+                    self.on_interval(e.entry.path, interval, self.holds_uploads(), now);
                 }
             }
             Control::MeasureResult { id, rtt_us } => {
@@ -1544,22 +1625,33 @@ impl<N: Net> Client<N> {
         }
     }
 
-    /// What a report of the server says about our uploads on `path`, if anything: for its rate.
-    fn on_interval(&mut self, path: u8, interval: Option<ReportInterval>, now: Instant) {
+    /// What a report of the server says about our uploads on `path`, if anything: for its rate,
+    /// and its limit. `rise_known`: the server timed the queue. Then our round trips are left
+    /// out: a download's queue makes them longer too.
+    fn on_interval(&mut self, path: u8, interval: Option<ReportInterval>, rise_known: bool, now: Instant) {
         let Some(mut interval) = interval else {
             return;
         };
-        // The server cannot time the queue; our keep-alives can.
         let at = now.into_std();
-        let since = at.checked_sub(UP_RISE_WINDOW).unwrap_or(at);
-        let own = self.index_of_id(path).map_or(0, |i| self.paths[i].rtts.rise_us(since, at));
-        interval.owd_rise_us = interval.owd_rise_us.max(own);
+        if !rise_known {
+            // The server cannot time the queue; our keep-alives can.
+            let since = at.checked_sub(UP_RISE_WINDOW).unwrap_or(at);
+            let own = self.index_of_id(path).map_or(0, |i| self.paths[i].rtts.rise_us(since, at));
+            interval.owd_rise_us = interval.owd_rise_us.max(own);
+        }
         self.scheduler.on_report(path, &interval, at);
     }
 
     /// True when the server offered reports with times (`TIMED`), and this PC did too.
     fn timed(&self) -> bool {
         self.features.is_some_and(|f| f.contains(Features::TIMED))
+    }
+
+    /// True when the server times our uploads and reports the plain ones too (0.9, priority on):
+    /// then a path's delay limit holds them just under the line's speed.
+    fn holds_uploads(&self) -> bool {
+        let both = Features::TIMED.union(Features::PRIORITY);
+        self.features.is_some_and(|f| f.contains(both))
     }
 
     /// The server's `Hello`, an answer in `session`, sets the features. After a rekey they are
@@ -1575,6 +1667,7 @@ impl<N: Net> Client<N> {
         if self.features == Some(features) {
             return;
         }
+        let waiting = self.take_held();
         if self.features.is_some() {
             self.reset_multipath();
         }
@@ -1583,6 +1676,7 @@ impl<N: Net> Client<N> {
         self.shared.set_features(features);
         self.update_paths(now);
         self.set_up();
+        self.send_held(waiting, now);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1624,34 +1718,144 @@ impl<N: Net> Client<N> {
             return;
         };
         let flags = self.flags_for(t);
-        let spread = flags.contains(Flags::BONDED) || flags.contains(Flags::TWICE);
+        let spread = is_spread(flags);
         if spread {
             self.note_flowing(now);
+        } else {
+            self.note_upload(packet.len(), now);
         }
-        // While packets wait in the scheduler, the others queue behind them too, so a flow
-        // keeps its order.
-        if spread || self.queued > 0 {
-            if self.scheduler.enqueue(packet, flags, now.into_std()) {
+        let id = self.paths[i].id;
+        // While packets wait in the scheduler, the others queue there too, so a flow keeps its
+        // order.
+        if spread || self.queued > 0 || self.scheduler.limit_binds(id, now.into_std()) {
+            let bytes = bulk_bytes(&packet, flags);
+            // Plain bulk has a queue of its own there while a limit may hold it.
+            let queued = if spread || !self.holds_uploads() {
+                self.scheduler.enqueue(packet, flags, now.into_std())
+            } else {
+                self.scheduler.enqueue_plain(packet, flags, now.into_std())
+            };
+            if queued {
                 self.queued += 1;
+                *self.held(spread) += bytes;
             } else {
                 debug!("dropped a packet: the tunnel's queue is full");
             }
-            self.drain_scheduler(now);
+            self.drain_scheduler(now, now);
+            self.trim_held(now);
             return;
         }
+        self.send_plain(i, flags, &packet, now);
+    }
+
+    /// Sends a plain packet on path `i`, the active one, past the scheduler's queues.
+    fn send_plain(&mut self, i: usize, flags: Flags, packet: &[u8], now: Instant) {
         let id = self.paths[i].id;
-        if self.seal_flagged(Kind::Data, id, flags, &packet) && self.send_out(i, now) == Sent::Yes {
+        if self.seal_flagged(Kind::Data, id, flags, packet) && self.send_out(i, now) == Sent::Yes {
+            self.scheduler.charge_plain(id, packet.len(), 1, now.into_std());
             self.shared.bytes.add_up(packet.len() as u64);
         }
     }
 
-    /// Sends what the scheduler lets go now.
-    fn drain_scheduler(&mut self, now: Instant) {
+    /// The bytes that wait, of the bonded or copied bulk packets (`spread`) or of the plain ones.
+    fn held(&mut self, spread: bool) -> &mut usize {
+        if spread { &mut self.held_spread } else { &mut self.held_plain }
+    }
+
+    /// While limits hold uploads: drops bulk packets of each kind until
+    /// `UPLOAD_HELD_TIME` or `SPREAD_HELD_TIME` of them is left, or one. Small ones are never
+    /// dropped for it.
+    fn trim_held(&mut self, now: Instant) {
+        let at = now.into_std();
+        let active = self.active_index().map(|i| self.paths[i].id);
+        let plain = active.filter(|&id| self.scheduler.limit_binds(id, at));
+        let plain = plain.and_then(|id| self.scheduler.limit_bps(id));
+        let one_path = self.bonding_ids.len() < 2;
+        let spread_time = if one_path { UPLOAD_HELD_TIME } else { SPREAD_HELD_TIME };
+        let bonded = self.scheduler.bonded_limit_bps(at);
+        for (spread, limit, time) in [(false, plain, UPLOAD_HELD_TIME), (true, bonded, spread_time)] {
+            let Some(limit) = limit else { continue };
+            let most = (limit as f64 / 8.0 * time.as_secs_f64()).max(MAX_INNER as f64);
+            while *self.held(spread) as f64 > most {
+                let dropped = if spread && !one_path {
+                    self.scheduler.drop_newest_bonded()
+                } else {
+                    self.scheduler.drop_oldest(!spread, at)
+                };
+                let Some((packet, flags)) = dropped else {
+                    break;
+                };
+                debug!("dropped a packet held back by the upload limit");
+                self.let_go(&packet, flags);
+            }
+        }
+    }
+
+    /// `packet` waits no more.
+    fn let_go(&mut self, packet: &[u8], flags: Flags) {
+        self.queued -= 1;
+        let held = self.held(is_spread(flags));
+        *held = held.saturating_sub(bulk_bytes(packet, flags));
+    }
+
+    /// With uploads that the limit holds: takes out all that waits in the scheduler, before the
+    /// features change. `send_held` sends it after that, so nothing is lost or left behind.
+    fn take_held(&mut self) -> Vec<Vec<u8>> {
+        if !self.holds_uploads() {
+            return Vec::new();
+        }
+        self.queued = 0;
+        self.held_plain = 0;
+        self.held_spread = 0;
+        self.scheduler.take_waiting().into_iter().map(|(packet, _)| packet).collect()
+    }
+
+    /// Sends what `take_held` took on the active path, without flags: the server may not know
+    /// them any more.
+    fn send_held(&mut self, waiting: Vec<Vec<u8>>, now: Instant) {
+        for packet in waiting {
+            if let Some(i) = self.active_index() {
+                self.send_plain(i, Flags::NONE, &packet, now);
+            }
+        }
+    }
+
+    /// While a limit holds uploads: sends what could have gone since the last pass, each packet
+    /// counted at the time it could have. Without it a loop that wakes up late would send only
+    /// what the limit has saved up for 5 ms, and the upload would be far too slow. The
+    /// keep-alives go first: behind this burst they would show a queue that is gone soon, and the
+    /// limit would fall.
+    fn catch_up(&mut self, now: Instant) {
+        let limited = |c: &Self| {
+            let active = c.active_index().map(|i| c.paths[i].id);
+            active.is_some_and(|id| c.scheduler.limit_binds(id, now.into_std()))
+        };
+        if self.queued == 0 || !limited(self) {
+            return;
+        }
+        self.send_due_keepalives(now);
+        let mut at = now.checked_sub(CATCH_UP).unwrap_or(now);
+        while self.queued > 0 && limited(self) {
+            let Some(next) = self.scheduler.next_ready().map(Instant::from_std).filter(|&t| t < now) else {
+                return;
+            };
+            let before = self.queued;
+            at = at.max(next);
+            self.drain_scheduler(at, now);
+            if self.queued == before {
+                return;
+            }
+        }
+    }
+
+    /// Sends what the scheduler lets go at `at`: now, or a little earlier (`catch_up`).
+    fn drain_scheduler(&mut self, at: Instant, now: Instant) {
         while self.queued > 0 {
-            let Some((packet, flags, route)) = self.scheduler.dequeue(now.into_std()) else {
+            let Some((packet, flags, route)) = self.scheduler.dequeue(at.into_std()) else {
                 break;
             };
-            self.queued -= 1;
+            self.let_go(&packet, flags);
+            let spread = is_spread(flags);
             let targets: Vec<usize> = match route {
                 Route::One(a) => self.index_of_id(a).into_iter().collect(),
                 Route::Twice(a, b) => [a, b].into_iter().filter_map(|id| self.index_of_id(id)).collect(),
@@ -1665,7 +1869,6 @@ impl<N: Net> Client<N> {
             if !self.seal_flagged(Kind::Data, id, flags, &packet) {
                 continue;
             }
-            let spread = flags.contains(Flags::BONDED) || flags.contains(Flags::TWICE);
             let mut sent = false;
             for i in targets {
                 if self.send_out(i, now) == Sent::Yes {
@@ -1739,13 +1942,7 @@ impl<N: Net> Client<N> {
         if !self.features.is_some_and(|f| f.contains(Features::PRIORITY)) {
             return;
         }
-        let (start, bytes) = &mut self.download_window;
-        if now.saturating_duration_since(*start) >= DOWNLOAD_WINDOW {
-            *start = now;
-            *bytes = 0;
-        }
-        *bytes = bytes.saturating_add(len as u64);
-        if *bytes < DOWNLOAD_BYTES {
+        if count_window(&mut self.download_window, DOWNLOAD_WINDOW, len, now) < DOWNLOAD_BYTES {
             return;
         }
         let was = self.downloading(now);
@@ -1754,6 +1951,20 @@ impl<N: Net> Client<N> {
             self.down.forget_bytes();
             self.down.forget_times();
             self.last_report = now;
+        }
+    }
+
+    fn uploading(&self, now: Instant) -> bool {
+        self.uploading_until.is_some_and(|t| now < t)
+    }
+
+    /// A plain packet of `len` bytes goes up. Enough of them in one `UPLOAD_WINDOW` are an
+    /// upload, if the server times them: the active path gets the bonding keep-alives.
+    fn note_upload(&mut self, len: usize, now: Instant) {
+        if self.holds_uploads()
+            && count_window(&mut self.upload_window, UPLOAD_WINDOW, len, now) >= UPLOAD_BYTES
+        {
+            self.uploading_until = Some(now + FLOW_WINDOW);
         }
     }
 
@@ -1816,6 +2027,7 @@ impl<N: Net> Client<N> {
             v.copies = self.copies.contains(&v.path);
         }
         let active = self.active.and_then(|a| self.path(a)).map(|p| p.id);
+        self.scheduler.set_limits(self.holds_uploads());
         self.scheduler.set_paths(active, &views, now.into_std());
         let before = std::mem::take(&mut self.bonding_ids);
         self.bonding_ids = self.scheduler.bonding_set().iter().map(|&(id, _)| id).collect();

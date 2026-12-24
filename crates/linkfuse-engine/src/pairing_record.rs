@@ -330,7 +330,7 @@ impl UserSid {
 /// A registry result as an `io::Result`, with the Win32 code so the error's kind is right
 /// (`NotFound`, `PermissionDenied`).
 #[cfg(windows)]
-fn reg<T>(r: windows_registry::Result<T>) -> io::Result<T> {
+pub(crate) fn reg<T>(r: windows_registry::Result<T>) -> io::Result<T> {
     r.map_err(|e| {
         let code = e.code().0 as u32;
         if code & 0xFFFF_0000 == 0x8007_0000 {

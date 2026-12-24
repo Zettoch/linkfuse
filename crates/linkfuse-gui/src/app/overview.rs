@@ -27,6 +27,8 @@ struct View {
     game_link: Option<usize>,
     /// A cap may belong to a phone that has a new name, but which one isn't clear.
     cap_unclear: Option<String>,
+    /// A Windows setting of an adapter sends connections out over the wrong adapter.
+    host_notice: Option<String>,
     /// Each link's recent speeds (same order as `links`), oldest first.
     rates: Vec<Vec<Rate>>,
     last_sample: Option<Instant>,
@@ -51,6 +53,7 @@ impl View {
             info: s.info.clone(),
             game_link: s.status.as_ref().and_then(|st| st.game_link),
             cap_unclear: s.status.as_ref().and_then(|st| st.cap_unclear.clone()),
+            host_notice: s.status.as_ref().and_then(|st| st.host_notice.clone()),
             links,
             rates,
             last_sample: s.history.last_sample(),
@@ -421,7 +424,7 @@ fn connections(ui: &mut Ui, v: &View, since: Instant) {
         widgets::banner(ui, Tone::Warning, &text, 1.0);
         ui.add_space(8.0);
     }
-    if let Some(text) = &v.cap_unclear {
+    for text in [&v.cap_unclear, &v.host_notice].into_iter().flatten() {
         widgets::banner(ui, Tone::Warning, text, 1.0);
         ui.add_space(8.0);
     }
@@ -596,6 +599,7 @@ mod tests {
             links: vec![],
             game_link: None,
             cap_unclear: None,
+            host_notice: None,
             rates: vec![],
             last_sample: None,
             month_saved: BTreeMap::new(),
@@ -686,6 +690,7 @@ mod tests {
             links: vec![],
             game_link: None,
             cap_unclear: None,
+            host_notice: None,
             rates: vec![],
             last_sample: None,
             month_saved: BTreeMap::new(),

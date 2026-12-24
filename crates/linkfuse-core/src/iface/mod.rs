@@ -215,6 +215,35 @@ pub fn list() -> Result<Vec<Interface>, Error> {
     }
 }
 
+/// Two settings of one adapter, for one IP version. While either is on, Windows may send a
+/// connection out through another adapter than the one whose address it is bound to (checked on
+/// Windows 11, 2026-12-24), so LinkFuse can't pick the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSettings {
+    /// These are the IPv6 settings; otherwise the IPv4 ones.
+    pub v6: bool,
+    /// The adapter's interface index now (Windows gives out new ones over time).
+    pub if_index: u32,
+    /// "Weak host send".
+    pub weak_send: bool,
+    /// Forwarding, as Windows turns it on to share the internet (Mobile Hotspot).
+    pub forwarding: bool,
+}
+
+/// Reads [`HostSettings`] of the adapter with this [`Interface::adapter_id`]: one entry per IP
+/// version it has, none when the adapter is gone.
+pub fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSettings>> {
+    #[cfg(windows)]
+    {
+        windows::host_settings(adapter_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = adapter_id;
+        Ok(Vec::new())
+    }
+}
+
 /// The data each ping carries: 32 bytes, as Windows' own `ping` sends.
 pub const PING_PAYLOAD: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
 

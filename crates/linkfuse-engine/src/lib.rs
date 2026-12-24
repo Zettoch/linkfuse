@@ -9,6 +9,7 @@
 pub mod crash;
 pub mod format;
 mod game_routes;
+mod host_notes;
 pub mod logfile;
 pub mod pairing;
 pub mod pairing_record;
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use linkfuse_core::backup::{BackupEpisode, BackupEvent};
 use linkfuse_core::config::Ipv6Mode;
 use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
+use linkfuse_tun::strong_host::{self, HostNotes, Notice, StrongHost};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -59,6 +61,9 @@ pub struct EngineOptions {
     /// `game-routes.toml`: the routes learned for games set to "auto", read when whole-system
     /// mode starts with the tunnel. `None`: not kept (games go direct until measured).
     pub game_routes_path: Option<PathBuf>,
+    /// Where whole-system mode notes the adapter settings it turned off (see
+    /// [`linkfuse_tun::strong_host`]). `None`: not kept for after a crash.
+    pub host_notes: Option<Arc<dyn HostNotes>>,
 }
 
 impl std::fmt::Debug for EngineOptions {
@@ -71,6 +76,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("tunnel_key_path", &self.tunnel_key_path)
             .field("pairing", &self.pairing.as_ref().map(|_| "..."))
             .field("game_routes_path", &self.game_routes_path)
+            .field("host_notes", &self.host_notes.as_ref().map(|_| "..."))
             .finish()
     }
 }
@@ -88,6 +94,10 @@ impl EngineOptions {
             tunnel_key_path: paths::tunnel_key_path(),
             pairing: user_pairing_store(),
             game_routes_path: paths::game_routes_path(),
+            #[cfg(windows)]
+            host_notes: Some(Arc::new(host_notes::RegistryNotes)),
+            #[cfg(not(windows))]
+            host_notes: None,
         }
     }
 }
@@ -154,6 +164,8 @@ pub struct Engine {
     tasks: Vec<(&'static str, JoinHandle<()>)>,
     /// The tunnel's rules and client (whole-system mode, paired); see [`tunnel`].
     tunnel: tunnel::TunnelPart,
+    /// What to tell the user about the adapters' settings (see [`EngineStatus::host_notice`]).
+    host_notice: Notice,
     #[cfg(windows)]
     system_mode: Option<linkfuse_tun::SystemMode>,
 }
@@ -172,6 +184,9 @@ pub struct EngineStatus {
     /// A daily cap's adapter is missing and a phone without a cap is connected, but which phone
     /// has which cap isn't clear: what to tell the user.
     pub cap_unclear: Option<String>,
+    /// An adapter has (or had, before whole-system mode turned it off) a Windows setting that sends
+    /// connections out over the wrong adapter: what to tell the user.
+    pub host_notice: Option<String>,
     /// Data use of this month's finished days, per connection name, from the history file
     /// (today's use is in `links`). Names are spelled as in the history file, which may differ in
     /// case from an adapter's name now: match them without regard to case.
@@ -236,6 +251,7 @@ impl Engine {
     pub async fn start(config: Config, source: String, opts: EngineOptions) -> Result<Engine> {
         let EngineOptions {
             system, usage_path, history_path, config_path, tunnel_key_path, pairing, game_routes_path,
+            host_notes,
         } = opts;
         config.validate()?;
         #[cfg(windows)]
@@ -262,6 +278,7 @@ impl Engine {
             cap_moves: Arc::default(),
             tasks: Vec::new(),
             tunnel: tunnel::TunnelPart::default(),
+            host_notice: Notice::default(),
             #[cfg(windows)]
             system_mode: None,
         };
@@ -321,8 +338,9 @@ impl Engine {
         drop((setup, rules, why, traffic));
         if system {
             #[cfg(windows)]
-            match linkfuse_tun::start(Arc::clone(&table), setup).await {
+            match linkfuse_tun::start(Arc::clone(&table), setup, host_notes).await {
                 Ok(s) => {
+                    engine.host_notice = s.host_notice();
                     // No slot when whole-system mode refused the tunnel (warned; kept, so a live
                     // edit doesn't restart for nothing). The key path and the record also
                     // without it: a live pairing checks both before asking for a restart.
@@ -353,9 +371,17 @@ impl Engine {
             }
             #[cfg(not(windows))]
             {
+                drop(host_notes);
                 engine.stop_inner(false);
                 bail!("whole-system mode is only available on Windows");
             }
+        } else {
+            // Proxy mode can't change the adapters' settings, only say that they do harm.
+            let host = StrongHost::warning_only();
+            engine.host_notice = host.notice();
+            let host = Arc::new(Mutex::new(host));
+            strong_host::check_now(&table, &host);
+            engine.tasks.push(("checking the adapters' settings", tokio::spawn(strong_host::watch(Arc::clone(&table), host))));
         }
         tracing::info!(
             listening = ?engine.listening,
@@ -374,6 +400,7 @@ impl Engine {
             links,
             game_link: self.table.game_link(),
             cap_unclear: self.table.cap_unclear(),
+            host_notice: self.host_notice.get(),
             month_saved,
             backup: self.table.backup_episode(),
             tunnel: self.tunnel.status(&self.tracker, self.config.tunnel.server),
@@ -396,6 +423,10 @@ impl Engine {
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// See [`EngineStatus::host_notice`].
+    pub fn host_notice(&self) -> Option<String> {
+        self.host_notice.get()
     }
     /// Where the config came from (a path, or "built-in defaults").
     pub fn source(&self) -> &str {
@@ -488,6 +519,7 @@ impl Engine {
             cap_moves: Arc::default(),
             tasks: Vec::new(),
             tunnel: tunnel::TunnelPart::default(),
+            host_notice: Notice::default(),
             #[cfg(windows)]
             system_mode: None,
         }

@@ -24,6 +24,7 @@ pub mod pipe;
 mod predial;
 pub mod routes;
 pub mod splitter;
+pub mod strong_host;
 pub mod tunnel;
 pub mod v6block;
 // Used only by whole-system mode (`system`, Windows); its tests run everywhere.
@@ -69,6 +70,7 @@ pub enum SystemError {
 pub async fn start(
     _table: std::sync::Arc<linkfuse_core::LinkTable>,
     _tunnel: Option<TunnelSetup>,
+    _notes: Option<std::sync::Arc<dyn strong_host::HostNotes>>,
 ) -> Result<(), SystemError> {
     Err(SystemError::Unsupported)
 }

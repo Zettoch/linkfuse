@@ -594,6 +594,7 @@ mod tests {
             links: Vec::new(),
             game_link: None,
             cap_unclear: None,
+            host_notice: None,
             month_saved: Default::default(),
             backup: None,
             tunnel,

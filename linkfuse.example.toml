@@ -19,7 +19,11 @@ allow_private_dns_targets = false
 # In whole-system mode a direct connection waits at most 20 s for its connect.
 connect_timeout_secs = 10
 handshake_timeout_secs = 10
-idle_timeout_secs = 300
+# A connection without data closes after this long (default: 2 hours 4 minutes). While it is
+# silent, LinkFuse checks it every 30 s (2 min on a phone or a link with a cap), so routers keep it
+# and a dead one closes within minutes. After 5 minutes it closes if one side already closed, or if
+# less than a quarter of max_connections is free.
+idle_timeout_secs = 7440
 
 [links]
 # Adapter names as shown by `linkfuse list`. Empty include = use every usable adapter.

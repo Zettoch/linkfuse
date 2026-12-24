@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
+# TCP keep-alive with its own times (tokio only switches it on). Already in the tree through tokio.
+socket2 = "0.6.5"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time", "rt", "sync", "macros", "io-util"] }
 toml = "1.2.0"

@@ -32,7 +32,7 @@ pub(crate) struct FlowCtx {
     pub(crate) table: Arc<LinkTable>,
     pub(crate) limits: Arc<Semaphore>,
     pub(crate) connect_timeout: Duration,
-    pub(crate) idle: Duration,
+    pub(crate) idle: relay::IdleRule,
     pub(crate) udp_idle: Duration,
     /// The virtual adapter's own subnet; never dialed out.
     pub(crate) own_net: (Ipv4Addr, u8),
@@ -93,7 +93,7 @@ pub(crate) async fn tcp_flow<S: AsyncRead + AsyncWrite + Unpin>(
             Err(e) => return tracing::debug!(%dst, error = %e, "system-mode TCP connect failed"),
         },
     };
-    relay::run(app, dialed, ctx.idle).await;
+    relay::run(app, dialed, &ctx.idle).await;
 }
 
 /// How often a UDP flow checks for idleness and for its link going down.
@@ -303,7 +303,7 @@ mod tests {
             table,
             limits: Arc::new(Semaphore::new(16)),
             connect_timeout: Duration::from_secs(2),
-            idle: Duration::from_secs(5),
+            idle: relay::IdleRule::new(Duration::from_secs(5), Arc::new(Semaphore::new(16)), 16),
             udp_idle: Duration::from_millis(500),
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
@@ -392,7 +392,7 @@ mod tests {
             table,
             limits: Arc::new(Semaphore::new(16)),
             connect_timeout: Duration::from_secs(2),
-            idle: Duration::from_secs(5),
+            idle: relay::IdleRule::new(Duration::from_secs(5), Arc::new(Semaphore::new(16)), 16),
             udp_idle,
             own_net: (Ipv4Addr::new(198, 18, 0, 1), 30),
             move_back_hold: MOVE_BACK_HOLD,
@@ -684,6 +684,31 @@ mod tests {
     }
 
     impl Program {
+        /// Connects to `dst` through a stack and [`tcp_flow`]. `idle` is the relay's limit,
+        /// `stack_timeout` the stack's own.
+        async fn connect(dst: SocketAddr, idle: Duration, stack_timeout: Duration) -> Self {
+            let (to_stack, in_rx) = tokio::sync::mpsc::channel(64);
+            let (out_tx, from_stack) = tokio::sync::mpsc::channel(64);
+            let mut ip_cfg = ipstack::IpStackConfig::default();
+            ip_cfg.mtu(1500).expect("mtu");
+            let mut tcp_cfg = ipstack::TcpConfig::default();
+            tcp_cfg.timeout = stack_timeout;
+            ip_cfg.with_tcp_config(tcp_cfg);
+            let mut stack = ipstack::IpStack::new(ip_cfg, crate::pipe::PacketPipe::new(in_rx, out_tx));
+            tokio::spawn(async move {
+                let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
+                let c = FlowCtx { idle: relay::IdleRule::new(idle, Arc::clone(&c.limits), 16), ..c };
+                if let Ok(ipstack::IpStackStream::Tcp(app)) = stack.accept().await {
+                    tcp_flow(app, dst, None, &c).await;
+                }
+                std::future::pending::<()>().await; // the stack lives on
+            });
+            let mut program = Self { to_stack, from_stack, dst, seq: 1_000, want: 0, got: Vec::new(), closed: false };
+            program.send(true, false, &[]).await;
+            program.receive().await; // SYN-ACK
+            program
+        }
+
         async fn send(&mut self, syn: bool, fin: bool, data: &[u8]) {
             let std::net::IpAddr::V4(dst) = self.dst.ip() else { panic!("IPv4 only") };
             let step = etherparse::PacketBuilder::ipv4([198, 18, 0, 1], dst.octets(), 64)
@@ -733,27 +758,29 @@ mod tests {
                 s.write_all(chunk).await.expect("answer");
             }
         });
-        let (to_stack, in_rx) = tokio::sync::mpsc::channel(64);
-        let (out_tx, from_stack) = tokio::sync::mpsc::channel(64);
-        let mut ip_cfg = ipstack::IpStackConfig::default();
-        ip_cfg.mtu(1500).expect("mtu");
-        let mut stack = ipstack::IpStack::new(ip_cfg, crate::pipe::PacketPipe::new(in_rx, out_tx));
-        tokio::spawn(async move {
-            let c = ctx(DestPolicy { allow_loopback: true, ..DestPolicy::default() });
-            if let Ok(ipstack::IpStackStream::Tcp(app)) = stack.accept().await {
-                tcp_flow(app, dst, None, &c).await;
-            }
-            std::future::pending::<()>().await; // the stack lives on
-        });
-
-        let mut program = Program { to_stack, from_stack, dst, seq: 1_000, want: 0, got: Vec::new(), closed: false };
-        program.send(true, false, &[]).await;
-        program.receive().await; // SYN-ACK
+        let mut program = Program::connect(dst, Duration::from_secs(60), Duration::from_secs(60)).await;
         program.send(false, true, b"question").await;
         while !program.closed {
             program.receive().await;
         }
         assert_eq!(program.got.len(), ANSWER);
         assert!(program.got.iter().all(|b| *b == 7));
+    }
+
+    // Only the relay's limit ends a silent connection: each look of the relay (here every 2 s)
+    // starts the stack's own limit over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_connection_outlives_the_stacks_own_limit() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dst = l.local_addr().expect("addr");
+        let mut program = Program::connect(dst, Duration::from_secs(8), Duration::from_secs(3)).await;
+        let (mut site, _) = l.accept().await.expect("accept");
+        program.send(false, false, &[]).await; // the handshake's last packet
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        site.write_all(b"still there").await.expect("write");
+        while program.got.len() < 11 {
+            program.receive().await;
+        }
+        assert_eq!(program.got, b"still there");
     }
 }

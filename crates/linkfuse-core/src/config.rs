@@ -552,6 +552,8 @@ pub struct ProxyConfig {
     pub allow_private_dns_targets: bool,
     pub connect_timeout_secs: u64,
     pub handshake_timeout_secs: u64,
+    /// A TCP connection closes after this long without data. TCP keep-alive finds dead ones long
+    /// before that. Sooner in some cases, see `linkfuse_proxy::relay::IdleRule`.
     pub idle_timeout_secs: u64,
 }
 
@@ -567,7 +569,8 @@ impl Default for ProxyConfig {
             allow_private_dns_targets: false,
             connect_timeout_secs: 10,
             handshake_timeout_secs: 10,
-            idle_timeout_secs: 300,
+            // 2 hours 4 minutes: the least that RFC 5382 asks of a router.
+            idle_timeout_secs: 7440,
         }
     }
 }

@@ -90,8 +90,8 @@ installs nothing.
   those that moved data in the last 2 seconds make a link busier.
 - **Quiet connections stay open**, up to 2 hours 4 minutes without data. LinkFuse checks them with
   tiny packets, so routers don't drop them. `idle_timeout_secs` in the settings file changes the
-  limit. A connection with one side already closed ends after 5 quiet minutes. When the
-  connection slots are nearly all taken, so does every quiet connection.
+  limit. A connection with one side already closed ends after 5 quiet minutes. When more
+  than three quarters of the connection slots are taken, so does every quiet connection.
 - **A full link isn't a dead one.** While a link receives data, a few failed checks in a row are
   ignored. A link that only sends, such as during a large upload, can still be marked down.
 - **One line, two links.** Links with the same public IP share one internet line, for example

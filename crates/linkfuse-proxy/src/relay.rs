@@ -35,7 +35,7 @@ impl IdleRule {
     }
 
     fn closes(&self, silent: Duration, half_closed: bool) -> bool {
-        let few_slots = || self.slots.available_permits() < self.max / 4;
+        let few_slots = || self.slots.available_permits() < (self.max / 4).max(1);
         silent >= self.limit || (silent >= self.always_allowed && (half_closed || few_slots()))
     }
 
@@ -45,7 +45,7 @@ impl IdleRule {
 }
 
 /// The longest time between two looks at a connection.
-pub const MAX_TICK: Duration = Duration::from_secs(30);
+const MAX_TICK: Duration = Duration::from_secs(30);
 
 /// Wraps the upstream stream: reads count as download, writes as upload.
 struct Counted<S> {
@@ -147,17 +147,23 @@ pub async fn run_forward(client: TcpStream, dialed: Dialed, body_remaining: u64,
     activity.touch(); // the idle time starts now
     let (ur, uw) = stream.into_split();
     let (cr, mut cw) = client.into_split();
-    // Its end is the response's end, so it is never closed in one direction only.
+    // The response's end is the connection's end, so this only means that the client closed its
+    // side: it may still wait for the response, or be gone.
     let half_closed = Arc::new(AtomicBool::new(false));
     let mut up_r =
         Counted { inner: ur, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
-    let mut up_w = Counted { inner: uw, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed };
+    let mut up_w =
+        Counted { inner: uw, link: Arc::clone(&link), activity: Arc::clone(&activity), half_closed: Arc::clone(&half_closed) };
 
     let body = async {
         let mut limited = tokio::io::BufReader::with_capacity(BUF, cr.take(body_remaining));
         if let Err(e) = tokio::io::copy_buf(&mut limited, &mut up_w).await {
             tracing::trace!(error = %e, "request body copy ended");
         }
+        // Only to notice when the client goes away.
+        let mut cr = limited.into_inner().into_inner();
+        let _ = tokio::io::copy(&mut cr, &mut tokio::io::sink()).await;
+        half_closed.store(true, Ordering::Relaxed);
         // Keep the upstream write half open: dropping it would half-close the connection,
         // which some servers treat as an aborted request.
         std::future::pending::<()>().await;
@@ -178,7 +184,7 @@ pub async fn run_forward(client: TcpStream, dialed: Dialed, body_remaining: u64,
             () = &mut response => break,
             () = &mut body => {}
             _ = check.tick() => {
-                if activity.idle_for().is_some_and(|silent| idle.closes(silent, false)) {
+                if activity.idle_for().is_some_and(|silent| idle.closes(silent, half_closed.load(Ordering::Relaxed))) {
                     tracing::debug!(link = %link.name, "closing idle connection");
                     break;
                 }
@@ -213,13 +219,14 @@ mod tests {
         assert!(!rule(1024, 768).closes(300 * S, false), "a quarter is still free");
         assert!(rule(1024, 769).closes(300 * S, false));
         assert!(!rule(1024, 1024).closes(299 * S, false));
+        assert!(rule(3, 3).closes(300 * S, false) && !rule(3, 2).closes(300 * S, false), "a very low maximum");
         // A lower limit in the settings counts for all.
         let low = IdleRule::new(60 * S, Arc::new(Semaphore::new(8)), 8);
         assert!(low.closes(60 * S, false) && !low.closes(59 * S, true));
     }
 
-    /// A relayed connection: the program's end, the site's end, and the relay's task.
-    async fn relayed(idle: IdleRule) -> (tokio::io::DuplexStream, TcpStream, tokio::task::JoinHandle<bool>) {
+    /// A connection to a site, and the site's end.
+    async fn dialed() -> (Dialed, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let policy = DestPolicy { allow_loopback: true, ..DestPolicy::default() };
         let table = LinkTable::new(Config::default()).with_dest_policy(policy);
@@ -227,8 +234,49 @@ mod tests {
         table.add_static("lo", LinkKind::Ethernet, addrs, 1);
         let dialed = table.dial(&Target::Addr(l.local_addr().expect("addr")), 5 * S).await.expect("dial");
         let (site, _) = l.accept().await.expect("accept");
+        (dialed, site)
+    }
+
+    /// A relayed connection: the program's end, the site's end, and the relay's task.
+    async fn relayed(idle: IdleRule) -> (tokio::io::DuplexStream, TcpStream, tokio::task::JoinHandle<bool>) {
+        let (dialed, site) = dialed().await;
         let (app, client) = tokio::io::duplex(1024);
         (app, site, tokio::spawn(async move { run(client, dialed, &idle).await }))
+    }
+
+    // A program that polls a silent site and gives up each time must not fill the slots.
+    #[tokio::test]
+    async fn a_plain_http_request_whose_client_left_is_closed() {
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let request = async || {
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let (sock, _) = l.accept().await.expect("accept");
+            let (dialed, mut site) = dialed().await;
+            let idle = IdleRule { always_allowed: S, ..rule(8, 0) };
+            let relay = tokio::spawn(async move { run_forward(sock, dialed, 4, &idle).await });
+            client.write_all(b"bodymore").await.expect("body");
+            let mut body = [0u8; 4];
+            site.read_exact(&mut body).await.expect("body");
+            assert_eq!(&body, b"body");
+            (client, site, relay)
+        };
+        let (client, mut site, waiting) = request().await;
+        let (gone, _site, left) = request().await;
+        drop(gone);
+        tokio::time::timeout(10 * S, left).await.expect("closed").expect("join");
+        assert!(!waiting.is_finished(), "a client that waits is left alone");
+        // Nothing after the body reaches the site.
+        site.write_all(b"response").await.expect("response");
+        site.shutdown().await.expect("shutdown");
+        let mut rest = Vec::new();
+        let (mut from_site, mut client) = (site, client);
+        client.read_to_end(&mut rest).await.expect("read");
+        assert_eq!(rest, b"response");
+        tokio::time::timeout(10 * S, waiting).await.expect("ends").expect("join");
+        rest.clear();
+        let _ = from_site.read_to_end(&mut rest).await;
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]

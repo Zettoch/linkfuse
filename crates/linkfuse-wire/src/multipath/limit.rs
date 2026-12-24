@@ -1,5 +1,6 @@
 //! The delay limit of one path (0.8, traffic priority on): the server holds its downloads on a
-//! path just under the line's speed while the queue in front of the line grows.
+//! path just under the line's speed while the queue in front of the line grows. From 0.9 the PC
+//! does the same with its uploads. This text tells of a download; an upload is its mirror.
 //!
 //! The queue that makes a ping slow during a big download sits in the line or at the ISP, not
 //! in the server. Putting interactive packets first cannot shorten it; only sending a little

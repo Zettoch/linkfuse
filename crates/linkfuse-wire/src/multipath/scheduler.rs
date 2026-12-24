@@ -43,7 +43,8 @@
 //! Every packet sent counts against its path's bucket, paced or not, so the bonded packets on
 //! the active path leave room for the plain ones.
 //!
-//! The delay limit (`set_limits`, the server with the PC's priority on): each path also has a
+//! The delay limit (`set_limits`, with the PC's priority on: the server's downloads, and from
+//! 0.9 the PC's uploads to a server that times them): each path also has a
 //! `DelayLimit`, which the receiver's reports set. Then every packet waits for its path's
 //! limit as well: a bulk packet for its tokens, an interactive one only past its own share.
 //! Copies (`TWICE`) count against it but never wait for it. A capped path that is not the
@@ -52,7 +53,11 @@
 //! still paces it. The price: a bonded interactive packet that overflows can meet a queue there.
 //! The limit starts new when the path becomes the active one. The server's plain downloads leave
 //! from the device's queues, not from these: `plain_ready_at` says when one may go and
-//! `charge_plain` counts it. Without limits, those two change nothing, as in 0.7.
+//! `charge_plain` counts it. The PC's plain uploads go at once and are counted the same way, but
+//! while the limit binds (`limit_binds`) the bulk ones wait here in a queue of their own
+//! (`enqueue_plain`). It takes turns with the other bulk queue, so neither starves, and a plain
+//! packet that waits for its path never blocks a bonded one that may go on another. Without
+//! limits, all this changes nothing.
 //!
 //! Timed (`set_timed`, 0.9: the server's downloads, for a client that sends timed reports): each
 //! path's rate is the speed at which it delivers (`DeliveryRate`), not the one that loss allows
@@ -126,12 +131,21 @@ pub enum Class {
     Bulk,
 }
 
-/// The class of a queue: interactive or not.
-fn class_of(interactive: bool) -> Class {
-    if interactive {
-        Class::Interactive
-    } else {
-        Class::Bulk
+/// The scheduler's queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueId {
+    Interactive,
+    Bulk,
+    Plain,
+}
+
+impl QueueId {
+    /// The class of its packets.
+    fn class(self) -> Class {
+        match self {
+            QueueId::Interactive => Class::Interactive,
+            QueueId::Bulk | QueueId::Plain => Class::Bulk,
+        }
     }
 }
 
@@ -356,6 +370,10 @@ pub struct Scheduler {
     twice: Option<(u8, u8)>,
     interactive: VecDeque<Queued>,
     bulk: VecDeque<Queued>,
+    /// The bulk packets of `enqueue_plain`.
+    plain: VecDeque<Queued>,
+    /// The last bulk packet to go was not a plain one: the next turn is that of `plain`.
+    plain_next: bool,
     /// The latest time any call passed in.
     now: Option<Instant>,
     /// Overflow to capped paths is off: since when the uncapped paths have been behind without
@@ -387,6 +405,7 @@ impl std::fmt::Debug for Scheduler {
             .field("bonding_set", &self.bonding_set())
             .field("interactive", &self.interactive.len())
             .field("bulk", &self.bulk.len())
+            .field("plain", &self.plain.len())
             .finish_non_exhaustive()
     }
 }
@@ -404,6 +423,8 @@ impl Scheduler {
             twice: None,
             interactive: VecDeque::new(),
             bulk: VecDeque::new(),
+            plain: VecDeque::new(),
+            plain_next: false,
             now: None,
             behind_since: None,
             caught_up: None,
@@ -554,6 +575,20 @@ impl Scheduler {
         self.limit_of(path).is_some_and(|limit| limit.binds(now))
     }
 
+    /// The bits per second that bonded packets have together while limits hold them all at `now`:
+    /// the sum over the uncapped paths that carry them. `None`: some path has no limit that counts.
+    pub fn bonded_limit_bps(&self, now: Instant) -> Option<u64> {
+        let limit = |path: u8| self.limit_bps(path).filter(|_| self.limit_binds(path, now));
+        match self.bonding() {
+            Bonding::Off => limit(self.active?),
+            Bonding::Single(only) => limit(self.paths[only].view.path),
+            Bonding::On => {
+                let paths = self.bondable.iter().map(|&i| &self.paths[i].view);
+                paths.filter(|v| !v.capped).map(|v| limit(v.path)).sum()
+            }
+        }
+    }
+
     /// When a packet of `len` bytes and `class` that does not go through the queues may go on
     /// `path`, from `now` on: at once without limits or without a limit on the path.
     pub fn plain_ready_at(&self, path: u8, len: usize, class: Class, now: Instant) -> Instant {
@@ -611,12 +646,25 @@ impl Scheduler {
             // Offered load, also when the queue is full.
             self.offer(self.counted(packet.len(), 1), now);
         }
+        self.push(QueueId::Bulk, packet, flags, now)
+    }
+
+    /// Like `enqueue`, for a packet that is not bonded or copied and that the delay limit may
+    /// hold: a bulk one waits in the queue of its own.
+    pub fn enqueue_plain(&mut self, packet: Vec<u8>, flags: Flags, now: Instant) -> bool {
+        self.advance(now);
+        self.push(QueueId::Plain, packet, flags, now)
+    }
+
+    /// Queues a packet: an interactive one in its queue, a bulk one in `bulk`.
+    fn push(&mut self, bulk: QueueId, packet: Vec<u8>, flags: Flags, now: Instant) -> bool {
         let interactive = self.priority && classify(&packet, flags) == Class::Interactive;
-        let (queue, bound) = if interactive {
-            (&mut self.interactive, INTERACTIVE_QUEUE)
+        let (id, bound) = if interactive {
+            (QueueId::Interactive, INTERACTIVE_QUEUE)
         } else {
-            (&mut self.bulk, BULK_QUEUE)
+            (bulk, BULK_QUEUE)
         };
+        let queue = self.queue_mut(id);
         if queue.len() >= bound {
             return false;
         }
@@ -624,33 +672,48 @@ impl Scheduler {
         true
     }
 
+    fn queue(&self, id: QueueId) -> &VecDeque<Queued> {
+        match id {
+            QueueId::Interactive => &self.interactive,
+            QueueId::Bulk => &self.bulk,
+            QueueId::Plain => &self.plain,
+        }
+    }
+
+    fn queue_mut(&mut self, id: QueueId) -> &mut VecDeque<Queued> {
+        match id {
+            QueueId::Interactive => &mut self.interactive,
+            QueueId::Bulk => &mut self.bulk,
+            QueueId::Plain => &mut self.plain,
+        }
+    }
+
     /// The next packet that may go now, with its flags (as queued) and its path or paths. The
     /// packet counts as sent on them. `None` when nothing may go: see `next_ready`.
     ///
     /// Each queue goes in order. With priority on, the interactive queue goes first; when its
-    /// first packet must wait for pacing, the first bulk packet may go before it.
+    /// first packet must wait for pacing, the first bulk packet may go before it. The two bulk
+    /// queues take turns.
     pub fn dequeue(&mut self, now: Instant) -> Option<(Vec<u8>, Flags, Send)> {
         self.tick(now);
         self.watch(now);
-        for interactive in [true, false] {
-            let queue = if interactive {
-                &self.interactive
-            } else {
-                &self.bulk
-            };
-            let Some((packet, flags, _)) = queue.front() else {
+        let bulk = if self.plain_next {
+            [QueueId::Plain, QueueId::Bulk]
+        } else {
+            [QueueId::Bulk, QueueId::Plain]
+        };
+        for id in [QueueId::Interactive, bulk[0], bulk[1]] {
+            let Some((packet, flags, _)) = self.queue(id).front() else {
                 continue;
             };
             let (len, flags) = (self.counted(packet.len(), 1), *flags);
-            let Some(send) = self.choose(len, flags, class_of(interactive), now) else {
+            let Some(send) = self.choose(len, flags, id.class(), now) else {
                 continue;
             };
-            let queue = if interactive {
-                &mut self.interactive
-            } else {
-                &mut self.bulk
-            };
-            let (packet, flags, _) = queue.pop_front()?;
+            let (packet, flags, _) = self.queue_mut(id).pop_front()?;
+            if id != QueueId::Interactive {
+                self.plain_next = id == QueueId::Bulk;
+            }
             match send {
                 Send::One(a) => self.charge(a, len, now),
                 Send::Twice(a, b) => {
@@ -665,13 +728,37 @@ impl Scheduler {
         None
     }
 
+    /// Takes out the bulk packet that waits longest, with its flags: for a sender that keeps the
+    /// queues short while a limit holds them (at `now`). `plain`: from the queue of
+    /// `enqueue_plain`, else from the other one.
+    pub fn drop_oldest(&mut self, plain: bool, now: Instant) -> Option<(Vec<u8>, Flags)> {
+        let queue = if plain { &mut self.plain } else { &mut self.bulk };
+        let (packet, flags, _) = queue.pop_front()?;
+        // There may be a new head, as in `dequeue`.
+        self.watch(now);
+        Some((packet, flags))
+    }
+
+    /// Takes out the bonded or copied bulk packet that came last. Unlike `drop_oldest` it leaves
+    /// the head, whose wait calls a capped path (`OVERFLOW_AFTER`).
+    pub fn drop_newest_bonded(&mut self) -> Option<(Vec<u8>, Flags)> {
+        self.bulk.pop_back().map(|(packet, flags, _)| (packet, flags))
+    }
+
+    /// Takes out everything that waits, with its flags: the interactive packets first, each queue
+    /// in its order. For a sender that has no more use for the queues.
+    pub fn take_waiting(&mut self) -> Vec<(Vec<u8>, Flags)> {
+        let bulk = self.bulk.drain(..).chain(self.plain.drain(..));
+        self.interactive.drain(..).chain(bulk).map(|(packet, flags, _)| (packet, flags)).collect()
+    }
+
     /// When the next waiting packet may go (at or before the last time passed in: at once).
     /// `None` when nothing waits, or when what waits needs a path there is none of.
     pub fn next_ready(&self) -> Option<Instant> {
         let now = self.now?;
-        [(true, &self.interactive), (false, &self.bulk)]
+        [QueueId::Interactive, QueueId::Bulk, QueueId::Plain]
             .into_iter()
-            .filter_map(|(interactive, queue)| Some((class_of(interactive), queue.front()?)))
+            .filter_map(|id| Some((id.class(), self.queue(id).front()?)))
             .filter_map(|(class, (packet, flags, _))| {
                 self.ready_at(self.counted(packet.len(), 1), *flags, class, now)
             })
@@ -2436,6 +2523,119 @@ mod tests {
             "{:?}",
             s.limit_bps(1)
         );
+    }
+
+    /// The PC's uploads have limits, but keep the rate of 0.8: only `set_timed` changes it.
+    #[test]
+    fn limits_do_not_change_how_the_rate_is_estimated() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        s.set_paths(Some(1), &[limit_view(1)], t0);
+        s.set_limits(true);
+        assert!(matches!(s.paths[0].rate, Rate::Loss(_)));
+        s.set_paths(Some(1), &[limit_view(1), limit_view(2)], t0 + MS);
+        plain_interval(&mut s, 1, t0 + MS, 10_000);
+        assert!(s.paths.iter().all(|p| matches!(p.rate, Rate::Loss(_))));
+    }
+
+    #[test]
+    fn the_oldest_bulk_packet_is_dropped_and_no_small_one() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        for tag in 0..2 {
+            assert!(s.enqueue(packet(1400, tag), Flags::BONDED, t0));
+            assert!(s.enqueue_plain(packet(1400, 10 + tag), Flags::NONE, t0));
+            assert!(s.enqueue_plain(packet(60, 20 + tag), Flags::NONE, t0));
+        }
+        let mut drop = |plain| s.drop_oldest(plain, t0).map(|(p, _)| p[1] - 1);
+        assert_eq!([drop(true), drop(true), drop(true)], [Some(10), Some(11), None]);
+        assert_eq!([drop(false), drop(false), drop(false)], [Some(0), Some(1), None]);
+        for tag in 0..2 {
+            assert!(s.enqueue(packet(1400, tag), Flags::BONDED, t0));
+        }
+        let newest = [s.drop_newest_bonded(), s.drop_newest_bonded(), s.drop_newest_bonded()];
+        assert_eq!(newest.map(|p| p.map(|(p, _)| p[1] - 1)), [Some(1), Some(0), None]);
+        assert_eq!(s.take_waiting().len(), 2);
+    }
+
+    /// A plain and a bonded upload at once, while the active path's limit binds. The other path
+    /// has room for bonded packets only: plain ones that wait never block it, and they get most of
+    /// the active path.
+    #[test]
+    fn waiting_plain_packets_do_not_block_bonded_ones_and_neither_starves() {
+        let t0 = Instant::now();
+        let mut s = home_and_phone(true, t0);
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t0);
+        // 20 Mbit/s came on the active path, and its delay rose twice.
+        let mut t = t0;
+        for _ in 0..2 {
+            for i in 0..100 {
+                s.charge_plain(1, 2_500, 1, t + MS * i);
+            }
+            t += 100 * MS;
+            s.on_report(1, &delivered(250_000, 30_000), t);
+        }
+        assert!(s.limit_binds(1, t));
+        let mut sent = [[0u64; 2]; 2];
+        for _ in 0..500 {
+            while s.plain.len() < 20 {
+                assert!(s.enqueue_plain(packet(1400, 0), Flags::NONE, t));
+            }
+            while s.bulk.len() < 200 {
+                assert!(s.enqueue(packet(1400, 1), Flags::BONDED, t));
+            }
+            for (_, flags, route) in drain(&mut s, t) {
+                let Send::One(path) = route else { panic!("{route:?}") };
+                sent[usize::from(flags == Flags::BONDED)][usize::from(path == 2)] += 1400 * 8 * 2;
+            }
+            t += MS;
+        }
+        let [[plain, astray], [bonded, other]] = sent;
+        assert_eq!(astray, 0, "plain packets on the other path");
+        assert!(other >= 17 * MBIT, "the other path carried {other} bit/s of its 20 Mbit/s");
+        // The limit is 14 Mbit/s.
+        assert!(plain >= 7 * MBIT, "plain {plain} and bonded {bonded} bit/s on the active path");
+    }
+
+    #[test]
+    fn the_limit_of_bonded_packets_is_the_sum_of_the_uncapped_paths() {
+        let t0 = Instant::now();
+        let cut = |s: &mut Scheduler, path: u8, from: Instant| {
+            let t = plain_interval(s, path, from, 30_000);
+            plain_interval(s, path, t, 30_000)
+        };
+        let mut s = home_and_phone(true, t0);
+        assert_eq!(s.bonded_limit_bps(t0), None);
+        let t = cut(&mut s, 1, t0);
+        let home = s.limit_bps(1);
+        assert!(home.is_some());
+        assert_eq!(s.bonded_limit_bps(t), home, "the phone has a cap");
+        s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t);
+        assert_eq!(s.bonded_limit_bps(t), None, "path 2 has no limit");
+        let t = cut(&mut s, 2, t);
+        let both = s.limit_bps(1).zip(s.limit_bps(2)).map(|(a, b)| a + b);
+        assert!(both > home);
+        assert_eq!(s.bonded_limit_bps(t), both);
+        s.set_paths(Some(1), &[server_view(1, false, false)], t);
+        assert_eq!(s.bonded_limit_bps(t), s.limit_bps(1));
+    }
+
+    #[test]
+    fn take_waiting_empties_the_queues_in_order() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        for tag in 0..3 {
+            assert!(s.enqueue(packet(1400, tag), Flags::BONDED, t0));
+            assert!(s.enqueue_plain(packet(1400, 20 + tag), Flags::NONE, t0));
+            assert!(s.enqueue(packet(60, 10 + tag), Flags::NONE, t0));
+        }
+        let tags: Vec<_> = s.take_waiting().iter().map(|(p, f)| (p[1] - 1, *f)).collect();
+        let small = (10..13).map(|tag| (tag, Flags::NONE));
+        let bonded = (0..3).map(|tag| (tag, Flags::BONDED));
+        let plain = (20..23).map(|tag| (tag, Flags::NONE));
+        assert_eq!(tags, small.chain(bonded).chain(plain).collect::<Vec<_>>());
+        assert!(s.take_waiting().is_empty());
+        assert_eq!(s.next_ready(), None);
     }
 
     #[test]

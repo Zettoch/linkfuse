@@ -5,7 +5,7 @@ use crate::datapath::{
 };
 use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
-use crate::pipe::{Broken, PacketPipe};
+use crate::pipe::PacketPipe;
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
 use crate::splitter::{FlowKey, GameDestinations, Splitter, SplitterConfig};
@@ -16,7 +16,7 @@ use crate::{ADAPTER_DESCRIPTION, ADAPTER_GUID, ADAPTER_NAME, SystemError, addres
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use linkfuse_core::LinkTable;
 use linkfuse_core::config::{Ipv6Mode, SystemConfig};
-use linkfuse_proxy::relay::{IdleRule, MAX_TICK};
+use linkfuse_proxy::relay::IdleRule;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -159,8 +159,8 @@ impl SystemMode {
     }
 
     /// Why a tunnel asked for at start was not set up (the adapter's address can't use it, or
-    /// the program lookup couldn't start), with what to do. A restart with the same `[system]`
-    /// settings would refuse the address again; a lookup thread that couldn't start may start
+    /// the program lookup couldn't start), with what to do. A restart helps only
+    /// after the settings changed or the other program freed the address; a lookup thread that couldn't start may start
     /// next time, so that text says to restart LinkFuse.
     pub fn tunnel_refused(&self) -> Option<&str> {
         self.tunnel_refused.as_deref()
@@ -289,12 +289,12 @@ impl std::fmt::Debug for SystemMode {
     }
 }
 
-/// The stack closes a connection that its relay left alone for this long. The relay looks at each
-/// one every [`MAX_TICK`] at most, which starts this over, so silent connections stay open and
-/// [`IdleRule`] decides. It is also how long the stack waits for a program that doesn't finish
-/// closing.
-const STACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-const _: () = assert!(MAX_TICK.as_secs() * 4 <= STACK_TIMEOUT.as_secs());
+/// How long the stack keeps a connection that its relay leaves alone, as it does while the site
+/// takes no more of an upload. Longer than the relay's own limit, so that [`IdleRule`] decides. It
+/// is also how long the stack waits for a program that doesn't finish closing.
+fn stack_timeout(idle: std::time::Duration) -> std::time::Duration {
+    idle.saturating_add(std::time::Duration::from_secs(300))
+}
 
 fn adapter_error(e: std::io::Error) -> SystemError {
     let denied = e.kind() == std::io::ErrorKind::PermissionDenied
@@ -348,7 +348,7 @@ pub async fn start(
     if let (Some(why), Some(other)) = (&mut plan.warning, &moved_for) {
         *why = format!(
             "the tunnel needs the address {}, but another network adapter is in the way: {other}. Close the program \
-             it belongs to, then restart LinkFuse. Running without the tunnel",
+             it belongs to, or leave that network, then restart LinkFuse. Running without the tunnel",
             cfg.system.address
         );
     }
@@ -460,10 +460,11 @@ pub async fn start(
     ip_cfg.mtu(mtu).map_err(|e| SystemError::Stack(e.to_string()))?;
     ip_cfg.udp_timeout(sys.udp_idle_timeout());
     let mut tcp_cfg = TcpConfig::default();
-    tcp_cfg.timeout = STACK_TIMEOUT;
+    let stack_timeout = stack_timeout(cfg.proxy.idle_timeout());
+    tcp_cfg.timeout = stack_timeout;
     ip_cfg.with_tcp_config(tcp_cfg);
-    let broken = Arc::<Broken>::default();
-    let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, Arc::clone(&broken)));
+    let (pipe, broken) = PacketPipe::new(in_rx, out_tx, stack_timeout);
+    let stack = IpStack::new(ip_cfg, pipe);
 
     let ctx = Arc::new(FlowCtx {
         table: Arc::clone(&table),
@@ -1234,7 +1235,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(16);
         let mut ip_cfg = IpStackConfig::default();
         ip_cfg.mtu(1500).expect("mtu");
-        let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, Arc::default()));
+        let stack = IpStack::new(ip_cfg, PacketPipe::new(in_rx, out_tx, std::time::Duration::from_secs(300)).0);
         // The "destination": a local listener. Each dial connects to it.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let remote = listener.local_addr().expect("addr");
@@ -1269,7 +1270,7 @@ mod tests {
             own_net: (Ipv4Addr::new(198, 18, 0, 0), 30),
             move_back_hold: crate::flows::MOVE_BACK_HOLD,
             predial: Some(Arc::clone(&predial)),
-            broken: Arc::default(),
+            broken: crate::pipe::Broken::unconnected(),
         });
         let serving = tokio::spawn(serve(stack, ctx, None).with_subscriber(log.dispatch()));
         // A packet of the program, from port `port` to the site's port 443.

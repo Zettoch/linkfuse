@@ -330,8 +330,8 @@ impl Engine {
     }
 
     /// Whether whole-system mode refused the tunnel at start (see `SystemMode::tunnel_refused`).
-    /// Then no live change asks for a restart: a restart would refuse it again (the `[system]`
-    /// settings change only with one).
+    /// Then no live change asks for a restart: a restart alone would refuse it again,
+    /// unless another program freed the address (the warning says so).
     pub fn tunnel_refused(&self) -> bool {
         self.tunnel.refused.is_some()
     }

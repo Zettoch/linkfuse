@@ -861,7 +861,7 @@ impl LinkTable {
     /// Whether `link` is a phone or has a daily cap, works, and carries nothing, while a healthy
     /// link without either is there. Then the health monitor probes it less often.
     pub(crate) fn is_on_standby(&self, link: &Link) -> bool {
-        let quiet = link.active() == 0 && link.udp_active() == 0 && link.down_bps() < STANDBY_BPS;
+        let quiet = link.load() == 0 && link.udp_active() == 0 && link.down_bps() < STANDBY_BPS;
         link.is_sparing()
             && quiet
             && link.is_healthy()
@@ -2133,6 +2133,11 @@ data_saver = \"{m}\"")).expect("valid"))
         // In use: a connection, a UDP flow, or the tunnel's traffic.
         let connection = phone.begin();
         assert!(!t.is_on_standby(&phone));
+        connection.connected();
+        assert!(!t.is_on_standby(&phone));
+        // One that was left over from an outage and is silent since may stay open for hours.
+        connection.activity().set_silent_for(Duration::from_secs(10));
+        assert!(t.is_on_standby(&phone));
         drop(connection);
         let flow = phone.begin_udp();
         assert!(!t.is_on_standby(&phone));

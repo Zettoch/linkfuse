@@ -97,10 +97,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 /// high speeds.
 const BUF: usize = 64 * 1024;
 
-/// Relay both directions until both sides closed, one fails, or `idle` closes it.
+/// Relay both directions until both sides closed, one fails, or `idle` closes it. Returns whether
+/// both sides closed normally.
 /// `client` is the app side: a proxy client socket (CONNECT, SOCKS) or a captured system-mode
 /// connection.
-pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Dialed, idle: &IdleRule) {
+pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Dialed, idle: &IdleRule) -> bool {
     let Dialed { stream, link, guard } = dialed;
     let activity = guard.activity();
     activity.touch(); // the idle time starts now
@@ -117,23 +118,24 @@ pub async fn run<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, dialed: Diale
     let mut check = idle.ticker();
     check.tick().await; // first tick fires immediately
 
-    loop {
+    let whole = loop {
         tokio::select! {
             res = &mut copy => {
-                if let Err(e) = res {
-                    tracing::trace!(link = %link.name, error = %e, "relay ended");
+                if let Err(e) = &res {
+                    tracing::debug!(link = %link.name, error = %e, "a connection broke off");
                 }
-                break;
+                break res.is_ok();
             }
             _ = check.tick() => {
                 if activity.idle_for().is_some_and(|silent| idle.closes(silent, half_closed.load(Ordering::Relaxed))) {
                     tracing::debug!(link = %link.name, "closing idle connection");
-                    break;
+                    break false;
                 }
             }
         }
-    }
+    };
     drop(guard);
+    whole
 }
 
 /// Plain-HTTP forwarding of a single request: send at most `body_remaining` more bytes from
@@ -217,7 +219,7 @@ mod tests {
     }
 
     /// A relayed connection: the program's end, the site's end, and the relay's task.
-    async fn relayed(idle: IdleRule) -> (tokio::io::DuplexStream, TcpStream, tokio::task::JoinHandle<()>) {
+    async fn relayed(idle: IdleRule) -> (tokio::io::DuplexStream, TcpStream, tokio::task::JoinHandle<bool>) {
         let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let policy = DestPolicy { allow_loopback: true, ..DestPolicy::default() };
         let table = LinkTable::new(Config::default()).with_dest_policy(policy);
@@ -240,11 +242,12 @@ mod tests {
         site_closed.shutdown().await.expect("shutdown");
         let start = Instant::now();
         for (what, relay) in [("scarce", scarce), ("the program closed", by_app), ("the site closed", by_site)] {
-            tokio::time::timeout(10 * S, relay).await.unwrap_or_else(|_| panic!("{what}: still open")).expect("join");
+            let whole = tokio::time::timeout(10 * S, relay).await.unwrap_or_else(|_| panic!("{what}: still open"));
+            assert!(!whole.expect("join"), "{what}: not a normal end");
         }
         assert!(start.elapsed() >= S / 2, "not at once");
         assert!(!open.is_finished(), "a whole silent connection stays");
         drop((open_app, open_site));
-        tokio::time::timeout(10 * S, open).await.expect("ends with its two ends").expect("join");
+        assert!(tokio::time::timeout(10 * S, open).await.expect("ends with its two ends").expect("join"));
     }
 }

@@ -130,6 +130,7 @@ These still go out directly:
 - the programs you list yourself;
 - some name lookups: Windows itself asks each connection's DNS servers;
 - `ping`, and with *Pass*, all IPv6;
+- connections that others open to your PC, such as to a game server or a torrent program;
 - traffic that Windows forwards for others, such as virtual machines and WSL;
 - anything over a connection that you switched off in LinkFuse.
 
@@ -139,9 +140,12 @@ again.
 **Another VPN, or a program that must use one connection itself**, may stop working with this. Add
 its full path under *Settings → Traffic → Programs that may go around it*, for example
 `C:\Program Files\WireGuard\wireguard.exe`. List the program that makes the
-connection, which is often a service: `openvpn.exe`, not `openvpn-gui.exe`. What it sends that way
-isn't shared, counted or capped. For the VPN built into Windows, turn off *Keep every app on LinkFuse*
-instead. Both apply at once. Proxy mode can't do any of this.
+connection, which is often a service: `openvpn.exe`, not `openvpn-gui.exe`. It must be on a drive of
+this PC. What it sends that way isn't shared, counted or capped. For the VPN built into Windows, turn
+off *Keep every app on LinkFuse* instead. Both apply at once. Proxy mode can't do any of this.
+
+The same helps when a company or provider network has its own route to public addresses, which only
+work over that connection: Windows sends those past LinkFuse, so they are refused.
 
 ## Mobile data
 
@@ -204,7 +208,8 @@ server and a settings file that you know.
 - One address can serve several sites. If any of them is listed, the listed name wins.
 - When you list an app, list its sites too: Windows looks up names for it, and LinkFuse can't tell
   which app asked.
-- Your local network never goes through the tunnel.
+- Your local network never goes through the tunnel. What belongs to it, the network itself says, so
+  on a strange Wi-Fi don't rely on the tunnel for every address.
 - While sites are listed, LinkFuse refuses well-known encrypted DNS services, so that browsers use
   Windows' DNS and the list works.
 
@@ -316,6 +321,8 @@ is ignored on purpose.
   listed* and add the site, both `example.com` and `*.example.com`.
 - **"Tunnel unavailable".** Check that the server runs (`systemctl status linkfuse-server`) and
   that UDP port 443 is open at its provider. Everything goes direct meanwhile.
+- **"LinkFuse's routes in Windows are gone".** Something removed them, such as another VPN that
+  disconnected. Apps have internet, but directly. Restart LinkFuse.
 - **"The tunnel needs the address 198.18.0.1".** Another program with a virtual adapter, such as
   Clash, uses it. Close that program and restart LinkFuse. Without the tunnel both can run.
 - **"Update your server to use bonding and send twice."** The server is older than 0.8: see
@@ -334,8 +341,8 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 **What LinkFuse asks the internet for by itself**
 - A test connection to 1.1.1.1 or 8.8.8.8 on each link, about every 5 seconds, without data. An
   idle phone or other link with a cap gets one every 2 minutes while another link works well.
-- In whole-system mode, a test connection to 1.1.1.1, without data, when a connection comes or goes,
-  to see that Windows' filter lets LinkFuse itself through.
+- In whole-system mode, a test connection to 1.1.1.1, without data, at the start and whenever the
+  filter that keeps apps on LinkFuse changes, to see that it lets LinkFuse itself through.
 - Each link's public IP from `api.ipify.org`, at the start and every 10 minutes. To turn it off,
   set `public_ip_check = false` under `[health]`. The first-run setup asks once.
 - With the tunnel: your server, and pings to a listed game's servers to measure its route.
@@ -355,7 +362,8 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
   when it ends, however it ends. This keeps apps on LinkFuse, but it doesn't stop malware: a program
   that runs under your account can change LinkFuse's settings, and an administrator the filters.
 - `wintun.dll` is loaded only when it is the exact 0.14.1 build signed by WireGuard LLC.
-- The log has no web addresses. It does have your public IP addresses and connection names.
+- The log has no web addresses. It does have your public IP addresses, connection names, and
+  paths of files and programs, which can contain your Windows user name.
 - The tunnel key is encrypted for your Windows account. That doesn't stop malware that runs under
   your account.
 

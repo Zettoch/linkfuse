@@ -12,6 +12,9 @@
 //! After adding filters, LinkFuse tries a connection of its own. If they refuse that too, they go
 //! at once and stay away until the settings change: better without filters than without internet.
 //!
+//! They go too while LinkFuse's routes are missing (another VPN or a network reset can remove
+//! them): Windows then sends everything directly, and the filters would leave it no way out.
+//!
 //! [`KeepInside`] follows the links and the settings. If Windows doesn't take the filters,
 //! LinkFuse runs on without them and tells the user ([`KeepInside::notice`]).
 
@@ -26,12 +29,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::task::{JoinError, spawn_blocking};
 
 /// How often to look whether Windows still has the filters (its filter service can restart), and
 /// whether the programs to let through are there.
 const ALIVE_EVERY: Duration = Duration::from_secs(10);
 /// How long to wait before trying the same filters again when Windows refused them.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long to wait for a look at the programs. It can take long when a path leads to another
+/// computer; then the last result holds until it is done.
+const LOOK_UP_WAIT: Duration = Duration::from_secs(2);
+/// Well-known public addresses in the halves that LinkFuse's two routes cover (`0.0.0.0/1` and
+/// `128.0.0.0/1`), to ask Windows where it sends them. Several, as one can have a route of its own.
+const EACH_HALF: [[Ipv4Addr; 3]; 2] = [
+    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)],
+    [Ipv4Addr::new(193, 0, 14, 129), Ipv4Addr::new(199, 7, 83, 42), Ipv4Addr::new(208, 67, 222, 222)],
+];
 /// A link's own network counts as local only from this prefix length on. A wider one is a mistake
 /// (or a trick) that would let the internet through.
 const MIN_PREFIX_V4: u8 = 16;
@@ -50,6 +63,8 @@ const REFUSED_TEXT: &str = "Windows refused LinkFuse's filter, so apps can still
                             video calls. LinkFuse tries again every minute; the log says why.";
 const BLOCKED_US_TEXT: &str = "The filter that keeps apps on LinkFuse also blocked LinkFuse itself, so it is off. Apps \
                                can still go around LinkFuse. To try again, turn Keep every app on LinkFuse off and on.";
+const ROUTES_GONE_TEXT: &str = "LinkFuse's routes in Windows are gone, so apps go around LinkFuse. Another VPN or a \
+                                network reset can remove them. Restart LinkFuse to put them back.";
 
 /// A link that programs may not use directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,21 +176,20 @@ fn local_path(canonical: &str) -> Option<PathBuf> {
     matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()).then(|| path.into())
 }
 
-/// LinkFuse's own programs: `exe` (the running one, always first), and the window and the command
-/// line next to it. Only those that exist, each also as its real path if that differs.
+/// LinkFuse's own programs: `exe` (the running one, always first, even when its file is gone), and
+/// the window and the command line next to it if they exist. Each also as its real path if that
+/// differs.
 pub fn own_programs(exe: &Path) -> Vec<PathBuf> {
-    let beside = ["linkfuse-gui.exe", "linkfuse.exe"].map(|name| exe.with_file_name(name));
-    let mut out: Vec<PathBuf> = Vec::new();
-    for path in std::iter::once(exe.to_path_buf()).chain(beside) {
-        let same = |p: &PathBuf| p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
-        if path.is_file() && !out.iter().any(same) {
-            let real = real_path(&path);
-            out.push(path);
-            out.extend(real);
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    let mut out: Vec<PathBuf> = vec![exe.to_path_buf()];
+    out.extend(real_path(exe).filter(|real| !same(real, exe)));
+    for path in ["linkfuse-gui.exe", "linkfuse.exe"].map(|name| exe.with_file_name(name)) {
+        for path in [path.is_file().then(|| path.clone()), real_path(&path)].into_iter().flatten() {
+            if !out.iter().any(|known| same(known, &path)) {
+                out.push(path);
+            }
         }
     }
-    // The real path is mostly the same one.
-    out.dedup_by_key(|p| p.to_string_lossy().to_lowercase());
     out
 }
 
@@ -190,6 +204,9 @@ pub enum Probe {
     Unknown,
 }
 
+/// Whether Windows can make a filter for a program.
+pub type Identify = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+
 /// Hands filters to Windows. Tests use a made-up one: they never touch the real filters.
 pub trait Backend: Send {
     /// Replaces all filters in one step. On an error the old ones stay, or none do ([`Backend::alive`]).
@@ -200,8 +217,10 @@ pub trait Backend: Send {
     fn alive(&mut self) -> bool;
     /// Tries a connection of LinkFuse itself from this address.
     fn probe(&mut self, from: Ipv4Addr) -> Probe;
-    /// Whether Windows can make a filter for this program.
-    fn identify(&mut self, program: &Path) -> io::Result<()>;
+    /// See [`Identify`]. Apart from the rest, as looking at a file can take long.
+    fn identify(&self) -> Identify;
+    /// The address of this PC that Windows would send from to `to`, by its routes. Sends nothing.
+    fn leaves_from(&mut self, to: Ipv4Addr) -> Option<Ipv4Addr>;
 }
 
 /// The user's choice, from the settings.
@@ -222,13 +241,50 @@ impl From<&SystemConfig> for Choice {
 /// The programs to let through, as last looked up.
 #[derive(Debug, Default)]
 struct Programs {
-    at: Option<Instant>,
     own: Vec<PathBuf>,
     /// The listed ones, by their real path.
     listed: Vec<PathBuf>,
     /// The listed ones that aren't there, and those Windows can't make a filter for.
     missing: Vec<PathBuf>,
     unknown: Vec<PathBuf>,
+}
+
+/// A look at the programs to let through, done without [`KeepInside`]'s lock: a path can lead to a
+/// computer that doesn't answer.
+pub struct LookUp {
+    version: u64,
+    own: Vec<PathBuf>,
+    outside: Vec<PathBuf>,
+    identify: Identify,
+}
+
+/// What a [`LookUp`] found, for [`KeepInside::looked_up`].
+#[derive(Debug)]
+pub struct Found {
+    version: u64,
+    programs: Programs,
+}
+
+impl LookUp {
+    /// Looks at each program on its own: one that is gone or that Windows can't identify must not
+    /// stop the filters. Can block for long.
+    pub fn run(self) -> Found {
+        let mut programs = Programs::default();
+        for (i, own) in self.own.into_iter().enumerate() {
+            // The running program always: without it nothing may be refused, so then `apply` fails.
+            if i == 0 || (self.identify)(&own).is_ok() {
+                programs.own.push(own);
+            }
+        }
+        for path in self.outside {
+            match real_path(&path) {
+                None => programs.missing.push(path),
+                Some(real) if (self.identify)(&real).is_ok() => programs.listed.push(real),
+                Some(_) => programs.unknown.push(path),
+            }
+        }
+        Found { version: self.version, programs }
+    }
 }
 
 /// Filters that Windows refused, and when to try the same ones again.
@@ -247,7 +303,12 @@ pub struct KeepInside {
     links: Vec<LinkRule>,
     /// The links' IPv4 addresses, to see whether LinkFuse can still connect from them.
     addresses: Vec<Ipv4Addr>,
-    programs: Programs,
+    /// `None`: not known yet, and then nothing is refused.
+    programs: Option<Programs>,
+    /// Goes up when the list changes: an older look doesn't count then.
+    version: u64,
+    looking_up: bool,
+    looked_at: Option<Instant>,
     /// What Windows has now; empty: nothing.
     applied: Vec<Filter>,
     checked_alive: Option<Instant>,
@@ -259,6 +320,8 @@ pub struct KeepInside {
     /// The filters refused LinkFuse itself: none until the settings change. Trying again would only
     /// cut LinkFuse's connections again.
     gave_up: bool,
+    /// Windows sends internet traffic past LinkFuse: no filters meanwhile.
+    routes_gone: bool,
     notice: Notice,
     /// Whole-system mode is stopping: no filter is added any more.
     closed: bool,
@@ -281,13 +344,17 @@ impl KeepInside {
             choice,
             links: Vec::new(),
             addresses: Vec::new(),
-            programs: Programs::default(),
+            programs: None,
+            version: 0,
+            looking_up: false,
+            looked_at: None,
             applied: Vec::new(),
             checked_alive: None,
             failed: None,
             untested: false,
             blocked_elsewhere: false,
             gave_up: false,
+            routes_gone: false,
             notice: Notice::default(),
             closed: false,
         }
@@ -298,13 +365,35 @@ impl KeepInside {
         self.notice.clone()
     }
 
-    /// The settings changed: applies them at once.
-    pub fn set_choice(&mut self, choice: Choice, now: Instant) {
+    /// The settings changed. Next: [`KeepInside::look_up_due`], then [`KeepInside::update`].
+    pub fn choose(&mut self, choice: Choice) {
         self.choice = choice;
-        self.programs.at = None;
+        self.version += 1;
+        self.looking_up = false;
+        self.looked_at = None;
         self.failed = None;
         self.gave_up = false;
-        self.update(now);
+        self.blocked_elsewhere = false;
+    }
+
+    /// The look at the programs that is due now, if any. One at a time.
+    pub fn look_up_due(&mut self, now: Instant) -> Option<LookUp> {
+        let fresh = self.looked_at.is_some_and(|at| now < at + ALIVE_EVERY);
+        if self.closed || !self.choice.on || self.gave_up || self.looking_up || fresh {
+            return None;
+        }
+        self.looking_up = true;
+        self.looked_at = Some(now);
+        let (own, outside) = (self.own.clone(), self.choice.outside.clone());
+        Some(LookUp { version: self.version, own, outside, identify: self.backend.identify() })
+    }
+
+    /// Takes the result, for the next check.
+    pub fn looked_up(&mut self, found: Found) {
+        if found.version == self.version {
+            self.looking_up = false;
+            self.programs = Some(found.programs);
+        }
     }
 
     /// These are the links now, with the IPv4 address LinkFuse connects from.
@@ -318,12 +407,17 @@ impl KeepInside {
 
     /// Whole-system mode stops: removes the filters, and later calls add none.
     pub fn close(&mut self) {
-        self.closed = true;
-        self.clear();
+        if !self.closed {
+            self.closed = true;
+            // Whatever `applied` says.
+            self.backend.clear();
+            self.applied.clear();
+        }
         self.notice.set(None);
     }
 
-    fn update(&mut self, now: Instant) {
+    /// Brings the filters in step with what is known now.
+    pub fn update(&mut self, now: Instant) {
         if self.closed {
             return;
         }
@@ -333,13 +427,22 @@ impl KeepInside {
             }
             self.clear();
             self.failed = None;
+            self.routes_gone = false;
             self.tell();
             return;
         }
         if self.gave_up {
             return;
         }
-        self.look_up_programs(now);
+        self.routes_gone = self.sent_directly();
+        if self.routes_gone {
+            self.clear();
+            self.failed = None;
+            self.tell();
+            return;
+        }
+        let Some(programs) = &self.programs else { return };
+        let (own, outside) = (programs.own.clone(), programs.listed.clone());
         if !self.applied.is_empty() && self.checked_alive.is_none_or(|at| now >= at + ALIVE_EVERY) {
             self.checked_alive = Some(now);
             if !self.backend.alive() {
@@ -350,8 +453,8 @@ impl KeepInside {
         let wanted = filters(&Rules {
             links: self.links.clone(),
             v6: self.v6,
-            own: self.programs.own.clone(),
-            outside: self.programs.listed.clone(),
+            own,
+            outside,
             dns_service: system_dir().join("svchost.exe"),
         });
         if wanted == self.applied {
@@ -365,6 +468,14 @@ impl KeepInside {
         self.tell();
     }
 
+    /// Whether Windows sends the internet, or a half of it, directly over a link: LinkFuse's routes
+    /// are gone.
+    fn sent_directly(&mut self) -> bool {
+        let (backend, links) = (&mut self.backend, &self.addresses);
+        let mut direct = |to: &Ipv4Addr| backend.leaves_from(*to).is_some_and(|from| links.contains(&from));
+        EACH_HALF.iter().any(|half| half.iter().all(&mut direct))
+    }
+
     /// Hands `wanted` to Windows.
     fn apply(&mut self, wanted: Vec<Filter>, now: Instant) {
         if let Err(e) = self.backend.apply(&wanted) {
@@ -375,7 +486,7 @@ impl KeepInside {
                 self.applied.clear();
             }
             // A program may just have gone.
-            self.programs.at = None;
+            self.looked_at = None;
             self.failed = Some(Failed { wanted, again: now + RETRY_AFTER });
             return;
         }
@@ -415,7 +526,8 @@ impl KeepInside {
                     self.blocked_elsewhere = true;
                     self.apply(filters, now);
                 } else {
-                    tracing::warn!(own = ?self.programs.own, "the filters also refused LinkFuse's own connections; removed them");
+                    let own = self.programs.as_ref().map(|p| &p.own);
+                    tracing::warn!(?own, "the filters also refused LinkFuse's own connections; removed them");
                     self.gave_up = true;
                 }
             }
@@ -429,40 +541,22 @@ impl KeepInside {
         }
     }
 
-    /// Looks up the programs to let through, each on its own: one that is gone or that Windows can't
-    /// identify must not stop the filters.
-    fn look_up_programs(&mut self, now: Instant) {
-        if self.programs.at.is_some_and(|at| now < at + ALIVE_EVERY) {
-            return;
-        }
-        let mut new = Programs { at: Some(now), ..Programs::default() };
-        for (i, own) in self.own.iter().enumerate() {
-            // The running program always: without it nothing may be refused, so then `apply` fails.
-            if i == 0 || self.backend.identify(own).is_ok() {
-                new.own.push(own.clone());
-            }
-        }
-        for path in &self.choice.outside {
-            match real_path(path) {
-                None => new.missing.push(path.clone()),
-                Some(real) if self.backend.identify(&real).is_ok() => new.listed.push(real),
-                Some(_) => new.unknown.push(path.clone()),
-            }
-        }
-        self.programs = new;
-    }
-
     /// Shows the user what is wrong now, and logs it when it is new.
     fn tell(&self) {
         let mut parts: Vec<String> = Vec::new();
         if self.gave_up {
             parts.push(BLOCKED_US_TEXT.into());
+        } else if self.routes_gone {
+            parts.push(ROUTES_GONE_TEXT.into());
         } else if self.failed.is_some() {
             parts.push(REFUSED_TEXT.into());
         }
-        if self.choice.on && !self.gave_up {
-            let (missing, unknown) = (&self.programs.missing, &self.programs.unknown);
-            for (why, paths) in [("Not found", missing), ("Windows can't identify the program", unknown)] {
+        if let Some(programs) = &self.programs
+            && self.choice.on
+            && !self.gave_up
+        {
+            let (missing, unknown) = (&programs.missing, &programs.unknown);
+            for (why, paths) in [("Not found on this PC", missing), ("Windows can't identify the program", unknown)] {
                 if !paths.is_empty() {
                     let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                     parts.push(format!("{why}, so not let around LinkFuse: {}.", paths.join(", ")));
@@ -497,26 +591,69 @@ pub(crate) fn lock(keep: &Mutex<KeepInside>) -> MutexGuard<'_, KeepInside> {
     keep.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One check with the links that `table` uses now. Blocks: it may change Windows' filters.
-pub fn check_now(table: &LinkTable, keep: &Mutex<KeepInside>) {
-    if let Some(links) = links_now(table) {
-        lock(keep).check(links, Instant::now());
+/// Runs `before`, then a look at the programs if one is due (at most [`LOOK_UP_WAIT`]), then `after`.
+/// Off the runtime's threads: another program may hold up a change of the filters.
+async fn look_up_between(
+    keep: &Arc<Mutex<KeepInside>>,
+    before: impl FnOnce(&mut KeepInside) + Send + 'static,
+    after: impl FnOnce(&mut KeepInside) + Send + 'static,
+) -> Result<(), JoinError> {
+    let shared = Arc::clone(keep);
+    let due = spawn_blocking(move || {
+        let mut keep = lock(&shared);
+        before(&mut keep);
+        keep.look_up_due(Instant::now())
+    });
+    if let Some(job) = due.await? {
+        look_up(job, keep).await;
+    }
+    let keep = Arc::clone(keep);
+    spawn_blocking(move || after(&mut lock(&keep))).await
+}
+
+/// Runs `job` on a thread of its own, which can go on when the wait is over. Not one of the
+/// runtime's: the runtime waits for those when LinkFuse ends.
+async fn look_up(job: LookUp, keep: &Arc<Mutex<KeepInside>>) {
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let shared = Arc::clone(keep);
+    let thread = std::thread::Builder::new().name("looking up programs".into()).spawn(move || {
+        let found = job.run();
+        lock(&shared).looked_up(found);
+        let _ = done.send(());
+    });
+    match thread {
+        Ok(_) if tokio::time::timeout(LOOK_UP_WAIT, finished).await.is_err() => {
+            tracing::debug!("looking up the programs that may go around LinkFuse takes long");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::debug!(error = %e, "can't start a thread to look up programs");
+            lock(keep).looking_up = false;
+        }
     }
 }
 
-/// The settings changed (see [`KeepInside::set_choice`]). Blocks like [`check_now`].
-pub fn set_choice(keep: &Mutex<KeepInside>, choice: Choice) {
-    lock(keep).set_choice(choice, Instant::now());
+/// One check with the links that `table` uses now. An error is a panic: a bug.
+pub async fn check_now(table: &Arc<LinkTable>, keep: &Arc<Mutex<KeepInside>>) -> Result<(), JoinError> {
+    let table = Arc::clone(table);
+    match spawn_blocking(move || links_now(&table)).await? {
+        Some(links) => look_up_between(keep, |_| (), move |k| k.check(links, Instant::now())).await,
+        None => Ok(()),
+    }
 }
 
-/// Checks every [`CHECK_EVERY`], the first time after that long.
+/// The settings changed: applies them at once. An error is a panic: a bug.
+pub async fn set_choice(keep: &Arc<Mutex<KeepInside>>, choice: Choice) -> Result<(), JoinError> {
+    look_up_between(keep, |k| k.choose(choice), |k| k.update(Instant::now())).await
+}
+
+/// Checks every [`CHECK_EVERY`], the first time after that long. Ends only when a check panics; the
+/// watchdog then sees this task stopped.
 pub async fn watch(table: Arc<LinkTable>, keep: Arc<Mutex<KeepInside>>) {
     loop {
         tokio::time::sleep(CHECK_EVERY).await;
-        let (table, keep) = (Arc::clone(&table), Arc::clone(&keep));
-        // Off the runtime's threads: another program may hold up a change of the filters.
-        if tokio::task::spawn_blocking(move || check_now(&table, &keep)).await.is_err() {
-            return; // it panicked: a bug; the watchdog sees this task stopped
+        if check_now(&table, &keep).await.is_err() {
+            return;
         }
     }
 }

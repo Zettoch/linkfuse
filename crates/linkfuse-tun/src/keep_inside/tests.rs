@@ -191,6 +191,8 @@ struct Pc {
     unsure: bool,
     /// Programs it can't identify.
     unknown: Vec<PathBuf>,
+    /// The start of the addresses that Windows sends directly over the home line.
+    direct: Vec<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -236,13 +238,54 @@ impl Backend for Fake {
             Probe::Fine
         }
     }
-    fn identify(&mut self, program: &Path) -> io::Result<()> {
-        if self.pc().unknown.iter().any(|p| p == program) { Err(io::Error::other("no id")) } else { Ok(()) }
+    fn identify(&self) -> Identify {
+        let pc = self.clone();
+        Arc::new(move |program| {
+            if pc.pc().unknown.iter().any(|p| p == program) { Err(io::Error::other("no id")) } else { Ok(()) }
+        })
+    }
+    fn leaves_from(&mut self, to: Ipv4Addr) -> Option<Ipv4Addr> {
+        let direct = self.pc().direct.iter().any(|start| to.to_string().starts_with(start));
+        Some(if direct { Ipv4Addr::new(192, 168, 100, 7) } else { Ipv4Addr::new(198, 18, 0, 1) })
     }
 }
 
-fn keeper(pc: &Fake, choice: Choice) -> KeepInside {
-    KeepInside::new(Box::new(pc.clone()), vec![OWN.into()], true, choice)
+/// A [`KeepInside`] whose lookups finish at once.
+struct Keeper(KeepInside);
+
+impl Keeper {
+    fn look_up(&mut self, now: Instant) {
+        if let Some(job) = self.0.look_up_due(now) {
+            let result = job.run();
+            self.0.looked_up(result);
+        }
+    }
+    fn check(&mut self, links: Vec<(LinkRule, Option<Ipv4Addr>)>, now: Instant) {
+        self.look_up(now);
+        self.0.check(links, now);
+    }
+    fn set_choice(&mut self, choice: Choice, now: Instant) {
+        self.0.choose(choice);
+        self.look_up(now);
+        self.0.update(now);
+    }
+}
+
+impl std::ops::Deref for Keeper {
+    type Target = KeepInside;
+    fn deref(&self) -> &KeepInside {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Keeper {
+    fn deref_mut(&mut self) -> &mut KeepInside {
+        &mut self.0
+    }
+}
+
+fn keeper(pc: &Fake, choice: Choice) -> Keeper {
+    Keeper(KeepInside::new(Box::new(pc.clone()), vec![OWN.into()], true, choice))
 }
 
 fn on(outside: &[&Path]) -> Choice {
@@ -377,11 +420,17 @@ fn a_block_that_is_not_ours_keeps_the_filters() {
     pc.pc().blocked_elsewhere = true;
     let mut k = keeper(&pc, on(&[]));
     k.check(vec![home()], t);
-    // Still refused without the filters: so it isn't them.
+    // Still refused without the filters: it isn't them.
     assert_eq!(pc.took(), ["apply Ethernet 2", "clear", "apply Ethernet 2"]);
     assert_eq!(k.notice().get(), None);
     k.check(vec![home(), phone()], t + S);
     assert_eq!(pc.took(), ["apply Ethernet 2, Ethernet 3"], "known now");
+    // A changed setting is tested anew.
+    pc.pc().blocked_elsewhere = false;
+    pc.pc().blocks_us = true;
+    let exe = std::env::current_exe().expect("exe");
+    k.set_choice(on(&[&exe]), t + 2 * S);
+    assert_eq!(k.notice().get().as_deref(), Some(BLOCKED_US_TEXT));
 }
 
 #[test]
@@ -407,7 +456,7 @@ fn a_program_windows_cant_identify_is_left_out_alone() {
     let gone = PathBuf::from(r"C:\LinkFuse\linkfuse.exe");
     let (pc, t) = (Fake::default(), Instant::now());
     pc.pc().unknown = vec![exe.clone(), gone.clone()];
-    let mut k = KeepInside::new(Box::new(pc.clone()), vec![OWN.into(), gone.clone()], true, on(&[&exe]));
+    let mut k = Keeper(KeepInside::new(Box::new(pc.clone()), vec![OWN.into(), gone.clone()], true, on(&[&exe])));
     k.check(vec![home()], t);
     assert_eq!(pc.took(), ["apply Ethernet 2"], "the filter works without them");
     let has = |k: &KeepInside, p: &Path| k.applied.iter().any(|f| f.conds.contains(&Cond::Program(p.into())));
@@ -440,6 +489,64 @@ fn a_refused_change_is_tried_again_at_once_when_it_differs() {
 }
 
 #[test]
+fn a_slow_lookup_holds_up_nothing() {
+    let exe = std::env::current_exe().expect("exe");
+    let (pc, t) = (Fake::default(), Instant::now());
+    let mut k = keeper(&pc, on(&[&exe])).0;
+    let slow = k.look_up_due(t).expect("due");
+    assert!(k.look_up_due(t + 100 * S).is_none(), "one at a time");
+    // Not known yet which programs to let through: nothing is refused.
+    k.check(vec![home()], t);
+    assert_eq!(pc.took(), [""; 0]);
+    k.looked_up(slow.run());
+    k.check(vec![home()], t + S);
+    assert_eq!(pc.took(), ["apply Ethernet 2"]);
+    // The next lookup hangs: the last result holds, and a change of the list starts its own.
+    let hung = k.look_up_due(t + 100 * S).expect("due");
+    k.check(vec![home(), phone()], t + 100 * S);
+    assert_eq!(pc.took(), ["apply Ethernet 2, Ethernet 3"]);
+    k.choose(on(&[]));
+    let quick = k.look_up_due(t + 101 * S).expect("due at once");
+    k.looked_up(quick.run());
+    k.looked_up(hung.run());
+    k.update(t + 101 * S);
+    assert!(!k.applied.iter().any(|f| f.name.contains("may go around")), "the old answer doesn't count");
+    // Closing doesn't wait for a lookup, and its answer changes nothing.
+    let late = k.look_up_due(t + 200 * S).expect("due");
+    k.close();
+    k.looked_up(late.run());
+    k.check(vec![home()], t + 201 * S);
+    assert_eq!(pc.took(), ["apply Ethernet 2, Ethernet 3", "clear"]);
+    assert!(k.look_up_due(t + 300 * S).is_none());
+}
+
+#[test]
+fn lost_routes_open_the_way_again() {
+    let (pc, t) = (Fake::default(), Instant::now());
+    let mut k = keeper(&pc, on(&[]));
+    k.check(vec![home()], t);
+    // One address with a route of its own is not a lost route.
+    pc.pc().direct = vec!["1."];
+    k.check(vec![home()], t + S);
+    assert_eq!((pc.took().len(), k.notice().get()), (1, None));
+    // Without LinkFuse's route for the upper or the lower half, Windows sends normal traffic over
+    // the link, where the filters would refuse it.
+    let upper = ["19", "20"].to_vec();
+    let lower = ["1.", "4", "8", "9."].to_vec();
+    for (i, half) in (1..).zip([upper, lower]) {
+        pc.pc().direct = half;
+        k.check(vec![home()], t + 10 * i * S);
+        k.check(vec![home()], t + (10 * i + 1) * S);
+        assert_eq!(pc.took(), ["clear"]);
+        assert_eq!(k.notice().get().as_deref(), Some(ROUTES_GONE_TEXT));
+        pc.pc().direct.clear();
+        k.check(vec![home()], t + (10 * i + 2) * S);
+        assert_eq!(pc.took(), ["apply Ethernet 2"]);
+        assert_eq!(k.notice().get(), None);
+    }
+}
+
+#[test]
 fn a_path_to_another_computer_is_not_a_real_path() {
     let exe = std::env::current_exe().expect("exe");
     let real = real_path(&exe).expect("path");
@@ -459,7 +566,7 @@ fn a_program_that_is_not_there_is_named() {
     let mut k = keeper(&pc, on(&[&vpn]));
     k.check(vec![home()], t);
     let text = k.notice().get().expect("a notice");
-    assert_eq!(text, format!("Not found, so not let around LinkFuse: {}.", vpn.display()));
+    assert_eq!(text, format!("Not found on this PC, so not let around LinkFuse: {}.", vpn.display()));
     assert_eq!(pc.took(), ["apply Ethernet 2"], "the filter works without it");
     std::fs::write(&vpn, b"x").expect("file");
     k.check(vec![home()], t + 10 * S);
@@ -493,6 +600,11 @@ fn linkfuses_own_programs_are_those_next_to_it() {
     std::fs::write(&cli, b"x").expect("file");
     std::fs::write(dir.join("other.exe"), b"x").expect("file");
     assert_eq!(own_programs(&gui), [gui.clone(), cli.clone()]);
-    assert_eq!(own_programs(&cli), [cli, gui]);
+    assert_eq!(own_programs(&cli), [cli.clone(), gui.clone()]);
+    // The running program is in it even when its file is gone: Windows then refuses the filters,
+    // instead of LinkFuse.
+    let renamed = dir.join("renamed.exe");
+    assert_eq!(own_programs(&renamed), [renamed, gui, cli]);
+    assert_eq!(own_programs(Path::new("")), [PathBuf::new()]);
     let _ = std::fs::remove_dir_all(&dir);
 }

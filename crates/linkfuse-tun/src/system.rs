@@ -555,10 +555,12 @@ pub async fn start(
     }
 
     // Last: refused programs find their way through LinkFuse at once. Nothing after this fails.
-    let own = std::env::current_exe().map(|exe| keep_inside::own_programs(&exe)).unwrap_or_default();
+    let own = keep_inside::own_programs(&std::env::current_exe().unwrap_or_default());
     let keep_inside = KeepInside::new(Box::new(Wfp::default()), own, v6_mode.captures(), sys.into());
     let keep_inside = Arc::new(Mutex::new(keep_inside));
-    keep_inside::check_now(&table, &keep_inside);
+    if let Err(e) = keep_inside::check_now(&table, &keep_inside).await {
+        tracing::warn!(error = %e, "the first check of the filters that keep apps on LinkFuse failed");
+    }
     tasks.spawn("keeping apps on LinkFuse", keep_inside::watch(Arc::clone(&table), Arc::clone(&keep_inside)));
 
     Ok(SystemMode {

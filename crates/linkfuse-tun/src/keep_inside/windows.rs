@@ -3,10 +3,11 @@
 //! All filters belong to one dynamic session: Windows removes them when the session closes, and
 //! so also when this process ends in any way. Nothing here outlives LinkFuse.
 
-use super::{Backend, Cond, Filter, Probe};
+use super::{Backend, Cond, Filter, Identify, Probe};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use wfp::{
     ActionType, AppIdConditionBuilder, Condition, FilterBuilder, FilterEngine, FilterEngineBuilder, FilterWeight,
@@ -88,9 +89,23 @@ impl Backend for Wfp {
         connect(from).map_or_else(answer, |()| Probe::Fine)
     }
 
-    fn identify(&mut self, program: &Path) -> io::Result<()> {
-        condition(&Cond::Program(program.into())).map(drop)
+    fn identify(&self) -> Identify {
+        Arc::new(identify)
     }
+
+    fn leaves_from(&mut self, to: Ipv4Addr) -> Option<Ipv4Addr> {
+        // Connecting a UDP socket only picks the route and the address; nothing is sent.
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((to, 53)).ok()?;
+        match socket.local_addr().ok()?.ip() {
+            IpAddr::V4(from) => Some(from),
+            IpAddr::V6(_) => None,
+        }
+    }
+}
+
+fn identify(program: &Path) -> io::Result<()> {
+    condition(&Cond::Program(program.into())).map(drop)
 }
 
 /// Replaces the filters of a session in one step.
@@ -168,8 +183,8 @@ mod tests {
     fn letting_through_wins_over_blocking() {
         const { assert!(LET_THROUGH_WEIGHT > BLOCK_WEIGHT) };
         let this = std::env::current_exe().expect("exe");
-        assert!(Wfp::default().identify(&this).is_ok());
-        assert!(Wfp::default().identify(std::path::Path::new(r"C:\no such folder\x.exe")).is_err());
+        assert!(identify(&this).is_ok());
+        assert!(identify(Path::new(r"C:\no such folder\x.exe")).is_err());
     }
 
     /// Only builds the conditions: no session with Windows' filter service is opened.

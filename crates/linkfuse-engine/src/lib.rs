@@ -442,8 +442,7 @@ impl Engine {
         #[cfg(windows)]
         if let Some(keep) = self.system_mode.as_ref().map(linkfuse_tun::SystemMode::keep_inside) {
             let choice = (&self.config.system).into();
-            // Off the runtime's threads: another program may hold up a change of the filters.
-            let change = tokio::task::spawn_blocking(move || linkfuse_tun::keep_inside::set_choice(&keep, choice));
+            let change = linkfuse_tun::keep_inside::set_choice(&keep, choice);
             change.await.map_err(|e| format!("changing which apps may go around LinkFuse failed: {e}"))?;
         }
         Ok(())

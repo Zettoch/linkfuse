@@ -1372,6 +1372,8 @@ impl<N: Net> Client<N> {
         self.queued = 0;
         self.held_plain = 0;
         self.held_spread = 0;
+        self.backlog_plain = HeldQueue::default();
+        self.backlog_spread = HeldQueue::default();
         self.sent_log = SentLog::new();
         self.down = DownCounts::default();
         self.shares.clear();

@@ -400,8 +400,8 @@ struct Client<N: Net> {
     /// What the server answered to the last answered `Hello` since the last full handshake.
     /// `None` before: then everything works as in 0.7.1.
     features: Option<Features>,
-    /// The last session in which the server answered `Hello`. After a rekey it may be another
-    /// version, so path reports with times wait for its answer in the new session.
+    /// The current session, once the server answered `Hello` in it. After a rekey it may be
+    /// another version, so path reports with times wait for its answer in the new session.
     answered: Option<u32>,
     hello: Option<HelloTry>,
     /// A Hello since the last full handshake got no answer in any of its tries, and no answer
@@ -1292,6 +1292,7 @@ impl<N: Net> Client<N> {
         }
         // Every new session gets a Hello: the server sends flags only in a session it has one
         // in. Features already found stay until every try of this one went unanswered.
+        self.answered = None;
         self.hello = Some(HelloTry {
             sent: 0,
             next: now,
@@ -1666,7 +1667,13 @@ impl<N: Net> Client<N> {
     /// The server's `Hello`, an answer in `session`, sets the features. After a rekey they are
     /// mostly the same, and nothing changes. When they are not, the server is another version
     /// now, and everything that was learned with the one before starts over.
+    ///
+    /// Only the first answer in a session counts. Its server stays the same version, and one that
+    /// sends other features again and again must not start this over, or fill the log.
     fn on_hello(&mut self, features: Features, session: u32, now: Instant) {
+        if self.answered == Some(session) {
+            return;
+        }
         self.hello = None;
         // Also after the tries: the server does answer.
         self.hello_unanswered = false;

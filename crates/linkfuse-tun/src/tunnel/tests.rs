@@ -4406,6 +4406,30 @@ async fn other_features_let_the_waiting_upload_go() {
     }
 }
 
+/// The server's first answer counts for the whole session. Others, with any features, change
+/// nothing and write nothing: else a server could fill the log and let the upload go each time.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_hello_of_a_session_counts() {
+    let mut u = Reported::held().await;
+    let before = u.gone().len();
+    u.send(78, Treatment::default()).await;
+    let gone = u.gone().len();
+    assert!(gone < before + 78, "some wait");
+    let log = crate::testlog::record();
+    for features in [Features::ALL_09, Features::ALL_08, Features::ALL_09] {
+        u.r.net.push_control(&Control::Hello { features });
+        u.r.all_read().await;
+        assert_eq!(u.r.features(), Some(Features::ALL_09), "after {features:?}");
+        assert_eq!(u.gone().len(), gone, "they still wait after {features:?}");
+    }
+    assert_eq!(log.matching(tracing::Level::INFO, ""), Vec::<String>::new());
+    // The limit is still there: 60 more wait too, and all go in their order.
+    u.send(60, Treatment::default()).await;
+    assert_eq!(u.gone().len(), gone);
+    u.wait(Duration::from_millis(25)).await;
+    assert_eq!(u.gone(), (0..u.sent).collect::<Vec<_>>());
+}
+
 /// No report for a second: the limit goes, and what waited goes out in order.
 #[tokio::test(start_paused = true)]
 async fn an_upload_goes_on_when_the_reports_stop() {

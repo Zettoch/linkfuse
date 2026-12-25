@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Apps can't go around LinkFuse any more** in whole-system mode. Some apps pick a connection
+  themselves, such as browsers in video calls. Such a call used the phone although the home line was
+  fine, and the daily cap, *Backup only*, the tunnel and the usage count didn't hold for it. Windows now
+  refuses these connections, and the app goes through LinkFuse. Nothing of it stays when LinkFuse stops.
+- **If another VPN stops working with this,** add its program under *Settings → Traffic → Programs that
+  may go around it*, or turn off *Keep every app on LinkFuse*. In `linkfuse.toml` these are
+  `keep_apps_inside` and `outside_apps` under `[system]`. See
+  [the guide](https://github.com/Zettoch/linkfuse/blob/master/docs/guide.md#apps-that-go-around-linkfuse).
+
 ## 0.9.0 (2026-12-25)
 
 Calls and streams through the tunnel no longer break up after a short delay, a big upload slows

@@ -78,7 +78,7 @@ To update, quit LinkFuse from its icon next to the clock, then do the same with 
 - Bonding helps most on slower lines. On a fast one (about 310 Mbit/s in our tests), a phone with a
   daily cap adds little or nothing.
 - Mobile Hotspot doesn't work while whole-system mode runs.
-- Video calls in a browser can go around LinkFuse and use a phone's data uncounted. See
+- Another VPN on the same PC may need to be listed in LinkFuse's settings. See
   [the guide](docs/guide.md#apps-that-go-around-linkfuse).
 
 ## Your own server (optional)

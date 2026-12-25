@@ -119,16 +119,27 @@ off and on again. Proxy mode changes nothing. It only warns you.
 
 ### Apps that go around LinkFuse
 
-An app can choose a connection by itself, and its data then leaves without passing LinkFuse. Browsers
-can do this in video calls. We saw it with Chrome, which used the phone while the home line was
-fine, and the home line once the phone was unplugged. For such data:
+An app can choose a connection by itself, and its data would then leave without passing LinkFuse.
+Browsers do that in video calls. Your daily cap, *Backup only*, *Block* for IPv6, the tunnel and the
+usage count would not hold for it. So in whole-system mode, Windows refuses such connections, and the
+app goes through LinkFuse instead. When LinkFuse stops, or even crashes, this ends at once.
 
-- The daily cap, *Backup only* and *Block* for IPv6 don't hold, and LinkFuse doesn't count it.
-- It doesn't go through the tunnel, so the call gets no failover from it and the site sees that
-  connection's own address.
+These still go out directly:
 
-To keep a video call off your mobile data, unplug the phone or turn off its USB tethering first. We
-plan to close this gap after 0.9.
+- your local network, such as the router, printers and other PCs;
+- the programs you list yourself;
+- some name lookups: Windows itself asks each connection's DNS server;
+- `ping`, and with *Pass*, all IPv6;
+- traffic that Windows forwards for others, such as virtual machines and WSL;
+- anything over a connection that you switched off in LinkFuse.
+
+A connection that an app opened directly before LinkFuse started is cut once, and the app connects
+again.
+
+**Another VPN, or a program that must use one connection itself**, may stop working with this. Add
+its full path under *Settings → Traffic → Programs that may go around it*, for example
+`C:\Program Files\WireGuard\wireguard.exe`. What it sends that way isn't shared, counted or capped.
+Or turn off *Keep every app on LinkFuse*. Both apply at once. Proxy mode can't do any of this.
 
 ## Mobile data
 
@@ -144,8 +155,8 @@ then decides when connections with a cap are used:
 
 - Upload and download both count, per calendar day. At the cap, a link gets no new connections
   unless every other link is down. Open connections finish, so the total can go a little over.
-- Only traffic that LinkFuse carries is counted. Its own checks add a few MB a day. Some apps, such as
-  browsers in a video call, can use the phone [without passing LinkFuse](#apps-that-go-around-linkfuse).
+- Only traffic that LinkFuse carries is counted. Its own checks add a few MB a day. In whole-system
+  mode, [almost everything](#apps-that-go-around-linkfuse) passes LinkFuse.
 - When Windows gives the phone a new name on another USB port, the cap and the history move with
   it, if it is clear which phone it is.
 - In proxy mode, Windows itself may still send other apps over the phone. LinkFuse can't count
@@ -335,6 +346,10 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 - In whole-system mode it changes two settings of the adapters it uses, *weak host send* and
   *forwarding*, until it stops. The old values are kept in the registry, under
   `HKEY_LOCAL_MACHINE\SOFTWARE\LinkFuse`, where only administrators can write.
+- In whole-system mode it also asks Windows' own filter (the Windows Filtering Platform) to refuse
+  connections that go around LinkFuse. The filters belong to the running program: Windows removes them
+  when it ends, however it ends. This keeps apps on LinkFuse, but it doesn't stop malware: a program
+  that runs under your account can change LinkFuse's settings, and an administrator the filters.
 - `wintun.dll` is loaded only when it is the exact 0.14.1 build signed by WireGuard LLC.
 - The log has no web addresses. It does have your public IP addresses and connection names.
 - The tunnel key is encrypted for your Windows account. That doesn't stop malware that runs under

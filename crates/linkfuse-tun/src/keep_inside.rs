@@ -63,6 +63,9 @@ const REFUSED_TEXT: &str = "Windows refused LinkFuse's filter, so apps can still
                             video calls. LinkFuse tries again every minute; the log says why.";
 const BLOCKED_US_TEXT: &str = "The filter that keeps apps on LinkFuse also blocked LinkFuse itself, so it is off. Apps \
                                can still go around LinkFuse. To try again, turn Keep every app on LinkFuse off and on.";
+/// After so many checks in a row without LinkFuse's routes, the user is told. They are also gone for
+/// a moment when the PC goes to sleep, and come back by themselves.
+const ROUTES_GONE_CHECKS: u32 = 10;
 const ROUTES_GONE_TEXT: &str = "LinkFuse's routes in Windows are gone, so apps go around LinkFuse. Another VPN or a \
                                 network reset can remove them. Restart LinkFuse to put them back.";
 
@@ -320,8 +323,9 @@ pub struct KeepInside {
     /// The filters refused LinkFuse itself: none until the settings change. Trying again would only
     /// cut LinkFuse's connections again.
     gave_up: bool,
-    /// Windows sends internet traffic past LinkFuse: no filters meanwhile.
-    routes_gone: bool,
+    /// For how many checks in a row Windows has sent internet traffic past LinkFuse: no filters
+    /// meanwhile.
+    routes_gone: u32,
     notice: Notice,
     /// Whole-system mode is stopping: no filter is added any more.
     closed: bool,
@@ -354,7 +358,7 @@ impl KeepInside {
             untested: false,
             blocked_elsewhere: false,
             gave_up: false,
-            routes_gone: false,
+            routes_gone: 0,
             notice: Notice::default(),
             closed: false,
         }
@@ -427,15 +431,15 @@ impl KeepInside {
             }
             self.clear();
             self.failed = None;
-            self.routes_gone = false;
+            self.routes_gone = 0;
             self.tell();
             return;
         }
         if self.gave_up {
             return;
         }
-        self.routes_gone = self.sent_directly();
-        if self.routes_gone {
+        self.routes_gone = if self.sent_directly() { self.routes_gone.saturating_add(1) } else { 0 };
+        if self.routes_gone > 0 {
             self.clear();
             self.failed = None;
             self.tell();
@@ -546,7 +550,7 @@ impl KeepInside {
         let mut parts: Vec<String> = Vec::new();
         if self.gave_up {
             parts.push(BLOCKED_US_TEXT.into());
-        } else if self.routes_gone {
+        } else if self.routes_gone >= ROUTES_GONE_CHECKS {
             parts.push(ROUTES_GONE_TEXT.into());
         } else if self.failed.is_some() {
             parts.push(REFUSED_TEXT.into());

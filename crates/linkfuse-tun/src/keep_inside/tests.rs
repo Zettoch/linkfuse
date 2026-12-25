@@ -535,12 +535,19 @@ fn lost_routes_open_the_way_again() {
     let lower = ["1.", "4", "8", "9."].to_vec();
     for (i, half) in (1..).zip([upper, lower]) {
         pc.pc().direct = half;
-        k.check(vec![home()], t + 10 * i * S);
-        k.check(vec![home()], t + (10 * i + 1) * S);
-        assert_eq!(pc.took(), ["clear"]);
+        let start = t + 100 * i * S;
+        k.check(vec![home()], start);
+        assert_eq!(pc.took(), ["clear"], "at once");
+        // For a moment they are gone at each sleep of the PC, too: that is no news.
+        for n in 1..ROUTES_GONE_CHECKS - 1 {
+            k.check(vec![home()], start + n * S);
+        }
+        assert_eq!(k.notice().get(), None);
+        k.check(vec![home()], start + ROUTES_GONE_CHECKS * S);
         assert_eq!(k.notice().get().as_deref(), Some(ROUTES_GONE_TEXT));
+        assert_eq!(pc.took(), [""; 0]);
         pc.pc().direct.clear();
-        k.check(vec![home()], t + (10 * i + 2) * S);
+        k.check(vec![home()], start + 50 * S);
         assert_eq!(pc.took(), ["apply Ethernet 2"]);
         assert_eq!(k.notice().get(), None);
     }

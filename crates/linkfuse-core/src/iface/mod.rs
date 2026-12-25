@@ -55,6 +55,8 @@ pub struct Interface {
     pub adapter_id: Option<String>,
     /// The adapter's DNS servers, in Windows' order (see [`dns_servers`]).
     pub dns: Vec<IpAddr>,
+    /// The networks the adapter itself is on, from its addresses, each once (see [`network_of`]).
+    pub networks: Vec<(IpAddr, u8)>,
 }
 
 impl Interface {
@@ -244,6 +246,36 @@ pub fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSettings>> {
     }
 }
 
+/// Windows' own number for the adapter with this [`Interface::adapter_id`] (its LUID), which the
+/// Windows filter knows it by. `None` when the adapter is gone, and on other systems than Windows.
+pub fn luid(adapter_id: &str) -> std::io::Result<Option<u64>> {
+    #[cfg(windows)]
+    {
+        windows::luid(adapter_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = adapter_id;
+        Ok(None)
+    }
+}
+
+/// The network that `addr` with this prefix length is in: `192.168.1.7` and 24 give
+/// `192.168.1.0/24`. `None` when the prefix is longer than the address.
+pub fn network_of(addr: IpAddr, prefix: u8) -> Option<(IpAddr, u8)> {
+    let net = match addr {
+        IpAddr::V4(a) => {
+            let host = 32u32.checked_sub(prefix.into())?;
+            IpAddr::V4(Ipv4Addr::from(u32::from(a) & u32::MAX.checked_shl(host).unwrap_or(0)))
+        }
+        IpAddr::V6(a) => {
+            let host = 128u32.checked_sub(prefix.into())?;
+            IpAddr::V6(Ipv6Addr::from(u128::from(a) & u128::MAX.checked_shl(host).unwrap_or(0)))
+        }
+    };
+    Some((net, prefix))
+}
+
 /// The data each ping carries: 32 bytes, as Windows' own `ping` sends.
 pub const PING_PAYLOAD: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
 
@@ -319,7 +351,21 @@ mod tests {
             gateways: gws.iter().map(|a| a.parse().expect("ip")).collect(),
             adapter_id: None,
             dns: Vec::new(),
+            networks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_network_of_an_address() {
+        let of = |a: &str, prefix| network_of(a.parse().expect("ip"), prefix).map(|(n, p)| format!("{n}/{p}"));
+        assert_eq!(of("192.168.100.7", 24).as_deref(), Some("192.168.100.0/24"));
+        assert_eq!(of("100.70.1.2", 32).as_deref(), Some("100.70.1.2/32"));
+        assert_eq!(of("203.0.113.9", 0).as_deref(), Some("0.0.0.0/0"));
+        assert_eq!(of("203.0.113.9", 33), None);
+        assert_eq!(of("2001:db8:1:2:3::9", 64).as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(of("2001:db8::9", 0).as_deref(), Some("::/0"));
+        assert_eq!(of("2001:db8::9", 128).as_deref(), Some("2001:db8::9/128"));
+        assert_eq!(of("2001:db8::9", 129), None);
     }
 
     #[test]

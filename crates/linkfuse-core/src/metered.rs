@@ -126,6 +126,7 @@ mod tests {
             gateways: vec!["192.168.1.1".parse().expect("ip")],
             adapter_id: id.map(str::to_string),
             dns: Vec::new(),
+            networks: Vec::new(),
         }
     }
 

@@ -1,5 +1,5 @@
 //! Windows adapter listing via `GetAdaptersAddresses`, one ping over a link via
-//! `IcmpSendEcho2Ex`, and an adapter's host settings via `GetIpInterfaceEntry` (all iphlpapi).
+//! `IcmpSendEcho2Ex`, an adapter's host settings via `GetIpInterfaceEntry`, and its LUID (all iphlpapi).
 //!
 //! One of the six small places in LinkFuse that use `unsafe` (with `clock`, `desktop`,
 //! `hardening`, `procinfo` and `secret`). Every unsafe block here only reads what the OS wrote
@@ -8,7 +8,8 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Error, HostSettings, Interface, PING_PAYLOAD, PingReply, classify, dns_servers, parse_adapter_guid, reply_rtt, sanitize_label,
+    Error, HostSettings, Interface, PING_PAYLOAD, PingReply, classify, dns_servers, network_of,
+    parse_adapter_guid, reply_rtt, sanitize_label,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -68,9 +69,12 @@ fn is_gone(code: WIN32_ERROR) -> bool {
     code == ERROR_FILE_NOT_FOUND || code == ERROR_NOT_FOUND
 }
 
-/// See `super::host_settings`.
-pub(super) fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSettings>> {
-    let os_error = |code: WIN32_ERROR| std::io::Error::from_raw_os_error(code.0 as i32);
+fn os_error(code: WIN32_ERROR) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code.0 as i32)
+}
+
+/// The LUID of the adapter with this id; `None` when no adapter has it any more.
+fn find_luid(adapter_id: &str) -> std::io::Result<Option<NET_LUID_LH>> {
     let guid = GUID::try_from(adapter_id)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an adapter id"))?;
     let mut luid = NET_LUID_LH::default();
@@ -78,11 +82,23 @@ pub(super) fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSetting
     let ret = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) };
     // An id that no adapter has any more is an "invalid parameter" here.
     if is_gone(ret) || ret == ERROR_INVALID_PARAMETER {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if ret != ERROR_SUCCESS {
         return Err(os_error(ret));
     }
+    Ok(Some(luid))
+}
+
+/// See `super::luid`.
+pub(super) fn luid(adapter_id: &str) -> std::io::Result<Option<u64>> {
+    // SAFETY: both variants of the union are the same 8 plain bytes, which Windows filled in.
+    Ok(find_luid(adapter_id)?.map(|l| unsafe { l.Value }))
+}
+
+/// See `super::host_settings`.
+pub(super) fn host_settings(adapter_id: &str) -> std::io::Result<Vec<HostSettings>> {
+    let Some(luid) = find_luid(adapter_id)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for (family, v6) in [(AF_INET, false), (AF_INET6, true)] {
         let mut row = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: luid, ..Default::default() };
@@ -199,6 +215,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
         let adapter_id = parse_adapter_guid(&unsafe { pstr_lossy(a.AdapterName) });
 
         let mut addrs = Vec::new();
+        let mut networks = Vec::new();
         let mut u = a.FirstUnicastAddress;
         while let Some(ua) = unsafe { u.as_ref() } {
             if addrs.len() >= MAX_ADDRS_PER_ADAPTER {
@@ -206,6 +223,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
             }
             if let Some(ip) = unsafe { sockaddr_to_ip(&ua.Address) } {
                 addrs.push((address_rank(ua.DadState, ua.SuffixOrigin), ip));
+                networks.extend(network_of(ip, ua.OnLinkPrefixLength).filter(|n| !networks.contains(n)));
             }
             u = ua.Next;
         }
@@ -246,6 +264,7 @@ unsafe fn parse(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Interface> {
             gateways,
             adapter_id,
             dns: dns_servers(dns),
+            networks,
         });
         p = a.Next;
     }
@@ -358,6 +377,19 @@ mod tests {
         let gone = host_settings("0BADC0DE-0000-4000-8000-00000000DEAD").expect("a gone adapter is no error");
         assert_eq!(gone, []);
         assert!(host_settings("x").is_err());
+    }
+
+    /// Reads this PC's own adapters; changes nothing.
+    #[test]
+    fn an_adapter_has_a_luid_and_its_own_networks() {
+        let adapters = list().expect("adapters");
+        for a in adapters.iter().filter(|a| a.up) {
+            let Some(id) = &a.adapter_id else { continue };
+            assert!(luid(id).expect("luid").is_some_and(|l| l != 0), "{}", a.name);
+            assert!(a.addrs.is_empty() || !a.networks.is_empty(), "{}: {:?}", a.name, a.addrs);
+        }
+        assert_eq!(luid("0BADC0DE-0000-4000-8000-00000000DEAD").expect("a gone adapter is no error"), None);
+        assert_eq!(luid("not a guid").expect_err("no id").kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

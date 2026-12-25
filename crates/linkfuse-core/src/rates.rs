@@ -322,6 +322,7 @@ mod tests {
             gateways: vec!["10.0.0.1".parse().expect("ip")],
             adapter_id: None,
             dns: Vec::new(),
+            networks: Vec::new(),
         };
         t.apply(vec![iface("A", "10.0.0.2"), iface("B", "10.0.1.2")]);
         // Discovered links start pending; a passed probe makes them eligible.

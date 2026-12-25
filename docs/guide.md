@@ -354,7 +354,8 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 
 **In the code**
 - `unsafe` is denied, except in six small files of `crates/linkfuse-core/src` that call Windows:
-  - `iface/windows.rs`: lists the adapters, reads two of their settings, and pings from one link;
+  - `iface/windows.rs`: lists the adapters, reads their networks, two of their settings and their number
+    for the Windows filter, and pings from one link;
   - `clock.rs`: reads the local time;
   - `desktop.rs`: reads whether the taskbar is light or dark;
   - `hardening.rs`: turns on Redirection Guard, and finds the system folder;

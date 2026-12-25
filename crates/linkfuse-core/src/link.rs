@@ -1316,6 +1316,7 @@ mod tests {
             gateways: vec!["10.0.0.1".parse().expect("ip")],
             adapter_id: None,
             dns: Vec::new(),
+            networks: Vec::new(),
         }
     }
 

@@ -61,6 +61,7 @@ mod tests {
             gateways: Vec::new(),
             adapter_id: None,
             dns: Vec::new(),
+            networks: Vec::new(),
         }
     }
 

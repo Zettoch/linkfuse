@@ -2450,6 +2450,7 @@ fn home_adapter() -> linkfuse_core::Interface {
         gateways: vec![Ipv4Addr::new(192, 0, 2, 1).into()],
         adapter_id: None,
         dns: Vec::new(),
+        networks: Vec::new(),
     }
 }
 

@@ -911,6 +911,7 @@ mod tests {
             addrs,
             gateways,
             adapter_id: None,
+            networks: Vec::new(),
             dns: Vec::new(),
         }
     }

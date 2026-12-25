@@ -5288,8 +5288,8 @@ mod features {
         b.at(310);
         let went = burst_now(&mut down, 200).len();
         assert!((100..=130).contains(&went), "{went} went");
-        // What waits is kept short: 64 packets at most (10 ms at the limit would be more).
-        assert_eq!(down.bulk.len(), HELD_BULK.min(200 - went));
+        // A burst may wait.
+        assert_eq!(down.bulk.len(), 200 - went);
         assert!(!down.ready());
         let wake = down.next_wake().expect("bulk waits for the limit");
         assert!(wake > b.now() && wake <= b.now() + ms(1), "{:?}", wake - b.now());
@@ -5308,10 +5308,90 @@ mod features {
         }
         let per_20ms = limit as f64 / 8.0 * 0.02 / 1400.0;
         assert!((went as f64 - per_20ms).abs() < 5.0, "{went} in 20 ms");
+        // What stays is cut to 64 packets (10 ms at the limit would be more), with the 25 that
+        // came on top of them. 60 packets per ms before that are more than twice the limit.
+        let mut waiting = Vec::new();
+        for t in 331..=399 {
+            b.at(t);
+            burst_now(&mut down, 60);
+            waiting.push(down.bulk.len());
+        }
+        assert!(waiting.iter().all(|&n| n <= HELD_MAX), "{waiting:?}");
+        for t in 400..=600 {
+            b.at(t);
+            burst_now(&mut down, 25);
+            waiting.push(down.bulk.len());
+        }
+        let shortest = waiting[69..].iter().min();
+        assert!(shortest.is_some_and(|&n| n <= HELD_BULK + 30), "{waiting:?}");
         // The delay falls: the limit climbs back.
-        plain_interval(&mut b, &mut link, &mut down, &mut total, 400, 0);
+        plain_interval(&mut b, &mut link, &mut down, &mut total, 601, 0);
         let higher = down.sched.limit_bps(0).expect("a limit");
         assert!(higher > limit, "{higher} after {limit}");
+    }
+
+    /// A call, a stream or a cloud game to the client: `mbit` in packets of 1,200 bytes, in bursts
+    /// each `every` ms, on a line that is far from full. The client reports each 100 ms; in the
+    /// first three reports the delay rose by `rise_us`. Returns the packets that were lost in the
+    /// first 5 s and those lost later, in percent of what came from the device.
+    fn bursts_after_a_delay(mbit: u64, every: u64, rise_us: u32) -> (f64, f64) {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let (mut owed, mut total, mut highest, mut bytes) = (0, 0u32, 0, 0);
+        // What came from the device and what was sent, before and after the 5 s.
+        let mut counts = [(0u32, 0u32); 2];
+        for t in 0..7_000 {
+            b.at(t);
+            let count = &mut counts[usize::from(t >= 5_000)];
+            if t % every == 0 {
+                owed += mbit * 125 * every;
+            }
+            let packets = vec![reply(5000, 4000, 1_200, 0); (owed / 1_200) as usize];
+            owed %= 1_200;
+            count.0 += packets.len() as u32;
+            for (_, d) in pump(&mut down, &packets) {
+                (total, highest) = (total + 1, counter_of(&d));
+                bytes += d.len() as u64;
+                count.1 += 1;
+            }
+            if t % 100 == 99 {
+                let entry = ReportEntry {
+                    path: 0,
+                    bytes: std::mem::take(&mut bytes),
+                    packets: total,
+                    highest,
+                    owd_rise_us: if t < 300 { rise_us } else { 0 },
+                };
+                let d = b.control(0, &Control::PathReport(vec![entry]));
+                assert_eq!(b.feed(&d, A).0, Action::Nothing);
+                let rx = link.feedback.as_mut().expect("the channel");
+                while let Ok(note) = rx.try_recv() {
+                    down.on_feedback(note);
+                }
+            }
+        }
+        // A few may still wait at the border.
+        let lost = |(came, sent): (u32, u32)| 100.0 * f64::from(came.saturating_sub(sent)) / f64::from(came);
+        (lost(counts[0]), lost(counts[1]))
+    }
+
+    /// One short delay that is not its own queue: a download in bursts loses next to nothing, and
+    /// nothing after 5 s. The mirror of the PC's test (`an_upload_in_bursts_survives_...`).
+    #[test]
+    fn a_download_in_bursts_survives_a_short_delay() {
+        let mut bad = Vec::new();
+        for (mbit, every) in [(3, 16), (3, 32), (3, 40), (6, 16), (6, 32), (6, 40), (30, 40)] {
+            for rise_us in [15_000, 30_000] {
+                let (first, after) = bursts_after_a_delay(mbit, every, rise_us);
+                println!("{mbit} Mbit/s each {every} ms, {rise_us} us late: {first:.1} % lost in 5 s, then {after:.1} %");
+                if first > 2.0 || after > 0.0 {
+                    bad.push((mbit, every, rise_us));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "too much lost: {bad:?}");
     }
 
     /// The limit fails open: when the client's reports stop while the server keeps sending

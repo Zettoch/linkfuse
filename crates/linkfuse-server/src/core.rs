@@ -98,7 +98,7 @@ use linkfuse_wire::multipath::scheduler::{
     BULK_QUEUE, Class, INTERACTIVE_QUEUE, PathView, Send as Route, classify,
 };
 use linkfuse_wire::multipath::{
-    MAX_HELD, MAX_HOLD, NOTE_AHEAD, ReorderBuffer, ReportInterval, Scheduler, SentLog,
+    HeldQueue, MAX_HELD, MAX_HOLD, NOTE_AHEAD, ReorderBuffer, ReportInterval, Scheduler, SentLog,
 };
 use linkfuse_wire::session::{
     HANDSHAKE_INIT_LEN, HandshakeError, MAX_INNER, Mac1Key, Opened, Responder, Rotating, Sealer,
@@ -129,8 +129,9 @@ pub(crate) const DEVICE_BUFFERS: usize = 512;
 /// the loop always has buffers too.
 pub const MAX_READ_BATCH: usize = DEVICE_BUFFERS / 2;
 
-/// With a download limit (`Download::trim_held`): the most bulk device packets held back,
-/// and the most they may hold of the limit's time. More are dropped, oldest first.
+/// With a download limit (`Download::trim_held`): the most bulk device packets that may wait all
+/// the time, and the most they may hold of the limit's time. More that stay are dropped, oldest
+/// first. A burst that is gone before the next one may be longer (`HeldQueue`).
 const HELD_BULK: usize = 64;
 const HELD_TIME: Duration = Duration::from_millis(10);
 
@@ -2367,6 +2368,10 @@ struct Download {
     urgent: VecDeque<(DevicePacket, Flags)>,
     /// The other packets from the device.
     bulk: VecDeque<(DevicePacket, Flags)>,
+    /// How long `bulk` has been too long, while a limit holds it (`trim_held`).
+    backlog: HeldQueue,
+    /// The bytes that came into `bulk` since the last `trim_held`.
+    new_bulk: usize,
     sched: Scheduler,
     /// How many packets wait in the scheduler.
     scheduled: usize,
@@ -2395,6 +2400,8 @@ impl Download {
             flows,
             urgent: VecDeque::with_capacity(DEVICE_BUFFERS),
             bulk: VecDeque::with_capacity(DEVICE_BUFFERS),
+            backlog: HeldQueue::default(),
+            new_bulk: 0,
             sched: Scheduler::new(true),
             scheduled: 0,
             planned: false,
@@ -2519,15 +2526,16 @@ impl Download {
     }
 
     /// With a limit that holds bulk device packets back, keeps what waits short: at most
-    /// `HELD_BULK` packets and `HELD_TIME` at the limit, and never so many that the reader
-    /// lacks the buffers for its next read (`MAX_READ_BATCH`), or an interactive packet would
-    /// wait behind them in the device. The oldest bulk goes first, as from a full queue; its
-    /// buffer goes back with `give_back`. Call it after `pick`.
+    /// `HELD_BULK` packets and `HELD_TIME` at the limit may stay (`HeldQueue`: a burst may be
+    /// longer), and never so many that the reader lacks the buffers for its next read
+    /// (`MAX_READ_BATCH`), or an interactive packet would wait behind them in the device. The
+    /// oldest bulk goes first, as from a full queue; its buffer goes back with `give_back`. Call
+    /// it after `pick`.
     fn trim_held(&mut self, mut give_back: impl FnMut(Vec<u8>)) {
-        let Some(path) = self.limited() else {
-            return;
-        };
-        let Some(limit) = self.sched.limit_bps(path) else {
+        let new = std::mem::take(&mut self.new_bulk);
+        let path = self.limited();
+        let Some((path, limit)) = path.and_then(|p| Some((p, self.sched.limit_bps(p)?))) else {
+            self.backlog = HeldQueue::default();
             return;
         };
         let mut dropped = 0usize;
@@ -2548,21 +2556,24 @@ impl Download {
             .head_ready(&self.bulk, Class::Bulk, path, now)
             .is_some_and(|at| at > now);
         // Without held bulk, what waits goes in the next round.
-        let budget = (limit as f64 / 8.0 * HELD_TIME.as_secs_f64()) as usize;
-        let mut bytes: usize = if held {
-            self.bulk.iter().map(|(p, _)| p.len).sum()
+        let bytes: usize = if held {
+            let bytes = self.bulk.iter().map(|(p, _)| p.len).sum();
+            self.sched.note_held(path, bytes > new);
+            bytes
         } else {
             0
         };
+        let budget = (limit as f64 / 8.0 * HELD_TIME.as_secs_f64()) as usize;
+        let budget = budget.min(HELD_BULK * MAX_INNER);
+        let mut excess = self.backlog.excess(bytes, new, limit, budget, now);
         while held
-            && (self.bulk.len() > HELD_BULK
-                || (bytes > budget && self.bulk.len() > 1)
+            && ((excess > 0 && self.bulk.len() > 1)
                 || self.urgent.len() + self.bulk.len() > HELD_MAX)
         {
             let Some((packet, _)) = self.bulk.pop_front() else {
                 break;
             };
-            bytes -= packet.len;
+            excess = excess.saturating_sub(packet.len);
             give_back(packet.buf);
             dropped += 1;
         }
@@ -2655,6 +2666,7 @@ impl Download {
         if classify(packet.bytes(), flags) == Class::Interactive {
             self.urgent.push_back((packet, flags));
         } else {
+            self.new_bulk += packet.len;
             self.bulk.push_back((packet, flags));
         }
     }

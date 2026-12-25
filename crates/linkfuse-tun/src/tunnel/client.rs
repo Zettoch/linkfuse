@@ -524,7 +524,7 @@ pub(crate) async fn run<N: Net>(
         c.on_timers(now);
         let wake = c.next_wake(now);
         let pass = next_pass(&mut in_rx, &mut up, &mut ups, wake).await;
-        c.catch_up(Instant::now());
+        c.catch_up();
         match pass {
             Pass::Work(msg) => {
                 for item in ups.drain(..) {
@@ -1845,13 +1845,17 @@ impl<N: Net> Client<N> {
     /// counted at the time it could have. Without it a loop that wakes up late would send only
     /// what the limit has saved up for 5 ms, and the upload would be far too slow. The
     /// keep-alives go first: behind this burst they would show a queue that is gone soon, and the
-    /// limit would fall.
-    fn catch_up(&mut self, now: Instant) {
+    /// limit would fall. It runs in every pass, so it asks for the time only when packets wait.
+    fn catch_up(&mut self) {
+        if self.queued == 0 {
+            return;
+        }
+        let now = Instant::now();
         let limited = |c: &Self| {
             let active = c.active_index().map(|i| c.paths[i].id);
             active.is_some_and(|id| c.scheduler.limit_binds(id, now.into_std()))
         };
-        if self.queued == 0 || !limited(self) {
+        if !limited(self) {
             return;
         }
         self.send_due_keepalives(now);

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 (Unreleased)
+## 0.9.0 (2026-12-25)
 
 Calls and streams through the tunnel no longer break up after a short delay, a big upload slows
 your ping less, and bonding makes better use of fast lines and of lines that lose packets.

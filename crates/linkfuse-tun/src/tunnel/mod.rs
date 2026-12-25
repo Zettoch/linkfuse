@@ -135,10 +135,11 @@ pub enum TunnelState {
     /// Packets can go through. `path`: the name of the link that carries them. `features`:
     /// what the server answered to `Hello` (none for a 0.7 server, or while it has not
     /// answered). `features_known`: whether that is settled: the server answered, or did not
-    /// answer any of the Hello's tries (a 0.7 server). False for up to 5 s after a full
-    /// handshake, while the answer may still come: `features` is empty then, but says nothing
-    /// yet about the server. `bonding`: each link that carried bonded or copied traffic over
-    /// the last second, with its measured share in per mille; empty while none flows.
+    /// answer any of the Hello's first tries (a 0.7 server, or they were all lost: it is still
+    /// asked every 30 s, and a late answer sets `features`). False for up to 5 s after a full
+    /// handshake, while the answer to those tries may still come: `features` is empty then, but
+    /// says nothing yet about the server. `bonding`: each link that carried bonded or copied
+    /// traffic over the last second, with its measured share in per mille; empty while none flows.
     Up {
         path: String,
         rtt_ms: u32,

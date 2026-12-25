@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.9.0 (Unreleased)
+
+Calls and streams through the tunnel no longer break up after a short delay, the ping stays low
+during a big upload too, and bonding makes better use of fast lines and of bad ones.
+
+**[Update the server](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#update)
+first, then the PC.** A 0.9 PC and a 0.8 server work together, and the other way round, but most of
+this needs 0.9 on both. The first fix below is in the server alone.
+
+The numbers are from a simulation of internet lines, not from a live line.
+
+### Fixed
+
+- **Video calls, streams and cloud games through the tunnel survive a short delay.** With *priority*
+  on (the default), one short delay on the line could make 0.8 drop half or more of the packets that
+  came to the PC, and it did not recover while the call or stream ran. Small packets, such as voice,
+  and listed games were not hit. The fix is in the server, so update it.
+- **Bonding no longer waits for lost packets.** One packet lost on one line held up all bonded
+  traffic for up to 0.1 s. Now LinkFuse sees that it is lost, and goes on.
+- **A game's old connection no longer holds its route.** Many games keep a connection to their
+  lobby open between matches, and an *Automatic* game then never changed to the faster way.
+- **Bonding and the other extras come on later too** when the server's first answers got lost.
+  LinkFuse now asks again every 30 seconds. Before, they stayed off until the next full connect.
+
+### Changed
+
+- **A big upload slows your ping far less.** On a line of 20 Mbit/s, a full upload made a ping 83 ms
+  slower. Now it is about 10 ms. Big downloads already had this. It needs *priority* on, and 0.9 on
+  both the PC and the server.
+- **Bonding adds more on a fast home line.** With a line of 310 Mbit/s and a second one of 50 without
+  a daily cap, 8 downloads at once got about 41 Mbit/s more than the fast line alone (0.8: 32). This
+  and the next point are for downloads, and also need *priority* on and 0.9 on both.
+- **Bonding works on a line that loses packets.** With two lines of 20 Mbit/s, one of which lost 2 %
+  of its packets at random, 16 downloads got 35.6 Mbit/s together (0.8: 18.9).
+- **A phone with a daily cap is checked less often** while bonding is on and the phone carries
+  nothing: once a second instead of ten times. That is about 0.5 MB an hour instead of 5.
+
+### What is not better
+
+- **A bad home line with a phone that has a daily cap** is about a third slower than in 0.8: 29.5
+  against 43.8 Mbit/s, on a line of 50 that lost 2 % of its packets. That is close to the home line
+  alone. 0.8 was faster because it used much of the phone's data.
+- **Several downloads at once over a fast line that loses a few packets, plus a phone,** are still
+  slower than over the fast line alone: 106 against about 177 Mbit/s with 8 downloads and 0.1 % loss.
+  0.8 got 91.
+- **An upload in bursts, such as your own video in a call,** can lose up to about 3 % of its packets
+  on a line whose delay jumps by 20 ms. With *priority* off it loses none.
+- **A video call next to a big download with many connections** loses more than before. On a line of
+  20 Mbit/s with 8 downloads, a call of 2.9 Mbit/s lost 5 to 7 % of its packets (0.8: about 4 %,
+  *priority* off: about 2.5 %). The slowest 5 % of its packets took 51 ms or more one way (0.8: 35 ms,
+  *priority* off: 106 ms). Small voice packets and listed games are not hit.
+
 ## 0.8.3 (2026-12-25)
 
 Fixes for cases where LinkFuse picked the wrong link, lost an answer or closed a connection. Only

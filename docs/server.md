@@ -26,14 +26,20 @@ What it does and does not do:
 The server is tested live on Ubuntu 26.04 on Oracle Cloud A1 (arm64). Other Linux machines with
 systemd, nftables and iptables should work too.
 
-The tunnel can be slower than a fast home line. In tests of version 0.7, an A1 VM with 2
-OCPUs carried about 290 Mbit/s of downloads and about 95 Mbit/s of uploads (version 0.6: about
-200), while the home line alone gave about 320 down that day. The VM is the limit: its CPU is
-shared, and the busiest server thread was full. The server reads and sends packets in batches,
-uses two threads, one for each direction (from the PC and to the PC), and on arm64 uses the
-fast NEON code for the encryption. Under full load it can take both cores of a 2-OCPU VM from
-other programs on it. With *All except listed*, list the apps or sites of large downloads in
-LinkFuse: they go direct, at full speed.
+The tunnel can be slower than a very fast home line. What an A1 VM with 2 OCPUs can do:
+
+- **Live**, it sent downloads at about 320 Mbit/s (version 0.8.2). That filled the home line of the
+  test, so the VM was not the limit. In tests of version 0.7, uploads reached about 95 Mbit/s.
+- **LinkFuse's own code** is far from its limit: on that VM, without a network, it did 1,949 Mbit/s
+  down and 1,517 up.
+- **The limit is Linux's own network work** for each packet, and the CPU, which is shared with other
+  VMs. From the load at 320 Mbit/s we worked out about 490 to 540 Mbit/s. We have **not measured
+  that live**.
+
+The server reads and sends packets in batches, uses two threads, one for each direction (from the PC
+and to the PC), and on arm64 uses the fast NEON code for the encryption. Under full load it can take
+both cores of a 2-OCPU VM from other programs on it. With *All except listed*, list the apps or
+sites of large downloads in LinkFuse: they go direct, at full speed.
 
 ## Other servers
 
@@ -205,14 +211,17 @@ There is nothing to set on the server. The PC decides, with `priority` under `[t
 
 - **Order.** Small packets and listed games go to the PC before bulk traffic. A 0.7 PC doesn't
   say which packets are a game's, so for it only small packets go first.
-- **Holding downloads.** With priority on, a 0.8 PC reports 10 times a second how much longer
-  packets take on their way to it while a download comes. When that time rises by more than 5 ms
-  in two reports in a row, the server sends downloads on that line a little slower than the line
+- **Holding downloads.** With priority on, a PC of 0.8 or newer reports 10 times a second how much
+  longer packets take on their way to it while a download comes. When that time rises by more than
+  5 ms in two reports in a row, the server sends downloads on that line a little slower than the line
   can carry. The queue then waits in the server, where small packets can pass it, and not in the
-  line, where they can't.
-- **Never too slow.** The server doesn't go below 2 Mbit/s, or below half the best speed of the
-  last 10 seconds if that is more. If slowing down doesn't help, or no report comes for a second,
-  it stops holding the download for a while.
+  line, where they can't. From 0.9 a short burst may pass whole, as each picture of a video call is
+  one: only what keeps waiting for 0.1 s is dropped.
+- **Holding uploads.** The PC does the same with uploads when both are 0.9: the server then reports how
+  much longer the PC's packets take.
+- **Never too slow.** Neither goes below 2 Mbit/s, or below half the best speed of the last 10
+  seconds if that is more. If slowing down doesn't help, or no report comes for a second, it stops
+  holding for a while.
 
 ## Make a new key
 
@@ -238,6 +247,11 @@ It reinstalls the server (from the source, it rebuilds it first) and restarts it
 from the source to a package, or back, the same way. Check the version with
 `linkfuse-server version` (0.8.1 and newer). The key and the config are kept, so you
 don't pair the PC again.
+
+**From 0.8 to 0.9.** Update the server first, then the PC. Versions 0.8 and 0.9 work together, so
+nothing breaks in between. The server alone already stops calls and streams from losing packets
+after a short delay. A low ping during a big upload, and the better bonding of downloads, start once
+both are 0.9. There are no new settings in `server.toml`.
 
 **From 0.8.2 to 0.8.3.** The server has no changes and needs no update.
 

@@ -461,8 +461,9 @@ pub(crate) async fn run_on<I: DatagramIo, J: DatagramIo + 'static, D: PacketDevi
 /// The upload loop. Each wake handles a batch of up to `BATCH` datagrams from the socket. Each
 /// goes through `Server` on its own, in order, exactly as one at a time; only the replies wait
 /// in the queue until the batch is done, then go out in one flush. Packets for the device go to
-/// the writer task, so a slow device write never holds up the socket. Returns when the socket
-/// or the device writer fails, or with the error that stopped the download loop.
+/// the writer task, so the loop never waits for one device write (`writer_catch_up` says when it
+/// waits for the writer). Returns when the socket or the device writer fails, or with the error
+/// that stopped the download loop.
 async fn upload_loop<I: DatagramIo, D: PacketDevice + 'static>(
     mut server: Server,
     mut socket: BatchSocket<I>,
@@ -725,8 +726,9 @@ const _: () = assert!(WRITE_QUEUE > MAX_HELD + 2 * BATCH + WRITE_BUFFERS);
 /// The runtime has one thread. Two yields in a row run every task that was ready: the first
 /// may wake this task before others that yielded with it, and the second lets those run. So
 /// a writer that did not run during two yields is waiting for the device. Then the loop goes
-/// on, and a packet is dropped only when every buffer is in use: a slow device never holds
-/// up the socket.
+/// on, and a packet is dropped only when every buffer is in use: a device that takes nothing
+/// never holds up the socket. A slow one that takes some does, until its queue is short again:
+/// for one long release of the reorder buffer (`MAX_HELD`) at most.
 ///
 /// Returns the writer's run count when it stopped because the writer waits for the device,
 /// and `None` when the queue is short again.

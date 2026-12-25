@@ -2,10 +2,12 @@
 //!
 //! LinkFuse measures both routes to the addresses a game talks to while it runs (the direct
 //! round-trip time, and the tunnel's plus the server's own), and [`GameRoutes::record`] keeps
-//! the result. The better route applies once the game has no live flow: while it has one, its new
-//! flows take that flow's route (the splitter sees to that), so a match never uses two routes. A
-//! route changes only when the other one is at least [`DECIDES_BY`] faster, so it doesn't flip
-//! on noise. A game never measured goes direct.
+//! the result. The better route applies once no live flow holds the old one: while one does, the
+//! game's new flows take that flow's route (the splitter sees to that), so a match never uses two
+//! routes. Every live flow holds it, but once the game has used UDP only its UDP flows do: a TCP
+//! connection to a lobby often stays open between matches. A route changes only when the other
+//! one is at least [`DECIDES_BY`] faster, so it doesn't flip on noise. A game never measured goes
+//! direct.
 //!
 //! Kept in `%APPDATA%\LinkFuse\game-routes.toml` (read with a size limit and never through a
 //! link, written atomically). A damaged file counts as empty: the games go direct again until

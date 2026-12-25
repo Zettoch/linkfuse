@@ -287,8 +287,9 @@ impl DownQueue {
 
     /// Notes which packets of `out` were held. For the ones the reorder buffer let out since the
     /// last call; `waited` is its count now. After one `push`, at most one was not held: the
-    /// pushed one. It comes first when it fills a gap. When it comes later, it is still noted as
-    /// the first, which changes nothing but its place in the queue by a few packets.
+    /// pushed one. It comes first when it fills a gap. When it comes later, the first one, a held
+    /// packet, is noted as not held in its place. So when no more plain packets may wait, that held
+    /// one is dropped instead of the pushed one: one packet either way.
     fn mark(&mut self, out: &[Vec<u8>], waited: u64) {
         let new = out.len() - self.marks.len();
         let held = usize::try_from(waited - self.waited).unwrap_or(usize::MAX).min(new);

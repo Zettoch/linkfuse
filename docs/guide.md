@@ -187,17 +187,26 @@ Connections in the tunnel wait up to 30 seconds for it.
 ### Bonding
 
 Bonding sends one connection over several links at once, so a single download can be faster than
-any one link. It is off by default: *Settings → Tunnel → Bonding*. It needs a 0.8 server and at
-least two different internet lines.
+any one link. It is off by default: *Settings → Tunnel → Bonding*. It needs a server of 0.8 or newer
+and at least two different internet lines. LinkFuse 0.8 and 0.9 work together, but most of
+what is new in 0.9 needs 0.9 on both the PC and the server.
 
 - Every working link without a cap takes part, by its speed. A link that is unreliable or answers
   much slower than the best one is left out.
 - A phone with a cap takes part only with *Use for bonding* on, and only while the other links are
-  full. The checks for it use about 5 MB for each hour of bonded traffic.
+  full. The checks for it use about 0.5 MB for each hour of bonded traffic while the phone is idle,
+  and about 5 MB while it helps.
 - It suits downloads and uploads better than calls: packets may wait up to 0.1 s for each other.
   For calls, choose *Only listed apps*. Listed games are never bonded.
-- On fast lines that drop what is over their speed, as many fiber plans do, a phone adds little or
-  nothing. A line that loses 1 % or more of its packets carries little.
+- **Fast lines, and lines that lose packets.** From 0.9, downloads go over each line at the speed it
+  really delivers (with [traffic priority](#traffic-priority) on). In our simulation, a second line
+  of 50 Mbit/s without a cap added about 41 to a line of 310, and a line that lost 2 % of its packets
+  still carried most of its speed. Uploads are shared as in 0.8: a line that loses 1 % or more of
+  its packets carries little of them.
+- **When it doesn't help.** A phone with a cap adds little to a fast home line. On a bad home line,
+  such a phone mostly stays unused, and you get about the speed of the home line alone. Several
+  downloads at once over a fast line that loses a few packets can be slower than without bonding:
+  then turn it off, or choose *Only listed apps*.
 
 ### Games
 
@@ -220,9 +229,16 @@ List a game by its file name, such as `cs2.exe`, under *Settings → Games*, and
 
 On by default. Small packets (calls, name lookups, most games) and listed games go first in the
 tunnel. During a big download, the server sends just under your line's speed, so pings rise less.
-It works only for traffic in the tunnel, and mainly for downloads. On a line with much jitter
-(Wi-Fi, mobile data) it helps less. To turn it off, set `priority = false` under `[tunnel]` in the
-settings file and restart LinkFuse.
+From 0.9 the PC does the same with big uploads. That needs 0.9 on the server too: with an older one,
+only downloads are held. It works only for traffic in the tunnel.
+
+- On a line with much jitter (weak Wi-Fi, mobile data), this slowly stops working during a long
+  download or upload, and the ping rises again.
+- One upload to a place very far away (a round trip of about 180 ms) is slower with priority on.
+- A video call next to a big download with many connections can lose more of its packets than with
+  priority off. Small voice packets and listed games are not hit.
+
+To turn it off, set `priority = false` under `[tunnel]` in the settings file and restart LinkFuse.
 
 ## Proxy mode
 

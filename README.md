@@ -75,8 +75,8 @@ To update, quit LinkFuse from its icon next to the clock, then do the same with 
 
 - The connections must be **different internet lines**. Wi-Fi and Ethernet from the same router
   share one line, and add no speed. LinkFuse tells you when that is the case.
-- Bonding helps most on slower lines. On a fast one (we measured at about 310 Mbit/s), a phone
-  adds little or nothing.
+- Bonding helps most on slower lines. On a fast one (about 310 Mbit/s in our tests), a phone with a
+  daily cap adds little or nothing.
 - Mobile Hotspot doesn't work while whole-system mode runs.
 
 ## Your own server (optional)
@@ -109,7 +109,6 @@ More is in the [guide](docs/guide.md#security). Please report problems
 
 ## What comes next
 
-- **0.9**: a faster tunnel, and bonding that also helps on fast lines
 - A code signature for Windows, and winget
 - **1.0**: polish, and a full security review
 

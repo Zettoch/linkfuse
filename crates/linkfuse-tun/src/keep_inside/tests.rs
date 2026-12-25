@@ -369,7 +369,7 @@ fn linkfuses_own_programs_are_those_next_to_it() {
     std::fs::create_dir_all(&dir).expect("folder");
     let (gui, cli) = (dir.join("linkfuse-gui.exe"), dir.join("linkfuse.exe"));
     std::fs::write(&gui, b"x").expect("file");
-    assert_eq!(own_programs(&gui), [gui.clone()]);
+    assert_eq!(own_programs(&gui), std::slice::from_ref(&gui));
     std::fs::write(&cli, b"x").expect("file");
     std::fs::write(dir.join("other.exe"), b"x").expect("file");
     assert_eq!(own_programs(&gui), [gui.clone(), cli.clone()]);

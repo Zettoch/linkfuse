@@ -14,7 +14,7 @@
 
 use crate::routes::all_at_once;
 use linkfuse_core::hardening::{ToolRun, run_system_tool};
-use linkfuse_core::iface::{self, HostSettings};
+use linkfuse_core::iface::{self, HostSettings, Interface};
 use linkfuse_core::LinkTable;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -402,10 +402,14 @@ fn still_on_text<'a>(on: impl Iterator<Item = (&'a str, &'a HostSettings)> + Clo
 }
 
 /// The adapters of the links `table` has now; `None` when Windows can't list them.
-fn used_adapters(table: &LinkTable) -> Option<Vec<Adapter>> {
+pub(crate) fn used_interfaces(table: &LinkTable) -> Option<Vec<Interface>> {
     let links = table.links();
     let found = iface::list().ok()?;
-    let used = found.into_iter().filter(|i| i.is_usable() && links.iter().any(|l| l.name == i.name));
+    Some(found.into_iter().filter(|i| i.is_usable() && links.iter().any(|l| l.name == i.name)).collect())
+}
+
+fn used_adapters(table: &LinkTable) -> Option<Vec<Adapter>> {
+    let used = used_interfaces(table)?.into_iter();
     Some(used.filter_map(|i| Some(Adapter { name: i.name, id: i.adapter_id? })).collect())
 }
 

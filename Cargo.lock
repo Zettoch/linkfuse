@@ -2182,6 +2182,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tun-rs",
+ "wfp",
 ]
 
 [[package]]
@@ -4325,6 +4326,16 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "wfp"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1a00d160bcc49e02afc5fc587e22ff2329f31b821970be0686be6492a414226"
+dependencies = [
+ "log",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "widestring"

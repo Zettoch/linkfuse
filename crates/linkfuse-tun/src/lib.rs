@@ -7,9 +7,10 @@
 //!
 //! LinkFuse's own outbound sockets are bound to each physical adapter's address, and Windows'
 //! strong-host model sends them through that adapter, so they never loop back into LinkFuse.
+//! Other programs can bind the same way; Windows is asked to refuse that (see `keep_inside`).
 //!
 //! IPv6: by default (`[system] ipv6 = "block"`) IPv6 internet traffic is also routed here and
-//! refused at once (see `v6block`), so apps use IPv4 and nothing bypasses LinkFuse. With
+//! refused at once (see `v6block`), so apps use IPv4. With
 //! `ipv6 = "route"` it is carried over the links that have IPv6; with `ipv6 = "pass"` it keeps
 //! its normal route. Block and route capture IPv6 only while some connection has internet
 //! IPv6 (see `v6capture`). ICMP (ping/tracert) is not forwarded.

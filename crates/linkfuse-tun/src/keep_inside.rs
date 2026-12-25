@@ -12,12 +12,16 @@
 //! [`KeepInside`] follows the links and the settings. If Windows doesn't take the filters,
 //! LinkFuse runs on without them and tells the user ([`KeepInside::notice`]).
 
-use crate::strong_host::Notice;
+use crate::strong_host::{CHECK_EVERY, Notice, used_interfaces};
+use linkfuse_core::LinkTable;
+use linkfuse_core::config::SystemConfig;
 use linkfuse_core::hardening::system_dir;
+use linkfuse_core::iface::{self, Interface};
 use linkfuse_wire::NEVER_TUNNELLED;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often to look whether Windows still has the filters (its filter service can restart), and
@@ -164,6 +168,12 @@ pub struct Choice {
     pub outside: Vec<PathBuf>,
 }
 
+impl From<&SystemConfig> for Choice {
+    fn from(cfg: &SystemConfig) -> Self {
+        Choice { on: cfg.keep_apps_inside, outside: cfg.outside_apps.iter().map(PathBuf::from).collect() }
+    }
+}
+
 /// The listed programs, as last looked up.
 #[derive(Debug, Default)]
 struct Listed {
@@ -252,6 +262,9 @@ impl KeepInside {
             return;
         }
         if !self.choice.on || self.links.is_empty() {
+            if !self.applied.is_empty() {
+                tracing::info!("apps may go around LinkFuse again");
+            }
             self.clear();
             self.failed = None;
             self.tell();
@@ -335,5 +348,43 @@ impl KeepInside {
     }
 }
 
+/// The links that `table` uses now, as the filters need them; `None` when Windows can't list them.
+fn links_now(table: &LinkTable) -> Option<Vec<(LinkRule, Option<Ipv4Addr>)>> {
+    let link = |i: Interface| {
+        let luid = iface::luid(i.adapter_id.as_deref()?);
+        let luid = luid.inspect_err(|e| tracing::debug!(adapter = %i.name, error = %e, "can't read the adapter's LUID"));
+        let address = i.usable_v4();
+        Some((LinkRule { luid: luid.ok()??, name: i.name, networks: i.networks }, address))
+    };
+    Some(used_interfaces(table)?.into_iter().filter_map(link).collect())
+}
+
+pub(crate) fn lock(keep: &Mutex<KeepInside>) -> MutexGuard<'_, KeepInside> {
+    keep.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One check with the links that `table` uses now. Blocks: it may change Windows' filters.
+pub fn check_now(table: &LinkTable, keep: &Mutex<KeepInside>) {
+    if let Some(links) = links_now(table) {
+        lock(keep).check(links, Instant::now());
+    }
+}
+
+/// Checks every [`CHECK_EVERY`], the first time after that long.
+pub async fn watch(table: Arc<LinkTable>, keep: Arc<Mutex<KeepInside>>) {
+    loop {
+        tokio::time::sleep(CHECK_EVERY).await;
+        let (table, keep) = (Arc::clone(&table), Arc::clone(&keep));
+        // Off the runtime's threads: another program may hold up a change of the filters.
+        if tokio::task::spawn_blocking(move || check_now(&table, &keep)).await.is_err() {
+            return; // it panicked: a bug; the watchdog sees this task stopped
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Wfp;

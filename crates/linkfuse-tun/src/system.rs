@@ -5,6 +5,7 @@ use crate::datapath::{
 };
 use crate::dns::{ADAPTER_DNS, DnsService, DomainTable, UdpDirect};
 use crate::flows::{self, FlowCtx, in_net};
+use crate::keep_inside::{self, KeepInside, Wfp};
 use crate::pipe::PacketPipe;
 use crate::predial::PreDial;
 use crate::routes::{self, DnsGuard, RouteGuard};
@@ -106,19 +107,20 @@ impl Drop for Tasks {
     }
 }
 
-/// Running whole-system mode. Dropping it removes the routes, puts the real adapters' settings
-/// back, and removes the adapter's DNS server and the adapter.
+/// Running whole-system mode. Dropping it lets apps go around LinkFuse again, removes the routes,
+/// puts the real adapters' settings back, and removes the adapter's DNS server and the adapter.
 pub struct SystemMode {
     // Field order is drop order: routes first, then the adapters' own settings, the DNS setting,
     // the tasks (aborted), and the adapter last. The tunnel slot is shared with tasks and the engine (as an `Arc`);
     // the client in it is dropped (its task aborted) at once on drop, see `Drop` below. The
-    // IPv6 capture is shared with its watch task; its routes are removed first of all, in
-    // `Drop` below.
+    // IPv6 capture and the filters that keep apps inside are shared with their watch tasks; the
+    // filters go first of all, then the IPv6 routes, in `Drop` below.
     _routes: RouteGuard,
     /// Puts the real adapters' settings back.
     _host: CloseOnDrop,
     host_notice: Notice,
     v6: Arc<Mutex<V6Capture>>,
+    keep_inside: Arc<Mutex<KeepInside>>,
     _dns: Option<DnsGuard>,
     tasks: Tasks,
     tunnel: Option<Arc<TunnelSlot>>,
@@ -131,6 +133,8 @@ pub struct SystemMode {
 
 impl Drop for SystemMode {
     fn drop(&mut self) {
+        // The filters before the routes: without the routes, they would leave apps no way out.
+        keep_inside::lock(&self.keep_inside).close();
         // The watch task may hold the capture a while longer (aborted tasks let go of it later):
         // close it now, so its routes go here and the task can't add them back.
         lock_v6(&self.v6).close();
@@ -169,6 +173,12 @@ impl SystemMode {
     /// What to tell the user about settings of the adapters that LinkFuse turned off.
     pub fn host_notice(&self) -> Notice {
         self.host_notice.clone()
+    }
+
+    /// The filters that keep apps on LinkFuse, for a change of the settings while it runs
+    /// ([`KeepInside::set_choice`]) and for what to tell the user ([`KeepInside::notice`]).
+    pub fn keep_inside(&self) -> Arc<Mutex<KeepInside>> {
+        Arc::clone(&self.keep_inside)
     }
 
     /// The listed games of the live flows and the addresses they talk to, from the splitter
@@ -538,11 +548,19 @@ pub async fn start(
         tracing::info!(mtu, "tunnel set up: LinkFuse answers the adapter's DNS at {ADAPTER_DNS}");
     }
 
+    // Last: refused programs find their way through LinkFuse at once. Nothing after this fails.
+    let own = std::env::current_exe().map(|exe| keep_inside::own_programs(&exe)).unwrap_or_default();
+    let keep_inside = KeepInside::new(Box::new(Wfp::default()), own, v6_mode.captures(), sys.into());
+    let keep_inside = Arc::new(Mutex::new(keep_inside));
+    keep_inside::check_now(&table, &keep_inside);
+    tasks.spawn("keeping apps on LinkFuse", keep_inside::watch(Arc::clone(&table), Arc::clone(&keep_inside)));
+
     Ok(SystemMode {
         _routes: routes,
         _host: close_host,
         host_notice,
         v6,
+        keep_inside,
         _dns: dns,
         tasks,
         game_destinations: path.as_ref().map(|p| datapath::game_destinations_of(&p.dispatch.splitter)),

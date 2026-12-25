@@ -576,15 +576,20 @@ impl Scheduler {
     }
 
     /// The bits per second that bonded packets have together while limits hold them all at `now`:
-    /// the sum over the uncapped paths that carry them. `None`: some path has no limit that counts.
+    /// the sum over the uncapped paths that carry them, and the rates of the capped ones. Those
+    /// count before they take overflow too: a queue as short as the home line alone needs runs
+    /// empty before anything waits long enough to call them. `None`: some uncapped path has no
+    /// limit that counts.
     pub fn bonded_limit_bps(&self, now: Instant) -> Option<u64> {
         let limit = |path: u8| self.limit_bps(path).filter(|_| self.limit_binds(path, now));
         match self.bonding() {
             Bonding::Off => limit(self.active?),
             Bonding::Single(only) => limit(self.paths[only].view.path),
             Bonding::On => {
-                let paths = self.bondable.iter().map(|&i| &self.paths[i].view);
-                paths.filter(|v| !v.capped).map(|v| limit(v.path)).sum()
+                let paths = self.bondable.iter().map(|&i| &self.paths[i]);
+                paths
+                    .map(|s| if s.view.capped { Some(s.rate.rate_bps()) } else { limit(s.view.path) })
+                    .sum()
             }
         }
     }
@@ -740,19 +745,21 @@ impl Scheduler {
 
     /// Takes out the bulk packet that waits longest, with its flags: for a sender that keeps the
     /// queues short while a limit holds them (at `now`). `plain`: from the queue of
-    /// `enqueue_plain`, else from the other one.
+    /// `enqueue_plain`, else from the other one. Never one that goes twice: no limit holds it.
     pub fn drop_oldest(&mut self, plain: bool, now: Instant) -> Option<(Vec<u8>, Flags)> {
         let queue = if plain { &mut self.plain } else { &mut self.bulk };
-        let (packet, flags, _) = queue.pop_front()?;
+        let at = queue.iter().position(|(_, flags, _)| !flags.contains(Flags::TWICE))?;
+        let (packet, flags, _) = queue.remove(at)?;
         // There may be a new head, as in `dequeue`.
         self.watch(now);
         Some((packet, flags))
     }
 
-    /// Takes out the bonded or copied bulk packet that came last. Unlike `drop_oldest` it leaves
-    /// the head, whose wait calls a capped path (`OVERFLOW_AFTER`).
+    /// Takes out the bonded bulk packet that came last, never one that goes twice. Unlike
+    /// `drop_oldest` it leaves the head, whose wait calls a capped path (`OVERFLOW_AFTER`).
     pub fn drop_newest_bonded(&mut self) -> Option<(Vec<u8>, Flags)> {
-        self.bulk.pop_back().map(|(packet, flags, _)| (packet, flags))
+        let at = self.bulk.iter().rposition(|(_, flags, _)| !flags.contains(Flags::TWICE))?;
+        self.bulk.remove(at).map(|(packet, flags, _)| (packet, flags))
     }
 
     /// Takes out everything that waits, with its flags: the interactive packets first, each queue
@@ -2568,6 +2575,24 @@ mod tests {
         assert_eq!(s.take_waiting().len(), 2);
     }
 
+    /// A packet of a flow that goes twice waits for no limit, only behind a bonded one.
+    #[test]
+    fn a_packet_that_goes_twice_is_never_dropped() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(true);
+        let both = Flags::BONDED.union(Flags::TWICE);
+        for (tag, flags) in [(0, Flags::BONDED), (1, Flags::TWICE), (2, Flags::BONDED), (3, both)] {
+            assert!(s.enqueue(packet(1400, tag), flags, t0));
+        }
+        let tag = |p: Option<(Vec<u8>, Flags)>| p.map(|(p, _)| p[1] - 1);
+        assert_eq!(tag(s.drop_newest_bonded()), Some(2));
+        assert_eq!(tag(s.drop_oldest(false, t0)), Some(0));
+        assert_eq!(tag(s.drop_newest_bonded()), None);
+        assert_eq!(tag(s.drop_oldest(false, t0)), None);
+        let left: Vec<u8> = s.take_waiting().iter().map(|(p, _)| p[1] - 1).collect();
+        assert_eq!(left, [1, 3]);
+    }
+
     /// A plain and a bonded upload at once, while the active path's limit binds. The other path
     /// has room for bonded packets only: plain ones that wait never block it, and they get most of
     /// the active path.
@@ -2608,7 +2633,7 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_of_bonded_packets_is_the_sum_of_the_uncapped_paths() {
+    fn the_limit_of_bonded_packets_is_the_sum_of_the_paths() {
         let t0 = Instant::now();
         let cut = |s: &mut Scheduler, path: u8, from: Instant| {
             let t = plain_interval(s, path, from, 30_000);
@@ -2619,7 +2644,10 @@ mod tests {
         let t = cut(&mut s, 1, t0);
         let home = s.limit_bps(1);
         assert!(home.is_some());
-        assert_eq!(s.bonded_limit_bps(t), home, "the phone has a cap");
+        // The phone has a cap and so no limit, but what it can carry counts, also before it helps.
+        assert!(!s.overflow_on);
+        let phone = s.rate_bps(2);
+        assert_eq!(s.bonded_limit_bps(t), home.zip(phone).map(|(a, b)| a + b));
         s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], t);
         assert_eq!(s.bonded_limit_bps(t), None, "path 2 has no limit");
         let t = cut(&mut s, 2, t);

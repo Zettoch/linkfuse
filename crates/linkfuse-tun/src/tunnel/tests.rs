@@ -468,10 +468,11 @@ impl PathSocket for ShimSocket {
             Ok(())
         } else {
             let line = self.state.lines.lock().expect("lock").get_mut(&self.local).map(|l| l.take(datagram.len()));
+            let delay = self.state.delays.lock().expect("lock").get(&self.local).copied();
             let delay = match line {
                 Some(None) => return Ok(()),
-                Some(late) => late,
-                None => self.state.delays.lock().expect("lock").get(&self.local).copied(),
+                Some(Some(late)) => Some(late + delay.unwrap_or_default()),
+                None => delay,
             };
             match delay {
                 // Late, as on a slower line: the round trip of this link grows by `delay`.
@@ -4300,13 +4301,13 @@ async fn without_a_limit_no_upload_waits() {
     }
 }
 
-/// What waits is bounded: 10 ms of the limit. More bulk is dropped, the oldest first, so that TCP
-/// slows down soon. A small packet never is.
+/// What waits is bounded, also in one burst: 100 ms of the limit. More bulk is dropped, the oldest
+/// first. A small packet never is. (What may stay is less: `HeldQueue`.)
 #[tokio::test(start_paused = true)]
 async fn a_full_upload_queue_drops_bulk_but_no_small_packet() {
     let mut u = Reported::held().await;
     let before = u.gone().len();
-    u.send(500, Treatment::default()).await;
+    u.send(800, Treatment::default()).await;
     let at_once = u.gone().len() - before;
     for seq in 0..100 {
         u.r.client.send(&small(100_000 + seq), Treatment::default()).expect("up");
@@ -4314,11 +4315,11 @@ async fn a_full_upload_queue_drops_bulk_but_no_small_packet() {
     let_it_take().await;
     let small = u.gone().iter().filter(|&&seq| seq >= 100_000).count();
     assert_eq!(small, 100, "all went at once");
-    u.wait(Duration::from_millis(30)).await;
+    u.wait(Duration::from_millis(120)).await;
     let flow: Vec<u32> = u.gone()[before..].iter().copied().filter(|&seq| seq < 100_000).collect();
-    // 5 ms at 59.5 Mbit/s went at once, and the last 10 ms (74,375 bytes) were kept.
+    // 5 ms at 59.5 Mbit/s went at once, and the last 100 ms (743,750 bytes) were kept.
     assert!((20..=30).contains(&at_once), "{at_once} went at once");
-    assert_eq!(flow[at_once..], ((u.sent - 53)..u.sent).collect::<Vec<_>>());
+    assert_eq!(flow[at_once..], ((u.sent - 531)..u.sent).collect::<Vec<_>>());
     assert!(flow.is_sorted(), "{flow:?}");
 }
 
@@ -4484,6 +4485,130 @@ async fn a_big_upload_keeps_its_speed_and_leaves_the_line_a_short_queue() {
     }
 }
 
+/// A video call, a stream or a cloud game: packets of 1,200 bytes in bursts, far below the line's speed.
+struct Frames {
+    /// In Mbit/s and ms.
+    mbit: u64,
+    every: u64,
+    sent: u32,
+    came: HashSet<u32>,
+    owed: u64,
+}
+
+impl Frames {
+    /// Home has a line of 20 Mbit/s with a queue of 100 ms.
+    async fn new(mbit: u64, every: u64) -> (Rig, Frames) {
+        let mut r = Rig::build(false).await;
+        r.net.line(HOME, 20_000_000, Duration::from_millis(100));
+        r.ready().await;
+        (r, Frames { mbit, every, sent: 0, came: HashSet::new(), owed: 0 })
+    }
+
+    /// Sends for `ms`, with the clock in steps of 4 ms. Returns the number of the next packet.
+    async fn run(&mut self, r: &mut Rig, ms: u64) -> u32 {
+        for t in (0..ms).step_by(4) {
+            if t % self.every == 0 {
+                self.owed += self.mbit * 125 * self.every;
+            }
+            while self.owed >= 1_200 {
+                self.owed -= 1_200;
+                r.client().send(&flow_up(self.sent, 1_200), Treatment::default()).expect("up");
+                self.sent += 1;
+            }
+            r.step(Duration::from_millis(4)).await;
+            self.came.extend(r.device_packets().await.iter().map(|p| udp_seq(p)));
+        }
+        self.sent
+    }
+
+    /// The share of the packets `from..to` that never came, in percent.
+    fn lost(&self, from: u32, to: u32) -> f64 {
+        let lost = (from..to).filter(|seq| !self.came.contains(seq)).count();
+        100.0 * lost as f64 / f64::from(to - from)
+    }
+}
+
+/// One short delay that is not its own queue: a call in bursts loses next to nothing, and nothing
+/// after 5 s. A burst that is gone before the next one is no queue, and what waits here shows
+/// that the limit is too low.
+async fn survives_a_short_delay(mbit: u64, late: u64) {
+    let mut bad = Vec::new();
+    for every in [16, 32, 40] {
+        let (mut r, mut f) = Frames::new(mbit, every).await;
+        let start = f.run(&mut r, 1_920).await;
+        r.net.delay(HOME, Duration::from_millis(late));
+        f.run(&mut r, 320).await;
+        r.net.delay(HOME, Duration::ZERO);
+        let later = f.run(&mut r, 4_640).await;
+        let end = f.run(&mut r, 2_880).await;
+        f.mbit = 0;
+        f.run(&mut r, 400).await;
+        let (first, after) = (f.lost(start, later), f.lost(later, end));
+        println!("{mbit} Mbit/s each {every} ms, {late} ms late: {first:.1} % lost in 5 s, then {after:.1} %");
+        if first > 2.0 || after > 0.0 {
+            bad.push(every);
+        }
+    }
+    assert!(bad.is_empty(), "too much lost with bursts each {bad:?} ms");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_in_bursts_survives_a_delay_of_15_ms() {
+    survives_a_short_delay(3, 15).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_in_bursts_survives_a_delay_of_30_ms() {
+    survives_a_short_delay(3, 30).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_faster_upload_in_bursts_survives_a_delay_of_15_ms() {
+    survives_a_short_delay(6, 15).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_faster_upload_in_bursts_survives_a_delay_of_30_ms() {
+    survives_a_short_delay(6, 30).await;
+}
+
+/// The same on a line whose delay changes all the time, by up to 10 ms.
+async fn survives_jitter(every: u64) {
+    for mbit in [3, 6] {
+        let (mut r, mut f) = Frames::new(mbit, every).await;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        // 30 s.
+        for _ in 0..375 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            r.net.delay(HOME, Duration::from_micros(x % 10_000));
+            f.run(&mut r, 80).await;
+        }
+        let end = f.sent;
+        f.mbit = 0;
+        f.run(&mut r, 400).await;
+        let lost = f.lost(0, end);
+        println!("{mbit} Mbit/s each {every} ms, jitter: {lost:.2} % lost in 30 s");
+        assert!(lost <= 1.0, "{lost:.2} % lost, {mbit} Mbit/s in bursts each {every} ms");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bursts_each_16_ms_survive_jitter() {
+    survives_jitter(16).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bursts_each_32_ms_survive_jitter() {
+    survives_jitter(32).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bursts_each_40_ms_survive_jitter() {
+    survives_jitter(40).await;
+}
+
 /// Bonded uploads over two full lines, both held by their limits: what waits is bounded too, or
 /// TCP would have a long queue inside the tunnel. A capped phone helps a full line as before.
 #[tokio::test(start_paused = true)]
@@ -4516,8 +4641,51 @@ async fn bonded_uploads_wait_a_short_time_and_a_capped_phone_still_helps() {
         let phone = r.net.sent(PHONE, Kind::Data);
         println!("capped {capped}: {mbit:.1} Mbit/s, 95 % within {late:?}, {phone} on the phone");
         assert!(mbit >= 33.0, "{mbit:.1} Mbit/s, capped {capped}");
-        // At most 50 ms here and 100 ms in the line's own queue.
-        assert!(late <= Duration::from_millis(150), "95 % within {late:?}, capped {capped}");
+        // Mostly 50 ms here and 100 ms in the line's own queue. With a cap up to 100 ms here
+        // (`HeldQueue`'s bound, as this flood never slows down) and 100 ms in the phone's queue: a
+        // capped line has no limit that keeps it short.
+        let most = if capped { 200 } else { 150 };
+        assert!(late <= Duration::from_millis(most), "95 % within {late:?}, capped {capped}");
+    }
+}
+
+/// The bound counts the capped phone's rate, but the phone still carries only what the full home
+/// line can't: nothing of an upload that fits, and of a bigger one no more than what is left.
+#[tokio::test(start_paused = true)]
+async fn a_capped_phone_carries_only_the_overflow_of_an_upload() {
+    let step = Duration::from_millis(2);
+    // Packets per 4 ms: 14, 28 and 45 Mbit/s into a home line of 20.
+    for (per_two, most) in [(5, 0.0), (10, 0.45), (16, 0.6)] {
+        let mut r = Rig::build_with(true, listing("phone"), false).await;
+        for ip in [HOME, PHONE] {
+            r.net.line(ip, 20_000_000, Duration::from_millis(100));
+        }
+        r.ready().await;
+        let (from, mut seq, mut i) = (Instant::now(), 0, 0);
+        let went = |r: &Rig| [HOME, PHONE].map(|ip| r.net.sent(ip, Kind::Data));
+        let mut start = None;
+        while from.elapsed() < 5 * SEC {
+            // The first 2 s are the way up to the lines' speed.
+            if start.is_none() && from.elapsed() >= 2 * SEC {
+                start = Some((went(&r), seq));
+            }
+            let now = if i % 2 == 0 { per_two / 2 } else { per_two - per_two / 2 };
+            for _ in 0..now {
+                let _ = r.client().send(&flow_up(seq, 1400), BONDED);
+                seq += 1;
+            }
+            i += 1;
+            r.step(step).await;
+            r.device_packets().await;
+        }
+        let ([home, phone], (before, sent)) = (went(&r), start.expect("2 s"));
+        let (home, phone, seq) = (home - before[0], phone - before[1], seq - sent);
+        let share = phone as f64 / f64::from(seq);
+        println!("{per_two} packets each 4 ms: 2 s {before:?} of {sent}, then home {home}, phone {phone} of {seq} ({share:.2})");
+        assert!(share <= most, "{phone} of {seq} on the phone");
+        // 20 Mbit/s for 3 s are 5,238 packets. The home line's limit keeps it a little under that,
+        // the same with a bound that leaves the phone out.
+        assert!(home as f64 >= 0.8 * 5_238f64.min(f64::from(seq)), "home {home} of {seq}");
     }
 }
 
@@ -4529,10 +4697,15 @@ async fn a_line_without_a_queue_of_ours_is_not_held_down() {
     let mut r = Rig::build(false).await;
     r.ready().await;
     r.net.lose_at_random(HOME, 2);
-    // 45 Mbit/s.
-    let (sent, came) = r.plain_upload(4 * SEC, 40, step).await;
-    println!("2 % loss: {came} of {sent}");
-    assert!(f64::from(came) >= 0.96 * f64::from(sent), "2 % loss: {came} of {sent}");
+    // 45 Mbit/s. A limit would let only 5 ms of each step go at once.
+    let mut came = 0;
+    for i in 0..400 {
+        let before = r.net.sent(HOME, Kind::Data);
+        came += r.plain_upload(step, 40, step).await.1;
+        assert_eq!(r.net.sent(HOME, Kind::Data) - before, 40, "all go at once, step {i}");
+    }
+    println!("2 % loss: {came} of 16000");
+    assert!((15_360..16_000).contains(&came), "2 % loss: {came} of 16000");
 
     let mut r = Rig::build(false).await;
     r.ready().await;
@@ -4543,17 +4716,23 @@ async fn a_line_without_a_queue_of_ours_is_not_held_down() {
     assert!(f64::from(came) >= 0.85 * f64::from(sent), "a foreign queue: {came} of {sent}");
 }
 
-/// A short outage: the upload has its speed again right after it.
+/// A short outage of a full line, whose upload is held: it has its speed again right after it.
 #[tokio::test(start_paused = true)]
 async fn an_upload_is_fast_again_after_a_short_outage() {
     let step = Duration::from_millis(10);
     let mut r = Rig::build(false).await;
+    r.net.line(HOME, 20_000_000, Duration::from_millis(100));
     r.ready().await;
     r.plain_upload(2 * SEC, 40, step).await;
+    let went = r.net.sent(HOME, Kind::Data);
+    let (sent, before) = r.plain_upload(2 * SEC, 40, step).await;
+    let went = r.net.sent(HOME, Kind::Data) - went;
+    assert!(went < sent as usize * 6 / 10, "{went} of {sent} went: a limit holds the upload");
     r.net.drop_link(HOME, true);
     r.plain_upload(Duration::from_millis(300), 40, step).await;
     r.net.drop_link(HOME, false);
-    let (sent, came) = r.plain_upload(2 * SEC, 40, step).await;
+    let (_, after) = r.plain_upload(2 * SEC, 40, step).await;
+    println!("before the outage {before}, after it {after}, {went} went");
     assert_eq!(r.path().as_deref(), Some("home"));
-    assert!(came + 100 >= sent, "{came} of {sent}");
+    assert!(f64::from(after) >= 0.9 * f64::from(before), "{before} before, {after} after");
 }

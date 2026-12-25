@@ -29,7 +29,7 @@ use linkfuse_wire::control::{Control, Features, PlanEntry};
 use linkfuse_wire::frame::{Flags, HEADER_LEN, Header, Kind, MAX_DATAGRAM};
 use linkfuse_wire::keepalive;
 use linkfuse_wire::multipath::scheduler::{Class, PathView, Send as Route, classify};
-use linkfuse_wire::multipath::{ReportInterval, Scheduler, SentLog};
+use linkfuse_wire::multipath::{HeldQueue, ReportInterval, Scheduler, SentLog};
 use linkfuse_wire::session::{Initiator, MAX_INNER, Rotating, SessionError, TAG_LEN};
 use linkfuse_wire::{MAX_PATHS, is_never_tunnelled};
 use tokio::sync::{mpsc, oneshot};
@@ -118,11 +118,12 @@ const DOWNLOAD_WINDOW: Duration = Duration::from_millis(100);
 const UPLOAD_BYTES: u64 = 12_500;
 const UPLOAD_WINDOW: Duration = Duration::from_millis(100);
 
-/// While a limit holds uploads: the most that waits of plain bulk packets, as time at the limit.
-/// More are dropped, the oldest first, so TCP soon sees a full line (the server's `HELD_TIME`, for
-/// its downloads). A limit that is cut to half behind a packet doubles its wait. The same for
-/// bonded ones when there is one path for them. When both kinds wait they take turns, so each
-/// waits up to twice as long.
+/// While a limit holds uploads: the most plain bulk packets that may wait all the time, as time at
+/// the limit. More that stay for 100 ms are dropped (`HeldQueue`), the oldest first, so TCP soon
+/// sees a full line (the server's `HELD_TIME`, for its downloads). A burst that is gone before the
+/// next one, as each picture of a video call is, may be up to 100 ms long. The same for bonded
+/// ones when there is one path for them. When both kinds wait they take turns, so each waits up to
+/// twice as long.
 const UPLOAD_HELD_TIME: Duration = Duration::from_millis(10);
 
 /// The same for bonded ones with more paths, as time at the limits of all of them. Longer: TCP
@@ -412,6 +413,9 @@ struct Client<N: Net> {
     /// The bytes of the bulk packets among them: the plain ones, and the bonded or copied ones.
     held_plain: usize,
     held_spread: usize,
+    /// How long each kind has waited too long, while a limit holds it (`trim_held`).
+    backlog_plain: HeldQueue,
+    backlog_spread: HeldQueue,
     /// The counters sent on each path, to work out loss from the server's upload reports.
     sent_log: SentLog,
     /// What each path received, for the download reports.
@@ -491,6 +495,8 @@ pub(crate) async fn run<N: Net>(
         queued: 0,
         held_plain: 0,
         held_spread: 0,
+        backlog_plain: HeldQueue::default(),
+        backlog_spread: HeldQueue::default(),
         sent_log: SentLog::new(),
         down: DownCounts::default(),
         reorder: DownReorder::default(),
@@ -1728,7 +1734,7 @@ impl<N: Net> Client<N> {
         // While packets wait in the scheduler, the others queue there too, so a flow keeps its
         // order.
         if spread || self.queued > 0 || self.scheduler.limit_binds(id, now.into_std()) {
-            let bytes = bulk_bytes(&packet, flags);
+            let mut bytes = bulk_bytes(&packet, flags);
             // Plain bulk has a queue of its own there while a limit may hold it.
             let queued = if spread || !self.holds_uploads() {
                 self.scheduler.enqueue(packet, flags, now.into_std())
@@ -1739,10 +1745,11 @@ impl<N: Net> Client<N> {
                 self.queued += 1;
                 *self.held(spread) += bytes;
             } else {
+                bytes = 0;
                 debug!("dropped a packet: the tunnel's queue is full");
             }
             self.drain_scheduler(now, now);
-            self.trim_held(now);
+            self.trim_held((spread, bytes), now);
             return;
         }
         self.send_plain(i, flags, &packet, now);
@@ -1762,10 +1769,11 @@ impl<N: Net> Client<N> {
         if spread { &mut self.held_spread } else { &mut self.held_plain }
     }
 
-    /// While limits hold uploads: drops bulk packets of each kind until
-    /// `UPLOAD_HELD_TIME` or `SPREAD_HELD_TIME` of them is left, or one. Small ones are never
-    /// dropped for it.
-    fn trim_held(&mut self, now: Instant) {
+    /// While limits hold uploads: drops bulk packets of each kind when more than
+    /// `UPLOAD_HELD_TIME` or `SPREAD_HELD_TIME` of them stay. One may always wait, and small ones
+    /// are never dropped for it. `new`: the packet that just came, if it is bulk: its kind (as in
+    /// `held`) and its bytes.
+    fn trim_held(&mut self, new: (bool, usize), now: Instant) {
         let at = now.into_std();
         let active = self.active_index().map(|i| self.paths[i].id);
         let plain = active.filter(|&id| self.scheduler.limit_binds(id, at));
@@ -1774,9 +1782,22 @@ impl<N: Net> Client<N> {
         let spread_time = if one_path { UPLOAD_HELD_TIME } else { SPREAD_HELD_TIME };
         let bonded = self.scheduler.bonded_limit_bps(at);
         for (spread, limit, time) in [(false, plain, UPLOAD_HELD_TIME), (true, bonded, spread_time)] {
-            let Some(limit) = limit else { continue };
-            let most = (limit as f64 / 8.0 * time.as_secs_f64()).max(MAX_INNER as f64);
-            while *self.held(spread) as f64 > most {
+            let waiting = *self.held(spread);
+            let backlog = if spread { &mut self.backlog_spread } else { &mut self.backlog_plain };
+            let Some(limit) = limit else {
+                *backlog = HeldQueue::default();
+                continue;
+            };
+            let new = if new.0 == spread { new.1 } else { 0 };
+            let allowed = (limit as f64 / 8.0 * time.as_secs_f64()) as usize;
+            let most = waiting - backlog.excess(waiting, new, limit, allowed, at);
+            if waiting > 0 {
+                let bonding = spread && !self.bonding_ids.is_empty();
+                for &id in if bonding { &self.bonding_ids } else { active.as_slice() } {
+                    self.scheduler.note_held(id, waiting > new);
+                }
+            }
+            while *self.held(spread) > most.max(MAX_INNER) {
                 let dropped = if spread && !one_path {
                     self.scheduler.drop_newest_bonded()
                 } else {

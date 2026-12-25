@@ -17,7 +17,8 @@ The numbers are from simulations and models of internet lines, not from a live l
 - **Video calls, streams and cloud games through the tunnel survive a short delay.** With *priority*
   on (the default), one short delay on the line could make 0.8 drop half or more of the packets that
   came to the PC, and it did not recover while the call or stream ran. Small packets, such as voice,
-  and listed games were not hit. The fix is in the server, so update it.
+  and listed games were not hit. The fix is in the server, so update it. Calls in a browser may not
+  go through the tunnel at all: see the last point of *What is not better*.
 - **Bonding no longer waits for lost packets.** One packet lost on one line held up all bonded
   traffic for up to 0.1 s. Now LinkFuse sees that it is lost, and goes on.
 - **A game's old connection no longer holds its route.** Many games keep a connection to their
@@ -63,6 +64,11 @@ The numbers are from simulations and models of internet lines, not from a live l
 - **A full upload and a full download at the same time** still raise your ping, as in 0.8.2, when the
   server is a small shared VM. Live, on a VM with 2 OCPUs, a ping of 20 ms went to between 30 and 75 ms.
   With only one of the two it stayed at 20 ms.
+- **Video calls in a browser can go around LinkFuse.** The code behind it is older than 0.9, but we found it only now.
+  In a live test, a call in Chrome used the phone directly while the home line was fine, and without the
+  phone the home line. The tunnel, the daily cap and *Backup only* don't hold for such a call, and its
+  data isn't counted. Unplug the phone before a video call if its data matters. See
+  [the guide](https://github.com/Zettoch/linkfuse/blob/master/docs/guide.md#apps-that-go-around-linkfuse).
 
 ## 0.8.3 (2026-12-25)
 

@@ -117,6 +117,19 @@ off and on again. Proxy mode changes nothing. It only warns you.
 | **Route** | IPv6 goes through LinkFuse, over the links that have it. |
 | **Pass** | IPv6 bypasses LinkFuse: no sharing and no caps for it. |
 
+### Apps that go around LinkFuse
+
+An app can choose a connection by itself, and its data then leaves without passing LinkFuse. Browsers
+can do this in video calls. We saw it with Chrome, which used the phone while the home line was
+fine, and the home line once the phone was unplugged. For such data:
+
+- The daily cap, *Backup only* and *Block* for IPv6 don't hold, and LinkFuse doesn't count it.
+- It doesn't go through the tunnel, so the call gets no failover from it and the site sees that
+  connection's own address.
+
+To keep a video call off your mobile data, unplug the phone or turn off its USB tethering first. We
+plan to close this gap after 0.9.
+
 ## Mobile data
 
 Give the phone a daily cap under *Settings → Daily data caps*. LinkFuse points out connections
@@ -131,7 +144,8 @@ then decides when connections with a cap are used:
 
 - Upload and download both count, per calendar day. At the cap, a link gets no new connections
   unless every other link is down. Open connections finish, so the total can go a little over.
-- Only traffic that LinkFuse carries is counted. Its own checks add a few MB a day.
+- Only traffic that LinkFuse carries is counted. Its own checks add a few MB a day. Some apps, such as
+  browsers in a video call, can use the phone [without passing LinkFuse](#apps-that-go-around-linkfuse).
 - When Windows gives the phone a new name on another USB port, the cap and the history move with
   it, if it is clear which phone it is.
 - In proxy mode, Windows itself may still send other apps over the phone. LinkFuse can't count

@@ -663,8 +663,8 @@ async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
             }
         }
         let failed = down.take(&mut incoming, |buf| reader.give_back(buf));
-        down.pick();
-        down.trim_held(|buf| reader.give_back(buf));
+        let picked = down.pick();
+        down.trim_held(picked, |buf| reader.give_back(buf));
         idle = down.chunk.is_empty();
         if !idle {
             down.seal_chunk(|to, datagram| socket.queue(to, datagram));
@@ -2532,16 +2532,16 @@ impl Download {
     /// longer), and never so many that the reader lacks the buffers for its next read
     /// (`MAX_READ_BATCH`), or an interactive packet would wait behind them in the device. The
     /// oldest bulk goes first, as from a full queue; its buffer goes back with `give_back`. Call
-    /// it after `pick`.
-    fn trim_held(&mut self, mut give_back: impl FnMut(Vec<u8>)) {
+    /// it after `pick`, with the time it returned: by a later one the next packet might go
+    /// already, and a queue that stands would count as empty.
+    fn trim_held(&mut self, picked: Option<Instant>, mut give_back: impl FnMut(Vec<u8>)) {
         let new = std::mem::take(&mut self.new_bulk);
-        let path = self.limited();
-        let Some((path, limit)) = path.and_then(|p| Some((p, self.sched.limit_bps(p)?))) else {
+        let limit = self.limited().and_then(|p| Some((p, self.sched.limit_bps(p)?)));
+        let (Some((path, limit)), Some(now)) = (limit, picked) else {
             self.backlog = HeldQueue::default();
             return;
         };
         let mut dropped = 0usize;
-        let now = (self.clock)();
         // Held interactive packets are bounded even when no bulk waits. Ones that the limit does
         // not hold go out in the next rounds: none of them is dropped.
         let urgent_held = self
@@ -2710,7 +2710,10 @@ impl Download {
     /// With a limit on the return path (`limited`), a device packet goes only when the limit
     /// allows it, and counts against it. While that path has no limit in force, the packets go
     /// as without limits and the round's bytes count once, at its end.
-    fn pick(&mut self) {
+    ///
+    /// Returns the time it went by, for `trim_held`. `None`: there was no need to know it, as
+    /// no limit is on and the scheduler is empty.
+    fn pick(&mut self) -> Option<Instant> {
         let mut datagrams = self.chunk.len();
         let limited = self.limited();
         let now = (limited.is_some() || self.scheduled > 0).then(|| (self.clock)());
@@ -2742,12 +2745,12 @@ impl Download {
         {
             self.sched.charge_plain(path, unpaced, packets, now);
         }
-        let Some(now) = now.filter(|_| self.scheduled > 0) else {
-            return;
+        let Some(at) = now.filter(|_| self.scheduled > 0) else {
+            return now;
         };
         // Room for a packet that goes twice.
         while datagrams + 2 <= BATCH {
-            let Some((packet, flags, route)) = self.sched.dequeue(now) else {
+            let Some((packet, flags, route)) = self.sched.dequeue(at) else {
                 break;
             };
             self.scheduled -= 1;
@@ -2757,6 +2760,7 @@ impl Download {
             };
             self.chunk.push(Item::Scheduled(packet, flags, route));
         }
+        now
     }
 
     /// The next device packet that the limit of `path` lets go at `now`, counted against it:

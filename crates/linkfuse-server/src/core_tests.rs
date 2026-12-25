@@ -4082,8 +4082,8 @@ mod features {
         assert!(down.take(&mut incoming, drop).is_none());
         let mut sent = Vec::new();
         loop {
-            down.pick();
-            down.trim_held(drop);
+            let picked = down.pick();
+            down.trim_held(picked, drop);
             if down.chunk.is_empty() {
                 return sent;
             }
@@ -5330,6 +5330,39 @@ mod features {
         assert!(higher > limit, "{higher} after {limit}");
     }
 
+    /// The clock goes on within a round, as a real one does. At some 280 Mbit/s the next packet is
+    /// then often allowed just after `pick` looked: the queue still stands, and is cut to 64
+    /// packets.
+    #[test]
+    fn a_standing_queue_is_cut_when_the_clock_moves_within_a_round() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let mut total = 0;
+        for (from, rise_us) in [(0, 0), (100, 10_000), (200, 10_000)] {
+            plain_interval(&mut b, &mut link, &mut down, &mut total, from, rise_us);
+        }
+        let limit = down.sched.limit_bps(0).expect("a limit");
+        // Each look at the clock takes 5 us. A packet at the limit takes 40.
+        let base = b.now();
+        let us = Arc::new(AtomicU64::new(0));
+        let shown = us.clone();
+        down.clock = Arc::new(move || base + Duration::from_micros(shown.fetch_add(5, Ordering::SeqCst)));
+        // A long queue, and then just what the limit lets go.
+        burst_now(&mut down, 350);
+        let (mut owed, mut waiting) = (0, Vec::new());
+        for t in 1..=300 {
+            us.fetch_max(t * 1_000, Ordering::SeqCst);
+            owed += limit / 8_000;
+            burst_now(&mut down, (owed / 1_400) as usize);
+            owed %= 1_400;
+            waiting.push(down.bulk.len());
+        }
+        assert!(waiting[..50].iter().all(|&n| n > 150), "a burst may wait: {waiting:?}");
+        assert!(waiting[150..].iter().all(|&n| n <= HELD_BULK + 30), "{waiting:?}");
+    }
+
     /// A call, a stream or a cloud game to the client: `mbit` in packets of 1,200 bytes, in bursts
     /// each `every` ms, on a line that is far from full. The client reports each 100 ms; in the
     /// first three reports the delay rose by `rise_us`. Returns the packets that were lost in the
@@ -5443,13 +5476,13 @@ mod features {
         let mut given_back = 0;
         // Within the interactive share: they may go now.
         assert!(down.ready());
-        down.trim_held(|_| given_back += 1);
+        down.trim_held(Some(b.now()), |_| given_back += 1);
         assert_eq!((down.urgent.len(), given_back), (HELD_MAX + 40, 0));
         // The share is used up (more than 100 ms at the limit): now the limit holds them.
         let now = b.now();
         down.sched.charge_plain(0, 8_000_000, 1, now);
         assert!(!down.ready());
-        down.trim_held(|_| given_back += 1);
+        down.trim_held(Some(now), |_| given_back += 1);
         assert_eq!((down.urgent.len(), given_back), (HELD_MAX, 40));
     }
 

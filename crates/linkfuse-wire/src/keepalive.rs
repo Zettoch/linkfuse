@@ -10,8 +10,12 @@
 //! offset stays the same, so how much that difference grows over the lowest of the last 10 s
 //! is how much the download's queue grew: an upload's queue does not count, as it would in
 //! the round trip.
+//!
+//! From 0.9 the server also reads the PC's stamp, with `PRIORITY` and `TIMED`: in the same way it
+//! measures how much the upload's queue grew, and tells the PC in its reports. So that stamp is
+//! not free to change: it is the send time in nanoseconds, on one clock that does not start over.
 
-/// The PC's keep-alive payload: its send time, big-endian.
+/// The PC's keep-alive payload: its send time in nanoseconds, big-endian.
 pub const STAMP_LEN: usize = 8;
 
 /// The server's answer with its own stamp: the PC's stamp, then the server's send time in

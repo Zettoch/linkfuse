@@ -42,6 +42,10 @@ and to the PC), and on arm64 uses the fast NEON code for the encryption. Under f
 both cores of a 2-OCPU VM from other programs on it. With *All except listed*, list the apps or
 sites of large downloads in LinkFuse: they go direct, at full speed.
 
+A full upload and a full download **at the same time** can be too much for such a VM. Packets then wait
+before the server reads them, and your ping rises. Live, with versions 0.8.2 and 0.9, a ping of 20 ms
+went to 30 to 75 ms, and in one run to 136. With only one of the two it stayed at 20 ms.
+
 ## Other servers
 
 - **Any Linux VPS** works if it has KVM (or another full virtual machine, so it can make a TUN

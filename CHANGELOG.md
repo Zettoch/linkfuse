@@ -10,7 +10,7 @@ first, then the PC.** A 0.9 PC and a 0.8 server work together, and the other way
 this needs 0.9 on both. Of the fixes below, the first is in the server alone and the last two are in
 the PC alone. The second is in both: in the PC for downloads, in the server for uploads.
 
-The numbers are from simulations and models of internet lines, not from a live line.
+The numbers are from simulations and models of internet lines, not from a live line, unless it says so.
 
 ### Fixed
 
@@ -60,6 +60,9 @@ The numbers are from simulations and models of internet lines, not from a live l
   20 Mbit/s with 8 downloads, a call of 2.9 Mbit/s lost 5 to 7 % of its packets (0.8: about 4 %,
   *priority* off: about 2.5 %). The slowest 5 % of its packets took 51 ms or more one way (0.8: 35 ms,
   *priority* off: 106 ms). Small voice packets and listed games are not hit.
+- **A full upload and a full download at the same time** still raise your ping, as in 0.8.2, when the
+  server is a small shared VM. Live, on a VM with 2 OCPUs, a ping of 20 ms went to between 30 and 75 ms.
+  With only one of the two it stayed at 20 ms.
 
 ## 0.8.3 (2026-12-25)
 

@@ -1,17 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 (Unreleased)
+
+Video calls no longer use your phone's data behind LinkFuse's back. Only the PC needs the update: the
+server is the same as in 0.9.0.
 
 ### Fixed
 
 - **Apps can't go around LinkFuse any more** in whole-system mode. Some apps pick a connection
   themselves, such as browsers in video calls. Such a call used the phone although the home line was
   fine, and the daily cap, *Backup only*, the tunnel and the usage count didn't hold for it. Windows now
-  refuses these connections, and the app goes through LinkFuse. Nothing of it stays when LinkFuse stops.
+  refuses these connections, and the app goes through LinkFuse. Nothing of it stays when LinkFuse stops
+  or crashes.
 - **If another VPN stops working with this,** add its program under *Settings → Traffic → Programs that
   may go around it*, or turn off *Keep every app on LinkFuse*. In `linkfuse.toml` these are
   `keep_apps_inside` and `outside_apps` under `[system]`. See
   [the guide](https://github.com/Zettoch/linkfuse/blob/master/docs/guide.md#apps-that-go-around-linkfuse).
+
+Tried with video calls in Chrome on one PC with a home line and a phone. Not tried yet: Edge, Firefox,
+and other VPNs next to LinkFuse.
 
 ## 0.9.0 (2026-12-25)
 

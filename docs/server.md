@@ -78,14 +78,14 @@ went to 30 to 75 ms, and in one run to 136. With only one of the two it stayed a
 
    **A. From a download** (no Rust needed; Ubuntu 22.04 or newer). Take the package for the VM's
    processor from the [Releases](https://github.com/Zettoch/linkfuse/releases) page: `uname -m`
-   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.9.0 on ARM:
+   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.9.1 on ARM:
 
    ```bash
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.0/linkfuse-server-0.9.0-linux-aarch64.tar.gz
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.0/SHA256SUMS
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.1/linkfuse-server-0.9.1-linux-aarch64.tar.gz
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.1/SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS &&
-       tar -xzf linkfuse-server-0.9.0-linux-aarch64.tar.gz &&
-       cd linkfuse-server-0.9.0-linux-aarch64 &&
+       tar -xzf linkfuse-server-0.9.1-linux-aarch64.tar.gz &&
+       cd linkfuse-server-0.9.1-linux-aarch64 &&
        sudo bash server-install.sh
    ```
 

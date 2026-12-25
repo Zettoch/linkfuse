@@ -2,14 +2,15 @@
 
 ## 0.9.0 (Unreleased)
 
-Calls and streams through the tunnel no longer break up after a short delay, the ping stays low
-during a big upload too, and bonding makes better use of fast lines and of bad ones.
+Calls and streams through the tunnel no longer break up after a short delay, a big upload slows
+your ping less, and bonding makes better use of fast lines and of lines that lose packets.
 
 **[Update the server](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#update)
 first, then the PC.** A 0.9 PC and a 0.8 server work together, and the other way round, but most of
-this needs 0.9 on both. The first fix below is in the server alone.
+this needs 0.9 on both. Of the fixes below, the first is in the server alone and the last two are in
+the PC alone. The second is in both: in the PC for downloads, in the server for uploads.
 
-The numbers are from a simulation of internet lines, not from a live line.
+The numbers are from simulations and models of internet lines, not from a live line.
 
 ### Fixed
 
@@ -26,27 +27,35 @@ The numbers are from a simulation of internet lines, not from a live line.
 
 ### Changed
 
-- **A big upload slows your ping far less.** On a line of 20 Mbit/s, a full upload made a ping 83 ms
-  slower. Now it is about 10 ms. Big downloads already had this. It needs *priority* on, and 0.9 on
-  both the PC and the server.
+- **A big upload slows your ping less.** On a steady line of 20 Mbit/s, a full upload made a ping
+  83 ms slower. Now it is about 10 ms. Big downloads already had this. It needs *priority* on, and
+  0.9 on both the PC and the server. On a line with much jitter (weak Wi-Fi, mobile data) this slowly
+  stops working during a long upload, as it already did for downloads.
 - **Bonding adds more on a fast home line.** With a line of 310 Mbit/s and a second one of 50 without
   a daily cap, 8 downloads at once got about 41 Mbit/s more than the fast line alone (0.8: 32). This
   and the next point are for downloads, and also need *priority* on and 0.9 on both.
 - **Bonding works on a line that loses packets.** With two lines of 20 Mbit/s, one of which lost 2 %
   of its packets at random, 16 downloads got 35.6 Mbit/s together (0.8: 18.9).
-- **A phone with a daily cap is checked less often** while bonding is on and the phone carries
-  nothing: once a second instead of ten times. That is about 0.5 MB an hour instead of 5.
+- **A phone with a daily cap is checked less often** while bonded data flows and the phone carries
+  none of it: once a second instead of ten times. That is about 0.5 MB for each such hour instead
+  of 5.
 
 ### What is not better
 
 - **A bad home line with a phone that has a daily cap** is about a third slower than in 0.8: 29.5
-  against 43.8 Mbit/s, on a line of 50 that lost 2 % of its packets. That is close to the home line
-  alone. 0.8 was faster because it used much of the phone's data.
+  against 43.8 Mbit/s with 8 downloads, on a line of 50 that lost 2 % of its packets. That is close
+  to the home line alone. 0.8 was faster because it used much of the phone's data.
 - **Several downloads at once over a fast line that loses a few packets, plus a phone,** are still
   slower than over the fast line alone: 106 against about 177 Mbit/s with 8 downloads and 0.1 % loss.
   0.8 got 91.
-- **An upload in bursts, such as your own video in a call,** can lose up to about 3 % of its packets
-  on a line whose delay jumps by 20 ms. With *priority* off it loses none.
+- **Web pages while another device fills the home line** took about 7 to 9 % longer than in 0.8, close
+  to what the test can tell apart. That was on a home line of 30 Mbit/s, bonded with a phone that has
+  a daily cap: a page of 2 MB took about 1.3 s instead of 1.2.
+- **An upload in bursts, such as your own video in a call,** can lose a few percent of its packets on
+  a line whose delay jumps by up to 20 ms: about 3 % on average in the worst case of a model, and up
+  to about 6 % in a single run. This happens only with 0.9 on both. With *priority* off it loses none.
+- **One upload to a place very far away** (a round trip of about 180 ms) is slower with *priority* on:
+  73 to 83 % of its speed with *priority* off, in a model.
 - **A video call next to a big download with many connections** loses more than before. On a line of
   20 Mbit/s with 8 downloads, a call of 2.9 Mbit/s lost 5 to 7 % of its packets (0.8: about 4 %,
   *priority* off: about 2.5 %). The slowest 5 % of its packets took 51 ms or more one way (0.8: 35 ms,

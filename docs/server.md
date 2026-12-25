@@ -28,10 +28,11 @@ systemd, nftables and iptables should work too.
 
 The tunnel can be slower than a very fast home line. What an A1 VM with 2 OCPUs can do:
 
-- **Live**, it sent downloads at about 320 Mbit/s (version 0.8.2). That filled the home line of the
-  test, so the VM was not the limit. In tests of version 0.7, uploads reached about 95 Mbit/s.
-- **LinkFuse's own code** is far from its limit: on that VM, without a network, it did 1,949 Mbit/s
-  down and 1,517 up.
+- **Live**, it sent about 320 Mbit/s to the PC (version 0.8.2), the tunnel's own overhead included.
+  That is about 300 Mbit/s of downloads, and it filled the home line of the test, so the VM was not
+  the limit. In tests of version 0.7, uploads reached about 95 to 100 Mbit/s.
+- **LinkFuse's own code** is far from its limit: on that VM, without a network, version 0.8.2 did
+  1,949 Mbit/s down and 1,517 up.
 - **The limit is Linux's own network work** for each packet, and the CPU, which is shared with other
   VMs. From the load at 320 Mbit/s we worked out about 490 to 540 Mbit/s. We have **not measured
   that live**.

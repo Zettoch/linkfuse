@@ -199,10 +199,10 @@ what is new in 0.9 needs 0.9 on both the PC and the server.
 - It suits downloads and uploads better than calls: packets may wait up to 0.1 s for each other.
   For calls, choose *Only listed apps*. Listed games are never bonded.
 - **Fast lines, and lines that lose packets.** From 0.9, downloads go over each line at the speed it
-  really delivers (with [traffic priority](#traffic-priority) on). In our simulation, a second line
-  of 50 Mbit/s without a cap added about 41 to a line of 310, and a line that lost 2 % of its packets
-  still carried most of its speed. Uploads are shared as in 0.8: a line that loses 1 % or more of
-  its packets carries little of them.
+  really delivers (with [traffic priority](#traffic-priority) on). In our simulation, with
+  8 downloads at once, a second line of 50 Mbit/s without a cap added about 41 Mbit/s to a line of
+  310. With 16 downloads, a line that lost 2 % of its packets still carried most of its speed. Uploads
+  are shared as in 0.8: a line that loses 1 % or more of its packets carries little of them.
 - **When it doesn't help.** A phone with a cap adds little to a fast home line. On a bad home line,
   such a phone mostly stays unused, and you get about the speed of the home line alone. Several
   downloads at once over a fast line that loses a few packets can be slower than without bonding:

@@ -20,7 +20,7 @@ How to use LinkFuse, and what it does on your PC. For a first look, see the
 In PowerShell, in the folder with the download:
 
 ```powershell
-Get-FileHash linkfuse-0.8.3-windows-x64.zip
+Get-FileHash linkfuse-0.9.0-windows-x64.zip
 ```
 
 The hash must be the one for that file in `SHA256SUMS` on the release page (upper or lower case
@@ -28,7 +28,7 @@ doesn't matter). With the [GitHub CLI](https://cli.github.com), signed in to any
 you can also check that GitHub built the file from this repository:
 
 ```powershell
-gh attestation verify linkfuse-0.8.3-windows-x64.zip --repo Zettoch/linkfuse
+gh attestation verify linkfuse-0.9.0-windows-x64.zip --repo Zettoch/linkfuse
 ```
 
 **What Windows may say.** LinkFuse has no code signature yet. SmartScreen may say *Windows

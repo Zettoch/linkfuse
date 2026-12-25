@@ -23,7 +23,7 @@ pub use tunnel::{TunnelChange, TunnelStatus};
 
 use anyhow::{Context, Result, bail};
 use linkfuse_core::backup::{BackupEpisode, BackupEvent};
-use linkfuse_core::config::Ipv6Mode;
+use linkfuse_core::config::{Ipv6Mode, SystemConfig};
 use linkfuse_core::{CapMove, Config, LinkSnapshot, LinkTable, clock, health, publicip, rates, usage};
 use linkfuse_proxy::{Protocol, ProxyCtx, bind_and_spawn};
 use linkfuse_tun::strong_host::{self, HostNotes, Notice, StrongHost};
@@ -166,6 +166,8 @@ pub struct Engine {
     tunnel: tunnel::TunnelPart,
     /// What to tell the user about the adapters' settings (see [`EngineStatus::host_notice`]).
     host_notice: Notice,
+    /// The same about apps that can go around LinkFuse.
+    inside_notice: Notice,
     #[cfg(windows)]
     system_mode: Option<linkfuse_tun::SystemMode>,
 }
@@ -185,7 +187,8 @@ pub struct EngineStatus {
     /// has which cap isn't clear: what to tell the user.
     pub cap_unclear: Option<String>,
     /// An adapter has (or had, before whole-system mode turned it off) a Windows setting that sends
-    /// connections out over the wrong adapter: what to tell the user.
+    /// connections out over the wrong adapter, or apps can go around LinkFuse although they
+    /// shouldn't: what to tell the user.
     pub host_notice: Option<String>,
     /// Data use of this month's finished days, per connection name, from the history file
     /// (today's use is in `links`). Names are spelled as in the history file, which may differ in
@@ -279,6 +282,7 @@ impl Engine {
             tasks: Vec::new(),
             tunnel: tunnel::TunnelPart::default(),
             host_notice: Notice::default(),
+            inside_notice: Notice::default(),
             #[cfg(windows)]
             system_mode: None,
         };
@@ -341,6 +345,7 @@ impl Engine {
             match linkfuse_tun::start(Arc::clone(&table), setup, host_notes).await {
                 Ok(s) => {
                     engine.host_notice = s.host_notice();
+                    engine.inside_notice = s.inside_notice();
                     // No slot when whole-system mode refused the tunnel (warned; kept, so a live
                     // edit doesn't restart for nothing). The key path and the record also
                     // without it: a live pairing checks both before asking for a restart.
@@ -400,7 +405,7 @@ impl Engine {
             links,
             game_link: self.table.game_link(),
             cap_unclear: self.table.cap_unclear(),
-            host_notice: self.host_notice.get(),
+            host_notice: self.host_notice(),
             month_saved,
             backup: self.table.backup_episode(),
             tunnel: self.tunnel.status(&self.tracker, self.config.tunnel.server),
@@ -426,7 +431,22 @@ impl Engine {
     }
     /// See [`EngineStatus::host_notice`].
     pub fn host_notice(&self) -> Option<String> {
-        self.host_notice.get()
+        joined([self.host_notice.get(), self.inside_notice.get()])
+    }
+    /// `system.keep_apps_inside` and `system.outside_apps`, applied at once in whole-system mode;
+    /// in proxy mode only kept. Checked as the settings file checks them: `Err` says what is
+    /// wrong, and then nothing changes. Returns when Windows' filters have changed.
+    pub async fn set_keep_inside(&mut self, on: bool, apps: &[String]) -> Result<(), String> {
+        let wanted = SystemConfig { keep_apps_inside: on, outside_apps: apps.to_vec(), ..self.config.system.clone() };
+        self.config.system = wanted.normalized()?;
+        #[cfg(windows)]
+        if let Some(keep) = self.system_mode.as_ref().map(linkfuse_tun::SystemMode::keep_inside) {
+            let choice = (&self.config.system).into();
+            // Off the runtime's threads: another program may hold up a change of the filters.
+            let change = tokio::task::spawn_blocking(move || linkfuse_tun::keep_inside::set_choice(&keep, choice));
+            change.await.map_err(|e| format!("changing which apps may go around LinkFuse failed: {e}"))?;
+        }
+        Ok(())
     }
     /// Where the config came from (a path, or "built-in defaults").
     pub fn source(&self) -> &str {
@@ -520,6 +540,7 @@ impl Engine {
             tasks: Vec::new(),
             tunnel: tunnel::TunnelPart::default(),
             host_notice: Notice::default(),
+            inside_notice: Notice::default(),
             #[cfg(windows)]
             system_mode: None,
         }
@@ -530,6 +551,12 @@ impl Engine {
     fn add_failing_task(&mut self) {
         self.tasks.push(("a test task", tokio::spawn(async { panic!("a test task failed on purpose") })));
     }
+}
+
+/// What there is to tell the user, in one text.
+fn joined(notices: [Option<String>; 2]) -> Option<String> {
+    let texts: Vec<String> = notices.into_iter().flatten().collect();
+    (!texts.is_empty()).then(|| texts.join(" "))
 }
 
 /// How long after an automatic restart a second failure stops LinkFuse instead of restarting it
@@ -698,6 +725,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[test]
+    fn two_notices_show_together() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(joined([None, None]), None);
+        assert_eq!(joined([some("One."), None]), some("One."));
+        assert_eq!(joined([None, some("Two.")]), some("Two."));
+        assert_eq!(joined([some("One."), some("Two.")]), some("One. Two."));
+    }
+
+    #[tokio::test]
+    async fn set_keep_inside_checks_the_list() {
+        let table = Arc::new(LinkTable::new(Config::default()));
+        let mut e = Engine::bare(table, usage::Tracker::new(clock::today(), None, None));
+        let vpn = r"C:\VPN\vpn.exe";
+        assert_eq!(e.set_keep_inside(false, &["C:/VPN/vpn.exe".into(), vpn.into()]).await, Ok(()));
+        assert_eq!((e.config().system.keep_apps_inside, e.config().system.outside_apps.as_slice()), (false, &[vpn.to_string()][..]));
+        let why = e.set_keep_inside(true, &["vpn.exe".into()]).await.expect_err("refused");
+        assert!(why.contains("system.outside_apps"), "{why}");
+        assert_eq!((e.config().system.keep_apps_inside, e.config().system.outside_apps.len()), (false, 1), "nothing changed");
     }
 
     #[test]

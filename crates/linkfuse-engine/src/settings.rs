@@ -1,6 +1,7 @@
 //! Changing the settings the GUI controls, in `linkfuse.toml`, without disturbing anything else.
 //!
-//! Only these keys are touched: `system.ipv6`, `game.enabled`, `links.auto_weights`,
+//! Only these keys are touched: `system.ipv6`, `system.keep_apps_inside`, `system.outside_apps`,
+//! `game.enabled`, `links.auto_weights`,
 //! `links.data_saver`, `links.exclude`, `notifications.enabled`, the entries of
 //! `[links.data_caps]`, `tunnel.mode`, `tunnel.server`, `tunnel.server_key`, `tunnel.apps`,
 //! `tunnel.domains` and `tunnel.priority`, and the keys of `[bonding]` and `[games]` (0.8).
@@ -31,6 +32,10 @@ const TUNNEL_COMMENT: &str = "\n# Encrypted tunnel to your own server (whole-sys
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub ipv6: Ipv6Mode,
+    /// Apps can't go around LinkFuse (`system.keep_apps_inside`).
+    pub keep_apps_inside: bool,
+    /// Programs that may go around it, as full paths (`system.outside_apps`).
+    pub outside_apps: Vec<String>,
     pub game_enabled: bool,
     pub auto_weights: bool,
     /// When links with a daily cap are used (`links.data_saver`).
@@ -63,6 +68,8 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             ipv6: cfg.system.ipv6,
+            keep_apps_inside: cfg.system.keep_apps_inside,
+            outside_apps: cfg.system.outside_apps.clone(),
             game_enabled: cfg.game.enabled,
             auto_weights: cfg.links.auto_weights,
             data_saver: cfg.links.data_saver,
@@ -298,6 +305,12 @@ fn apply_lf(original: &str, s: &Settings) -> Result<String> {
     if changed(&|c| c.ipv6 == s.ipv6) {
         set_root_value(root, "system", "ipv6", ipv6_text(s.ipv6).into())?;
     }
+    if changed(&|c| c.keep_apps_inside == s.keep_apps_inside) {
+        set_root_value(root, "system", "keep_apps_inside", s.keep_apps_inside.into())?;
+    }
+    if changed(&|c| c.outside_apps == s.outside_apps) {
+        set_root_value(root, "system", "outside_apps", Value::Array(string_list(&s.outside_apps)))?;
+    }
     if changed(&|c| c.game_enabled == s.game_enabled) {
         set_root_value(root, "game", "enabled", s.game_enabled.into())?;
     }
@@ -345,8 +358,8 @@ fn apply_lf(original: &str, s: &Settings) -> Result<String> {
 /// Lists longer than this are written one entry per line.
 const ONE_LINE_LIST_MAX: usize = 3;
 
-/// A `[tunnel]` list as a TOML array: on one line when short, else one entry per line.
-fn tunnel_list(entries: &[String]) -> Array {
+/// A list as a TOML array: on one line when short, else one entry per line.
+fn string_list(entries: &[String]) -> Array {
     let mut a: Array = entries.iter().map(String::as_str).collect();
     if entries.len() > ONE_LINE_LIST_MAX {
         for v in a.iter_mut() {
@@ -363,7 +376,7 @@ fn tunnel_list(entries: &[String]) -> Array {
 /// table and new keys get a short comment.
 fn apply_tunnel(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings>) -> Result<()> {
     let changed = |f: &dyn Fn(&Settings) -> bool| current.is_none_or(|c| !f(c));
-    let list = |v: &[String]| Some(Value::Array(tunnel_list(v)));
+    let list = |v: &[String]| Some(Value::Array(string_list(v)));
     // (key, new value or `None` to remove it, comment for a new key)
     let mut edits: Vec<(&str, Option<Value>, &str)> = Vec::new();
     if changed(&|c| c.tunnel_mode == s.tunnel_mode) {
@@ -412,11 +425,11 @@ fn apply_bonding(root: &mut dyn TableLike, s: &Settings, current: Option<&Settin
         edits.push(("scope", Some(b.scope.as_str().into()), comment));
     }
     if changed(&|o| o.apps == b.apps) {
-        edits.push(("apps", Some(Value::Array(tunnel_list(&b.apps))), "# Programs bonded with scope = \"listed\"."));
+        edits.push(("apps", Some(Value::Array(string_list(&b.apps))), "# Programs bonded with scope = \"listed\"."));
     }
     if changed(&|o| o.capped_links == b.capped_links) {
         let comment = "# Connections with a daily cap that may carry bonded traffic and second copies, by name.";
-        edits.push(("capped_links", Some(Value::Array(tunnel_list(&b.capped_links))), comment));
+        edits.push(("capped_links", Some(Value::Array(string_list(&b.capped_links))), comment));
     }
     apply_table(root, "bonding", BONDING_COMMENT, edits)
 }
@@ -437,7 +450,7 @@ fn apply_games(root: &mut dyn TableLike, s: &Settings, current: Option<&Settings
     apply_table(root, "games", GAMES_COMMENT, edits)
 }
 
-/// `games.apps` as a TOML array of inline tables, laid out like [`tunnel_list`].
+/// `games.apps` as a TOML array of inline tables, laid out like [`string_list`].
 fn games_list(games: &[GameEntry]) -> Array {
     let mut a = Array::new();
     for g in games {
@@ -542,6 +555,8 @@ fn merge_changes(file: &Settings, loaded: &Settings, s: &Settings) -> Settings {
     }
     Settings {
         ipv6: pick(&file.ipv6, &loaded.ipv6, &s.ipv6),
+        keep_apps_inside: pick(&file.keep_apps_inside, &loaded.keep_apps_inside, &s.keep_apps_inside),
+        outside_apps: pick(&file.outside_apps, &loaded.outside_apps, &s.outside_apps),
         game_enabled: pick(&file.game_enabled, &loaded.game_enabled, &s.game_enabled),
         auto_weights: pick(&file.auto_weights, &loaded.auto_weights, &s.auto_weights),
         data_saver: pick(&file.data_saver, &loaded.data_saver, &s.data_saver),
@@ -624,6 +639,8 @@ mod tests {
     fn wanted() -> Settings {
         Settings {
             ipv6: Ipv6Mode::Route,
+            keep_apps_inside: true,
+            outside_apps: Vec::new(),
             game_enabled: false,
             auto_weights: false,
             data_saver: DataSaver::Off,
@@ -901,6 +918,31 @@ mod tests {
         assert_eq!(cfg.links.data_cap_bytes("Ethernet 3"), Some(2048 * 1024 * 1024));
         assert!(out.contains("\"Ethernet 3\" = 2048"));
         assert_eq!(cfg.links.data_cap_bytes("Wi-Fi"), Some(500 * 1024 * 1024));
+    }
+
+    #[test]
+    fn keep_apps_inside_is_written_only_when_changed() {
+        let file = "[system]\n# mine\nipv6 = \"pass\" # why\noutside_apps = ['C:\\VPN\\vpn.exe'] # my VPN\n";
+        let loaded = Settings::from_config(&Config::from_toml(file).expect("valid"));
+        assert!(loaded.keep_apps_inside);
+        assert_eq!(loaded.outside_apps, [r"C:\VPN\vpn.exe"]);
+        assert_eq!(apply(file, &loaded).expect("apply"), file);
+
+        let mut s = loaded.clone();
+        s.keep_apps_inside = false;
+        s.outside_apps.push(r"D:\Ünï\b.exe".into());
+        let out = apply(file, &s).expect("apply");
+        assert!(out.starts_with("[system]\n# mine\nipv6 = \"pass\" # why\n") && out.contains("# my VPN"), "{out}");
+        assert_eq!(Settings::from_config(&Config::from_toml(&out).expect("valid")), s, "round trip");
+
+        // Saving another setting keeps a list that was edited outside the window meanwhile.
+        let mut form = loaded.clone();
+        form.game_enabled = !form.game_enabled;
+        let merged = merge_changes(&s, &loaded, &form);
+        assert_eq!((merged.keep_apps_inside, &merged.outside_apps), (false, &s.outside_apps));
+        // And the form's own change wins.
+        form.outside_apps.clear();
+        assert!(merge_changes(&s, &loaded, &form).outside_apps.is_empty());
     }
 
     #[test]

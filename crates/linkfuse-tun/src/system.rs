@@ -176,9 +176,15 @@ impl SystemMode {
     }
 
     /// The filters that keep apps on LinkFuse, for a change of the settings while it runs
-    /// ([`KeepInside::set_choice`]) and for what to tell the user ([`KeepInside::notice`]).
+    /// ([`keep_inside::set_choice`]).
     pub fn keep_inside(&self) -> Arc<Mutex<KeepInside>> {
         Arc::clone(&self.keep_inside)
+    }
+
+    /// Why apps can go around LinkFuse although they shouldn't, if they can; it follows later
+    /// changes.
+    pub fn inside_notice(&self) -> Notice {
+        keep_inside::lock(&self.keep_inside).notice()
     }
 
     /// The listed games of the live flows and the addresses they talk to, from the splitter

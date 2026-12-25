@@ -370,6 +370,11 @@ pub fn check_now(table: &LinkTable, keep: &Mutex<KeepInside>) {
     }
 }
 
+/// The settings changed (see [`KeepInside::set_choice`]). Blocks like [`check_now`].
+pub fn set_choice(keep: &Mutex<KeepInside>, choice: Choice) {
+    lock(keep).set_choice(choice, Instant::now());
+}
+
 /// Checks every [`CHECK_EVERY`], the first time after that long.
 pub async fn watch(table: Arc<LinkTable>, keep: Arc<Mutex<KeepInside>>) {
     loop {

@@ -85,7 +85,7 @@ impl SettingsForm {
 }
 
 /// Whether going from `saved` to `edit` needs a running LinkFuse to restart (notifications, the
-/// tunnel's settings, bonding and games apply at once; everything else is read at start).
+/// tunnel's settings, bonding, games and keeping apps on LinkFuse apply at once; everything else is read at start).
 fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     let mut edit = edit.clone();
     edit.notifications = saved.notifications;
@@ -97,11 +97,13 @@ fn needs_restart(edit: &Settings, saved: &Settings) -> bool {
     edit.tunnel_priority = saved.tunnel_priority;
     edit.bonding.clone_from(&saved.bonding);
     edit.games.clone_from(&saved.games);
+    edit.keep_apps_inside = saved.keep_apps_inside;
+    edit.outside_apps.clone_from(&saved.outside_apps);
     edit != *saved
 }
 
-/// What the Settings screen says while the engine refuses bonding or games settings that were
-/// saved (see `Shared::apply_error`).
+/// What the Settings screen says while the engine refuses settings that were saved (see
+/// `Shared::refused`).
 fn apply_error_text(why: &str) -> String {
     format!("Saved, but not applied: {}", tunnel_card::sentence(why))
 }
@@ -114,11 +116,23 @@ fn shown_message(apply_error: bool, form: &SettingsForm) -> Option<(bool, String
     if apply_error && ok { form.pairing_message.clone().map(|m| (true, m)) } else { Some((ok, text)) }
 }
 
-/// The command that gives a running LinkFuse the bonding and games settings just read from the
-/// file, when it refused the ones before (`apply_error`): the file may have been fixed by hand.
+/// The commands that give a running LinkFuse the settings just read from the file, when it
+/// refused the ones before (`bonding_games`, `inside`): the file may have been fixed by hand.
 /// The error goes when they work.
-fn apply_again(apply_error: bool, cfg: &Config) -> Option<Command> {
-    apply_error.then(|| Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() })
+fn apply_again(bonding_games: bool, inside: bool, cfg: &Config) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if bonding_games {
+        commands.push(Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() });
+    }
+    if inside {
+        commands.push(keep_inside_command(cfg));
+    }
+    commands
+}
+
+/// The command for `system.keep_apps_inside` and `system.outside_apps` as the file has them.
+fn keep_inside_command(cfg: &Config) -> Command {
+    Command::SetKeepInside { on: cfg.system.keep_apps_inside, apps: cfg.system.outside_apps.clone() }
 }
 
 /// [`save_form_checked`] when every pairing has its record (for tests).
@@ -189,6 +203,10 @@ fn save_form_checked(
             if bonding_games {
                 commands.push(Command::SetBondingAndGames { bonding: cfg.bonding.clone(), games: cfg.games.clone() });
             }
+            let inside = |s: &Settings| (s.keep_apps_inside, s.outside_apps.clone());
+            if inside(&before) != inside(&form.saved) && !restarting {
+                commands.push(keep_inside_command(&cfg));
+            }
             match tunnel {
                 Some(tunnel_card::TunnelEdit::Rules) => commands.push(Command::SetTunnelRules(cfg.tunnel)),
                 Some(tunnel_card::TunnelEdit::Server) => commands.push(Command::RestartTunnel(cfg.tunnel)),
@@ -233,7 +251,7 @@ fn save_form_checked(
 }
 
 /// The Save message when text typed in the Apps or Sites field can't be added.
-const NOT_ADDED_TEXT: &str = "Not saved: what you typed under Tunnel can't be added. See the message under the field.";
+const NOT_ADDED_TEXT: &str = "Not saved: what you typed in a list can't be added. See the message under the field.";
 
 /// A pairing in the settings file that is not the one the window loaded.
 struct PairingChange {
@@ -687,8 +705,11 @@ impl LinkFuseApp {
         let (elevated, checking) = (self.user.elevated(), self.user.asking());
         match load_config(None) {
             Ok((cfg, source, _)) => {
-                let refused = lock(&self.shared).apply_error.is_some();
-                if let Some(command) = apply_again(refused, &cfg) {
+                let (bonding_games, inside) = {
+                    let s = lock(&self.shared);
+                    (s.apply_error.is_some(), s.inside_error.is_some())
+                };
+                for command in apply_again(bonding_games, inside, &cfg) {
                     let _ = self.commands.send(command);
                 }
                 let s = Settings::from_config(&cfg);
@@ -2534,6 +2555,31 @@ mod tests {
     }
 
     #[test]
+    fn keeping_apps_inside_applies_without_a_restart() {
+        let vpn = r"C:\VPN\vpn.exe".to_string();
+        let kept = |cmds: &[Command]| -> Vec<(bool, Vec<String>)> {
+            cmds.iter()
+                .filter_map(|c| if let Command::SetKeepInside { on, apps } = c { Some((*on, apps.clone())) } else { None })
+                .collect()
+        };
+        let changed = Settings { keep_apps_inside: false, outside_apps: vec![vpn.clone()], ..s() };
+        assert!(!needs_restart(&changed, &s()));
+
+        let (dir, path, mut f) = saved_form("keep-inside", s());
+        f.edit.outside_apps = vec!["c:/vpn/VPN.exe".into()];
+        let cmds = save_form(&mut f, Some(&path), false, Phase::Running, true);
+        assert_eq!(kept(&cmds), [(true, vec![r"c:\vpn\VPN.exe".to_string()])], "as the file has it");
+        assert_eq!(restarts(&cmds), 0);
+        assert!(bonding_commands(&cmds).is_empty());
+        // Nothing changed: no command. With a restart: the restart reads the file.
+        assert!(kept(&save_form(&mut f, Some(&path), false, Phase::Running, true)).is_empty());
+        f.edit.keep_apps_inside = false;
+        let cmds = save_form(&mut f, Some(&path), true, Phase::Running, true);
+        assert_eq!((kept(&cmds).len(), restarts(&cmds)), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_apply_error_stands_in_for_the_saved_message() {
         let text = apply_error_text("bonding.apps: \"x\" must be a program file name");
         assert_eq!(text, "Saved, but not applied: Bonding.apps: \"x\" must be a program file name.");
@@ -2568,8 +2614,11 @@ mod tests {
     #[test]
     fn reading_the_file_applies_it_again_after_an_apply_error() {
         let cfg = Config::from_toml("[bonding]\nenabled = true\n").expect("valid");
-        assert!(apply_again(false, &cfg).is_none(), "nothing was refused");
-        let cmds: Vec<Command> = apply_again(true, &cfg).into_iter().collect();
+        assert!(apply_again(false, false, &cfg).is_empty(), "nothing was refused");
+        let cmds = apply_again(false, true, &cfg);
+        assert!(matches!(&cmds[..], [Command::SetKeepInside { on: true, apps }] if apps.is_empty()), "{cmds:?}");
+        let cmds = apply_again(true, false, &cfg);
+        assert_eq!(cmds.len(), 1);
         assert_eq!(bonding_commands(&cmds), [(cfg.bonding.clone(), cfg.games.clone())]);
     }
 }

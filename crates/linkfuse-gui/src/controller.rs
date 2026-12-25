@@ -59,6 +59,8 @@ pub struct Shared {
     /// the file's settings again when it reads the file), and at each stop (the next start
     /// reads the file).
     pub apply_error: Option<String>,
+    /// The same for the last change of which apps may go around LinkFuse.
+    pub inside_error: Option<String>,
     /// What was learned for the listed games set to Automatic (none for a game never
     /// measured), from the running engine.
     pub game_routes: Vec<GameRoute>,
@@ -78,6 +80,14 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Why saved settings were not applied, if any were refused.
+    pub fn refused(&self) -> Option<String> {
+        let whys: Vec<&str> = [&self.apply_error, &self.inside_error].into_iter().flatten().map(String::as_str).collect();
+        (!whys.is_empty()).then(|| whys.join("; "))
+    }
+}
+
 impl Default for Shared {
     fn default() -> Self {
         Self {
@@ -89,6 +99,7 @@ impl Default for Shared {
             cap_moves: Vec::new(),
             tunnel_problem: None,
             apply_error: None,
+            inside_error: None,
             game_routes: Vec::new(),
             unanswered_games: Vec::new(),
         }
@@ -123,6 +134,9 @@ pub enum Command {
     /// Bonding and games edits (already saved), as the settings file has them now: applied to
     /// new connections at once, without a restart.
     SetBondingAndGames { bonding: BondingConfig, games: GamesConfig },
+    /// Which apps may go around LinkFuse (`system.keep_apps_inside` and `system.outside_apps`,
+    /// already saved), as the settings file has it now: applied at once, without a restart.
+    SetKeepInside { on: bool, apps: Vec<String> },
 }
 
 /// The controller task. `repaint` asks the window to redraw.
@@ -198,6 +212,10 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Command>, shared: SharedState, 
                     Command::SetBondingAndGames { bonding, games } => {
                         // Stopped: the next start reads the saved settings.
                         change_bonding_and_games(&mut engine, &shared, &bonding, &games);
+                        repaint();
+                    }
+                    Command::SetKeepInside { on, apps } => {
+                        change_keep_inside(&mut engine, &shared, on, &apps).await;
                         repaint();
                     }
                 }
@@ -381,6 +399,19 @@ fn change_bonding_and_games(
     }
 }
 
+/// Applies which apps may go around LinkFuse to the running engine, like
+/// [`change_bonding_and_games`].
+async fn change_keep_inside(engine: &mut Option<Engine>, shared: &SharedState, on: bool, apps: &[String]) {
+    let Some(e) = engine.as_mut() else { return };
+    let result = e.set_keep_inside(on, apps).await;
+    let system = e.config().system.clone();
+    let mut s = lock(shared);
+    s.inside_error = result.err();
+    if let Some(info) = &mut s.info {
+        info.config.system = system;
+    }
+}
+
 /// The names of the running settings' Automatic games, in their order.
 fn automatic_games(e: &Engine) -> impl Iterator<Item = &str> {
     use linkfuse_core::config::GameRouteChoice;
@@ -439,6 +470,7 @@ fn stop(engine: &mut Option<Engine>, shared: &SharedState, reason: &str, repaint
     s.info = None;
     s.status = None;
     s.tunnel_problem = None;
+    s.inside_error = None;
     s.apply_error = None;
     s.history = History::default();
     drop(s);
@@ -773,5 +805,38 @@ mod tests {
         change_bonding_and_games(&mut engine, &shared, &bonding, &GamesConfig::default());
         assert_eq!(lock(&shared).apply_error, None);
         engine.take().expect("engine").stop("test");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_that_refuses_the_list_is_told() {
+        let t = linkfuse_core::LinkTable::new(Config::default());
+        if t.refresh().is_err() || t.links().is_empty() {
+            eprintln!("skipped: no network link that LinkFuse would use on this machine");
+            return;
+        }
+        let toml = "[proxy]\nsocks_listen = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"";
+        let cfg = Config::from_toml(toml).expect("valid");
+        let shared: SharedState = Arc::default();
+        let mut engine = None;
+        change_keep_inside(&mut engine, &shared, true, &["vpn.exe".into()]).await;
+        assert_eq!(lock(&shared).refused(), None, "stopped: the next start reads the file");
+
+        engine = Some(Engine::start(cfg.clone(), "test".into(), EngineOptions::default()).await.expect("start"));
+        lock(&shared).info = Some(RunInfo { listening: Vec::new(), system: false, config: cfg, tunnel_refused: false });
+        lock(&shared).apply_error = Some("bonding".into());
+        change_keep_inside(&mut engine, &shared, true, &["vpn.exe".into()]).await;
+        let why = lock(&shared).refused().expect("why");
+        assert!(why.starts_with("bonding; ") && why.contains("system.outside_apps"), "{why}");
+        // The next change that works clears its own error only, and the window's copy follows.
+        change_keep_inside(&mut engine, &shared, false, &[r"C:\vpn.exe".into()]).await;
+        {
+            let s = lock(&shared);
+            assert_eq!(s.refused().as_deref(), Some("bonding"));
+            let system = &s.info.as_ref().expect("info").config.system;
+            assert_eq!((system.keep_apps_inside, system.outside_apps.as_slice()), (false, &[r"C:\vpn.exe".to_string()][..]));
+        }
+        lock(&shared).inside_error = Some("refused".into());
+        stop(&mut engine, &shared, "test", &|| {});
+        assert_eq!(lock(&shared).refused(), None);
     }
 }

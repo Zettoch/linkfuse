@@ -16,7 +16,8 @@ use crate::theme::*;
 use crate::widgets::{self, ButtonStyle, Tone};
 use eframe::egui::{self, Align, Id, Layout, RichText, Ui};
 use linkfuse_core::config::{
-    BondingScope, GameEntry, GameRouteChoice, MAX_GAMES, MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode,
+    BondingScope, GameEntry, GameRouteChoice, MAX_GAMES, MAX_OUTSIDE_APPS, MAX_TUNNEL_ENTRIES, TunnelConfig, TunnelMode,
+    normalize_program_path,
 };
 use linkfuse_core::game_routes::{GameRoute, Learned};
 use linkfuse_core::tunnel_rules::{normalize_app, normalize_domain};
@@ -125,6 +126,30 @@ pub(super) enum ListKind {
     Sites,
     /// The apps bonding is limited to (`bonding.apps`).
     BondingApps,
+    /// The programs that may go around LinkFuse, as full paths (`system.outside_apps`; in the
+    /// Traffic card).
+    Programs,
+}
+
+impl ListKind {
+    /// `text` in the form the settings file stores, or what is wrong with it.
+    fn normalize(self, text: &str) -> Result<String, String> {
+        match self {
+            ListKind::Apps | ListKind::BondingApps => normalize_app(text),
+            ListKind::Sites => normalize_domain(text),
+            ListKind::Programs => normalize_program_path(text),
+        }
+    }
+
+    /// The most entries the list holds.
+    fn most(self) -> usize {
+        if self == ListKind::Programs { MAX_OUTSIDE_APPS } else { MAX_TUNNEL_ENTRIES }
+    }
+}
+
+/// Whether `list` has `entry` (stored form). Only paths can differ in the case of their letters.
+fn has_entry(list: &[String], entry: &str) -> bool {
+    list.iter().any(|e| e.to_lowercase() == entry.to_lowercase())
 }
 
 /// `text` as a message quotes it: cut to a few words.
@@ -144,18 +169,16 @@ pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> R
         return Err(match kind {
             ListKind::Apps | ListKind::BondingApps => "Type a program's file name first, like discord.exe.".into(),
             ListKind::Sites => "Type a site first, like example.com.".into(),
+            ListKind::Programs => "Type a program's full path first.".into(),
         });
     }
-    let entry = match kind {
-        ListKind::Apps | ListKind::BondingApps => normalize_app(text),
-        ListKind::Sites => normalize_domain(text),
-    }
-    .map_err(|why| format!("{} {why}.", shown(text)))?;
-    if list.contains(&entry) {
+    let entry = kind.normalize(text).map_err(|why| format!("{} {why}.", shown(text)))?;
+    if has_entry(list, &entry) {
         return Err(format!("{entry} is already in the list."));
     }
-    if list.len() >= MAX_TUNNEL_ENTRIES {
-        return Err(format!("The list is full: it can hold {MAX_TUNNEL_ENTRIES} entries. Remove one first."));
+    let most = kind.most();
+    if list.len() >= most {
+        return Err(format!("The list is full: it can hold {most} entries. Remove one first."));
     }
     list.push(entry);
     Ok(())
@@ -166,11 +189,7 @@ pub(super) fn add_entry(list: &mut Vec<String>, text: &str, kind: ListKind) -> R
 /// `error` says why, and the result is false.
 fn add_pending(list: &mut Vec<String>, text: &mut String, error: &mut Option<String>, kind: ListKind) -> bool {
     let typed = text.trim();
-    let listed = match kind {
-        ListKind::Apps | ListKind::BondingApps => normalize_app(typed),
-        ListKind::Sites => normalize_domain(typed),
-    }
-    .is_ok_and(|entry| list.contains(&entry));
+    let listed = kind.normalize(typed).is_ok_and(|entry| has_entry(list, &entry));
     if typed.is_empty() || listed {
         text.clear();
         *error = None;
@@ -644,6 +663,9 @@ pub(super) struct TunnelForm {
     /// Typed into the bonded apps' field (Bonding, only listed apps).
     pub(super) new_bonding_app: String,
     pub(super) bonding_app_error: Option<String>,
+    /// Text typed for the programs that may go around LinkFuse (in the Traffic card).
+    pub(super) new_outside_app: String,
+    pub(super) outside_app_error: Option<String>,
     /// Typed into the Games card's field.
     pub(super) new_game: String,
     pub(super) game_error: Option<String>,
@@ -681,6 +703,7 @@ impl TunnelForm {
         self.app_error = None;
         self.site_error = None;
         self.bonding_app_error = None;
+        self.outside_app_error = None;
         self.game_error = None;
         self
     }
@@ -862,11 +885,13 @@ impl SettingsForm {
         Ok(cfg)
     }
 
-    /// Whether text was typed in a list's field (Apps, Sites, bonded apps, Games) and not added
-    /// yet.
+    /// Whether text was typed in a list's field (Apps, Sites, bonded apps, Games, programs that
+    /// may go around LinkFuse) and not added yet. The last one only shows, and counts, while
+    /// apps are kept on LinkFuse.
     pub(super) fn has_pending_entries(&self) -> bool {
         let t = &self.tunnel;
         [&t.new_app, &t.new_site, &t.new_bonding_app, &t.new_game].iter().any(|s| !s.trim().is_empty())
+            || self.edit.keep_apps_inside && !t.new_outside_app.trim().is_empty()
     }
 
     /// On Save: add the text typed in the list fields but not added yet, with the same checks as
@@ -883,7 +908,14 @@ impl SettingsForm {
             ListKind::BondingApps,
         );
         let game = add_pending_game(&mut self.edit.games.apps, &mut t.new_game, &mut t.game_error);
-        apps && sites && bonded && game
+        let program = !self.edit.keep_apps_inside
+            || add_pending(
+                &mut self.edit.outside_apps,
+                &mut t.new_outside_app,
+                &mut t.outside_app_error,
+                ListKind::Programs,
+            );
+        apps && sites && bonded && game && program
     }
 
     /// Discard: the text typed in the list fields goes too.
@@ -892,10 +924,12 @@ impl SettingsForm {
         t.new_app.clear();
         t.new_site.clear();
         t.new_bonding_app.clear();
+        t.new_outside_app.clear();
         t.new_game.clear();
         t.app_error = None;
         t.site_error = None;
         t.bonding_app_error = None;
+        t.outside_app_error = None;
         t.game_error = None;
     }
 }
@@ -1381,7 +1415,13 @@ fn field(ui: &mut Ui, title: &str, hint: &str, text: &mut String, error: Option<
 }
 
 /// One list: its entries (each with a remove button), a field to add one, and a note.
-fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut String, error: &mut Option<String>) {
+pub(super) fn list_editor(
+    ui: &mut Ui,
+    kind: ListKind,
+    list: &mut Vec<String>,
+    text: &mut String,
+    error: &mut Option<String>,
+) {
     let (title, hint, note) = match kind {
         ListKind::Apps => (
             "Apps",
@@ -1398,8 +1438,14 @@ fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut S
             "chrome.exe",
             "Only flows through the tunnel are bonded. A listed app whose traffic goes direct is not.",
         ),
+        ListKind::Programs => (
+            "Programs that may go around it",
+            r"C:\Program Files\WireGuard\wireguard.exe",
+            "For a program that must use one connection itself, such as another VPN. Enter its full path.",
+        ),
     };
-    ui.label(RichText::new(format!("{title} ({} of {MAX_TUNNEL_ENTRIES})", list.len())).color(TEXT));
+    let most = kind.most();
+    ui.label(RichText::new(format!("{title} ({} of {most})", list.len())).color(TEXT));
     let mut remove = None;
     if list.is_empty() {
         ui.label(RichText::new("None yet.").small().color(TEXT_FAINT));
@@ -1417,7 +1463,7 @@ fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut S
         list.remove(i);
         *error = None;
     }
-    let full = list.len() >= MAX_TUNNEL_ENTRIES;
+    let full = list.len() >= most;
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 90.0).max(120.0);
         let edit = ui.add_enabled(
@@ -1440,7 +1486,7 @@ fn list_editor(ui: &mut Ui, kind: ListKind, list: &mut Vec<String>, text: &mut S
         }
     });
     if full {
-        ui.label(RichText::new(format!("The list is full: it can hold {MAX_TUNNEL_ENTRIES} entries.")).small().color(AMBER));
+        ui.label(RichText::new(format!("The list is full: it can hold {most} entries.")).small().color(AMBER));
     }
     if let Some(e) = error {
         ui.label(RichText::new(e.as_str()).small().color(RED));
@@ -1906,6 +1952,40 @@ pub(super) mod tests {
         assert!(GIVE_KEY_TEXT.contains("sudo linkfuse-server set-client <this key>"), "{GIVE_KEY_TEXT}");
         assert!(GIVE_KEY_TEXT.contains("sudo systemctl restart linkfuse-server"), "{GIVE_KEY_TEXT}");
         assert!(!GIVE_KEY_TEXT.contains("install script"), "the script prints the command, it doesn't ask");
+    }
+
+    #[test]
+    fn a_typed_path_is_added_on_save() {
+        let mut form = blank_form(unpaired());
+        form.tunnel.new_outside_app = " \"C:/VPN/vpn.exe\" ".into();
+        assert!(form.has_pending_entries() && form.add_pending_entries());
+        assert_eq!(form.edit.outside_apps, [r"C:\VPN\vpn.exe"]);
+        assert!(!form.has_pending_entries());
+        // The same file in other letters is not added twice.
+        form.tunnel.new_outside_app = r"c:\vpn\VPN.EXE".into();
+        assert!(form.add_pending_entries());
+        assert_eq!(form.edit.outside_apps.len(), 1);
+        assert!(add_entry(&mut form.edit.outside_apps, r"c:\vpn\VPN.EXE", ListKind::Programs).is_err());
+        // The list is full at 64.
+        let mut full: Vec<String> = (0..MAX_OUTSIDE_APPS).map(|i| format!(r"C:\{i}.exe")).collect();
+        let why = add_entry(&mut full, r"C:\more.exe", ListKind::Programs).expect_err("full");
+        assert!(why.contains("64"), "{why}");
+    }
+
+    #[test]
+    fn a_bad_path_saves_nothing() {
+        let mut form = blank_form(unpaired());
+        form.tunnel.new_outside_app = "vpn.exe".into();
+        assert!(!form.add_pending_entries());
+        assert!(form.edit.outside_apps.is_empty());
+        let why = form.tunnel.outside_app_error.clone().expect("why");
+        assert!(why.starts_with("\"vpn.exe\" must be a full path"), "{why}");
+        // Switched off, the field doesn't show: what is in it holds up nothing.
+        form.edit.keep_apps_inside = false;
+        assert!(!form.has_pending_entries() && form.add_pending_entries());
+        form.edit.keep_apps_inside = true;
+        form.discard_pending_entries();
+        assert!(!form.has_pending_entries() && form.tunnel.outside_app_error.is_none());
     }
 
     #[test]

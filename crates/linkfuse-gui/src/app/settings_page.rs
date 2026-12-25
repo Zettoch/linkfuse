@@ -138,7 +138,7 @@ impl LinkFuseApp {
         let (system, tunnel_problem, apply_error, tunnel_live) = {
             let s = lock(&self.shared);
             let system = s.info.as_ref().map_or(self.system, |i| i.system);
-            (system, s.tunnel_problem.clone(), s.apply_error.clone(), tunnel_card::TunnelLive::take(&s))
+            (system, s.tunnel_problem.clone(), s.refused(), tunnel_card::TunnelLive::take(&s))
         };
         let mut tunnel_action = None;
 
@@ -286,6 +286,28 @@ fn traffic_card(ui: &mut Ui, form: &mut SettingsForm) {
         let modes = [(Ipv6Mode::Block, "Block"), (Ipv6Mode::Route, "Route"), (Ipv6Mode::Pass, "Pass")];
         widgets::segmented(ui, Id::unique("ipv6"), &modes, &mut form.edit.ipv6, true);
         ui.label(RichText::new(ipv6_help(form.edit.ipv6)).small().color(TEXT_DIM));
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        widgets::toggle_row(
+            ui,
+            "Keep every app on LinkFuse",
+            "Some apps, such as browsers in video calls, pick a connection themselves. Then your caps, the tunnel and \
+             the usage count don't hold. Whole-system mode only.",
+            &mut form.edit.keep_apps_inside,
+            true,
+        );
+        if form.edit.keep_apps_inside {
+            ui.add_space(4.0);
+            let t = &mut form.tunnel;
+            tunnel_card::list_editor(
+                ui,
+                tunnel_card::ListKind::Programs,
+                &mut form.edit.outside_apps,
+                &mut t.new_outside_app,
+                &mut t.outside_app_error,
+            );
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);

@@ -84,6 +84,13 @@ udp_idle_timeout_secs = 60
 # "block" and "route" take IPv6 only while one of your connections has internet IPv6. Otherwise
 # Windows has no internet IPv6, and apps use IPv4 at once.
 ipv6 = "block"
+# Keep every app on LinkFuse: refuse connections that leave directly over one of your connections.
+# Browsers do that in video calls, and then your caps, the tunnel and the usage count don't hold.
+keep_apps_inside = true
+# Programs that may still pick a connection themselves, such as another VPN: full paths. What they
+# send that way isn't balanced, counted or capped. For example:
+# outside_apps = ['C:\Program Files\WireGuard\wireguard.exe']
+outside_apps = []
 
 [game]
 # Game mode (whole-system mode only): game UDP traffic goes to the link with the lowest, most

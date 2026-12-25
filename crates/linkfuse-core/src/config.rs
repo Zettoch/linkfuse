@@ -44,6 +44,10 @@ pub const DEFAULT_TUNNEL_PORT: u16 = 443;
 pub const MAX_TUNNEL_ENTRIES: usize = 256;
 /// Most games in `games.apps`.
 pub const MAX_GAMES: usize = 64;
+/// Most programs in `system.outside_apps`.
+pub const MAX_OUTSIDE_APPS: usize = 64;
+/// Longest path in `system.outside_apps`.
+const MAX_PROGRAM_PATH: usize = 260;
 /// Longest connection name in `bonding.capped_links` (Windows allows 256 characters).
 const MAX_LINK_NAME: usize = 256;
 
@@ -313,6 +317,34 @@ impl TunnelConfig {
     }
 }
 
+/// Checks a program's full path from `system.outside_apps` and returns its stored form: without
+/// quotes around it and with `\` between folders. Only a path on a local drive: LinkFuse runs as
+/// administrator and asks Windows about the file, which must not lead to another computer. The
+/// error completes "`path` …".
+pub fn normalize_program_path(path: &str) -> Result<String, String> {
+    const EXAMPLE: &str = r"C:\Program Files\WireGuard\wireguard.exe";
+    let path = path.trim();
+    let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path);
+    if path.chars().count() > MAX_PROGRAM_PATH {
+        return Err(format!("is longer than {MAX_PROGRAM_PATH} characters"));
+    }
+    let path = path.replace('/', r"\");
+    let folders = match path.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+        _ => return Err(format!("must be a full path on this PC, like {EXAMPLE}")),
+    };
+    // A part that ends in a dot or a space means another name to Windows; ".." is one of them.
+    let odd = |part: &str| part.is_empty() || part.ends_with(['.', ' ']);
+    if folders.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) || folders.split('\\').any(odd) {
+        return Err("is not a valid path".into());
+    }
+    let file = folders.rsplit('\\').next().unwrap_or_default().to_lowercase();
+    match file.strip_suffix(".exe") {
+        Some(stem) if !stem.is_empty() => Ok(path),
+        _ => Err(format!("must end with the program's file, like {EXAMPLE}")),
+    }
+}
+
 /// Checks each entry of a list and drops duplicates, keeping the first one.
 fn normalize_list(
     list: &str,
@@ -487,6 +519,11 @@ pub struct SystemConfig {
     pub udp_idle_timeout_secs: u64,
     /// What system mode does with IPv6 internet traffic.
     pub ipv6: Ipv6Mode,
+    /// Refuse connections of other programs that leave directly over one of LinkFuse's links
+    /// (browsers do that in video calls), so that every app goes through LinkFuse.
+    pub keep_apps_inside: bool,
+    /// Programs that may still pick a link themselves: full paths (see [`normalize_program_path`]).
+    pub outside_apps: Vec<String>,
 }
 
 /// IPv6 handling in system mode.
@@ -520,11 +557,30 @@ impl Default for SystemConfig {
             mtu: 1500,
             udp_idle_timeout_secs: 60,
             ipv6: Ipv6Mode::Block,
+            keep_apps_inside: true,
+            outside_apps: Vec::new(),
         }
     }
 }
 
 impl SystemConfig {
+    /// The settings with `outside_apps` in its stored form: each path once.
+    pub fn normalized(self) -> Result<Self, String> {
+        let list = "system.outside_apps";
+        if self.outside_apps.len() > MAX_OUTSIDE_APPS {
+            let has = self.outside_apps.len();
+            return Err(format!("{list} may list at most {MAX_OUTSIDE_APPS} programs (it has {has})"));
+        }
+        let mut apps: Vec<String> = Vec::with_capacity(self.outside_apps.len());
+        for path in &self.outside_apps {
+            let path = normalize_program_path(path).map_err(|why| format!("{list}: {} {why}", shown_entry(path)))?;
+            if !apps.iter().any(|a| a.to_lowercase() == path.to_lowercase()) {
+                apps.push(path);
+            }
+        }
+        Ok(Self { outside_apps: apps, ..self })
+    }
+
     pub fn udp_idle_timeout(&self) -> Duration {
         Duration::from_secs(self.udp_idle_timeout_secs)
     }
@@ -773,7 +829,8 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let cfg: Config = toml::from_str(text)?;
+        let mut cfg: Config = toml::from_str(text)?;
+        cfg.system = cfg.system.normalized().map_err(ConfigError::Invalid)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -850,6 +907,7 @@ impl Config {
             return invalid("game.bulk_udp_ports must not contain port 0");
         }
         // Already checked when read from a file; this covers a config made in code.
+        self.system.clone().normalized().map_err(ConfigError::Invalid)?;
         self.tunnel.clone().normalized().map_err(ConfigError::Invalid)?;
         self.bonding.clone().normalized().map_err(ConfigError::Invalid)?;
         self.games.clone().normalized().map_err(ConfigError::Invalid)?;
@@ -864,6 +922,71 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Config::default().validate().expect("default config must validate");
+    }
+
+    #[test]
+    fn apps_stay_inside_by_default() {
+        for text in ["", "[system]\nipv6 = \"route\""] {
+            let s = Config::from_toml(text).expect("valid").system;
+            assert!(s.keep_apps_inside, "{text:?}");
+            assert!(s.outside_apps.is_empty(), "{text:?}");
+        }
+        assert!(!Config::from_toml("[system]\nkeep_apps_inside = false").expect("valid").system.keep_apps_inside);
+    }
+
+    #[test]
+    fn a_program_path_is_a_full_path_on_a_local_drive() {
+        let ok = |s: &str| normalize_program_path(s).expect(s);
+        assert_eq!(ok(r"C:\Program Files\WireGuard\wireguard.exe"), r"C:\Program Files\WireGuard\wireguard.exe");
+        assert_eq!(ok("  \"D:/x/y.exe\" "), r"D:\x\y.exe");
+        assert_eq!(ok(r"c:\Tools\Ünï.EXE"), r"c:\Tools\Ünï.EXE");
+        let long = format!(r"C:\{}.exe", "a".repeat(260));
+        let bad = [
+            "",
+            "\"\"",
+            "wireguard.exe",
+            r"\wireguard.exe",
+            r"\\server\share\x.exe",
+            "//server/share/x.exe",
+            r"\\?\C:\x.exe",
+            r"\\.\C:\x.exe",
+            "C:x.exe",
+            r"1:\x.exe",
+            r"C:\",
+            r"C:\Program Files",
+            r"C:\.exe",
+            r"C:\a\..\b.exe",
+            r"C:\a\.\b.exe",
+            r"C:\a\\b.exe",
+            r"C:\a \b.exe",
+            "C:\\a\tb.exe",
+            r"C:\a*.exe",
+            r"C:\x.exe:stream",
+            r"C:\x.exe:stream.exe",
+            &long,
+        ];
+        for path in bad {
+            assert!(normalize_program_path(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn outside_apps_are_listed_once_and_at_most_64() {
+        let list = |paths: &[String]| Config::from_toml(&format!("[system]\noutside_apps = {paths:?}"));
+        let cfg = list(&[r"C:\VPN\vpn.exe".into(), "c:/vpn/VPN.exe".into(), r"C:\b.exe".into()]).expect("valid");
+        assert_eq!(cfg.system.outside_apps, [r"C:\VPN\vpn.exe", r"C:\b.exe"]);
+        let many = |n: usize| (0..n).map(|i| format!(r"C:\{i}.exe")).collect::<Vec<_>>();
+        assert_eq!(list(&many(MAX_OUTSIDE_APPS)).expect("valid").system.outside_apps.len(), MAX_OUTSIDE_APPS);
+        for bad in [many(MAX_OUTSIDE_APPS + 1), vec!["vpn.exe".into()]] {
+            match list(&bad) {
+                Err(ConfigError::Invalid(why)) => assert!(why.contains("system.outside_apps"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // A config made in code is checked too.
+        let mut cfg = Config::default();
+        cfg.system.outside_apps = vec!["vpn.exe".into()];
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

@@ -42,6 +42,15 @@
 //! never wait for them while they stay within their own share: they take what they need and may
 //! run the bucket up to 100 ms of the limit below zero, and bulk packets then wait until that is
 //! paid back. Only interactive traffic that alone goes past that waits too.
+//!
+//! A sender that keeps few bulk packets waiting and drops the others does it with a `HeldQueue`,
+//! which tells a burst from a queue that stays. It also says when packets wait (`on_held`). Then
+//! the interval counts as busy, however little was sent: the sender wants more. And without a rise
+//! the limit goes at once to 5 % under the peak, if that is more: the cut has drained its queue,
+//! and the line did carry the peak. Else a call would lose packets until the limit has climbed
+//! back. But not when packets always waited at a limit as high as the peak, and the delay then rose:
+//! that sender fills the line itself, and its limit climbs by 6 % as above, so the queue stays
+//! short.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -121,6 +130,12 @@ const BURST: Duration = Duration::from_millis(5);
 /// Interactive packets may take the bucket this far below zero (as time at the limit).
 const MAX_DEBT: Duration = Duration::from_millis(100);
 
+/// A `HeldQueue` stands when it was never shorter than allowed for this long.
+const STANDS_AFTER: Duration = Duration::from_millis(100);
+
+/// The most that a `HeldQueue` keeps, as time at the limit.
+const LONGEST_HELD: Duration = Duration::from_millis(100);
+
 /// Far above any line. It only keeps the arithmetic in range.
 const MAX_LIMIT_BPS: u64 = 100_000_000_000;
 
@@ -152,6 +167,13 @@ pub struct DelayLimit {
     start: Option<Instant>,
     /// Bytes sent since `start`.
     sent: u64,
+    /// Bulk packets waited in a `HeldQueue` since `start` (`on_held`).
+    held: bool,
+    /// And the `HeldQueue` was empty once when packets came.
+    emptied: bool,
+    /// Packets always waited at a limit as high as the peak before the last cuts: the sender filled
+    /// the line itself.
+    filled_line: bool,
     last_sent: Option<Instant>,
     /// When the last report came.
     last_report: Option<Instant>,
@@ -203,6 +225,8 @@ impl DelayLimit {
         if paused {
             self.start = Some(now);
             self.sent = 0;
+            self.held = false;
+            self.emptied = false;
         }
         if paused || self.stale(now) {
             self.forget();
@@ -215,6 +239,13 @@ impl DelayLimit {
         }
     }
 
+    /// Bulk packets wait for the limit in a `HeldQueue`: the sender wants more than it gives.
+    /// `stood`: some waited already when the last ones came.
+    pub fn on_held(&mut self, stood: bool) {
+        self.held = true;
+        self.emptied |= !stood;
+    }
+
     /// Takes the receiver's report about the path, received at `now`, as `SentLog::on_report`
     /// turned it into an interval. It covers the time since the report before, or since the
     /// first send after a pause. A report with no such time only starts the measurement.
@@ -223,6 +254,8 @@ impl DelayLimit {
             .start
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
         let sent = std::mem::take(&mut self.sent);
+        let held = std::mem::take(&mut self.held);
+        let stood = held && !std::mem::take(&mut self.emptied);
         self.start = Some(now);
         self.last_report = Some(now);
         if interval.is_zero() {
@@ -236,7 +269,7 @@ impl DelayLimit {
         let busy = match self.limit.map(|limit| limit as f64) {
             None => peak > 0.0 && sent_bps >= BUSY_SHARE * peak,
             Some(limit) if late => peak > 0.0 && sent_bps >= BUSY_SHARE * limit.min(peak),
-            Some(limit) => sent_bps >= BUSY_SHARE * limit,
+            Some(limit) => held || sent_bps >= BUSY_SHARE * limit,
         };
         if !busy {
             self.last = LastReport::Rising;
@@ -254,7 +287,8 @@ impl DelayLimit {
                 if self.limited_since.is_some_and(helps) {
                     self.hold = None;
                 }
-                self.set_limit(clamp(limit as f64 * RISE), now);
+                let back = if held && !self.filled_line { CUT * peak } else { 0.0 };
+                self.set_limit(clamp((limit as f64 * RISE).max(back)), now);
             }
             return;
         }
@@ -282,6 +316,10 @@ impl DelayLimit {
             self.hold = Some(hold);
             self.hold_until = now.checked_add(hold);
             return;
+        }
+        // Later cuts in a row show nothing: the first one may have made the packets wait.
+        if self.cuts == 1 {
+            self.filled_line = stood && self.limit.is_some_and(|limit| limit as f64 >= peak);
         }
         let from = self.limit.map_or(peak, |limit| (limit as f64).min(peak));
         let new = clamp(from * cut(r.owd_rise_us - jitter, secs)).max(self.floor_bps(now));
@@ -350,6 +388,7 @@ impl DelayLimit {
         self.filled = None;
         self.rising = false;
         self.cuts = 0;
+        self.filled_line = false;
     }
 
     /// The lowest limit at `now`: `LIMIT_FLOOR_BPS`, or half the highest rate delivered over
@@ -424,6 +463,45 @@ impl DelayLimit {
         self.limit = Some(limit);
         let speed = limit as f64 / 8.0;
         self.tokens = self.tokens.clamp(floor(speed), burst(speed));
+    }
+}
+
+/// The bulk packets that wait for a limit, as their sender counts them, and how many of them must
+/// go. It is CoDel's idea: a queue that empties again before the next packets come is a burst (a
+/// frame of a video call), and dropping it would break the call. A queue that was longer than
+/// allowed for 100 ms without a break only makes every packet late. Then the part that stood all
+/// that time is dropped, not the burst on top of it, so TCP sees the full line. More than 100 ms
+/// at the limit never waits.
+#[derive(Debug, Clone, Default)]
+pub struct HeldQueue {
+    /// Since when more than allowed waits.
+    since: Option<Instant>,
+    /// The least that waited since then, in bytes.
+    least: usize,
+}
+
+impl HeldQueue {
+    /// How many bytes must be dropped at `now`. `waiting` bytes wait, `new` of them only now;
+    /// what may go now has gone. `allowed` bytes may stay, and always one packet.
+    pub fn excess(&mut self, waiting: usize, new: usize, limit_bps: u64, allowed: usize, now: Instant) -> usize {
+        let allowed = allowed.max(MAX_DATAGRAM);
+        let most = (limit_bps as f64 / 8.0 * LONGEST_HELD.as_secs_f64()) as usize;
+        let before = waiting.saturating_sub(new);
+        let too_many = waiting.saturating_sub(most.max(MAX_DATAGRAM));
+        if before <= allowed {
+            self.since = None;
+            return too_many;
+        }
+        let since = *self.since.get_or_insert_with(|| {
+            self.least = before;
+            now
+        });
+        self.least = self.least.min(before);
+        if now.saturating_duration_since(since) < STANDS_AFTER {
+            return too_many;
+        }
+        self.since = None;
+        too_many.max(self.least.saturating_sub(allowed))
     }
 }
 
@@ -543,6 +621,140 @@ mod tests {
         assert_eq!(l.limit_bps(), Some(275_006_400));
         let _ = interval(&mut l, now, per_step(275_006_400), 0);
         assert_eq!(l.limit_bps(), Some(291_506_784));
+    }
+
+    /// After a deep cut the line's queue is gone, and what waits here would be dropped.
+    #[test]
+    fn a_limit_that_holds_packets_back_returns_at_once_after_a_cut() {
+        for (held, limit) in [(false, 106_000_000), (true, 190_000_000)] {
+            let mut l = DelayLimit::new();
+            let mut now = Instant::now();
+            for _ in 0..2 {
+                now = interval(&mut l, now, per_step(200_000_000), 50_000);
+            }
+            assert_eq!(l.limit_bps(), Some(100_000_000));
+            if held {
+                l.on_held(true);
+            }
+            interval(&mut l, now, per_step(100_000_000), 0);
+            assert_eq!(l.limit_bps(), Some(limit), "held {held}");
+        }
+    }
+
+    /// Packets always waited while the delay rose: the upload filled the line itself, and the
+    /// limit climbs as before. Bursts that are gone before the next ones did not.
+    #[test]
+    fn a_queue_that_stood_before_a_cut_does_not_bring_the_limit_back_at_once() {
+        for (waits, limit) in [([true, true], 106_000_000), ([true, false], 190_000_000)] {
+            let mut l = DelayLimit::new();
+            let mut now = Instant::now();
+            for _ in 0..2 {
+                now = interval(&mut l, now, per_step(200_000_000), 50_000);
+            }
+            for _ in 0..2 {
+                l.on_held(true);
+                now = interval(&mut l, now, per_step(190_000_000), 0);
+            }
+            assert_eq!(l.limit_bps(), Some(201_400_000), "above the peak");
+            for _ in 0..2 {
+                waits.iter().for_each(|&stood| l.on_held(stood));
+                now = interval(&mut l, now, per_step(200_000_000), 50_000);
+            }
+            assert_eq!(l.limit_bps(), Some(100_000_000));
+            l.on_held(true);
+            interval(&mut l, now, per_step(100_000_000), 0);
+            assert_eq!(l.limit_bps(), Some(limit), "{waits:?}");
+        }
+    }
+
+    /// A limit that a cut put under a call's own rate makes its packets wait. That does not show
+    /// that the call fills the line.
+    #[test]
+    fn a_second_cut_in_one_delay_still_lets_the_limit_come_back_at_once() {
+        let mut l = DelayLimit::new();
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            l.on_held(true);
+            now = interval(&mut l, now, per_step(200_000_000), 30_000);
+        }
+        assert_eq!(l.limit_bps(), Some(100_000_000), "two cuts");
+        l.on_held(true);
+        interval(&mut l, now, per_step(100_000_000), 0);
+        assert_eq!(l.limit_bps(), Some(190_000_000));
+    }
+
+    /// A sender whose packets wait for the limit wants more, however little of them went.
+    #[test]
+    fn a_limit_that_holds_packets_back_rises_also_when_little_was_sent() {
+        let mut l = DelayLimit::new();
+        let mut now = limited(&mut l, Instant::now());
+        // The peak is over a second old after these.
+        for _ in 0..11 {
+            now = interval(&mut l, now, 20_000, 0);
+        }
+        assert_eq!(l.limit_bps(), Some(270_000_000), "nothing waited");
+        for limit in [286_200_000, 303_372_000] {
+            l.on_held(true);
+            now = interval(&mut l, now, 20_000, 0);
+            assert_eq!(l.limit_bps(), Some(limit));
+        }
+        // It counts for its own interval only.
+        let _ = interval(&mut l, now, 20_000, 0);
+        assert_eq!(l.limit_bps(), Some(303_372_000));
+    }
+
+    /// 8 Mbit/s: 1,000 bytes are 1 ms.
+    const HELD_BPS: u64 = 8_000_000;
+    const ALLOWED: usize = 10_000;
+
+    #[test]
+    fn a_burst_that_is_gone_before_the_next_one_is_never_dropped() {
+        let mut q = HeldQueue::default();
+        let t0 = Instant::now();
+        // 32,000 bytes each 40 ms: they are gone after 32 ms.
+        for t in 0..4_000u32 {
+            let came = if t % 40 == 0 { 32_000 } else { 0 };
+            let waiting = 32_000usize.saturating_sub((t % 40) as usize * 1_000);
+            assert_eq!(q.excess(waiting, came, HELD_BPS, ALLOWED, t0 + MS * t), 0, "at {t} ms");
+        }
+    }
+
+    #[test]
+    fn what_stands_for_100_ms_is_dropped_but_not_the_burst_on_top() {
+        let mut q = HeldQueue::default();
+        let t0 = Instant::now();
+        // 25,000 bytes always wait, and each 20 ms 20,000 more come for a moment.
+        for t in (0..100u32).step_by(20) {
+            assert_eq!(q.excess(45_000, 20_000, HELD_BPS, ALLOWED, t0 + MS * t), 0, "at {t} ms");
+        }
+        assert_eq!(q.excess(45_000, 20_000, HELD_BPS, ALLOWED, t0 + MS * 100), 15_000);
+        // The next 100 ms count anew.
+        for t in (120..220u32).step_by(20) {
+            assert_eq!(q.excess(45_000, 20_000, HELD_BPS, ALLOWED, t0 + MS * t), 0, "at {t} ms");
+        }
+        assert_eq!(q.excess(45_000, 20_000, HELD_BPS, ALLOWED, t0 + MS * 220), 15_000);
+    }
+
+    /// The limit rises while the queue stands, and what may stay with it.
+    #[test]
+    fn a_queue_that_is_short_for_the_new_limit_is_not_dropped() {
+        let mut q = HeldQueue::default();
+        let t0 = Instant::now();
+        for (t, waiting) in [(0, 11_000), (50, 25_000)] {
+            assert_eq!(q.excess(waiting, 0, HELD_BPS, ALLOWED, t0 + MS * t), 0);
+        }
+        assert_eq!(q.excess(25_000, 0, 2 * HELD_BPS, 2 * ALLOWED, t0 + MS * 100), 0);
+    }
+
+    #[test]
+    fn never_more_than_100_ms_waits_and_one_packet_always_may() {
+        let mut q = HeldQueue::default();
+        let now = Instant::now();
+        assert_eq!(q.excess(130_000, 130_000, HELD_BPS, ALLOWED, now), 30_000);
+        // At a very low limit all of this is less than a packet.
+        for t in 0..1_000u32 {
+            assert_eq!(q.excess(MAX_DATAGRAM, 0, 80_000, 100, now + MS * t), 0);
+        }
     }
 
     #[test]

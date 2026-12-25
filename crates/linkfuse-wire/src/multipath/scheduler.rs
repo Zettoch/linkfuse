@@ -613,6 +613,16 @@ impl Scheduler {
         }
     }
 
+    /// Bulk packets wait in a `HeldQueue` for the limit of `path`; `stood`: some did already when
+    /// the last ones came (`DelayLimit::on_held`).
+    pub fn note_held(&mut self, path: u8, stood: bool) {
+        let limits = self.limits;
+        let path = self.paths.iter_mut().find(|s| s.view.path == path);
+        if let Some(limit) = path.and_then(|s| s.limit_mut(limits)) {
+            limit.on_held(stood);
+        }
+    }
+
     /// The limit of `path`, if it has one (`PathState::limit`).
     fn limit_of(&self, path: u8) -> Option<&DelayLimit> {
         self.paths

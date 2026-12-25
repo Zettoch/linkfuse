@@ -9,6 +9,9 @@
 //! programs, those the user lists, the local network, and Windows' DNS service: Windows asks each
 //! adapter's DNS servers over that adapter, and waits long for an answer that never comes.
 //!
+//! After adding filters, LinkFuse tries a connection of its own. If they refuse that too, they go
+//! at once and stay away until the settings change: better without filters than without internet.
+//!
 //! [`KeepInside`] follows the links and the settings. If Windows doesn't take the filters,
 //! LinkFuse runs on without them and tells the user ([`KeepInside::notice`]).
 
@@ -25,14 +28,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often to look whether Windows still has the filters (its filter service can restart), and
-/// whether the listed programs are there.
+/// whether the programs to let through are there.
 const ALIVE_EVERY: Duration = Duration::from_secs(10);
-/// How long to wait before trying again when the filters didn't work.
+/// How long to wait before trying the same filters again when Windows refused them.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// A link's own network counts as local only from this prefix length on. A wider one is a mistake
 /// (or a trick) that would let the internet through.
 const MIN_PREFIX_V4: u8 = 16;
 const MIN_PREFIX_V6: u8 = 48;
+/// DNS over HTTPS and over TLS.
+const ENCRYPTED_DNS_PORTS: [u16; 2] = [443, 853];
 /// Local IPv6: loopback, unique local, link-local and multicast. For IPv4: [`NEVER_TUNNELLED`].
 const LOCAL_V6: [(Ipv6Addr, u8); 4] = [
     (Ipv6Addr::LOCALHOST, 128),
@@ -44,7 +49,7 @@ const LOCAL_V6: [(Ipv6Addr, u8); 4] = [
 const REFUSED_TEXT: &str = "Windows refused LinkFuse's filter, so apps can still go around LinkFuse, for example in \
                             video calls. LinkFuse tries again every minute; the log says why.";
 const BLOCKED_US_TEXT: &str = "The filter that keeps apps on LinkFuse also blocked LinkFuse itself, so it is off. Apps \
-                               can still go around LinkFuse. The log says more.";
+                               can still go around LinkFuse. To try again, turn Keep every app on LinkFuse off and on.";
 
 /// A link that programs may not use directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +60,8 @@ pub struct LinkRule {
     pub luid: u64,
     /// The networks the adapter itself is on.
     pub networks: Vec<(IpAddr, u8)>,
+    /// The adapter's DNS servers. Windows may ask them encrypted, over HTTPS or TLS.
+    pub dns: Vec<IpAddr>,
 }
 
 /// What to refuse, and what to let through.
@@ -120,6 +127,14 @@ pub fn filters(rules: &Rules) -> Vec<Filter> {
         };
         add("the local network", false, local);
         for link in &rules.links {
+            let servers = link.dns.iter().filter(|ip| ip.is_ipv6() == v6);
+            let mut conds: Vec<Cond> = servers.map(|&ip| Cond::Net(ip, if v6 { 128 } else { 32 })).collect();
+            if !conds.is_empty() {
+                conds.push(Cond::Program(rules.dns_service.clone()));
+                conds.push(Cond::Link(link.luid));
+                conds.extend(ENCRYPTED_DNS_PORTS.map(Cond::RemotePort));
+                add(&format!("Windows' encrypted DNS on {}", link.name), false, conds);
+            }
             let min = if v6 { MIN_PREFIX_V6 } else { MIN_PREFIX_V4 };
             let own = link.networks.iter().filter(|(net, prefix)| net.is_ipv6() == v6 && *prefix >= min);
             let mut conds: Vec<Cond> = own.map(|&(net, prefix)| Cond::Net(net, prefix)).collect();
@@ -133,30 +148,60 @@ pub fn filters(rules: &Rules) -> Vec<Filter> {
     out
 }
 
-/// LinkFuse's own programs: `exe` (the running one), and the window and the command line next to
-/// it. Only those that exist.
+/// The real file behind `path`, without links and short names, as Windows' filter knows a running
+/// program. `None` when there is no such file, or it is on another computer.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    local_path(real.to_str()?).filter(|p| p.is_file())
+}
+
+/// A canonical path in its usual form (without `\\?\`); `None` unless it is on a drive.
+fn local_path(canonical: &str) -> Option<PathBuf> {
+    let path = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
+    matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()).then(|| path.into())
+}
+
+/// LinkFuse's own programs: `exe` (the running one, always first), and the window and the command
+/// line next to it. Only those that exist, each also as its real path if that differs.
 pub fn own_programs(exe: &Path) -> Vec<PathBuf> {
     let beside = ["linkfuse-gui.exe", "linkfuse.exe"].map(|name| exe.with_file_name(name));
     let mut out: Vec<PathBuf> = Vec::new();
     for path in std::iter::once(exe.to_path_buf()).chain(beside) {
         let same = |p: &PathBuf| p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
         if path.is_file() && !out.iter().any(same) {
+            let real = real_path(&path);
             out.push(path);
+            out.extend(real);
         }
     }
+    // The real path is mostly the same one.
+    out.dedup_by_key(|p| p.to_string_lossy().to_lowercase());
     out
+}
+
+/// What came of trying a connection of LinkFuse itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// Windows lets it out (whether or not anything answers).
+    Fine,
+    /// Windows refuses it.
+    Refused,
+    /// Not clear, as when the address has just gone.
+    Unknown,
 }
 
 /// Hands filters to Windows. Tests use a made-up one: they never touch the real filters.
 pub trait Backend: Send {
-    /// Replaces all filters in one step. On an error the old ones stay.
+    /// Replaces all filters in one step. On an error the old ones stay, or none do ([`Backend::alive`]).
     fn apply(&mut self, filters: &[Filter]) -> io::Result<()>;
     /// Removes all filters.
     fn clear(&mut self);
     /// Whether Windows still has the filters.
     fn alive(&mut self) -> bool;
-    /// Whether Windows refuses a connection of LinkFuse itself from this address.
-    fn blocks_us(&mut self, from: Ipv4Addr) -> bool;
+    /// Tries a connection of LinkFuse itself from this address.
+    fn probe(&mut self, from: Ipv4Addr) -> Probe;
+    /// Whether Windows can make a filter for this program.
+    fn identify(&mut self, program: &Path) -> io::Result<()>;
 }
 
 /// The user's choice, from the settings.
@@ -174,12 +219,23 @@ impl From<&SystemConfig> for Choice {
     }
 }
 
-/// The listed programs, as last looked up.
+/// The programs to let through, as last looked up.
 #[derive(Debug, Default)]
-struct Listed {
+struct Programs {
     at: Option<Instant>,
-    found: Vec<PathBuf>,
+    own: Vec<PathBuf>,
+    /// The listed ones, by their real path.
+    listed: Vec<PathBuf>,
+    /// The listed ones that aren't there, and those Windows can't make a filter for.
     missing: Vec<PathBuf>,
+    unknown: Vec<PathBuf>,
+}
+
+/// Filters that Windows refused, and when to try the same ones again.
+#[derive(Debug)]
+struct Failed {
+    wanted: Vec<Filter>,
+    again: Instant,
 }
 
 /// Keeps the filters in step with the links and the settings (see the module notes).
@@ -191,12 +247,18 @@ pub struct KeepInside {
     links: Vec<LinkRule>,
     /// The links' IPv4 addresses, to see whether LinkFuse can still connect from them.
     addresses: Vec<Ipv4Addr>,
-    listed: Listed,
+    programs: Programs,
     /// What Windows has now; empty: nothing.
     applied: Vec<Filter>,
     checked_alive: Option<Instant>,
-    /// What went wrong at the last try, and when to try again.
-    failed: Option<(&'static str, Instant)>,
+    failed: Option<Failed>,
+    /// Whether LinkFuse still has to see that these filters let itself through.
+    untested: bool,
+    /// Something else on this PC refuses the connection LinkFuse tries, so trying says nothing.
+    blocked_elsewhere: bool,
+    /// The filters refused LinkFuse itself: none until the settings change. Trying again would only
+    /// cut LinkFuse's connections again.
+    gave_up: bool,
     notice: Notice,
     /// Whole-system mode is stopping: no filter is added any more.
     closed: bool,
@@ -219,10 +281,13 @@ impl KeepInside {
             choice,
             links: Vec::new(),
             addresses: Vec::new(),
-            listed: Listed::default(),
+            programs: Programs::default(),
             applied: Vec::new(),
             checked_alive: None,
             failed: None,
+            untested: false,
+            blocked_elsewhere: false,
+            gave_up: false,
             notice: Notice::default(),
             closed: false,
         }
@@ -236,8 +301,9 @@ impl KeepInside {
     /// The settings changed: applies them at once.
     pub fn set_choice(&mut self, choice: Choice, now: Instant) {
         self.choice = choice;
-        self.listed.at = None;
+        self.programs.at = None;
         self.failed = None;
+        self.gave_up = false;
         self.update(now);
     }
 
@@ -270,7 +336,10 @@ impl KeepInside {
             self.tell();
             return;
         }
-        self.look_up_listed(now);
+        if self.gave_up {
+            return;
+        }
+        self.look_up_programs(now);
         if !self.applied.is_empty() && self.checked_alive.is_none_or(|at| now >= at + ALIVE_EVERY) {
             self.checked_alive = Some(now);
             if !self.backend.alive() {
@@ -281,18 +350,23 @@ impl KeepInside {
         let wanted = filters(&Rules {
             links: self.links.clone(),
             v6: self.v6,
-            own: self.own.clone(),
-            outside: self.listed.found.clone(),
+            own: self.programs.own.clone(),
+            outside: self.programs.listed.clone(),
             dns_service: system_dir().join("svchost.exe"),
         });
-        if wanted != self.applied && self.failed.is_none_or(|(_, again)| now >= again) {
-            self.failed = self.apply(wanted, now).err().map(|why| (why, now + RETRY_AFTER));
+        if wanted == self.applied {
+            self.failed = None;
+        } else if self.failed.as_ref().is_none_or(|f| now >= f.again || f.wanted != wanted) {
+            self.apply(wanted, now);
+        }
+        if self.untested && !self.applied.is_empty() {
+            self.test_ourselves(now);
         }
         self.tell();
     }
 
-    /// Hands `wanted` to Windows. The error is the text for the user.
-    fn apply(&mut self, wanted: Vec<Filter>, now: Instant) -> Result<(), &'static str> {
+    /// Hands `wanted` to Windows.
+    fn apply(&mut self, wanted: Vec<Filter>, now: Instant) {
         if let Err(e) = self.backend.apply(&wanted) {
             tracing::warn!(error = %e, "Windows refused the filters that keep apps on LinkFuse");
             if !self.backend.alive() {
@@ -300,20 +374,52 @@ impl KeepInside {
                 self.backend.clear();
                 self.applied.clear();
             }
-            return Err(REFUSED_TEXT);
-        }
-        if let Some(from) = self.addresses.iter().find(|ip| self.backend.blocks_us(**ip)) {
-            // Better without filters than without internet.
-            tracing::warn!(%from, own = ?self.own, "the filters also refuse LinkFuse's own connections; removing them");
-            self.backend.clear();
-            self.applied.clear();
-            return Err(BLOCKED_US_TEXT);
+            // A program may just have gone.
+            self.programs.at = None;
+            self.failed = Some(Failed { wanted, again: now + RETRY_AFTER });
+            return;
         }
         let links: Vec<&str> = self.links.iter().map(|l| l.name.as_str()).collect();
         tracing::info!(links = links.join(", "), "apps can't go around LinkFuse over these connections");
         self.applied = wanted;
         self.checked_alive = Some(now);
-        Ok(())
+        self.failed = None;
+        self.untested = !self.blocked_elsewhere;
+    }
+
+    /// Whether Windows lets LinkFuse itself out. One link is enough: the same filter lets it out on
+    /// all of them.
+    fn probe(&mut self) -> Probe {
+        let mut result = Probe::Unknown;
+        for from in &self.addresses {
+            match self.backend.probe(*from) {
+                Probe::Fine => return Probe::Fine,
+                Probe::Refused => result = Probe::Refused,
+                Probe::Unknown => {}
+            }
+        }
+        result
+    }
+
+    /// Removes the filters again if they refuse LinkFuse itself.
+    fn test_ourselves(&mut self, now: Instant) {
+        match self.probe() {
+            Probe::Fine => self.untested = false,
+            Probe::Unknown => {} // asked again at the next check
+            Probe::Refused => {
+                self.untested = false;
+                let filters = std::mem::take(&mut self.applied);
+                self.backend.clear();
+                if self.probe() == Probe::Refused {
+                    tracing::info!("something else on this PC refuses the connection LinkFuse tries; going on without that test");
+                    self.blocked_elsewhere = true;
+                    self.apply(filters, now);
+                } else {
+                    tracing::warn!(own = ?self.programs.own, "the filters also refused LinkFuse's own connections; removed them");
+                    self.gave_up = true;
+                }
+            }
+        }
     }
 
     fn clear(&mut self) {
@@ -323,21 +429,45 @@ impl KeepInside {
         }
     }
 
-    /// Looks which of the listed programs are there: Windows takes no filter for one that isn't.
-    fn look_up_listed(&mut self, now: Instant) {
-        if self.listed.at.is_some_and(|at| now < at + ALIVE_EVERY) {
+    /// Looks up the programs to let through, each on its own: one that is gone or that Windows can't
+    /// identify must not stop the filters.
+    fn look_up_programs(&mut self, now: Instant) {
+        if self.programs.at.is_some_and(|at| now < at + ALIVE_EVERY) {
             return;
         }
-        let (found, missing) = self.choice.outside.iter().cloned().partition(|p| p.is_file());
-        self.listed = Listed { at: Some(now), found, missing };
+        let mut new = Programs { at: Some(now), ..Programs::default() };
+        for (i, own) in self.own.iter().enumerate() {
+            // The running program always: without it nothing may be refused, so then `apply` fails.
+            if i == 0 || self.backend.identify(own).is_ok() {
+                new.own.push(own.clone());
+            }
+        }
+        for path in &self.choice.outside {
+            match real_path(path) {
+                None => new.missing.push(path.clone()),
+                Some(real) if self.backend.identify(&real).is_ok() => new.listed.push(real),
+                Some(_) => new.unknown.push(path.clone()),
+            }
+        }
+        self.programs = new;
     }
 
     /// Shows the user what is wrong now, and logs it when it is new.
     fn tell(&self) {
-        let mut parts: Vec<String> = self.failed.iter().map(|(why, _)| (*why).to_string()).collect();
-        if self.choice.on && !self.listed.missing.is_empty() {
-            let missing: Vec<String> = self.listed.missing.iter().map(|p| p.display().to_string()).collect();
-            parts.push(format!("Not found, so not let around LinkFuse: {}.", missing.join(", ")));
+        let mut parts: Vec<String> = Vec::new();
+        if self.gave_up {
+            parts.push(BLOCKED_US_TEXT.into());
+        } else if self.failed.is_some() {
+            parts.push(REFUSED_TEXT.into());
+        }
+        if self.choice.on && !self.gave_up {
+            let (missing, unknown) = (&self.programs.missing, &self.programs.unknown);
+            for (why, paths) in [("Not found", missing), ("Windows can't identify the program", unknown)] {
+                if !paths.is_empty() {
+                    let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                    parts.push(format!("{why}, so not let around LinkFuse: {}.", paths.join(", ")));
+                }
+            }
         }
         let text = (!parts.is_empty()).then(|| parts.join(" "));
         if self.notice.set(text.clone())
@@ -354,7 +484,11 @@ fn links_now(table: &LinkTable) -> Option<Vec<(LinkRule, Option<Ipv4Addr>)>> {
         let luid = iface::luid(i.adapter_id.as_deref()?);
         let luid = luid.inspect_err(|e| tracing::debug!(adapter = %i.name, error = %e, "can't read the adapter's LUID"));
         let address = i.usable_v4();
-        Some((LinkRule { luid: luid.ok()??, name: i.name, networks: i.networks }, address))
+        let (mut networks, mut dns) = (i.networks, i.dns);
+        // Another order is no change.
+        networks.sort_unstable();
+        dns.sort_unstable();
+        Some((LinkRule { luid: luid.ok()??, name: i.name, networks, dns }, address))
     };
     Some(used_interfaces(table)?.into_iter().filter_map(link).collect())
 }

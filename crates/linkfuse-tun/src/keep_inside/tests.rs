@@ -24,7 +24,7 @@ fn net(text: &str) -> (IpAddr, u8) {
 }
 
 fn link(name: &str, luid: u64, networks: &[&str]) -> LinkRule {
-    LinkRule { name: name.into(), luid, networks: networks.iter().map(|n| net(n)).collect() }
+    LinkRule { name: name.into(), luid, networks: networks.iter().map(|n| net(n)).collect(), dns: Vec::new() }
 }
 
 fn rules() -> Rules {
@@ -154,6 +154,20 @@ fn only_windows_dns_service_may_ask_port_53() {
 }
 
 #[test]
+fn windows_may_ask_a_links_own_dns_servers_encrypted() {
+    let mut r = rules();
+    r.links[0].dns = ["1.1.1.1", "2606:4700:4700::1111"].map(|a| a.parse().expect("ip")).to_vec();
+    let f = filters(&r);
+    for to in ["1.1.1.1:443", "1.1.1.1:853", "[2606:4700:4700::1111]:443"] {
+        assert!(passes(&f, DNS_SERVICE, HOME, to, Proto::Tcp), "{to}");
+        assert!(!passes(&f, DNS_SERVICE, PHONE, to, Proto::Tcp), "{to}: another link's server");
+        assert!(!passes(&f, CHROME, HOME, to, Proto::Tcp), "{to}: another program");
+    }
+    assert!(!passes(&f, DNS_SERVICE, HOME, "1.1.1.1:80", Proto::Tcp));
+    assert!(!passes(&f, DNS_SERVICE, HOME, "8.8.8.8:443", Proto::Tcp));
+}
+
+#[test]
 fn ipv6_pass_has_no_ipv6_filter() {
     let f = filters(&Rules { v6: false, ..rules() });
     assert!(f.iter().all(|f| !f.v6));
@@ -167,7 +181,16 @@ struct Pc {
     log: Vec<String>,
     refuses: bool,
     lost: bool,
+    /// Whether it has filters now.
+    on: bool,
+    /// The filters also refuse LinkFuse.
     blocks_us: bool,
+    /// Something else refuses the address that LinkFuse tries.
+    blocked_elsewhere: bool,
+    /// Trying gives no answer.
+    unsure: bool,
+    /// Programs it can't identify.
+    unknown: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -191,18 +214,30 @@ impl Backend for Fake {
         if pc.refuses {
             return Err(io::Error::other("access denied"));
         }
-        pc.lost = false;
+        (pc.lost, pc.on) = (false, true);
         Ok(())
     }
     fn clear(&mut self) {
-        self.pc().log.push("clear".into());
+        let mut pc = self.pc();
+        pc.log.push("clear".into());
+        pc.on = false;
     }
     fn alive(&mut self) -> bool {
         !self.pc().lost
     }
-    fn blocks_us(&mut self, from: Ipv4Addr) -> bool {
+    fn probe(&mut self, from: Ipv4Addr) -> Probe {
         assert!(!from.is_unspecified());
-        self.pc().blocks_us
+        let pc = self.pc();
+        if pc.unsure {
+            Probe::Unknown
+        } else if pc.blocked_elsewhere || pc.blocks_us && pc.on {
+            Probe::Refused
+        } else {
+            Probe::Fine
+        }
+    }
+    fn identify(&mut self, program: &Path) -> io::Result<()> {
+        if self.pc().unknown.iter().any(|p| p == program) { Err(io::Error::other("no id")) } else { Ok(()) }
     }
 }
 
@@ -316,19 +351,103 @@ fn lost_filters_come_back() {
 }
 
 #[test]
-fn filters_that_block_linkfuse_go_at_once() {
+fn filters_that_block_linkfuse_go_at_once_and_stay_away() {
     let (pc, t) = (Fake::default(), Instant::now());
     pc.pc().blocks_us = true;
     let mut k = keeper(&pc, on(&[]));
     k.check(vec![home()], t);
     assert_eq!(pc.took(), ["apply Ethernet 2", "clear"]);
     assert_eq!(k.notice().get().as_deref(), Some(BLOCKED_US_TEXT));
-    k.check(vec![home()], t + 59 * S);
+    // Trying again would only cut LinkFuse's connections again: not later, not for a new link.
+    k.check(vec![home(), phone()], t + 61 * S);
+    k.check(vec![], t + 62 * S);
+    k.check(vec![home()], t + 200 * S);
     assert_eq!(pc.took(), [""; 0]);
+    assert_eq!(k.notice().get().as_deref(), Some(BLOCKED_US_TEXT));
+    // Only when the user changes the setting.
     pc.pc().blocks_us = false;
-    k.check(vec![home()], t + 60 * S);
+    k.set_choice(on(&[]), t + 201 * S);
     assert_eq!(pc.took(), ["apply Ethernet 2"]);
     assert_eq!(k.notice().get(), None);
+}
+
+#[test]
+fn a_block_that_is_not_ours_keeps_the_filters() {
+    let (pc, t) = (Fake::default(), Instant::now());
+    pc.pc().blocked_elsewhere = true;
+    let mut k = keeper(&pc, on(&[]));
+    k.check(vec![home()], t);
+    // Still refused without the filters: so it isn't them.
+    assert_eq!(pc.took(), ["apply Ethernet 2", "clear", "apply Ethernet 2"]);
+    assert_eq!(k.notice().get(), None);
+    k.check(vec![home(), phone()], t + S);
+    assert_eq!(pc.took(), ["apply Ethernet 2, Ethernet 3"], "known now");
+}
+
+#[test]
+fn an_unclear_answer_is_asked_again() {
+    let (pc, t) = (Fake::default(), Instant::now());
+    pc.pc().unsure = true;
+    let mut k = keeper(&pc, on(&[]));
+    k.check(vec![home()], t);
+    k.check(vec![home()], t + S);
+    assert_eq!(pc.took(), ["apply Ethernet 2"]);
+    {
+        let mut pc = pc.pc();
+        (pc.unsure, pc.blocks_us) = (false, true);
+    }
+    k.check(vec![home()], t + 2 * S);
+    assert_eq!(pc.took(), ["clear"]);
+    assert_eq!(k.notice().get().as_deref(), Some(BLOCKED_US_TEXT));
+}
+
+#[test]
+fn a_program_windows_cant_identify_is_left_out_alone() {
+    let exe = real_path(&std::env::current_exe().expect("exe")).expect("path");
+    let gone = PathBuf::from(r"C:\LinkFuse\linkfuse.exe");
+    let (pc, t) = (Fake::default(), Instant::now());
+    pc.pc().unknown = vec![exe.clone(), gone.clone()];
+    let mut k = KeepInside::new(Box::new(pc.clone()), vec![OWN.into(), gone.clone()], true, on(&[&exe]));
+    k.check(vec![home()], t);
+    assert_eq!(pc.took(), ["apply Ethernet 2"], "the filter works without them");
+    let has = |k: &KeepInside, p: &Path| k.applied.iter().any(|f| f.conds.contains(&Cond::Program(p.into())));
+    assert!(has(&k, Path::new(OWN)) && !has(&k, &gone) && !has(&k, &exe));
+    let text = k.notice().get().expect("a notice");
+    assert!(text.contains(&exe.display().to_string()) && !text.contains("linkfuse.exe"), "{text}");
+    // The running program is never left out: without it, Windows must refuse all of them.
+    pc.pc().unknown = vec![OWN.into()];
+    k.check(vec![home()], t + 10 * S);
+    assert!(has(&k, Path::new(OWN)) && has(&k, &gone) && has(&k, &exe));
+    assert_eq!(k.notice().get(), None);
+}
+
+#[test]
+fn a_refused_change_is_tried_again_at_once_when_it_differs() {
+    let (pc, t) = (Fake::default(), Instant::now());
+    let mut k = keeper(&pc, on(&[]));
+    k.check(vec![home()], t);
+    pc.pc().refuses = true;
+    k.check(vec![home(), phone()], t + S);
+    k.check(vec![home(), phone()], t + 2 * S);
+    assert_eq!(pc.took(), ["apply Ethernet 2", "apply Ethernet 2, Ethernet 3"], "the same again waits");
+    assert_eq!(k.notice().get().as_deref(), Some(REFUSED_TEXT));
+    k.check(vec![phone()], t + 3 * S);
+    assert_eq!(pc.took(), ["apply Ethernet 3"]);
+    // Back to what Windows still has: nothing is wrong any more.
+    k.check(vec![home()], t + 4 * S);
+    assert_eq!(pc.took(), [""; 0]);
+    assert_eq!(k.notice().get(), None);
+}
+
+#[test]
+fn a_path_to_another_computer_is_not_a_real_path() {
+    let exe = std::env::current_exe().expect("exe");
+    let real = real_path(&exe).expect("path");
+    assert!(real.is_file() && !real.to_string_lossy().starts_with(r"\\"), "{real:?}");
+    assert_eq!(real_path(&exe.with_file_name("not there.exe")), None);
+    assert_eq!(real_path(&std::env::temp_dir()), None, "a folder");
+    assert_eq!(local_path(r"\\?\C:\a\b.exe"), Some(r"C:\a\b.exe".into()));
+    assert_eq!(local_path(r"\\?\UNC\server\share\b.exe"), None);
 }
 
 #[test]
@@ -367,6 +486,7 @@ fn after_close_nothing_is_added() {
 fn linkfuses_own_programs_are_those_next_to_it() {
     let dir = std::env::temp_dir().join(format!("linkfuse-own-programs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("folder");
+    let dir = local_path(&dir.canonicalize().expect("path").to_string_lossy()).expect("local");
     let (gui, cli) = (dir.join("linkfuse-gui.exe"), dir.join("linkfuse.exe"));
     std::fs::write(&gui, b"x").expect("file");
     assert_eq!(own_programs(&gui), std::slice::from_ref(&gui));

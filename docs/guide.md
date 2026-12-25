@@ -128,7 +128,7 @@ These still go out directly:
 
 - your local network, such as the router, printers and other PCs;
 - the programs you list yourself;
-- some name lookups: Windows itself asks each connection's DNS server;
+- some name lookups: Windows itself asks each connection's DNS servers;
 - `ping`, and with *Pass*, all IPv6;
 - traffic that Windows forwards for others, such as virtual machines and WSL;
 - anything over a connection that you switched off in LinkFuse.
@@ -138,8 +138,10 @@ again.
 
 **Another VPN, or a program that must use one connection itself**, may stop working with this. Add
 its full path under *Settings → Traffic → Programs that may go around it*, for example
-`C:\Program Files\WireGuard\wireguard.exe`. What it sends that way isn't shared, counted or capped.
-Or turn off *Keep every app on LinkFuse*. Both apply at once. Proxy mode can't do any of this.
+`C:\Program Files\WireGuard\wireguard.exe`. List the program that makes the
+connection, which is often a service: `openvpn.exe`, not `openvpn-gui.exe`. What it sends that way
+isn't shared, counted or capped. For the VPN built into Windows, turn off *Keep every app on LinkFuse*
+instead. Both apply at once. Proxy mode can't do any of this.
 
 ## Mobile data
 
@@ -332,6 +334,8 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
 **What LinkFuse asks the internet for by itself**
 - A test connection to 1.1.1.1 or 8.8.8.8 on each link, about every 5 seconds, without data. An
   idle phone or other link with a cap gets one every 2 minutes while another link works well.
+- In whole-system mode, a test connection to 1.1.1.1, without data, when a connection comes or goes,
+  to see that Windows' filter lets LinkFuse itself through.
 - Each link's public IP from `api.ipify.org`, at the start and every 10 minutes. To turn it off,
   set `public_ip_check = false` under `[health]`. The first-run setup asks once.
 - With the tunnel: your server, and pings to a listed game's servers to measure its route.

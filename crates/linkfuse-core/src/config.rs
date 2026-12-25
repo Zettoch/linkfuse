@@ -318,9 +318,9 @@ impl TunnelConfig {
 }
 
 /// Checks a program's full path from `system.outside_apps` and returns its stored form: without
-/// quotes around it and with `\` between folders. Only a path on a local drive: LinkFuse runs as
-/// administrator and asks Windows about the file, which must not lead to another computer. The
-/// error completes "`path` …".
+/// quotes around it and with `\` between folders. Only a path with a drive letter: LinkFuse runs as
+/// administrator and looks at the file, which must not lead to another computer (whole-system mode
+/// also refuses a drive or a link that does). The error completes "`path` …".
 pub fn normalize_program_path(path: &str) -> Result<String, String> {
     const EXAMPLE: &str = r"C:\Program Files\WireGuard\wireguard.exe";
     let path = path.trim();

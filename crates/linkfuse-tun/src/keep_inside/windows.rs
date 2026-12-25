@@ -3,9 +3,10 @@
 //! All filters belong to one dynamic session: Windows removes them when the session closes, and
 //! so also when this process ends in any way. Nothing here outlives LinkFuse.
 
-use super::{Backend, Cond, Filter};
+use super::{Backend, Cond, Filter, Probe};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::Duration;
 use wfp::{
     ActionType, AppIdConditionBuilder, Condition, FilterBuilder, FilterEngine, FilterEngineBuilder, FilterWeight,
@@ -24,7 +25,7 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMED_OUT: i32 = 0x8032_0012_u32 as i32;
 /// `WSAEACCES`: what a refused connect returns.
 const REFUSED: i32 = 10013;
-/// Where [`Backend::blocks_us`] connects to, and how long it waits. A refusal comes at once.
+/// Where [`Backend::probe`] connects to, and how long it waits. A refusal comes at once.
 const PROBE_TARGET: (Ipv4Addr, u16) = (Ipv4Addr::new(1, 1, 1, 1), 443);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -52,27 +53,16 @@ impl Backend for Wfp {
         // Built first: a program that is gone changes nothing.
         let builders = filters.iter().map(builder).collect::<io::Result<Vec<_>>>()?;
         if let Some(session) = &mut self.session {
-            // A transaction that isn't committed is undone.
-            let change = Transaction::new(&mut session.engine)?;
-            for id in &session.ids {
-                wfp::delete_filter(&change, *id)?;
+            match change(session, &builders) {
+                Err(e) if e.raw_os_error() != Some(TIMED_OUT) => {
+                    // Such as a filter that an administrator's tool deleted: start afresh.
+                    tracing::debug!(error = %e, "can't change the filters; adding them anew");
+                    self.session = None;
+                }
+                done => return done,
             }
-            let ids = builders.iter().map(|b| b.add(&change)).collect::<io::Result<Vec<_>>>()?;
-            change.commit()?;
-            session.ids = ids;
-            return Ok(());
         }
-        let mut engine = FilterEngineBuilder::default().dynamic().transaction_timeout(LOCK_TIMEOUT).open()?;
-        let change = Transaction::new(&mut engine)?;
-        SubLayerBuilder::default()
-            .name("LinkFuse")
-            .description("Keeps apps on LinkFuse while whole-system mode runs")
-            .weight(SUBLAYER_WEIGHT)
-            .guid(SUBLAYER)
-            .add(&change)?;
-        let ids = builders.iter().map(|b| b.add(&change)).collect::<io::Result<Vec<_>>>()?;
-        change.commit()?;
-        self.session = Some(Session { engine, ids });
+        self.session = Some(open(&builders)?);
         Ok(())
     }
 
@@ -88,13 +78,51 @@ impl Backend for Wfp {
         })
     }
 
-    fn blocks_us(&mut self, from: Ipv4Addr) -> bool {
-        probe(from).is_err_and(|e| e.raw_os_error() == Some(REFUSED))
+    fn probe(&mut self, from: Ipv4Addr) -> Probe {
+        let answer = |e: io::Error| match e.raw_os_error() {
+            Some(REFUSED) => Probe::Refused,
+            // It went out: the other side refused it, or was slow.
+            _ if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut) => Probe::Fine,
+            _ => Probe::Unknown,
+        };
+        connect(from).map_or_else(answer, |()| Probe::Fine)
+    }
+
+    fn identify(&mut self, program: &Path) -> io::Result<()> {
+        condition(&Cond::Program(program.into())).map(drop)
     }
 }
 
+/// Replaces the filters of a session in one step.
+fn change(session: &mut Session, builders: &[Complete]) -> io::Result<()> {
+    // A transaction that isn't committed is undone.
+    let change = Transaction::new(&mut session.engine)?;
+    for id in &session.ids {
+        wfp::delete_filter(&change, *id)?;
+    }
+    let ids = builders.iter().map(|b| b.add(&change)).collect::<io::Result<Vec<_>>>()?;
+    change.commit()?;
+    session.ids = ids;
+    Ok(())
+}
+
+/// A new session with these filters.
+fn open(builders: &[Complete]) -> io::Result<Session> {
+    let mut engine = FilterEngineBuilder::default().dynamic().transaction_timeout(LOCK_TIMEOUT).open()?;
+    let change = Transaction::new(&mut engine)?;
+    SubLayerBuilder::default()
+        .name("LinkFuse")
+        .description("Keeps apps on LinkFuse while whole-system mode runs")
+        .weight(SUBLAYER_WEIGHT)
+        .guid(SUBLAYER)
+        .add(&change)?;
+    let ids = builders.iter().map(|b| b.add(&change)).collect::<io::Result<Vec<_>>>()?;
+    change.commit()?;
+    Ok(Session { engine, ids })
+}
+
 /// Connects from this address, and closes again.
-fn probe(from: Ipv4Addr) -> io::Result<()> {
+fn connect(from: Ipv4Addr) -> io::Result<()> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
     socket.bind(&SocketAddr::from((from, 0)).into())?;
     socket.connect_timeout(&SocketAddr::from(PROBE_TARGET).into(), PROBE_TIMEOUT)
@@ -135,6 +163,14 @@ fn condition(cond: &Cond) -> io::Result<Condition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letting_through_wins_over_blocking() {
+        const { assert!(LET_THROUGH_WEIGHT > BLOCK_WEIGHT) };
+        let this = std::env::current_exe().expect("exe");
+        assert!(Wfp::default().identify(&this).is_ok());
+        assert!(Wfp::default().identify(std::path::Path::new(r"C:\no such folder\x.exe")).is_err());
+    }
 
     /// Only builds the conditions: no session with Windows' filter service is opened.
     #[test]

@@ -22,6 +22,7 @@ mod datapath;
 pub mod dll;
 pub mod dns;
 pub mod flows;
+pub mod keep_inside;
 pub mod pipe;
 mod predial;
 pub mod routes;

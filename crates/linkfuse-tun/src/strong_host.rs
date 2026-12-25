@@ -68,7 +68,7 @@ impl Notice {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     /// Returns whether the text changed.
-    fn set(&self, text: Option<String>) -> bool {
+    pub(crate) fn set(&self, text: Option<String>) -> bool {
         let mut old = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let changed = *old != text;
         *old = text;

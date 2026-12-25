@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.1 (Unreleased)
+## 0.9.1 (2026-12-25)
 
 Video calls no longer use your phone's data behind LinkFuse's back. Only the PC needs the update: the
 server is the same as in 0.9.0.

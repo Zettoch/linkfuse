@@ -5363,6 +5363,46 @@ mod features {
         assert!(waiting[150..].iter().all(|&n| n <= HELD_BULK + 30), "{waiting:?}");
     }
 
+    /// When the loop wakes some ms late, the limit lets more go than one round holds. That round
+    /// leaves bulk that may go at once, but the queue did not empty: it is cut all the same.
+    #[test]
+    fn a_full_round_does_not_make_a_standing_queue_look_empty() {
+        let mut b = Bare::new();
+        let mut link = b.server.link();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let mut total = 0;
+        for (from, rise_us) in [(0, 0), (100, 10_000), (200, 10_000)] {
+            plain_interval(&mut b, &mut link, &mut down, &mut total, from, rise_us);
+        }
+        assert!(down.sched.limit_bps(0).is_some());
+        // A long queue, and then each 10 ms just what the limit let go: more than one round.
+        b.at(310);
+        let (mut went, mut waiting) = (burst_now(&mut down, 350).len(), Vec::new());
+        for i in 1..=30 {
+            b.at(310 + i * 10);
+            went = burst_now(&mut down, went).len();
+            assert!(went > BATCH, "{went} in one go");
+            waiting.push(down.bulk.len());
+        }
+        assert!(waiting[..5].iter().all(|&n| n > 150), "a burst may wait: {waiting:?}");
+        assert!(waiting[15..].iter().all(|&n| n <= HELD_BULK + went), "{waiting:?}");
+    }
+
+    /// However fast the upload loop sends notes, the download loop goes on with its packets.
+    #[test]
+    fn one_round_takes_at_most_256_notes() {
+        let mut b = Bare::new();
+        b.hello_with(Features::ALL_08);
+        let mut down = b.download();
+        let (tx, mut rx) = mpsc::channel(1_000);
+        for counter in 0..600 {
+            tx.try_send(Feedback::Sent { session: 1, path: 0, counter }).expect("room");
+        }
+        let taken: Vec<usize> = (0..4).map(|_| take_feedback(&mut rx, &mut down)).collect();
+        assert_eq!(taken, [256, 256, 88, 0]);
+    }
+
     /// A call, a stream or a cloud game to the client: `mbit` in packets of 1,200 bytes, in bursts
     /// each `every` ms, on a line that is far from full. The client reports each 100 ms; in the
     /// first three reports the delay rose by `rise_us`. Returns the packets that were lost in the

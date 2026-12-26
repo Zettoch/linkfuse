@@ -658,9 +658,7 @@ async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
             Err(_) => return Ok(()),
         }
         if let Some(rx) = feedback.as_mut() {
-            while let Ok(note) = rx.try_recv() {
-                down.on_feedback(note);
-            }
+            take_feedback(rx, &mut down);
         }
         let failed = down.take(&mut incoming, |buf| reader.give_back(buf));
         let picked = down.pick();
@@ -698,6 +696,20 @@ async fn download_loop<I: DatagramIo, D: PacketDevice + 'static>(
             wake_at = next;
         }
     }
+}
+
+/// Handles the messages from the upload loop that wait, at most `FEEDBACK` in one round: the
+/// upload loop can send them as fast as they are handled, and the packets must not wait for that.
+/// Returns how many.
+fn take_feedback(rx: &mut mpsc::Receiver<Feedback>, down: &mut Download) -> usize {
+    let mut taken = 0;
+    while taken < FEEDBACK
+        && let Ok(note) = rx.try_recv()
+    {
+        down.on_feedback(note);
+        taken += 1;
+    }
+    taken
 }
 
 /// The next message from the upload loop. Never ends once the upload loop has dropped its side
@@ -2554,10 +2566,14 @@ impl Download {
             give_back(packet.buf);
             dropped += 1;
         }
-        let held = self
-            .head_ready(&self.bulk, Class::Bulk, path, now)
-            .is_some_and(|at| at > now);
-        // Without held bulk, what waits goes in the next round.
+        let head = self.head_ready(&self.bulk, Class::Bulk, path, now);
+        if head.is_some_and(|at| at <= now) {
+            // It may go, but the round was full. The next round shows how much the limit holds;
+            // until then this is no sign that the queue emptied.
+            self.new_bulk = new;
+            return;
+        }
+        let held = head.is_some();
         let bytes: usize = if held {
             let bytes = self.bulk.iter().map(|(p, _)| p.len).sum();
             self.sched.note_held(path, bytes > new);

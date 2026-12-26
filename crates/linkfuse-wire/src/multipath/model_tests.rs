@@ -831,6 +831,92 @@ fn a_faster_policer_and_a_second_line_add_up() {
     assert!(gain >= 40.0, "{gain}");
 }
 
+/// A case of a home line and a second line without a cap that share downloads.
+struct Shared {
+    home: fn() -> Home,
+    second: fn(usize) -> Phone,
+    flows: usize,
+}
+
+/// 0.1 % lost at random: a real fast line did that.
+fn fast_with_loss() -> Home {
+    Home { lost: |_| 0.001, ..Home::from(HOME) }
+}
+
+/// 20 Mbit/s with a queue of 100 ms.
+fn slow_home() -> Home {
+    Home { queue: Some(100.0), ..Home::from(20.0) }
+}
+
+fn slow_second(i: usize) -> Phone {
+    Phone { speed: 20.0, queue: 100.0, ..second_line(i) }
+}
+
+/// The last one has two lines of the same speed.
+const SHARED: [Shared; 8] = [
+    Shared { home: fast_with_loss, second: second_line, flows: 8 },
+    Shared { home: fast_with_loss, second: second_line, flows: 32 },
+    Shared { home: || Home::from(HOME), second: second_line, flows: 8 },
+    Shared { home: || Home { lost: |_| 0.02, ..slow_home() }, second: slow_second, flows: 16 },
+    Shared { home: slow_home, second: |i| Phone { lost: |_| 0.02, ..slow_second(i) }, flows: 16 },
+    Shared {
+        home: || Home { queue: Some(100.0), lost: |_| 0.001, ..Home::from(100.0) },
+        second: second_line,
+        flows: 8,
+    },
+    Shared { home: || Home { lost: bad_second_in_four, ..slow_home() }, second: slow_second, flows: 16 },
+    Shared { home: || Home { bucket: 3e6, ..Home::from(PHONE) }, second: |i| Phone { queue: 100.0, ..second_line(i) }, flows: 8 },
+];
+
+/// 10 % lost for 1 s in every 4.
+fn bad_second_in_four(ms: f64) -> f64 {
+    if ms % 4000.0 < 1000.0 { 0.1 } else { 0.0 }
+}
+
+/// What the home line and the second line of case `n` carry when the second one joins at `joins`
+/// (never: infinity): the mean of every start phase, from 10 to 30 s.
+fn shared(n: usize, joins: f64) -> (f64, f64) {
+    let case = &SHARED[n];
+    let all = each(PHASES, |i| {
+        let second = Phone { joins, ..(case.second)(i) };
+        run::<DeliveryRate>(flows(case.flows), (case.home)(), &second, phase(i), 10.0, 30.0)
+    });
+    (mean(&all, |c| c.home), mean(&all, |c| c.phone))
+}
+
+/// Alone, the fast line gives 179.2 Mbit/s here. In 0.9.1 both gave 150.8: paced at what TCP sent
+/// lately, the fast line got slower and slower, and the downloads waited for the second line.
+#[test]
+fn a_slower_line_does_not_slow_a_fast_line_with_loss() {
+    let ((home, second), (alone, _)) = (shared(0, 0.0), shared(0, f64::INFINITY));
+    assert!(home + second >= 0.95 * alone, "{home:.1} + {second:.1}, alone {alone:.1}");
+}
+
+/// Where the second line brings more than it costs, both carry as much as in 0.9.1.
+#[test]
+fn lines_that_add_up_still_do() {
+    // The case, what 0.9.1 gave, and the least share of it.
+    let before = [(1, 354.3, 0.97), (2, 355.2, 0.97), (3, 36.4, 0.97), (4, 36.6, 0.97), (5, 137.5, 0.95), (6, 33.9, 0.97), (7, 93.5, 0.97)];
+    let mut bad = Vec::new();
+    for (n, old, share) in before {
+        let (home, second) = shared(n, 0.0);
+        eprintln!("{n}: {home:.1} + {second:.1}, 0.9.1 {old}");
+        if home + second < share * old {
+            bad.push((n, home, second, old));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:.1?}");
+}
+
+#[test]
+#[ignore = "prints the table of the shared lines"]
+fn shared_table() {
+    for n in 0..SHARED.len() {
+        let ((home, second), (alone, _)) = (shared(n, 0.0), shared(n, f64::INFINITY));
+        println!("TABLE {}: {home:.1} + {second:.1} = {:.1}, alone {alone:.1}", (b'A' + n as u8) as char, home + second);
+    }
+}
+
 /// What `flows` downloads get from a home line and a phone with a cap and jitter, on average over
 /// every fourth start phase.
 fn with_a_cap<E: Estimator>(home: impl Fn() -> Home + Sync, count: usize) -> Carried {

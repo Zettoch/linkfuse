@@ -227,7 +227,8 @@ impl DownCounts {
     }
 
     /// A datagram the replay window refused: when it is the second copy of a delivered copy of
-    /// `session`, it counts on `path`, the path it came on. Once per path.
+    /// `session`, it counts on `path`, the path it came on. Once per path. Returns whether it did:
+    /// only then it is known to come from the server.
     pub(crate) fn count_second_copy(
         &mut self,
         session: u32,
@@ -235,24 +236,25 @@ impl DownCounts {
         datagram: &[u8],
         path: u8,
         now: Instant,
-    ) {
+    ) -> bool {
         if self.session != Some(session) {
-            return;
+            return false;
         }
         let Some(id) = SeenCopy::id_of(datagram) else {
-            return;
+            return false;
         };
         let Some(seen) = self.copies.iter_mut().find(|c| c.counter == counter) else {
-            return;
+            return false;
         };
         if seen.id != id || seen.len != datagram.len() || seen.counted.contains(&Some(path)) {
-            return;
+            return false;
         }
         let Some(free) = seen.counted.iter_mut().find(|p| p.is_none()) else {
-            return;
+            return false;
         };
         *free = Some(path);
         self.count(session, path, datagram.len(), counter, now);
+        true
     }
 
     /// Leaves the bytes since the last report out of the next one.
@@ -697,13 +699,13 @@ mod tests {
         let d = datagram(9, 60);
         c.count(1, 0, d.len(), 9, now);
         c.remember_copy(9, &d, 0);
-        c.count_second_copy(1, 9, &d, 0, now);
-        c.count_second_copy(1, 9, &d, 1, now);
-        c.count_second_copy(1, 9, &d, 1, now);
+        assert!(!c.count_second_copy(1, 9, &d, 0, now), "the first copy's own path");
+        assert!(c.count_second_copy(1, 9, &d, 1, now));
+        assert!(!c.count_second_copy(1, 9, &d, 1, now), "again");
         let mut other = d.clone();
         other[3] ^= 1;
-        c.count_second_copy(1, 9, &other, 2, now);
-        c.count_second_copy(2, 9, &d, 3, now);
+        assert!(!c.count_second_copy(1, 9, &other, 2, now), "other bytes");
+        assert!(!c.count_second_copy(2, 9, &d, 3, now), "another session");
         let r = c.take_report(|_| 0);
         let packets: Vec<(u8, u32)> = r.iter().map(|e| (e.entry.path, e.entry.packets)).collect();
         assert_eq!(packets, vec![(0, 1), (1, 1)]);

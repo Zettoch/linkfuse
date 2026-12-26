@@ -3732,6 +3732,32 @@ async fn a_copy_from_the_server_on_a_capped_phone_brings_10_checks_a_second() {
     }
 }
 
+/// Anyone who saw a copy can send it again with other bytes. That must not cost the phone's data.
+#[tokio::test(start_paused = true)]
+async fn a_replayed_copy_that_proves_nothing_keeps_the_phone_at_one_check_a_second() {
+    let mut r = Rig::build_with(true, listing("phone"), false).await;
+    r.ready().await;
+    let game = udp((CLIENT_INNER, 4001), (PUBLIC, 5001), 0, 64);
+    r.client().send(&game, TWICE).expect("up");
+    r.bonded_load(3 * SEC, 1, 200).await;
+    r.net.hold_kind(Kind::Data, true);
+    let reply = udp((PUBLIC, 5001), (CLIENT_INNER, 4001), 0, 64);
+    r.server.dev.inject(&reply).await.expect("inject");
+    r.step(Duration::from_millis(20)).await;
+    let held = r.net.held(Kind::Data);
+    r.net.hold_kind(Kind::Data, false);
+    let mut copy = held.iter().find(|h| h.0 == HOME).map(|h| h.1.clone()).expect("a copy on home");
+    r.net.inject(HOME, copy.clone());
+    r.bonded_load(2 * SEC, 1, 200).await;
+    *copy.last_mut().expect("bytes") ^= 1;
+    let mut checks = 0;
+    for _ in 0..20 {
+        r.net.inject(PHONE, copy.clone());
+        checks += r.phone_checks(SEC / 2).await;
+    }
+    assert!(checks <= 12, "{checks} in 10 s");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_uncapped_path_chosen_for_copies_keeps_10_checks_a_second() {
     let mut r = Rig::build(false).await;

@@ -1495,10 +1495,11 @@ impl<N: Net> Client<N> {
                     && h.flags.contains(Flags::COPY)
                 {
                     let id = self.paths[i].id;
-                    self.down.count_second_copy(h.session, h.counter, datagram, id, now.into_std());
-                    // It went over this path too. It is not opened, so this is not proven:
-                    // only the keep-alive rate depends on it.
-                    self.paths[i].last_spread = Some(now);
+                    // It went over this path too, but only if it is proven to be that copy: anyone
+                    // can send a counter again, and the phone would be checked 10 times a second.
+                    if self.down.count_second_copy(h.session, h.counter, datagram, id, now.into_std()) {
+                        self.paths[i].last_spread = Some(now);
+                    }
                 }
                 debug!("dropped a tunnel datagram: a replay or the second copy");
                 return true;

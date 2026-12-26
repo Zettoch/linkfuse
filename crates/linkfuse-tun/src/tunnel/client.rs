@@ -711,6 +711,7 @@ impl<N: Net> Client<N> {
             self.next_attempt(now);
         }
 
+        self.note_spares(now);
         let mut changed = false;
         let mut died = false;
         for p in &mut self.paths {
@@ -1069,8 +1070,18 @@ impl<N: Net> Client<N> {
         }
     }
 
+    /// Tells each path whether it is in no use at all. Before a session no path is: the handshake
+    /// tries them in turn, and one that did not answer in time comes last.
+    fn note_spares(&mut self, now: Instant) {
+        for i in 0..self.paths.len() {
+            let spare = self.sessions.is_some() && matches!(self.role(i, now), Role::Standby { .. });
+            self.paths[i].health.set_spare(spare);
+        }
+    }
+
     fn switch_to(&mut self, link: Option<usize>, now: Instant) {
         self.active = link;
+        self.note_spares(now);
         let Some(i) = link.and_then(|l| self.path_index(l)) else {
             return;
         };
@@ -1285,6 +1296,7 @@ impl<N: Net> Client<N> {
         // The answering path is used unless the active one still works.
         let keep = self.active.filter(|&a| self.path(a).is_some_and(|p| p.usable(now)));
         self.active = Some(keep.unwrap_or(link));
+        self.note_spares(now);
         // A new client state on the server forgets all paths, so name the active one at once.
         if let Some(a) = self.active_index() {
             self.need_path_active(now);

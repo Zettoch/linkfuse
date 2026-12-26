@@ -2567,6 +2567,66 @@ fn flow_down(seq: u32, len: usize) -> Vec<u8> {
     udp((PUBLIC, 5000), (CLIENT_INNER, 4000), seq, len)
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_idle_phone_that_answers_1500_ms_late_stays_usable() {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    r.phone.take_suspect();
+    let plans = r.plans().len();
+    r.net.answers_late(PHONE, Duration::from_millis(1500));
+    r.run_for(60 * SEC, Duration::from_millis(10)).await;
+    assert!(!r.phone.take_suspect(), "the phone counted as dead");
+    let plans = &r.plans()[plans..];
+    assert!(plans.iter().all(|p| p.iter().any(|e| e.path == 1)), "{plans:?}");
+}
+
+/// The phone stops answering just after a check, and home `later` after that. How long after home
+/// stopped the phone counts as dead, and the tunnel as unavailable.
+async fn both_paths_gone(later: Duration) -> (Duration, Duration) {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    let checks = r.net.sent(PHONE, Kind::Keepalive);
+    r.wait_until(6 * SEC, |r| r.net.sent(PHONE, Kind::Keepalive) > checks).await.expect("a check");
+    r.step(Duration::from_millis(10)).await;
+    r.phone.take_suspect();
+    r.net.drop_link(PHONE, true);
+    r.run_for(later, Duration::from_millis(10)).await;
+    assert!(!r.phone.take_suspect(), "too early");
+    r.net.drop_link(HOME, true);
+    let dead = r.wait_until(10 * SEC, |r| r.phone.take_suspect()).await.expect("the phone counts as dead");
+    let down = r.wait_until(10 * SEC, |r| !matches!(r.state(), TunnelState::Up { .. })).await.expect("unavailable");
+    (dead, dead + down)
+}
+
+/// Once the home line is gone too, a dead phone is found as fast as in 0.9.1: its own check may
+/// wait longer for an answer, but the active path never does.
+#[tokio::test(start_paused = true)]
+async fn a_gone_spare_phone_is_found_within_a_second_of_the_home_line() {
+    // When home stops, and the two times in 0.9.1, in ms.
+    let before = [(100, 2140, 4140), (1500, 2240, 4240), (4300, 1690, 3690), (4600, 1390, 3390), (4900, 1090, 3100)];
+    for (later, dead_before, down_before) in before {
+        let (dead, down) = both_paths_gone(Duration::from_millis(later)).await;
+        assert!(dead <= Duration::from_millis(dead_before + 50), "{later}: dead after {dead:?}");
+        assert!(down <= Duration::from_millis(down_before + 50), "{later}: unavailable after {down:?}");
+    }
+}
+
+/// A line that died as the active path becomes a spare one. That alone does not bring it back.
+#[tokio::test(start_paused = true)]
+async fn a_dead_home_line_is_not_taken_for_alive_when_the_phone_takes_over() {
+    let mut r = Rig::new().await;
+    r.ready().await;
+    r.net.drop_link(HOME, true);
+    r.wait_up_on("phone", 3 * SEC).await;
+    assert!(r.home.take_suspect());
+    let start = Instant::now();
+    while start.elapsed() < 6 * SEC {
+        r.step(Duration::from_millis(10)).await;
+        assert_eq!(r.path().as_deref(), Some("phone"), "after {:?}", start.elapsed());
+    }
+    assert!(!r.home.take_suspect(), "it came back and died again");
+}
+
 /// Options with `name` listed for bonding (a capped link that may carry bonded packets).
 fn listing(name: &'static str) -> ClientOptions {
     ClientOptions { bonding_links: Arc::new(move |n: &str| n == name), ..ClientOptions::default() }
@@ -4051,7 +4111,10 @@ async fn other_features_after_a_rekey_start_over() {
         assert_eq!(r.features(), Some(Features::ALL_09));
         net.serve(None);
         r.next_session().await;
-        // Bonded data on both paths, and the plan goes out. Then a gap, and one that waits.
+        // Bonded data on both paths, and the plan goes out. Then a gap, and one that waits. No
+        // answers to keep-alives meanwhile: this net hands what comes to the paths in turn, and
+        // the data could all get the same one.
+        net.0.echo.store(false, Ordering::SeqCst);
         for seq in 0..12 {
             net.push_raw(vec![net.seal(Flags::BONDED, &flow_down(seq, 200))]);
             r.run_for(Duration::from_millis(50)).await;

@@ -31,6 +31,13 @@ const WAITING_RETRY_AFTER: Duration = Duration::from_millis(400);
 /// A path is dead once this long passed since the first unanswered datagram sent on it.
 pub const DEAD_AFTER: Duration = Duration::from_secs(1);
 
+/// The same for a spare path: one in no use at all (0.9.2). A phone that was idle may need more
+/// than a second for its first answer, and nothing depends on the path yet.
+pub const SPARE_DEAD_AFTER: Duration = Duration::from_millis(2500);
+
+/// How often a spare path is asked again while a check has no answer, until it counts as dead.
+const SPARE_RETRY_EVERY: Duration = Duration::from_millis(400);
+
 /// What a path is used for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -64,6 +71,11 @@ pub(crate) struct Health {
     /// The first datagram sent since the last valid packet. `None`: everything sent was
     /// answered.
     unanswered_since: Option<Instant>,
+    /// In no use at all (`Role::Standby`).
+    spare: bool,
+    /// The path was spare when `unanswered_since` began, and still is: `SPARE_DEAD_AFTER` counts.
+    /// So a path that died in use does not come back to life because another one took over.
+    patient: bool,
     /// When the last keep-alive was sent.
     last_keepalive: Option<Instant>,
     /// Smoothed round-trip time from keep-alive answers.
@@ -71,10 +83,18 @@ pub(crate) struct Health {
 }
 
 impl Health {
+    /// Whether the path is in no use at all. One that comes into use is judged by `DEAD_AFTER`
+    /// at once, from its first unanswered datagram.
+    pub(crate) fn set_spare(&mut self, spare: bool) {
+        self.spare = spare;
+        self.patient &= spare;
+    }
+
     /// Something was sent on this path.
     pub(crate) fn on_send(&mut self, now: Instant) {
         if self.unanswered_since.is_none() {
             self.unanswered_since = Some(now);
+            self.patient = self.spare;
         }
     }
 
@@ -111,7 +131,8 @@ impl Health {
     /// When the path counts as dead, if nothing valid arrives before. `None`: not waiting for
     /// an answer.
     pub(crate) fn dead_at(&self) -> Option<Instant> {
-        self.unanswered_since.map(|t| t + DEAD_AFTER)
+        let after = if self.patient { SPARE_DEAD_AFTER } else { DEAD_AFTER };
+        self.unanswered_since.map(|t| t + after)
     }
 
     pub(crate) fn is_dead(&self, now: Instant) -> bool {
@@ -130,7 +151,14 @@ impl Health {
                 let idle = self.last_traffic.map(|t| t + KEEPALIVE_ACTIVE);
                 by_interval.max(idle)
             }
-            Role::Standby { .. } | Role::Bonding => by_interval,
+            Role::Bonding => by_interval,
+            Role::Standby { .. } => {
+                let again = self.last_keepalive.map(|t| t + SPARE_RETRY_EVERY);
+                match again.zip(self.dead_at()) {
+                    Some((again, dead)) if again < dead => by_interval.min(Some(again)),
+                    _ => by_interval,
+                }
+            }
             Role::Waiting => {
                 let retry = self
                     .unanswered_since
@@ -260,5 +288,62 @@ mod tests {
         assert_eq!(h.srtt(), Some(80 * MS));
         h.on_rtt(160 * MS);
         assert_eq!(h.srtt(), Some(90 * MS));
+    }
+
+    const CAPPED: Role = Role::Standby { capped: true };
+
+    /// A check on `h` at `at`.
+    fn check(h: &mut Health, at: Instant) {
+        h.note_keepalive(at);
+        h.on_send(at);
+    }
+
+    #[test]
+    fn a_spare_path_is_asked_again_and_dead_after_2_5_s() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.set_spare(true);
+        for i in 0..=6 {
+            assert!(h.keepalive_due(CAPPED, t0 + i * 400 * MS), "{i}");
+            check(&mut h, t0 + i * 400 * MS);
+            assert!(!h.keepalive_due(CAPPED, t0 + i * 400 * MS + 399 * MS), "{i}");
+        }
+        assert!(!h.is_dead(t0 + 2499 * MS));
+        assert!(h.is_dead(t0 + 2500 * MS));
+        // Dead: back to the normal interval, so a phone that is gone costs no more than before.
+        assert_eq!(h.next_keepalive(CAPPED), Some(t0 + 2400 * MS + KEEPALIVE_STANDBY_CAPPED));
+        check(&mut h, t0 + 7400 * MS);
+        assert_eq!(h.next_keepalive(CAPPED), Some(t0 + 7400 * MS + KEEPALIVE_STANDBY_CAPPED));
+        // An answer, however late, ends it.
+        h.on_valid();
+        assert!(!h.is_dead(t0 + 7401 * MS));
+        assert_eq!(h.next_keepalive(CAPPED), Some(t0 + 7400 * MS + KEEPALIVE_STANDBY_CAPPED));
+    }
+
+    #[test]
+    fn a_path_that_is_spare_no_more_is_judged_by_1_s() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.set_spare(true);
+        h.on_send(t0);
+        h.set_spare(false);
+        assert!(!h.is_dead(t0 + 999 * MS));
+        assert!(h.is_dead(t0 + 1000 * MS));
+        // Spare again before an answer: it stays dead.
+        h.set_spare(true);
+        assert!(h.is_dead(t0 + 1000 * MS));
+    }
+
+    #[test]
+    fn a_path_that_died_in_use_stays_dead_as_a_spare_one() {
+        let mut h = Health::default();
+        let t0 = Instant::now();
+        h.on_send(t0);
+        assert!(h.is_dead(t0 + 1000 * MS));
+        h.set_spare(true);
+        assert!(h.is_dead(t0 + 1000 * MS));
+        h.on_valid();
+        h.on_send(t0 + 3000 * MS);
+        assert!(!h.is_dead(t0 + 5499 * MS), "after an answer it is judged as a spare path");
     }
 }

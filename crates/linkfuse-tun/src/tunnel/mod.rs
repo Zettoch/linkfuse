@@ -75,6 +75,7 @@ use tokio::task::JoinHandle;
 
 pub use self::paths::{
     DEAD_AFTER, KEEPALIVE_ACTIVE, KEEPALIVE_BONDING, KEEPALIVE_STANDBY, KEEPALIVE_STANDBY_CAPPED,
+    SPARE_DEAD_AFTER,
 };
 pub use self::slot::{STOP_WAIT, SlotClient, StartClient, TunnelCounters, TunnelSlot};
 pub use linkfuse_wire::control::Features;

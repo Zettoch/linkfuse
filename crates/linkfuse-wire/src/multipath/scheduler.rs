@@ -30,19 +30,10 @@
 //! down, and the packets that wait for it look like more than the line carries: they would go on
 //! the capped path. There they arrive later, and the whole download waits for them.
 //!
-//! The same goes for a fast line next to much slower ones without a cap (0.9.2). While the fast line
-//! is not seen full and has at least twice the rate of the others together, it goes alone and without
-//! a pace, and the others take only overflow, as capped ones do. Else the lines share by their rates,
-//! as lines of about the same speed always do. The rules around it (`find_ahead`):
-//!
-//! - It does not start in a climb: the rate may then be far over the line's speed. Nor before the
-//!   others' speeds are found: a line that nobody has tried yet is not a slow one.
-//! - A line that real load has filled before (`is_found`) must go 1 s without being seen full first.
-//!   After a climb, the report that shows it full often comes a little later.
-//! - It ends below 1.5 times the others' rates, or when the line is seen full. Without real load that
-//!   filled the line, some losses that came together by chance can look like a full line. That does
-//!   not end it.
-//! - It ends when the delay limit holds the line: one with a queue loses nothing when it is full.
+//! The same can go for a fast line next to slower ones without a cap (0.9.2). When much less arrives
+//! over the fastest one than its rate, it goes alone for a moment, and stays alone if more arrives in
+//! all (`trial.rs`). While it goes alone it has no pace, and the others take only overflow, as capped
+//! ones do. Else the lines share by their rates.
 //!
 //! The flags come out as they went in: they tell the other end how to treat the flow.
 //!
@@ -84,6 +75,7 @@ use std::time::{Duration, Instant};
 use super::delivery::DeliveryRate;
 use super::limit::DelayLimit;
 use super::rate::{PathRate, ReportInterval};
+use super::trial::{Arrived, Line, Trial};
 use crate::MAX_PATHS;
 use crate::frame::{Flags, HEADER_LEN, MAX_DATAGRAM};
 use crate::session::TAG_LEN;
@@ -127,14 +119,6 @@ const OVERFLOW_RELEASE: Duration = Duration::from_secs(1);
 /// The share of the uncapped bondable paths' rates that the offered load must fit in for
 /// overflow to end.
 const RELEASE_SHARE: f64 = 0.9;
-
-/// A path goes alone from this many times the rate of the other uncapped ones together on, and until
-/// less than `STAYS_AHEAD` times.
-const AHEAD: f64 = 2.0;
-const STAYS_AHEAD: f64 = 1.5;
-
-/// A path that was full before goes alone only after this long without being seen full.
-const AHEAD_AFTER: Duration = Duration::from_secs(1);
 
 /// The offered load is counted in buckets of this length. `LOAD_BUCKETS` whole buckets make
 /// `OVERFLOW_RELEASE`.
@@ -273,14 +257,6 @@ impl Rate {
             Rate::Timed(rate) => rate.is_seen_full(),
         }
     }
-
-    /// `DeliveryRate::is_climbing`.
-    fn is_climbing(&self) -> bool {
-        match self {
-            Rate::Loss(_) => false,
-            Rate::Timed(rate) => rate.is_climbing(),
-        }
-    }
 }
 
 /// One path's state.
@@ -299,9 +275,25 @@ struct PathState {
     overflow_only: bool,
     /// The path was bondable at the last `set_paths`.
     bonded: bool,
+    /// What the reports say that arrived lately.
+    arrived: Arrived,
 }
 
 impl PathState {
+    /// What decides whether a path goes alone.
+    fn line(&self, now: Instant) -> Line {
+        let rate = self.rate.rate_bps();
+        let limit = self.delay_limit.limit_bps();
+        Line {
+            path: self.view.path,
+            speed_bps: limit.map_or(rate, |limit| rate.min(limit)),
+            found: self.rate.is_found(),
+            seen_full: self.rate.is_seen_full(),
+            held: limit.is_some(),
+            arrived_bps: self.arrived.bps(now),
+        }
+    }
+
     fn new(view: PathView, timed: bool, now: Instant) -> PathState {
         let mut state = PathState {
             view,
@@ -312,6 +304,7 @@ impl PathState {
             delay_limit: DelayLimit::new(),
             overflow_only: false,
             bonded: false,
+            arrived: Arrived::default(),
         };
         state.tokens = state.burst();
         state
@@ -396,11 +389,9 @@ pub struct Scheduler {
     paths: Vec<PathState>,
     /// Indexes into `paths` of the bondable paths.
     bondable: Vec<usize>,
-    /// The path that is so much faster than the others without a cap that it goes alone (see
-    /// `find_ahead`).
+    /// The path that goes alone next to others without a cap, or is tried (see `trial.rs`).
     ahead: Option<u8>,
-    /// The path that is so much faster and not seen full, and since when without a break.
-    could_since: Option<(u8, Instant)>,
+    trial: Trial,
     /// The two paths for copies, if there are two.
     twice: Option<(u8, u8)>,
     interactive: VecDeque<Queued>,
@@ -456,7 +447,7 @@ impl Scheduler {
             paths: Vec::new(),
             bondable: Vec::new(),
             ahead: None,
-            could_since: None,
+            trial: Trial::new(),
             twice: None,
             interactive: VecDeque::new(),
             bulk: VecDeque::new(),
@@ -543,7 +534,7 @@ impl Scheduler {
             [(_, _, a), (_, _, b), ..] => Some((a, b)),
             _ => None,
         };
-        self.find_ahead();
+        self.find_ahead(now);
         self.pace_from_now(unpaced);
         // Bonding may have turned on or off.
         self.watch(now);
@@ -562,7 +553,7 @@ impl Scheduler {
             s.rate = Rate::new(on);
             s.tokens = s.burst();
         }
-        self.find_ahead();
+        self.start_sharing();
     }
 
     /// The rate of `path` in bits per second. `None` if the path is not in the last `set_paths`.
@@ -583,7 +574,7 @@ impl Scheduler {
             }
         }
         self.limits = on;
-        self.find_ahead();
+        self.start_sharing();
         self.pace_from_now(unpaced);
     }
 
@@ -593,6 +584,7 @@ impl Scheduler {
         let limits = self.limits;
         let unpaced = self.unpaced_path();
         if let Some(s) = self.paths.iter_mut().find(|s| s.view.path == path) {
+            s.arrived.add(r.bytes, now);
             // The limit that held while the packets of this report went out.
             let held = s.limit(limits).and_then(DelayLimit::limit_bps);
             s.rate.on_report_limited(r, held, now);
@@ -600,7 +592,7 @@ impl Scheduler {
                 limit.on_report(r, now);
             }
         }
-        self.find_ahead();
+        self.find_ahead(now);
         self.pace_from_now(unpaced);
     }
 
@@ -964,38 +956,20 @@ impl Scheduler {
         self.bondable.iter().copied().filter(|&i| !self.paths[i].view.capped)
     }
 
-    /// Finds the path without a cap that goes alone next to others without one: the fastest, by the
-    /// rules in the module text. None with the rate of 0.8: that always counts as full.
-    fn find_ahead(&mut self) {
-        let before = self.ahead.take();
-        let could = self.could_since.take();
-        let Some(now) = self.now.filter(|_| self.limits && self.uncapped().count() > 1) else {
-            return;
-        };
-        let rate = |i: usize| self.paths[i].rate.rate_bps();
-        let Some(first) = self.uncapped().max_by_key(|&i| rate(i)) else {
-            return;
-        };
-        let others = || self.uncapped().filter(|&i| i != first);
-        if !others().all(|i| self.paths[i].rate.is_found()) {
+    /// No path goes alone, and nothing from before counts.
+    fn start_sharing(&mut self) {
+        self.ahead = None;
+        self.trial = Trial::new();
+    }
+
+    /// Finds the path that goes alone next to others without a cap. Only with timed reports, and with
+    /// the delay limit: nothing else would hold a line that has no pace.
+    fn find_ahead(&mut self, now: Instant) {
+        if !(self.limits && self.timed) {
             return;
         }
-        let sum: u64 = others().map(rate).sum();
-        let s = &self.paths[first];
-        let path = s.view.path;
-        let alone = before == Some(path);
-        let held = s.delay_limit.limit_bps().is_some();
-        let full = if alone { s.rate.is_seen_full() && s.rate.is_found() } else { s.rate.is_seen_full() };
-        let times = if alone { STAYS_AHEAD } else { AHEAD };
-        let faster = s.rate.rate_bps() as f64 >= times * sum as f64;
-        if held || full || !faster || (!alone && s.rate.is_climbing()) {
-            return;
-        }
-        let since = could.filter(|c| c.0 == path).map_or(now, |c| c.1);
-        self.could_since = Some((path, since));
-        if alone || !s.rate.is_found() || now.saturating_duration_since(since) >= AHEAD_AFTER {
-            self.ahead = Some(path);
-        }
+        let lines: Vec<Line> = self.uncapped().map(|i| self.paths[i].line(now)).collect();
+        self.ahead = self.trial.update(&lines, now);
     }
 
     /// The path carries only what the others can't: it has a cap, or another path goes alone.
@@ -1003,17 +977,19 @@ impl Scheduler {
         s.view.capped || self.ahead.is_some_and(|ahead| ahead != s.view.path)
     }
 
-    /// The path that needs no tokens while bonding is on (an index into `paths`): the only one that
-    /// carries more than overflow, until a report showed it full (see the module text). Only with the
-    /// delay limit, which then holds it alone. `None` without bonding: a line on its
-    /// own is a case of its own.
+    /// The path that needs no tokens while bonding is on (an index into `paths`): the one that
+    /// goes alone, or the only one without a cap until a report showed it full (see the module text).
+    /// Only with the delay limit, which then holds it alone. `None` without bonding: a line on its own
+    /// is a case of its own.
     fn unpaced(&self) -> Option<usize> {
         if !matches!(self.bonding(), Bonding::On) {
             return None;
         }
         let mut uncapped = self.bondable.iter().copied().filter(|&i| !self.overflows(&self.paths[i]));
         let only = uncapped.next().filter(|_| self.limits)?;
-        (uncapped.next().is_none() && !self.paths[only].rate.is_seen_full()).then_some(only)
+        let s = &self.paths[only];
+        let unpaced = self.ahead == Some(s.view.path) || !s.rate.is_seen_full();
+        (uncapped.next().is_none() && unpaced).then_some(only)
     }
 
     /// The path of `unpaced`.
@@ -3273,108 +3249,93 @@ mod tests {
         [4_519_441_807_526_667_579, 7_245_536_546_400_389_731, 2_791_222_313_266_809_617],
     ];
 
-    /// Two lines without a cap. Path 1 carries 56 Mbit/s, always loses 2 % and was never seen full.
-    /// Path 2 was full at `slow` packets of 1,400 bytes in 100 ms, if that is not 0.
-    fn fast_and_slow(slow: u32) -> (Scheduler, Instant) {
+    /// Path 1 has a rate of 90 Mbit/s and more, and brings 34. Path 2 brings 11. Reports come every
+    /// 100 ms for `ms`. Then the time is 10 ms later.
+    fn unfilled(ms: u32) -> (Scheduler, Instant) {
         let mut now = Instant::now();
         let mut s = timed_home_and_phone(now);
-        for i in 0..10 {
-            assert_eq!(at_once(&mut s, 500, now), (500, 0), "interval {i}");
-            if slow > 0 {
-                s.charge(2, 500 * 1400, now);
-            }
-            now += 100 * MS;
-            s.on_report(1, &timed_report(500, 490), now);
-            if slow > 0 {
-                s.on_report(2, &timed_report(500, slow), now);
-            }
-        }
         s.set_paths(Some(1), &[server_view(1, false, false), server_view(2, false, false)], now);
-        assert_eq!(s.paths[1].rate.is_found(), slow > 0);
+        for i in 0..10 + ms / 100 {
+            // Nothing is lost: the rate climbs with what arrives, and then stays.
+            let sent = if i < 10 { 1000 } else { 300 };
+            s.charge(1, sent as usize * 1400, now);
+            s.charge(2, 500 * 1400, now);
+            now += 100 * MS;
+            s.on_report(1, &timed_report(sent, sent), now);
+            s.on_report(2, &timed_report(500, 100), now);
+        }
+        assert!(s.rate_bps(1).is_some_and(|rate| rate > 90 * MBIT) && s.rate_bps(2).is_some_and(|rate| rate < 20 * MBIT));
         now += 10 * MS;
         s.tick(now);
         (s, now)
     }
 
+    #[test]
+    fn a_fast_line_that_stays_unfilled_goes_alone_without_a_pace() {
+        let (mut s, now) = unfilled(0);
+        let (fast, slow) = at_once(&mut s, 900, now);
+        assert!(slow > 0, "{fast} and {slow}: they share");
+        let (mut s, now) = unfilled(6_500);
+        assert_eq!(at_once(&mut s, 900, now), (900, 0));
+    }
+
     /// When the fast line dies while it goes alone, the next packet takes path 2.
     #[test]
     fn the_second_line_takes_over_when_the_fast_one_dies() {
-        let (mut s, mut now) = fast_and_slow(100);
-        assert_eq!(at_once(&mut s, 500, now), (500, 0), "the fast line alone");
+        let (mut s, mut now) = unfilled(6_500);
+        assert_eq!(s.ahead, Some(1));
         now += MS;
         let dead = PathView { alive: false, ..server_view(1, false, false) };
         s.set_paths(Some(2), &[dead, server_view(2, false, false)], now);
         assert_eq!(at_once(&mut s, 1, now), (0, 1));
     }
 
-    #[test]
-    fn a_line_goes_alone_only_when_it_is_much_faster() {
-        // 11 Mbit/s, and 45: more than half of what the fast line brings.
-        for (slow, alone) in [(100, true), (400, false)] {
-            let (mut s, now) = fast_and_slow(slow);
-            let rates = [1, 2].map(|path| s.rate_bps(path).expect("a path") / MBIT);
-            let went = at_once(&mut s, 500, now);
-            assert_eq!(went == (500, 0), alone, "{rates:?} Mbit/s: {went:?}");
-            assert_eq!(went.1 > 0, !alone, "{rates:?} Mbit/s: {went:?}");
-        }
-    }
-
-    /// A line that goes alone does so until it is less than 1.5 times as fast.
-    #[test]
-    fn a_line_that_goes_alone_does_not_come_and_go() {
-        for (times, alone) in [(1.7, true), (1.3, false)] {
-            let (mut s, mut now) = fast_and_slow(100);
-            let mbit = |s: &Scheduler, path| s.rate_bps(path).expect("a path") as f64 / MBIT as f64;
-            assert_eq!(s.ahead, Some(1));
-            // Path 2 gets faster. A packet each 100 ms is 0.112 Mbit/s.
-            let slow = (mbit(&s, 1) / times / 0.112) as u32;
-            for _ in 0..20 {
-                s.charge(1, 500 * 1400, now);
-                s.charge(2, 2 * slow as usize * 1400, now);
-                now += 100 * MS;
-                s.on_report(1, &timed_report(500, 490), now);
-                s.on_report(2, &timed_report(2 * slow, slow), now);
-            }
-            let ratio = mbit(&s, 1) / mbit(&s, 2);
-            assert!((times - 0.15..times + 0.15).contains(&ratio), "{ratio}");
-            assert_eq!(s.ahead == Some(1), alone, "{ratio}");
-        }
-    }
-
     /// Without the delay limit nothing would hold a line that has no pace.
     #[test]
     fn no_line_goes_alone_without_the_delay_limit() {
-        let (mut s, mut now) = fast_and_slow(100);
+        let (mut s, mut now) = unfilled(6_500);
         assert_eq!(s.ahead, Some(1));
         s.set_limits(false);
         assert_eq!(s.ahead, None);
-        now += 10 * MS;
-        let (fast, slow) = at_once(&mut s, 500, now);
-        assert!(slow > 0 && fast + slow < 100, "{fast} and {slow}");
-    }
-
-    /// Nobody knows yet how fast path 2 is: it must get packets, or nobody ever will.
-    #[test]
-    fn a_line_whose_speed_is_not_known_is_not_a_slow_one() {
-        let (mut s, now) = fast_and_slow(0);
-        let (fast, slow) = at_once(&mut s, 500, now);
-        assert!(slow > 0, "{fast} and {slow}");
-    }
-
-    /// A line with a queue drops nothing when it is full: its delay rises, and the limit holds it.
-    #[test]
-    fn a_line_that_its_delay_limit_holds_does_not_go_alone() {
-        let (mut s, mut now) = fast_and_slow(100);
-        for _ in 0..3 {
-            at_once(&mut s, 500, now);
+        for _ in 0..100 {
+            s.charge(1, 300 * 1400, now);
+            s.charge(2, 500 * 1400, now);
             now += 100 * MS;
-            s.on_report(1, &ReportInterval { owd_rise_us: 30_000, ..timed_report(500, 490) }, now);
+            s.on_report(1, &timed_report(300, 300), now);
+            s.on_report(2, &timed_report(500, 100), now);
+            assert_eq!(s.ahead, None);
         }
-        assert!(s.limit_bps(1).is_some());
-        drop(s.take_waiting());
-        now += 10 * MS;
-        let (fast, slow) = at_once(&mut s, 500, now);
+        s.tick(now);
+        let (fast, slow) = at_once(&mut s, 900, now);
         assert!(slow > 0, "{fast} and {slow}");
+    }
+
+    /// The same with the rates of 0.8, as for a 0.8 client.
+    #[test]
+    fn no_line_goes_alone_without_timed_reports() {
+        let (mut s, mut now) = unfilled(6_500);
+        s.set_timed(false);
+        for _ in 0..100 {
+            s.charge(1, 300 * 1400, now);
+            s.charge(2, 500 * 1400, now);
+            now += 100 * MS;
+            s.on_report(1, &timed_report(300, 300), now);
+            s.on_report(2, &timed_report(500, 100), now);
+            assert_eq!(s.ahead, None);
+        }
+    }
+
+    /// A line whose delay limit holds it is no faster than that, whatever its rate says.
+    #[test]
+    fn a_line_is_no_faster_than_its_delay_limit() {
+        let (mut s, mut now) = unfilled(0);
+        for _ in 0..5 {
+            s.charge(2, 150 * 1400, now);
+            now += 100 * MS;
+            s.on_report(2, &ReportInterval { owd_rise_us: 60_000, ..timed_report(150, 150) }, now);
+        }
+        let line = s.paths[1].line(now);
+        assert!(line.held && Some(line.speed_bps) == s.limit_bps(2) && s.rate_bps(2) > s.limit_bps(2), "{line:?}");
     }
 
     proptest::proptest! {

@@ -9,6 +9,7 @@ pub mod rate;
 mod reorder;
 pub mod scheduler;
 mod sent;
+mod trial;
 
 pub use delivery::DeliveryRate;
 pub use limit::{DelayLimit, HeldQueue};

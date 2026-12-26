@@ -1218,11 +1218,6 @@ impl DeliveryRate {
         self.seen_full
     }
 
-    /// True while the rate climbs. It may then be far over the line's speed.
-    pub fn is_climbing(&self) -> bool {
-        matches!(self.phase, Phase::Climb(_))
-    }
-
     /// True when the last report showed the path full.
     pub fn is_full(&self) -> bool {
         self.full
@@ -1700,31 +1695,6 @@ mod tests {
         }
         assert!(path.mbit() < 90.0, "{}", path.mbit());
         assert!(!path.rate.is_seen_full());
-    }
-
-    /// A line that was full gets faster: a probe finds it, and the rate climbs. The line is not seen
-    /// full then, so only `is_climbing` tells it from one that TCP can't fill.
-    #[test]
-    fn a_climb_is_told_from_a_top_that_was_not_full() {
-        let mut path = Path::new();
-        assert!(path.rate.is_climbing(), "the first climb");
-        for _ in 0..30 {
-            path.step(1.0, line_100(path.mbit()));
-        }
-        assert!(!path.rate.is_climbing());
-        let mut climbed = false;
-        for _ in 0..200 {
-            path.step(1.0, arrived(path.mbit(), 1000, 0));
-            climbed |= path.rate.is_climbing();
-            assert_eq!(path.rate.is_seen_full(), !path.rate.is_climbing());
-        }
-        assert!(climbed);
-        // The new top goes by even loss.
-        let mbit = 0.6 * path.mbit();
-        for _ in 0..30 {
-            path.step(mbit / path.mbit(), arrived(mbit, 1000, 8));
-        }
-        assert!(!path.rate.is_seen_full() && !path.rate.is_climbing(), "{}", path.mbit());
     }
 
     #[test]

@@ -72,8 +72,10 @@ impl ReplayWindow {
             if gap >= WINDOW {
                 self.bits = [0; WORDS];
             } else {
-                for c in self.next..=counter {
-                    self.clear(c);
+                for (w, mask) in cleared(self.next, counter) {
+                    if let Some(word) = self.bits.get_mut(w) {
+                        *word &= !mask;
+                    }
                 }
             }
             // `counter` is below u64::MAX (checked above), so this does not overflow.
@@ -99,13 +101,17 @@ impl ReplayWindow {
             *word |= m;
         }
     }
+}
 
-    fn clear(&mut self, counter: u64) {
-        let (w, m) = Self::slot(counter);
-        if let Some(word) = self.bits.get_mut(w) {
-            *word &= !m;
-        }
-    }
+/// The words with the bits of the counters `from` to `to` (fewer than `WINDOW` apart), and which
+/// bits of each. Whole words at once: a client that skips counters must not cost much.
+fn cleared(from: u64, to: u64) -> impl Iterator<Item = (usize, u64)> {
+    (from / 64..=to / 64).map(move |block| {
+        let first = if block == from / 64 { from % 64 } else { 0 };
+        let last = if block == to / 64 { to % 64 } else { 63 };
+        let mask = (u64::MAX << first) & (u64::MAX >> (63 - last));
+        ((block % WORDS as u64) as usize, mask)
+    })
 }
 
 #[cfg(test)]
@@ -218,6 +224,43 @@ mod tests {
                     highest = Some(highest.map_or(c, |h| h.max(c)));
                 }
             }
+        }
+    }
+
+    /// The words of the counters `from` to `from + gap`, cleared one bit at a time (as in 0.9.1).
+    fn clear_bits(bits: &mut [u64; WORDS], from: u64, gap: u64) {
+        for c in from..=from + gap {
+            let (w, m) = ReplayWindow::slot(c);
+            bits[w] &= !m;
+        }
+    }
+
+    #[test]
+    fn a_step_of_16_383_touches_each_word_once() {
+        for from in [0u64, 1, 63, 64, 50_001] {
+            // The first word may be the last one too.
+            let touched = cleared(from, from + (WINDOW - 1)).count();
+            assert!(touched <= WORDS + 1, "{from}: {touched}");
+        }
+        assert_eq!(cleared(7, 7).collect::<Vec<_>>(), vec![(0, 1 << 7)]);
+    }
+
+    proptest! {
+        #[test]
+        fn clearing_words_equals_clearing_bits(
+            seed in any::<u64>(),
+            from in 0u64..1 << 40,
+            gap in prop_oneof![0u64..200, 0..WINDOW],
+        ) {
+            let before: [u64; WORDS] =
+                std::array::from_fn(|i| seed.rotate_left(i as u32 % 64) ^ (i as u64).wrapping_mul(seed | 1));
+            let mut want = before;
+            clear_bits(&mut want, from, gap);
+            let mut got = before;
+            for (w, m) in cleared(from, from + gap) {
+                got[w] &= !m;
+            }
+            prop_assert!(got == want);
         }
     }
 }

@@ -28,7 +28,7 @@
 //! buffer spans at most `replay::WINDOW` counters. A counter more than that below the newest one
 //! would be refused by the replay window, so its gap is given up at once.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::MAX_HOLD;
@@ -69,10 +69,8 @@ const LATER: usize = 4;
 /// among them. These are the session's counters: the round has them, whichever path each goes on.
 pub const NOTE_AHEAD: u64 = 128;
 
-/// What the buffer knows about one counter above the last release.
+/// What the buffer knows about one counter it has seen above the lowest gap.
 enum Slot {
-    /// Not seen yet: a gap.
-    Missing,
     /// Seen and already delivered, or used by something that is not a packet (a note).
     Seen,
     /// A bonded packet that waits for a gap below it.
@@ -119,13 +117,14 @@ pub struct ReorderBuffer {
     max_packets: usize,
     /// The lowest counter not released or given up yet. Lower counters are late.
     base: u64,
-    /// `ring[i]` is counter `base + i`. Either empty, or `ring[0]` is a gap and the last slot
-    /// is not one. Never longer than `SPAN`.
-    ring: VecDeque<Slot>,
+    /// The counters above `base` that were seen, all below `base + SPAN`. `base` itself is a gap,
+    /// and so is every counter in between that is not here. A packet that comes in order is never
+    /// here, and a gap costs nothing, however wide it is.
+    above: BTreeMap<u64, Slot>,
     /// The held packets as (arrival, counter), in arrival order. Entries below `base` were
     /// released with a later packet and are skipped.
     order: VecDeque<(Instant, u64)>,
-    /// How many `Slot::Held` the ring has.
+    /// How many `Slot::Held` are in `above`.
     held: usize,
     /// The paths that brought bonded data in this session, at most `MAX_PATHS`.
     lines: Vec<Line>,
@@ -157,7 +156,7 @@ impl ReorderBuffer {
             hold: max_hold,
             max_packets,
             base: 0,
-            ring: VecDeque::new(),
+            above: BTreeMap::new(),
             order: VecDeque::new(),
             held: 0,
             lines: Vec::with_capacity(MAX_PATHS),
@@ -201,7 +200,7 @@ impl ReorderBuffer {
     ) {
         let bonded = flags.contains(Flags::BONDED);
         let spread = bonded && self.data_is_spread(path, now);
-        // The server may not know which path a copy came on. No packet has u64::MAX (see `index`).
+        // The server may not know which path a copy came on. No packet has u64::MAX (see `is_new`).
         if !flags.contains(Flags::COPY)
             && counter != u64::MAX
             && let Some(line) = self.line_mut(path)
@@ -215,35 +214,27 @@ impl ReorderBuffer {
             // no more, so they must not either: it would overtake them.
             self.release_held_below(counter, out);
         }
-        match self.index(counter, out) {
+        if !self.is_new(counter, out) {
             // Late: its counter was released or given up already.
-            None => {
-                if counter < self.base {
-                    self.late += 1;
-                }
+            if counter < self.base {
+                self.late += 1;
+            }
+            out.push(packet);
+        } else {
+            // A counter seen before is never held. The replay window stops such a
+            // duplicate; if one comes anyway, it is delivered like a late packet.
+            if may_wait && counter > self.base && !self.above.contains_key(&counter) {
+                self.above.insert(counter, Slot::Held(packet));
+                self.held += 1;
+                self.order.push_back((now, counter));
+                self.compact_order();
+            } else {
+                self.see(counter);
                 out.push(packet);
             }
-            Some(i) => {
-                let slot = self.slot_mut(i);
-                let missing = matches!(slot, Slot::Missing);
-                // A counter seen before is never held. The replay window stops such a
-                // duplicate; if one comes anyway, it is delivered like a late packet.
-                let wait = may_wait && i > 0 && missing;
-                if wait {
-                    *slot = Slot::Held(packet);
-                    self.held += 1;
-                    self.order.push_back((now, counter));
-                    self.compact_order();
-                } else {
-                    if missing {
-                        *slot = Slot::Seen;
-                    }
-                    out.push(packet);
-                }
-                self.release_ready(out);
-                if self.held > self.max_packets {
-                    self.release_oldest(out);
-                }
+            self.release_ready(out);
+            if self.held > self.max_packets {
+                self.release_oldest(out);
             }
         }
         self.poll(now, out);
@@ -262,11 +253,8 @@ impl ReorderBuffer {
         if let Some(line) = path.and_then(|path| self.line_mut(path)) {
             line.noted = line.noted.max(counter.saturating_sub(NOTE_AHEAD));
         }
-        if let Some(i) = self.index(counter, out) {
-            let slot = self.slot_mut(i);
-            if matches!(slot, Slot::Missing) {
-                *slot = Slot::Seen;
-            }
+        if self.is_new(counter, out) {
+            self.see(counter);
             self.release_ready(out);
         }
         self.poll(now, out);
@@ -282,7 +270,7 @@ impl ReorderBuffer {
             }
             self.order.pop_front();
             if counter >= self.base {
-                // `counter` is below u64::MAX (see `index`), so this does not overflow.
+                // `counter` is below u64::MAX (see `is_new`), so this does not overflow.
                 self.release_below(counter + 1, out);
                 self.release_ready(out);
             }
@@ -301,14 +289,7 @@ impl ReorderBuffer {
     /// Puts every held packet in `out` at once, in counter order, and gives up the gaps.
     /// For a path that died: what waited for it would only wait out the hold.
     pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
-        let len = self.ring.len() as u64;
-        out.extend(self.ring.drain(..).filter_map(|slot| match slot {
-            Slot::Held(packet) => Some(packet),
-            Slot::Missing | Slot::Seen => None,
-        }));
-        self.base += len;
-        self.waited += self.held as u64;
-        self.held = 0;
+        while self.pop_first(out) {}
         self.order.clear();
     }
 
@@ -318,7 +299,7 @@ impl ReorderBuffer {
     pub fn reset(&mut self) {
         debug_assert!(self.held == 0, "flush before reset");
         self.base = 0;
-        self.ring.clear();
+        self.above.clear();
         self.order.clear();
         self.held = 0;
         self.lines.clear();
@@ -370,88 +351,85 @@ impl ReorderBuffer {
         }
     }
 
-    /// The ring index of `counter`, or `None` when it is late. Gives up the gaps a counter
-    /// this far ahead leaves behind, so the index is always below `SPAN`.
-    fn index(&mut self, counter: u64, out: &mut Vec<Vec<u8>>) -> Option<usize> {
+    /// Whether `counter` is not late. Gives up the gaps a counter this far ahead leaves behind, so
+    /// it is always less than `SPAN` above `base` then.
+    fn is_new(&mut self, counter: u64, out: &mut Vec<Vec<u8>>) -> bool {
         // Noise reserves u64::MAX and the replay window refuses it. Treat it as late, so
         // `base` never passes u64::MAX.
         if counter < self.base || counter == u64::MAX {
-            return None;
+            return false;
         }
         if counter - self.base >= SPAN {
             // The replay window refuses counters this far below `counter`: stop waiting.
             self.release_below(counter - (SPAN - 1), out);
             self.release_ready(out);
         }
-        // Below SPAN, so it fits in usize.
-        usize::try_from(counter - self.base).ok()
+        true
     }
 
-    /// The slot at ring index `i` (below `SPAN`), adding gaps up to it.
-    fn slot_mut(&mut self, i: usize) -> &mut Slot {
-        while self.ring.len() <= i {
-            self.ring.push_back(Slot::Missing);
+    /// `counter` (not below `base`) was seen, and nothing of it waits.
+    fn see(&mut self, counter: u64) {
+        if counter == self.base {
+            self.base += 1;
+        } else {
+            self.above.entry(counter).or_insert(Slot::Seen);
         }
-        &mut self.ring[i]
     }
 
-    /// Releases from the front while the front slot is not a gap.
+    /// The lowest counter in `above`.
+    fn first(&self) -> Option<u64> {
+        self.above.first_key_value().map(|(&counter, _)| counter)
+    }
+
+    /// Releases what follows `base` without a gap.
     fn release_ready(&mut self, out: &mut Vec<Vec<u8>>) {
-        while self
-            .ring
-            .front()
-            .is_some_and(|slot| !matches!(slot, Slot::Missing))
-        {
-            self.pop_front(out);
+        while self.first() == Some(self.base) {
+            self.pop_first(out);
         }
         self.trim_order();
     }
 
     /// Releases every counter below `end`, giving up its gaps.
     fn release_below(&mut self, end: u64, out: &mut Vec<Vec<u8>>) {
-        while self.base < end {
-            if self.ring.is_empty() {
-                self.base = end;
-                break;
-            }
-            self.pop_front(out);
+        while self.first().is_some_and(|counter| counter < end) {
+            self.pop_first(out);
         }
+        self.base = self.base.max(end);
         self.trim_order();
     }
 
     /// Releases every held packet below `counter`, giving up the gaps below them.
     fn release_held_below(&mut self, counter: u64, out: &mut Vec<Vec<u8>>) {
-        let below = usize::try_from(counter.saturating_sub(self.base)).unwrap_or(usize::MAX);
-        let last = self.ring.iter().take(below).rposition(|slot| matches!(slot, Slot::Held(_)));
+        let mut below = self.above.range(..counter).rev();
+        let last = below.find(|(_, slot)| matches!(slot, Slot::Held(_))).map(|(&last, _)| last);
         if let Some(last) = last {
-            // `last` is an index of the ring, so this stays below `counter`.
-            self.release_below(self.base + last as u64 + 1, out);
+            // Below `counter`, so this does not overflow.
+            self.release_below(last + 1, out);
             self.release_ready(out);
         }
     }
 
     /// Releases up to and including the lowest held packet, then what follows it in order.
     fn release_oldest(&mut self, out: &mut Vec<Vec<u8>>) {
-        while let Some(slot) = self.ring.front() {
-            let was_held = matches!(slot, Slot::Held(_));
-            self.pop_front(out);
-            if was_held {
-                break;
-            }
-        }
+        let held = self.held;
+        while self.held == held && self.pop_first(out) {}
         self.release_ready(out);
     }
 
-    /// Removes the front slot, delivering its packet if it holds one.
-    fn pop_front(&mut self, out: &mut Vec<Vec<u8>>) {
-        if let Some(slot) = self.ring.pop_front() {
-            if let Slot::Held(packet) = slot {
-                out.push(packet);
-                self.held -= 1;
-                self.waited += 1;
-            }
-            self.base += 1;
+    /// Takes the lowest counter out of `above`, delivering its packet if it holds one, and gives
+    /// up the gaps below it. False when there is none.
+    fn pop_first(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
+        let Some((counter, slot)) = self.above.pop_first() else {
+            return false;
+        };
+        if let Slot::Held(packet) = slot {
+            out.push(packet);
+            self.held -= 1;
+            self.waited += 1;
         }
+        // Below u64::MAX (see `is_new`), so this does not overflow.
+        self.base = counter + 1;
+        true
     }
 
     /// Drops released entries from the front of `order`, so `next_deadline` finds the live
@@ -483,17 +461,12 @@ impl ReorderBuffer {
     /// Panics when the bookkeeping is off.
     #[cfg(test)]
     fn check_invariants(&self) {
-        let held = self
-            .ring
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Held(_)))
-            .count();
+        let held = self.above.values().filter(|slot| matches!(slot, Slot::Held(_))).count();
         assert_eq!(self.held, held, "held count");
-        assert!(self.ring.len() as u64 <= SPAN, "span");
         assert!(self.order.len() <= 2 * SPAN as usize + 1, "order length");
-        if let (Some(first), Some(last)) = (self.ring.front(), self.ring.back()) {
-            assert!(matches!(first, Slot::Missing), "the front is a gap");
-            assert!(!matches!(last, Slot::Missing), "the back is not a gap");
+        if let (Some((&first, _)), Some((&last, _))) = (self.above.first_key_value(), self.above.last_key_value()) {
+            assert!(first > self.base, "the lowest counter not released is a gap");
+            assert!(last - self.base < SPAN, "span");
         }
         assert!(
             self.order
@@ -1406,6 +1379,23 @@ mod tests {
             prop_assert_eq!(got, (0..pushed).collect::<Vec<_>>());
             prop_assert_eq!(b.next_deadline(), None);
         }
+    }
+
+    /// A client that skips counters must not cost the server more than one that doesn't.
+    #[test]
+    fn big_steps_leave_nothing_behind() {
+        let mut b = buffer();
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        for i in 0..1000u64 {
+            let counter = i * (SPAN - 1);
+            b.push(counter, (i % 2) as u8, Flags::BONDED, pkt(counter), t0, &mut out);
+            assert!(b.above.len() <= 2, "{i}: {}", b.above.len());
+            b.check_invariants();
+        }
+        b.flush(&mut out);
+        let want: Vec<u64> = (0..1000).map(|i| i * (SPAN - 1)).collect();
+        assert_eq!(take(&mut out), want);
     }
 
     /// Everything a buffer does over 20,000 random steps, as one number: what comes out and in which

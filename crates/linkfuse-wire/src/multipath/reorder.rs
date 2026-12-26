@@ -1407,4 +1407,108 @@ mod tests {
             prop_assert_eq!(b.next_deadline(), None);
         }
     }
+
+    /// Everything a buffer does over 20,000 random steps, as one number: what comes out and in which
+    /// order, the counts and the deadlines. One to three paths, with losses, swaps, copies, small
+    /// packets, notes, pauses and steps of up to 20,000 counters.
+    fn trace(seed: u64) -> u64 {
+        let mut state = seed;
+        // SplitMix64: always the same numbers for a seed.
+        let mut below = |n: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |bytes: &[u8]| {
+            for b in bytes {
+                hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let paths = seed % 3 + 1;
+        let t0 = Instant::now();
+        let mut at = Duration::ZERO;
+        let mut next = 0;
+        let mut on_the_way: Vec<VecDeque<(u64, u64)>> = vec![VecDeque::new(); 3];
+        let mut b = buffer();
+        let mut out = Vec::new();
+        for _ in 0..20_000 {
+            at += Duration::from_micros(if below(400) == 0 { below(400_000) } else { below(900) });
+            let now = t0 + at;
+            for _ in 0..below(3) {
+                if below(1500) == 0 {
+                    next += below(20_000);
+                }
+                let path = below(paths);
+                if below(40) != 0 {
+                    on_the_way[path as usize].push_back((next, below(100)));
+                }
+                next += 1;
+            }
+            let path = below(paths);
+            let queue = &mut on_the_way[path as usize];
+            if queue.len() > 1 && below(30) == 0 {
+                queue.swap(0, 1);
+            }
+            if let Some((counter, what)) = queue.pop_front() {
+                let bulk = pkt(counter);
+                let mut small = ping();
+                small[52..].copy_from_slice(&bulk);
+                let (id, from) = (path as u8, (what % 2 == 0).then_some(path as u8));
+                match what {
+                    0..5 => b.note(counter, from, now, &mut out),
+                    5..10 => b.push(counter, id, Flags::BONDED, small, now, &mut out),
+                    10..13 => b.push(counter, id, Flags::BONDED.union(Flags::COPY), bulk, now, &mut out),
+                    13..16 => b.push(counter, id, Flags::NONE, bulk, now, &mut out),
+                    16 => {
+                        b.push(counter, id, Flags::BONDED, bulk.clone(), now, &mut out);
+                        b.push(counter, id, Flags::BONDED, bulk, now, &mut out);
+                    }
+                    _ => b.push(counter, id, Flags::BONDED, bulk, now, &mut out),
+                }
+            }
+            match below(3000) {
+                0..30 => b.poll(now, &mut out),
+                30..34 => b.set_hold(Duration::from_millis(below(250))),
+                34..36 => b.flush(&mut out),
+                36 => {
+                    b.flush(&mut out);
+                    b.reset();
+                    next = 0;
+                    on_the_way.iter_mut().for_each(VecDeque::clear);
+                }
+                _ => {}
+            }
+            for packet in out.drain(..) {
+                add(&packet);
+            }
+            let deadline = b.next_deadline().map_or(0, |t| (t - t0).as_micros() as u64 + 1);
+            for n in [b.late(), b.waited(), deadline] {
+                add(&n.to_le_bytes());
+            }
+        }
+        // The steps did what they are for.
+        assert!(b.late() > 0 && (paths == 1 || b.waited() > 100), "{seed}: {} {}", b.late(), b.waited());
+        hash
+    }
+
+    /// The numbers are from 0.9.1's buffer, which kept a slot for each counter. How the buffer keeps
+    /// its packets may change, what it does may not. A change that is meant needs new numbers.
+    #[test]
+    fn the_order_is_the_same_as_in_0_9_1() {
+        let traces: Vec<u64> = (0..32).map(trace).collect();
+        assert_eq!(traces, TRACES);
+    }
+
+    const TRACES: [u64; 32] = [
+        0xa1a2850d33cb5acb, 0x0c5088393027fa7b, 0xac8d76cf6641dc19, 0xc0112b344d24e6c8,
+        0xe0a03dfdebbb5245, 0x7ff90987ffe04bc8, 0x217b3e335b0b43fc, 0x2741d4d7d14b9c48,
+        0xea3045f3e90bf076, 0x27ab9aca24b81473, 0x5f178f439c0a2d46, 0xfcbc60a0bdb92e0f,
+        0x2528b510989f485a, 0x7b242dbd7c8b91b9, 0x70c34596031e9198, 0x7a9247386d905f62,
+        0x48f44a76d54cafa1, 0x640c0680c1aa93b5, 0x262ddc5e1d1368ac, 0x23b7714944961a7b,
+        0xa73d2b97218734b6, 0x950154c1cf6ab974, 0x68d7339c6147fe93, 0xa308bc40b387c9b5,
+        0x6a1a072e7d51d7ba, 0xa8996482c980af98, 0x10cd8a915b6db20e, 0x32938981fa61e1ed,
+        0x91ee0105d30c097a, 0x9bd91eb398dfa36b, 0xd90fa6db03e90107, 0x8ce0d78f18324490,
+    ];
 }

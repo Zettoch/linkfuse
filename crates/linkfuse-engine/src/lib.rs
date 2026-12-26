@@ -11,6 +11,8 @@ pub mod format;
 mod game_routes;
 mod host_notes;
 pub mod logfile;
+#[cfg(windows)]
+mod netsetup;
 pub mod pairing;
 pub mod pairing_record;
 pub mod paths;
@@ -371,6 +373,7 @@ impl Engine {
                 }
                 Err(e) => {
                     engine.stop_inner(false);
+                    let e = netsetup::explain(e, netsetup::start_type);
                     return Err(anyhow::Error::new(e)).context("starting whole-system mode");
                 }
             }

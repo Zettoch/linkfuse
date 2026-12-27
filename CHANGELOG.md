@@ -27,7 +27,8 @@ first, then the PC.** 0.9.2 works with 0.8 and 0.9 on the other end, both ways.
 ### Security
 
 - Someone who can see your tunnel's packets could send copies of them again, and so make LinkFuse check
-  a phone with a daily cap ten times a second. That used up its data. Such copies no longer do that.
+  a phone with a daily cap ten times a second. That used up its data. Now a changed copy
+  counts for nothing, and an exact one at most once.
 - A paired PC with a changed program could make the server work much more than it should, with gaps in its
   packet numbers or with many reports. We closed both ways. Only a PC with your server's key could use them.
 

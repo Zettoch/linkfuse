@@ -1,6 +1,10 @@
 use super::*;
+use std::cell::RefCell;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 const HOME: u64 = 11;
 const PHONE: u64 = 22;
@@ -193,6 +197,25 @@ struct Pc {
     unknown: Vec<PathBuf>,
     /// The start of the addresses that Windows sends directly over the home line.
     direct: Vec<&'static str>,
+    /// The threads that looked at a listed program, one entry a look.
+    looked_on: Vec<ThreadId>,
+    /// How many of those threads have ended.
+    ended: Arc<AtomicUsize>,
+    /// The next look at a program waits until the other end is dropped.
+    hang: Option<Receiver<()>>,
+}
+
+/// Counts when it is dropped: kept by a thread, that is when the thread ends.
+struct Ends(Arc<AtomicUsize>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static ENDS: RefCell<Option<Ends>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Default)]
@@ -241,6 +264,15 @@ impl Backend for Fake {
     fn identify(&self) -> Identify {
         let pc = self.clone();
         Arc::new(move |program| {
+            let (ended, hang) = {
+                let mut pc = pc.pc();
+                pc.looked_on.push(std::thread::current().id());
+                (Arc::clone(&pc.ended), pc.hang.take())
+            };
+            ENDS.with_borrow_mut(|e| _ = e.get_or_insert_with(|| Ends(ended)));
+            if let Some(hang) = hang {
+                let _ = hang.recv();
+            }
             if pc.pc().unknown.iter().any(|p| p == program) { Err(io::Error::other("no id")) } else { Ok(()) }
         })
     }
@@ -518,6 +550,54 @@ fn a_slow_lookup_holds_up_nothing() {
     k.check(vec![home()], t + 201 * S);
     assert_eq!(pc.took(), ["apply Ethernet 2, Ethernet 3", "clear"]);
     assert!(k.look_up_due(t + 300 * S).is_none());
+}
+
+/// Waits up to 5 s for `n` lookup threads to have ended.
+async fn ended(pc: &Fake, n: usize) -> bool {
+    let count = Arc::clone(&pc.pc().ended);
+    for _ in 0..500 {
+        if count.load(Ordering::SeqCst) == n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// A new thread for each look left memory behind in the window's process, every 10 s (0.9.1).
+#[tokio::test]
+async fn the_lookups_share_one_thread_that_ends_with_the_guard() {
+    let exe = std::env::current_exe().expect("exe");
+    let pc = Fake::default();
+    let keep = Arc::new(Mutex::new(keeper(&pc, on(&[&exe])).0));
+    for _ in 0..5 {
+        set_choice(&keep, on(&[&exe])).await.expect("no panic");
+    }
+    let on = pc.pc().looked_on.clone();
+    assert_eq!(on.len(), 5);
+    assert!(on.iter().all(|t| *t == on[0]), "{on:?}");
+    assert_eq!(pc.pc().ended.load(Ordering::SeqCst), 0);
+    drop(keep);
+    assert!(ended(&pc, 1).await, "the thread goes with the guard");
+}
+
+#[tokio::test]
+async fn a_lookup_that_hangs_holds_up_only_itself() {
+    let exe = std::env::current_exe().expect("exe");
+    let pc = Fake::default();
+    let (release, hang) = channel();
+    pc.pc().hang = Some(hang);
+    let keep = Arc::new(Mutex::new(keeper(&pc, on(&[&exe])).0));
+    set_choice(&keep, on(&[&exe])).await.expect("no panic");
+    assert!(lock(&keep).programs.is_none(), "it still looks");
+    for _ in 0..2 {
+        set_choice(&keep, on(&[&exe])).await.expect("no panic");
+        assert!(lock(&keep).programs.is_some(), "the next one doesn't wait for it");
+    }
+    let on = pc.pc().looked_on.clone();
+    assert!(on.len() == 3 && on[0] != on[1] && on[1] == on[2], "{on:?}");
+    drop(release);
+    assert!(ended(&pc, 1).await, "only the thread that hung ends, with its look");
 }
 
 #[test]

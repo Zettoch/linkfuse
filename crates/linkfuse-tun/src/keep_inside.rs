@@ -27,6 +27,8 @@ use linkfuse_wire::NEVER_TUNNELLED;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::task::{JoinError, spawn_blocking};
@@ -290,6 +292,59 @@ impl LookUp {
     }
 }
 
+/// A [`LookUp`] for the [`Looker`]: where its result goes, and whom to tell.
+struct Job {
+    look: LookUp,
+    keep: Arc<Mutex<KeepInside>>,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+/// The thread that looks up programs: one that stays. In the window's process every new thread can
+/// leave memory behind for good (about 80 KB with some graphics software), and a look is due every
+/// 10 s. The thread ends when this is dropped. Not one of the runtime's: the runtime waits for those
+/// when LinkFuse ends, and a look can hang.
+#[derive(Default)]
+struct Looker {
+    jobs: Option<Sender<Job>>,
+    /// Whether that thread still looks.
+    busy: Arc<AtomicBool>,
+}
+
+impl Looker {
+    /// Hands `job` to the thread. If that one still looks, or is gone, a new one takes its place; the
+    /// old one ends after its look.
+    fn start(&mut self, mut job: Job) -> io::Result<()> {
+        if let Some(jobs) = &self.jobs
+            && !self.busy.swap(true, Ordering::AcqRel)
+        {
+            match jobs.send(job) {
+                Ok(()) => return Ok(()),
+                Err(back) => job = back.0,
+            }
+        }
+        let (jobs, take) = channel();
+        let busy = Arc::new(AtomicBool::new(true));
+        let theirs = Arc::clone(&busy);
+        std::thread::Builder::new().name("looking up programs".into()).spawn(move || look_up_all(&take, &theirs))?;
+        // The new thread waits for it, so this can't fail.
+        let _ = jobs.send(job);
+        (self.jobs, self.busy) = (Some(jobs), busy);
+        Ok(())
+    }
+}
+
+/// The thread of a [`Looker`]: one job after the other, until the `Looker` is gone.
+fn look_up_all(jobs: &Receiver<Job>, busy: &AtomicBool) {
+    while let Ok(Job { look, keep, done }) = jobs.recv() {
+        let found = look.run();
+        lock(&keep).looked_up(found);
+        // Or the guard, and with it the other end of `jobs`, would live as long as this thread.
+        drop(keep);
+        busy.store(false, Ordering::Release);
+        let _ = done.send(());
+    }
+}
+
 /// Filters that Windows refused, and when to try the same ones again.
 #[derive(Debug)]
 struct Failed {
@@ -312,6 +367,7 @@ pub struct KeepInside {
     version: u64,
     looking_up: bool,
     looked_at: Option<Instant>,
+    looker: Looker,
     /// What Windows has now; empty: nothing.
     applied: Vec<Filter>,
     checked_alive: Option<Instant>,
@@ -352,6 +408,7 @@ impl KeepInside {
             version: 0,
             looking_up: false,
             looked_at: None,
+            looker: Looker::default(),
             applied: Vec::new(),
             checked_alive: None,
             failed: None,
@@ -603,38 +660,25 @@ async fn look_up_between(
     after: impl FnOnce(&mut KeepInside) + Send + 'static,
 ) -> Result<(), JoinError> {
     let shared = Arc::clone(keep);
-    let due = spawn_blocking(move || {
+    let started = spawn_blocking(move || {
         let mut keep = lock(&shared);
         before(&mut keep);
-        keep.look_up_due(Instant::now())
+        let look = keep.look_up_due(Instant::now())?;
+        let (done, finished) = tokio::sync::oneshot::channel();
+        if let Err(e) = keep.looker.start(Job { look, keep: Arc::clone(&shared), done }) {
+            tracing::debug!(error = %e, "can't start a thread to look up programs");
+            keep.looking_up = false;
+            return None;
+        }
+        Some(finished)
     });
-    if let Some(job) = due.await? {
-        look_up(job, keep).await;
+    if let Some(finished) = started.await?
+        && tokio::time::timeout(LOOK_UP_WAIT, finished).await.is_err()
+    {
+        tracing::debug!("looking up the programs that may go around LinkFuse takes long");
     }
     let keep = Arc::clone(keep);
     spawn_blocking(move || after(&mut lock(&keep))).await
-}
-
-/// Runs `job` on a thread of its own, which can go on when the wait is over. Not one of the
-/// runtime's: the runtime waits for those when LinkFuse ends.
-async fn look_up(job: LookUp, keep: &Arc<Mutex<KeepInside>>) {
-    let (done, finished) = tokio::sync::oneshot::channel();
-    let shared = Arc::clone(keep);
-    let thread = std::thread::Builder::new().name("looking up programs".into()).spawn(move || {
-        let found = job.run();
-        lock(&shared).looked_up(found);
-        let _ = done.send(());
-    });
-    match thread {
-        Ok(_) if tokio::time::timeout(LOOK_UP_WAIT, finished).await.is_err() => {
-            tracing::debug!("looking up the programs that may go around LinkFuse takes long");
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::debug!(error = %e, "can't start a thread to look up programs");
-            lock(keep).looking_up = false;
-        }
-    }
 }
 
 /// One check with the links that `table` uses now. An error is a panic: a bug.

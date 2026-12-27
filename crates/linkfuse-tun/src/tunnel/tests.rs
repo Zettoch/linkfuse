@@ -1781,8 +1781,17 @@ async fn a_socket_that_stays_without_buffers_is_given_up() {
     assert_eq!((r.path().as_deref(), r.net.opened()), (Some("home"), opened), "not before 1 s");
     r.run_for(Duration::from_millis(700), Duration::from_millis(10)).await;
     assert_eq!(r.path().as_deref(), Some("phone"));
-    r.run_for(SEC, Duration::from_millis(10)).await;
+    // The home link stays short: its socket is opened again and again, but each new one is given up
+    // at its first refused send, so the phone goes on carrying the uploads.
+    r.device_packets().await;
+    let mut came = 0;
+    for seq in 0..500 {
+        r.client().send(&up_packet(seq), Treatment::default()).expect("the tunnel is up");
+        r.step(Duration::from_millis(10)).await;
+        came += r.device_packets().await.len();
+    }
     assert!(r.net.opened() > opened, "the socket was opened again");
+    assert!(came >= 450, "{came} of 500 uploads came");
 
     // The new socket works once Windows has buffers again.
     r.net.no_buffers(HOME, false);

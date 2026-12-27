@@ -15,7 +15,8 @@ first, then the PC.** 0.9.2 works with 0.8 and 0.9 on the other end, both ways.
   switch to another line is as fast as before.
 - **The tunnel no longer drops out when Windows is short of network buffers for a moment.** LinkFuse took
   that for broken connections and closed all of them at once. The tunnel was gone for a moment, and new
-  connections went out without it. Now only the packet concerned is lost. We saw this once, on a real PC.
+  connections went out without it. Now only the packets of that moment are lost. If it lasts a second,
+  LinkFuse opens the connection again. We saw this once, on a real PC.
 - **An early answer to an upload arrives** through the HTTP proxy on plain `http://` pages, for example
   "file too large". Before, the program saw a broken connection instead. `https://` pages and the SOCKS5
   proxy are as before.

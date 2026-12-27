@@ -77,6 +77,7 @@ const REOPEN_AFTER: Duration = Duration::from_millis(500);
 /// is broken. As long as `DEAD_AFTER`: what does not leave waits for no answer, so the path would
 /// never be dead.
 const NO_BUFFERS_FOR: Duration = Duration::from_secs(1);
+const NO_BUFFERS_SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// An unanswered `Hello` is sent again this often, `HELLO_TRIES` times in all at first.
 const HELLO_EVERY: Duration = Duration::from_secs(1);
@@ -185,7 +186,8 @@ enum Inbound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
     Yes,
-    /// Lost for now (a full socket buffer, an ICMP error from earlier). The socket is fine.
+    /// Lost for now (a full socket buffer, no buffers in Windows for a moment, an ICMP error from
+    /// earlier). The socket is fine.
     Lost,
     /// No socket, or it broke and was closed.
     NoSocket,
@@ -213,8 +215,12 @@ struct Path<S> {
     health: Health,
     /// When to try to open the socket again, while it is closed.
     reopen_at: Instant,
-    /// Since when Windows has had no buffers for its sends (0.9.2). `None`: the last one left.
+    /// Since when Windows has had no buffers for its sends (0.9.2). `None`: the last one left. A new
+    /// socket keeps it: only a send that leaves shows that it works. Or the client would go back to
+    /// this link for a second, again and again.
     no_buffers_since: Option<Instant>,
+    /// When the log last told of it, at most once in `NO_BUFFERS_SAID_EVERY`.
+    no_buffers_said: Option<Instant>,
     /// Whether it was dead at the last check, to report the change once.
     was_dead: bool,
     /// Handshake attempts on this path that got no answer, since the last one that did. It
@@ -961,6 +967,7 @@ impl<N: Net> Client<N> {
                 health: Health::default(),
                 reopen_at: now,
                 no_buffers_since: None,
+                no_buffers_said: None,
                 was_dead: false,
                 handshakes_failed: 0,
                 rtts: RttSamples::default(),
@@ -999,7 +1006,6 @@ impl<N: Net> Client<N> {
                 p._reader = Some(AbortOnDrop(reader));
                 p.health = Health::default();
                 p.was_dead = false;
-                p.no_buffers_since = None;
             }
             Err(e) => {
                 debug!(link = %p.link.name, error = %e, "cannot open a tunnel socket");
@@ -1009,9 +1015,9 @@ impl<N: Net> Client<N> {
     }
 
     /// Closes a broken socket. It is opened again after `REOPEN_AFTER`.
-    fn fail_socket(&mut self, i: usize, now: Instant, e: &io::Error) {
+    fn fail_socket(&mut self, i: usize, now: Instant, during: &'static str, e: &io::Error) {
         let p = &mut self.paths[i];
-        info!(link = %p.link.name, error = %e, "a tunnel socket failed; opening it again");
+        info!(link = %p.link.name, during, error = %e, "a tunnel socket failed; opening it again");
         p.sock = None;
         p._reader = None;
         p.reopen_at = now + REOPEN_AFTER;
@@ -1046,16 +1052,20 @@ impl<N: Net> Client<N> {
             }
             // Often all links at once, so closing the sockets would take the whole tunnel down.
             Err(e) if is_out_of_buffers(&e) => {
-                let since = *self.paths[i].no_buffers_since.get_or_insert(now);
+                let p = &mut self.paths[i];
+                let since = *p.no_buffers_since.get_or_insert(now);
                 if now < since + NO_BUFFERS_FOR {
-                    debug!(error = %e, "a tunnel datagram was not sent");
+                    if p.no_buffers_said.is_none_or(|t| now >= t + NO_BUFFERS_SAID_EVERY) {
+                        p.no_buffers_said = Some(now);
+                        info!(link = %p.link.name, "Windows has no buffers for a tunnel datagram: it is lost");
+                    }
                     return Sent::Lost;
                 }
-                self.fail_socket(i, now, &e);
+                self.fail_socket(i, now, "send", &e);
                 Sent::NoSocket
             }
             Err(e) => {
-                self.fail_socket(i, now, &e);
+                self.fail_socket(i, now, "send", &e);
                 Sent::NoSocket
             }
         }
@@ -1437,7 +1447,7 @@ impl<N: Net> Client<N> {
         match msg {
             Inbound::Failed { link, serial, error } => {
                 if let Some(i) = self.path_index(link).filter(|&i| self.paths[i].serial == serial) {
-                    self.fail_socket(i, now, &error);
+                    self.fail_socket(i, now, "receive", &error);
                 }
             }
             Inbound::Batch { link, serial, datagrams } => {

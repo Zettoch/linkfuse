@@ -78,14 +78,14 @@ went to 30 to 75 ms, and in one run to 136. With only one of the two it stayed a
 
    **A. From a download** (no Rust needed; Ubuntu 22.04 or newer). Take the package for the VM's
    processor from the [Releases](https://github.com/Zettoch/linkfuse/releases) page: `uname -m`
-   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.9.1 on ARM:
+   says `aarch64` on ARM (Oracle's A1) and `x86_64` on Intel or AMD. For 0.9.2 on ARM:
 
    ```bash
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.1/linkfuse-server-0.9.1-linux-aarch64.tar.gz
-   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.1/SHA256SUMS
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.2/linkfuse-server-0.9.2-linux-aarch64.tar.gz
+   curl -fLO https://github.com/Zettoch/linkfuse/releases/download/v0.9.2/SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS &&
-       tar -xzf linkfuse-server-0.9.1-linux-aarch64.tar.gz &&
-       cd linkfuse-server-0.9.1-linux-aarch64 &&
+       tar -xzf linkfuse-server-0.9.2-linux-aarch64.tar.gz &&
+       cd linkfuse-server-0.9.2-linux-aarch64 &&
        sudo bash server-install.sh
    ```
 
@@ -257,6 +257,10 @@ don't pair the PC again.
 nothing breaks in between. The server alone already stops calls and streams from losing packets
 after a short delay. A low ping during a big upload, and the better bonding of downloads, start once
 both are 0.9. There are no new settings in `server.toml`.
+
+**From 0.9 to 0.9.2.** Update the server first, then the PC. They work together in between. The server's
+part: a big download no longer keeps a long queue on a busy server, and a paired PC with a changed
+program can't make the server work much harder than normal. 0.9.1 changed nothing on the server.
 
 **From 0.8.2 to 0.8.3.** The server has no changes and needs no update.
 

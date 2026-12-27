@@ -20,7 +20,7 @@ How to use LinkFuse, and what it does on your PC. For a first look, see the
 In PowerShell, in the folder with the download:
 
 ```powershell
-Get-FileHash linkfuse-0.9.1-windows-x64.zip
+Get-FileHash linkfuse-0.9.2-windows-x64.zip
 ```
 
 The hash must be the one for that file in `SHA256SUMS` on the release page (upper or lower case
@@ -28,7 +28,7 @@ doesn't matter). With the [GitHub CLI](https://cli.github.com), signed in to any
 you can also check that GitHub built the file from this repository:
 
 ```powershell
-gh attestation verify linkfuse-0.9.1-windows-x64.zip --repo Zettoch/linkfuse
+gh attestation verify linkfuse-0.9.2-windows-x64.zip --repo Zettoch/linkfuse
 ```
 
 **What Windows may say.** LinkFuse has no code signature yet. SmartScreen may say *Windows
@@ -236,7 +236,8 @@ what is new in 0.9 needs 0.9 on both the PC and the server.
   310. With 16 downloads, a line that lost 2 % of its packets still carried most of its speed. Uploads
   are shared as in 0.8: a line that loses 1 % or more of its packets carries little of them.
 - **When it doesn't help.** A phone with a cap adds little to a fast home line. On a bad home line,
-  such a phone mostly stays unused, and you get about the speed of the home line alone. Several
+  such a phone mostly stays unused, and you get about the speed of the home line alone. 0.8 was
+  faster there, but only by using much of the phone's data, which the cap is there to save. Several
   downloads at once over a fast line that loses a few packets can be slower than without bonding:
   then turn it off, or choose *Only listed apps*.
 
@@ -325,6 +326,9 @@ is ignored on purpose.
   disconnected. Apps have internet, but directly. Restart LinkFuse.
 - **"The tunnel needs the address 198.18.0.1".** Another program with a virtual adapter, such as
   Clash, uses it. Close that program and restart LinkFuse. Without the tunnel both can run.
+- **"cannot create the LinkFuse virtual adapter".** If the message names the Windows service
+  `NetSetupSvc`, that service is disabled, which some PC optimizers do. The message has the command
+  that allows it again. LinkFuse doesn't change it itself.
 - **"Update your server to use bonding and send twice."** The server is older than 0.8: see
   [Update](server.md#update).
 - **A part of LinkFuse stops.** LinkFuse restarts itself once. If that happens again within 10

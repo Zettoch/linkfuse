@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.9.2 (not released yet)
+
+Fixes only: fewer false alarms about an idle phone, uploads through the proxies that a site refuses, and
+two weak points found in a security audit. Nothing new to set.
+
+**[Update the server](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#update)
+first, then the PC.** 0.9.2 works with 0.8 and 0.9 on the other end, both ways.
+
+### Fixed
+
+- **An idle phone is no longer reported as a problem** when it only answers a check late. LinkFuse
+  waits up to 2.5 seconds for a phone that nothing uses, and still 1 second for a line in use, so a
+  switch to another line is as fast as before.
+- **An early answer to an upload arrives** through the proxies on plain `http://` pages, for example
+  "file too large". Before, the program saw a broken connection instead.
+- **A program that breaks off an upload frees its place at once** in the same case. Before, it could take
+  5 minutes while the site was silent.
+- **When the virtual adapter can't start** and Windows' service `NetSetupSvc` is disabled (some PC
+  optimizers do that), the message now says so, and how to allow it again. LinkFuse never changes the
+  service itself. We have not seen this on a real PC yet.
+- **A big download no longer keeps a long queue on the server** when the server's processor is busy.
+  Packets then came late for as long as the download ran.
+
+### Security
+
+- Someone who can see your tunnel's packets could send copies of them again, and so make LinkFuse check
+  a phone with a daily cap ten times a second. That used up its data. Now such copies count for nothing.
+- A paired PC with a changed program could make the server work much more than it should, with gaps in its
+  packet numbers or with many reports. Both now cost little more than normal traffic.
+
+### What is not better
+
+The points under *What is not better* in 0.9.0 still hold, except the last one, which 0.9.1 fixed. Two of
+them we looked at again:
+
+- **Several downloads at once over a fast line that loses a few packets, plus a second line,** are still
+  slower than over the fast line alone. We tried a fix. It helped there, but in our simulation it made two
+  good lines slower together (301 instead of 328 Mbit/s), so it is not in this version.
+- **A bad home line with a phone that has a daily cap** stays at about the speed of the home line. 0.8 was
+  faster only because it used much of the phone's data, and the cap is there to protect that.
+
 ## 0.9.1 (2026-12-25)
 
 Video calls no longer use your phone's data behind LinkFuse's back. Only the PC needs the update: the

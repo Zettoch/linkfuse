@@ -259,8 +259,8 @@ after a short delay. A low ping during a big upload, and the better bonding of d
 both are 0.9. There are no new settings in `server.toml`.
 
 **From 0.9 to 0.9.2.** Update the server first, then the PC. They work together in between. The server's
-part: a big download no longer keeps a long queue on a busy server, and a paired PC with a changed
-program can't make the server work much harder than normal. 0.9.1 changed nothing on the server.
+part: a big download no longer keeps a long queue on a busy server, and two ways in which a paired PC with
+a changed program could make the server work much harder are closed. 0.9.1 changed nothing on the server.
 
 **From 0.8.2 to 0.8.3.** The server has no changes and needs no update.
 

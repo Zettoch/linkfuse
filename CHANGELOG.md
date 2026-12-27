@@ -34,14 +34,19 @@ first, then the PC.** 0.9.2 works with 0.8 and 0.9 on the other end, both ways.
 
 ### What is not better
 
-The points under *What is not better* in 0.9.0 still hold, except the last one, which 0.9.1 fixed. Two of
-them we looked at again:
+The points under *What is not better* in 0.9.0 still hold, except the last one, which 0.9.1 fixed. Three
+of them we looked at again:
 
 - **Several downloads at once over a fast line that loses a few packets, plus a second line,** are still
   slower than over the fast line alone. We tried a fix. It helped there, but in our simulation it made two
   good lines slower together (301 instead of 328 Mbit/s), so it is not in this version.
 - **A bad home line with a phone that has a daily cap** stays at about the speed of the home line. 0.8 was
   faster only because it used much of the phone's data, and the cap is there to protect that.
+- **Web pages while another device fills the home line:** the slowest ones take longer than in 0.8. We measured
+  it again, with 360 pages on each version, in the same simulation as for 0.9.0. The slowest 5 % of the pages
+  took 2.8 s or more (0.8: 2.2 s). A typical page took about 1.4 s instead of 1.3, which is still within what
+  the test can't tell apart. LinkFuse used about a quarter less of the phone's data meanwhile. With no other
+  device on the line, pages are a little faster than in 0.8: 0.50 s instead of 0.54.
 
 ## 0.9.1 (2026-12-25)
 

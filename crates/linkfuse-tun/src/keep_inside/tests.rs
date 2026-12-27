@@ -552,16 +552,27 @@ fn a_slow_lookup_holds_up_nothing() {
     assert!(k.look_up_due(t + 300 * S).is_none());
 }
 
-/// Waits up to 5 s for `n` lookup threads to have ended.
-async fn ended(pc: &Fake, n: usize) -> bool {
-    let count = Arc::clone(&pc.pc().ended);
-    for _ in 0..500 {
-        if count.load(Ordering::SeqCst) == n {
+/// Waits up to 30 s for `yes`: a busy PC can be slow.
+async fn soon(yes: impl Fn() -> bool) -> bool {
+    for _ in 0..3000 {
+        if yes() {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
+}
+
+/// Whether `n` lookup threads have ended, soon.
+async fn ended(pc: &Fake, n: usize) -> bool {
+    let count = Arc::clone(&pc.pc().ended);
+    soon(|| count.load(Ordering::SeqCst) == n).await
+}
+
+/// Sets the choice, and waits for its lookup also when that takes longer than [`LOOK_UP_WAIT`].
+async fn choose_and_look(keep: &Arc<Mutex<KeepInside>>, choice: Choice) {
+    set_choice(keep, choice).await.expect("no panic");
+    assert!(soon(|| !lock(keep).looker.busy.load(Ordering::SeqCst)).await, "the lookup ends");
 }
 
 /// A new thread for each look left memory behind in the window's process, every 10 s (0.9.1).
@@ -571,11 +582,11 @@ async fn the_lookups_share_one_thread_that_ends_with_the_guard() {
     let pc = Fake::default();
     let keep = Arc::new(Mutex::new(keeper(&pc, on(&[&exe])).0));
     for _ in 0..5 {
-        set_choice(&keep, on(&[&exe])).await.expect("no panic");
+        choose_and_look(&keep, on(&[&exe])).await;
     }
-    let on = pc.pc().looked_on.clone();
-    assert_eq!(on.len(), 5);
-    assert!(on.iter().all(|t| *t == on[0]), "{on:?}");
+    let threads = pc.pc().looked_on.clone();
+    assert_eq!(threads.len(), 5);
+    assert!(threads.iter().all(|t| *t == threads[0]), "{threads:?}");
     assert_eq!(pc.pc().ended.load(Ordering::SeqCst), 0);
     drop(keep);
     assert!(ended(&pc, 1).await, "the thread goes with the guard");
@@ -591,13 +602,17 @@ async fn a_lookup_that_hangs_holds_up_only_itself() {
     set_choice(&keep, on(&[&exe])).await.expect("no panic");
     assert!(lock(&keep).programs.is_none(), "it still looks");
     for _ in 0..2 {
-        set_choice(&keep, on(&[&exe])).await.expect("no panic");
+        choose_and_look(&keep, on(&[&exe])).await;
         assert!(lock(&keep).programs.is_some(), "the next one doesn't wait for it");
     }
-    let on = pc.pc().looked_on.clone();
-    assert!(on.len() == 3 && on[0] != on[1] && on[1] == on[2], "{on:?}");
+    let threads = pc.pc().looked_on.clone();
+    assert!(threads.len() == 3 && threads[0] != threads[1] && threads[1] == threads[2], "{threads:?}");
     drop(release);
-    assert!(ended(&pc, 1).await, "only the thread that hung ends, with its look");
+    assert!(ended(&pc, 1).await, "the thread that hung ends, with its look");
+    choose_and_look(&keep, on(&[&exe])).await;
+    assert_eq!(pc.pc().looked_on.last(), Some(&threads[1]), "the other one still works");
+    drop(keep);
+    assert!(ended(&pc, 2).await, "and goes with the guard");
 }
 
 #[test]

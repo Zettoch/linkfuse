@@ -41,7 +41,7 @@ use super::multipath::{DownCounts, DownReorder, OneWaySamples, RttSamples, Share
 use super::paths::{Health, KEEPALIVE_ACTIVE, Role};
 use super::{
     BACKOFF_FIRST, BACKOFF_MAX, ClientOptions, DOWN_PLAIN, Net, PathSocket, Shared, TunnelParams,
-    TunnelState, UNAVAILABLE_AFTER, handshake_wait, is_transient,
+    TunnelState, UNAVAILABLE_AFTER, handshake_wait, is_out_of_buffers, is_transient,
 };
 
 /// Batches from the reader tasks that wait for the client task. With `RECV_BATCH`, at most
@@ -72,6 +72,11 @@ const PATH_ACTIVE_SLOW: Duration = Duration::from_secs(1);
 
 /// The wait before a failed path socket is opened again.
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
+
+/// A path socket for which Windows has had no buffers for this long, with nothing sent in between,
+/// is broken. As long as `DEAD_AFTER`: what does not leave waits for no answer, so the path would
+/// never be dead.
+const NO_BUFFERS_FOR: Duration = Duration::from_secs(1);
 
 /// An unanswered `Hello` is sent again this often, `HELLO_TRIES` times in all at first.
 const HELLO_EVERY: Duration = Duration::from_secs(1);
@@ -208,6 +213,8 @@ struct Path<S> {
     health: Health,
     /// When to try to open the socket again, while it is closed.
     reopen_at: Instant,
+    /// Since when Windows has had no buffers for its sends (0.9.2). `None`: the last one left.
+    no_buffers_since: Option<Instant>,
     /// Whether it was dead at the last check, to report the change once.
     was_dead: bool,
     /// Handshake attempts on this path that got no answer, since the last one that did. It
@@ -953,6 +960,7 @@ impl<N: Net> Client<N> {
                 _reader: None,
                 health: Health::default(),
                 reopen_at: now,
+                no_buffers_since: None,
                 was_dead: false,
                 handshakes_failed: 0,
                 rtts: RttSamples::default(),
@@ -991,6 +999,7 @@ impl<N: Net> Client<N> {
                 p._reader = Some(AbortOnDrop(reader));
                 p.health = Health::default();
                 p.was_dead = false;
+                p.no_buffers_since = None;
             }
             Err(e) => {
                 debug!(link = %p.link.name, error = %e, "cannot open a tunnel socket");
@@ -1019,6 +1028,7 @@ impl<N: Net> Client<N> {
         match sock.try_send(&self.out) {
             Ok(()) => {
                 let p = &mut self.paths[i];
+                p.no_buffers_since = None;
                 p.link.add_up(self.out.len() as u64);
                 p.health.on_send(now);
                 p.carried = p.carried.saturating_add(self.out.len() as u64);
@@ -1033,6 +1043,16 @@ impl<N: Net> Client<N> {
             Err(e) if is_transient(&e) => {
                 debug!(error = %e, "a tunnel datagram was not sent");
                 Sent::Lost
+            }
+            // Often all links at once, so closing the sockets would take the whole tunnel down.
+            Err(e) if is_out_of_buffers(&e) => {
+                let since = *self.paths[i].no_buffers_since.get_or_insert(now);
+                if now < since + NO_BUFFERS_FOR {
+                    debug!(error = %e, "a tunnel datagram was not sent");
+                    return Sent::Lost;
+                }
+                self.fail_socket(i, now, &e);
+                Sent::NoSocket
             }
             Err(e) => {
                 self.fail_socket(i, now, &e);

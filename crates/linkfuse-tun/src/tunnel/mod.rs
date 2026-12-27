@@ -491,6 +491,13 @@ pub(crate) fn is_transient(e: &io::Error) -> bool {
     )
 }
 
+/// `WSAENOBUFS`: Windows has no buffer for this datagram right now. Rust has no `ErrorKind` for it.
+/// It is not in `is_transient`: that is also for receives, where trying again at once could spin.
+pub(crate) fn is_out_of_buffers(e: &io::Error) -> bool {
+    const WSAENOBUFS: i32 = 10055;
+    e.raw_os_error() == Some(WSAENOBUFS)
+}
+
 #[cfg(test)]
 mod speed_tests;
 #[cfg(test)]

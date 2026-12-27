@@ -71,6 +71,8 @@ struct ShimState {
     lose_path_actives: AtomicUsize,
     /// Links whose sends the system refuses with `WouldBlock` (a full socket buffer).
     refused: Mutex<HashSet<Ipv4Addr>>,
+    /// Links whose sends the system refuses with `WSAENOBUFS` (Windows has no buffer left).
+    no_buffers: Mutex<HashSet<Ipv4Addr>>,
     /// Handshake responses on these links reach the client this much later.
     slow_responses: Mutex<HashMap<Ipv4Addr, Duration>>,
     /// Datagrams of these kinds that the client sends are lost (a 0.7 server drops `Control`).
@@ -230,6 +232,16 @@ impl ShimNet {
             r.insert(ip);
         } else {
             r.remove(&ip);
+        }
+    }
+
+    /// Sends on `ip` are refused with `WSAENOBUFS` while `on`.
+    fn no_buffers(&self, ip: Ipv4Addr, on: bool) {
+        let mut n = self.state.no_buffers.lock().expect("lock");
+        if on {
+            n.insert(ip);
+        } else {
+            n.remove(&ip);
         }
     }
 
@@ -448,6 +460,9 @@ impl PathSocket for ShimSocket {
         let kind = datagram.get(1).copied().unwrap_or(0);
         if self.state.refused.lock().expect("lock").contains(&self.local) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        if self.state.no_buffers.lock().expect("lock").contains(&self.local) {
+            return Err(io::Error::from_raw_os_error(10055));
         }
         let lose_kind = self.state.lost_kinds.lock().expect("lock").contains(&kind)
             || self.state.lost_on_link.lock().expect("lock").contains(&(self.local, kind));
@@ -1720,6 +1735,60 @@ async fn a_keepalive_refused_by_a_full_buffer_does_not_mark_the_path_dead() {
     }
     assert_eq!(r.net.sent(PHONE, Kind::PathActive), phone_switches, "no switch to the phone");
     r.net.refuse_sends(HOME, false);
+    assert!(r.both_ways(1, SEC).await);
+}
+
+/// Seen live on 2026-12-27: Windows had no buffer for one moment, and the client closed the
+/// sockets of both links. The tunnel was gone, and new connections went directly.
+#[tokio::test(start_paused = true)]
+async fn a_moment_without_buffers_only_loses_datagrams() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let (opened, switches) = (r.net.opened(), r.net.sent(PHONE, Kind::PathActive));
+
+    // Three moments of 0.8 s, and 0.1 s between them in which datagrams leave again.
+    for _ in 0..3 {
+        for on in [true, false] {
+            r.net.no_buffers(HOME, on);
+            r.net.no_buffers(PHONE, on);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(if on { 800 } else { 100 }) {
+                r.client().send(&up_packet(0), Treatment::default()).expect("the tunnel is up");
+                r.step(Duration::from_millis(10)).await;
+                assert!(r.client().is_up(), "after {:?}", start.elapsed());
+                assert_eq!(r.path().as_deref(), Some("home"), "after {:?}", start.elapsed());
+            }
+        }
+    }
+    assert_eq!(r.net.opened(), opened, "no socket was closed");
+    assert_eq!(r.net.sent(PHONE, Kind::PathActive), switches, "no switch to the phone");
+    r.device_packets().await;
+    assert!(r.both_ways(1, SEC).await);
+}
+
+/// A socket that can send nothing for a second is broken: without this the path would never be
+/// dead, because nothing that left waits for an answer.
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_stays_without_buffers_is_given_up() {
+    let mut r = Rig::new().await;
+    r.wait_up_on("home", 2 * SEC).await;
+    r.run_for(SEC, Duration::from_millis(50)).await;
+    let opened = r.net.opened();
+
+    r.net.no_buffers(HOME, true);
+    r.run_for(Duration::from_millis(900), Duration::from_millis(10)).await;
+    assert_eq!((r.path().as_deref(), r.net.opened()), (Some("home"), opened), "not before 1 s");
+    r.run_for(Duration::from_millis(700), Duration::from_millis(10)).await;
+    assert_eq!(r.path().as_deref(), Some("phone"));
+    r.run_for(SEC, Duration::from_millis(10)).await;
+    assert!(r.net.opened() > opened, "the socket was opened again");
+
+    // The new socket works once Windows has buffers again.
+    r.net.no_buffers(HOME, false);
+    r.run_for(5 * SEC, Duration::from_millis(50)).await;
+    assert_eq!(r.path().as_deref(), Some("home"));
+    r.device_packets().await;
     assert!(r.both_ways(1, SEC).await);
 }
 

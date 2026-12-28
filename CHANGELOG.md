@@ -56,6 +56,12 @@ of them we looked at again:
   the test can't tell apart. LinkFuse used about a quarter less of the phone's data meanwhile. With no other
   device on the line, pages are a little faster than in 0.8: 0.50 s instead of 0.54.
 
+One more, new in this list:
+
+- **LinkFuse's memory still grows a little** in whole-system mode: 17 MB in 8 hours on one PC, some 50 to 60 MB
+  a day. Before the fix above it was ten times as much. Quitting LinkFuse from the tray and opening it again
+  frees it. We don't know the cause yet.
+
 ## 0.9.1 (2026-12-25)
 
 Video calls no longer use your phone's data behind LinkFuse's back. Only the PC needs the update: the

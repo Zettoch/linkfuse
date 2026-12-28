@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.2 (not released yet)
+## 0.9.2 (2026-12-28)
 
 Fixes only: fewer false alarms about an idle phone, uploads through the HTTP proxy that a site refuses, and
 weak points found in a security audit. Nothing new to set.

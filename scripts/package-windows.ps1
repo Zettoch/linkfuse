@@ -9,8 +9,10 @@
     the last line of the output.
 
     It refuses programs of another version than Cargo.toml, a wintun.dll or licence that isn't
-    the official 0.14.1 one, and programs that hold a folder of a Windows user. A program built
-    on somebody's own PC holds that PC's user name several hundred times, so only builds from
+    the official 0.14.1 one, programs that need Microsoft's Visual C++ runtime or take their DLLs
+    from other places than Windows' system folder (see .cargo\config.toml and the build.rs of
+    both programs), and programs that hold a folder of a Windows user. A program built on
+    somebody's own PC holds that PC's user name several hundred times, so only builds from
     GitHub's machines (user runneradmin) go into a download.
 
 .PARAMETER Programs
@@ -66,6 +68,61 @@ function Get-UserNames([string] $Path) {
     @($found | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ine $BuildUser } | Sort-Object -Unique)
 }
 
+# What an x64 program says about the DLLs Windows loads for it: Names, the DLLs in its import and
+# delay-import tables, and LoadFlags, where Windows looks for them. Stops at anything unexpected;
+# reading past the end of the file is an error too.
+function Get-DllUse([string] $Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    function U16([long] $at) { [long] [BitConverter]::ToUInt16($bytes, $at) }
+    function U32([long] $at) { [long] [BitConverter]::ToUInt32($bytes, $at) }
+
+    $pe = U32 0x3C
+    if ((U16 0) -ne 0x5A4D -or (U32 $pe) -ne 0x4550) { throw "$Path is not a Windows program." }
+    $optional = $pe + 24
+    # 0x8664 is x64, 0x20B a 64-bit program.
+    if ((U16 ($pe + 4)) -ne 0x8664 -or (U16 $optional) -ne 0x20B) { throw "$Path is not an x64 program." }
+    # The numbers of the tables: 1 imports, 10 load configuration, 13 delay imports.
+    if ((U32 ($optional + 108)) -ne 16) { throw "$Path has an unexpected header." }
+    $sections = $optional + (U16 ($pe + 20))
+    $sectionCount = U16 ($pe + 6)
+
+    # Where in the file the byte is that Windows loads at $address.
+    function Find-Offset([long] $address) {
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $section = $sections + 40 * $i
+            $from = $address - (U32 ($section + 12))
+            if ($from -ge 0 -and $from -lt (U32 ($section + 16))) { return (U32 ($section + 20)) + $from }
+        }
+        throw "$Path names a place that is not in the file."
+    }
+    # The names in the table $number: entries of $size bytes, each with the name's address at $nameAt.
+    function Read-Names([int] $number, [int] $size, [int] $nameAt) {
+        $address = U32 ($optional + 112 + 8 * $number)
+        if ($address -eq 0) { return }
+        $table = Find-Offset $address
+        for ($i = 0; $i -lt 1000; $i++) {
+            $name = U32 ($table + $size * $i + $nameAt)
+            if ($name -eq 0) { return }
+            $start = Find-Offset $name
+            $end = [Array]::IndexOf($bytes, [byte] 0, [int] $start, 260)
+            if ($end -le $start) { throw "$Path has a DLL name that can't be read." }
+            [Text.Encoding]::ASCII.GetString($bytes, $start, $end - $start)
+        }
+        throw "$Path has a list of DLLs without an end."
+    }
+
+    $names = @(Read-Names 1 20 12) + @(Read-Names 13 32 4)
+    if ($names.Count -eq 0) { throw "$Path names no DLLs." }
+    $flags = 0
+    $config = U32 ($optional + 112 + 8 * 10)
+    if ($config -ne 0) {
+        $config = Find-Offset $config
+        # DependentLoadFlags, if the table is long enough to have it.
+        if ((U32 $config) -ge 80) { $flags = U16 ($config + 78) }
+    }
+    [pscustomobject] @{ Names = $names; LoadFlags = $flags }
+}
+
 $stage = $null
 try {
     $repo = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -105,6 +162,16 @@ try {
         $copy = Join-Path $stage $program
         $got = [string] (Get-Item -LiteralPath $copy).VersionInfo.ProductVersion
         if ($got -ne $version) { throw "$program is version '$got', but Cargo.toml says version $version." }
+        $dlls = Get-DllUse $copy
+        # ucrtbase.dll isn't one of them: it is a part of Windows, and hardening.rs uses it.
+        $runtime = @($dlls.Names | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vcomp|mfc|api-ms-win-crt-|ucrtbased\.dll$)' } | Sort-Object -Unique)
+        if ($runtime.Count -gt 0) {
+            throw "$program needs Microsoft's Visual C++ runtime ($($runtime -join ', ')). Was it built without the flags in .cargo\config.toml?"
+        }
+        # LOAD_LIBRARY_SEARCH_SYSTEM32
+        if ($dlls.LoadFlags -ne 0x800) {
+            throw ("$program doesn't take its DLLs only from Windows' system folder (DependentLoadFlags is 0x{0:X})." -f $dlls.LoadFlags)
+        }
         $users = @(Get-UserNames $copy)
         if ($users.Count -gt 0 -and -not $Trial) {
             throw "$program names a folder under \Users\ ($($users -join ', ')): it was built on somebody's own PC. Only GitHub's builds are released. To try this script, use -Trial."

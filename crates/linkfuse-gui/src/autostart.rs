@@ -22,11 +22,16 @@ pub enum Status {
     Unavailable(String),
 }
 
-/// This program's path, if it's in an administrators-only location (under Program Files).
-fn allowed_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("finding LinkFuse's own path")?;
+/// This program's path, if it's in Windows' own Program Files folder.
+fn own_exe() -> Result<PathBuf> {
+    allowed_exe(std::env::current_exe().context("finding LinkFuse's own path")?, linkfuse_core::hardening::program_files())
+}
+
+/// The path of the program `exe`, if it's in an administrators-only location: under `folder`, the
+/// Program Files folder.
+fn allowed_exe(exe: PathBuf, folder: Option<PathBuf>) -> Result<PathBuf> {
     let exe = plain(std::fs::canonicalize(&exe).unwrap_or(exe));
-    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).context("%ProgramFiles% is not set")?;
+    let pf = folder.context("Windows didn't say where Program Files is")?;
     let pf = plain(std::fs::canonicalize(&pf).unwrap_or(pf));
     if !is_inside(&exe, &pf) {
         bail!(
@@ -60,7 +65,7 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// The task definition. Runs for this user only, at their logon, elevated, with no time limit
+/// The task definition. Runs for `user` only (their SID), at their logon, elevated, with no time limit
 /// (the default would stop it after 3 days) and at normal priority (the default is below normal).
 fn task_xml(exe: &Path, user: &str) -> String {
     let dir = exe.parent().unwrap_or(exe);
@@ -116,13 +121,9 @@ fn task_xml(exe: &Path, user: &str) -> String {
     )
 }
 
-/// `DOMAIN\user` of the person running LinkFuse.
-fn current_user() -> Result<String> {
-    let name = std::env::var("USERNAME").context("%USERNAME% is not set")?;
-    Ok(match std::env::var("USERDOMAIN") {
-        Ok(d) if !d.is_empty() => format!("{d}\\{name}"),
-        _ => name,
-    })
+/// The task for the Windows user with this SID.
+fn task_for(exe: &Path, sid: Option<String>) -> Result<String> {
+    Ok(task_xml(exe, &sid.context("Windows didn't say which user you are")?))
 }
 
 #[cfg(windows)]
@@ -150,7 +151,7 @@ mod sys {
     }
 
     pub fn status() -> Status {
-        let exe = match allowed_exe() {
+        let exe = match own_exe() {
             Ok(e) => e,
             Err(e) => return Status::Unavailable(format!("{e:#}")),
         };
@@ -173,8 +174,8 @@ mod sys {
     }
 
     pub fn enable() -> Result<()> {
-        let exe = allowed_exe()?;
-        let xml = task_xml(&exe, &current_user()?);
+        let exe = own_exe()?;
+        let xml = task_for(&exe, linkfuse_core::hardening::current_user_sid())?;
         // Written next to the program (an administrators-only folder), so nothing else can change
         // it between writing and schtasks reading it. UTF-16 with a byte-order mark, as schtasks
         // expects.
@@ -251,6 +252,39 @@ mod tests {
         for must in ["<Arguments>--tray</Arguments>", "<RunLevel>HighestAvailable</RunLevel>", "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "<LogonTrigger>"] {
             assert!(xml.contains(must), "{must}");
         }
+    }
+
+    #[test]
+    fn a_copy_outside_the_given_folder_is_refused() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-autostart-test-{}", std::process::id()));
+        let programs = dir.join("Programs");
+        let copy = |folder: &str| {
+            let folder = dir.join(folder);
+            std::fs::create_dir_all(&folder).expect("temp folder");
+            let exe = folder.join("linkfuse-gui.exe");
+            std::fs::write(&exe, "").expect("temp file");
+            exe
+        };
+        let (inside, outside) = (copy(r"Programs\LinkFuse"), copy(r"Programs Other\LinkFuse"));
+        let ok = allowed_exe(inside, Some(programs.clone()));
+        let refused = allowed_exe(outside.clone(), Some(programs)).map_err(|e| e.to_string());
+        let unknown = allowed_exe(outside, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok.expect("allowed").ends_with(r"Programs\LinkFuse\linkfuse-gui.exe"));
+        assert!(refused.expect_err("refused").starts_with("Only available when LinkFuse is installed in "));
+        assert!(unknown.is_err(), "no folder, no permission");
+    }
+
+    #[test]
+    fn the_task_is_for_the_users_sid() {
+        const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let exe = Path::new(r"C:\Program Files\LinkFuse\linkfuse-gui.exe");
+        let xml = task_for(exe, Some(SID.into())).expect("a task");
+        // Whose logon starts it, and whom it runs as.
+        assert_eq!(xml.matches(&format!("<UserId>{SID}</UserId>")).count(), 2, "{xml}");
+        assert_eq!(xml.matches("<UserId>").count(), 2);
+        let e = task_for(exe, None).expect_err("no user, no task");
+        assert_eq!(e.to_string(), "Windows didn't say which user you are");
     }
 
     #[test]

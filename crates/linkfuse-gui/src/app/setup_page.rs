@@ -173,7 +173,7 @@ fn startup_step(ui: &mut Ui, setup: &mut Setup, view: &View<'_>) {
         note(ui, "This is done when you press Finish.");
     }
     ui.add_space(GAP);
-    let path = paths::config_path().map_or_else(|| "(unknown: %APPDATA% is not set)".into(), |p| p.display().to_string());
+    let path = paths::config_path().map_or_else(|| "(unknown: %APPDATA% is not set to a plain full path)".into(), |p| p.display().to_string());
     ui.label(RichText::new("Finish saves your choices and starts LinkFuse.").color(TEXT));
     note(ui, &format!("Saved in {path}. You can change everything later in Settings."));
     if let Some(error) = &setup.error {

@@ -10,7 +10,7 @@ use linkfuse_engine::logfile::{LogFile, LogWriter};
 use linkfuse_engine::pairing::{check_server_address, check_server_key, fingerprint};
 use linkfuse_engine::pairing_record::{self, PairingCheck, PairingRecord, PairingStore};
 use linkfuse_engine::{
-    ConfigSource, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
+    ConfigSource, DEFAULT_LOG_FILTER, Engine, EngineOptions, Problem, Verdict, Watchdog, load_config, mode_text, paths, problem, settings,
     tunnel_key,
 };
 use linkfuse_wire::keys::PublicKey;
@@ -18,6 +18,7 @@ use std::io::{BufRead, Read as _, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(name = "linkfuse", version, about = "Combine several internet connections (load-balancing proxy)")]
@@ -149,13 +150,32 @@ enum TunnelCmd {
 }
 
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // First, before touching any file: don't follow junctions that a non-administrator planted
+fn main() -> Result<()> {
+    // First, before the runtime starts its threads: LinkFuse uses only the environment variables
+    // it needs.
+    let current_folder = linkfuse_core::hardening::clean_environment();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(start(current_folder))
+}
+
+/// What goes into the log, and the line it starts with, if any. `rust_log` is the variable
+/// `RUST_LOG`.
+fn log_filter(rust_log: Option<&str>) -> (EnvFilter, Option<&'static str>) {
+    let filter = rust_log.and_then(|text| EnvFilter::try_new(text).ok()).unwrap_or_else(|| DEFAULT_LOG_FILTER.into());
+    (filter, rust_log.map(|_| "RUST_LOG is set: this log may name the addresses programs connect to"))
+}
+
+/// The program itself. `current_folder` says whether that folder is out of the DLL search; an error
+/// goes to the log.
+async fn start(current_folder: Result<(), String>) -> Result<()> {
+    // Before touching any file: don't follow junctions that a non-administrator planted
     // (see `hardening`). Logged once the log is set up.
     let redirection_guard = linkfuse_core::hardening::enable_redirection_guard();
     let cli = Cli::parse();
-    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| linkfuse_engine::DEFAULT_LOG_FILTER.into());
+    let (filter, first_line) = log_filter(std::env::var("RUST_LOG").ok().as_deref());
     // With --log, all logs go to the log file and the console stays clean.
     let log_file = if cli.log {
         paths::log_path().and_then(|p| {
@@ -164,21 +184,34 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    // Written past the filter, which may leave out warnings.
+    if let Some(line) = first_line {
+        match &log_file {
+            Some(file) => file.write(format!("{line}\n").as_bytes()),
+            None => eprintln!("{line}"),
+        }
+    }
     match log_file {
         Some(file) => tracing_subscriber::fmt()
             .with_writer(move || LogWriter(std::sync::Arc::clone(&file)))
             .with_ansi(false)
-            .with_env_filter(filter())
+            .with_env_filter(filter)
             .init(),
         None => tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             // Colour codes only on a real terminal, not in redirected log files.
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-            .with_env_filter(filter())
+            .with_env_filter(filter)
             .init(),
+    }
+    if let Err(e) = current_folder {
+        tracing::warn!(error = %e, "Windows still looks for DLLs in the current folder too");
     }
     if let Err(e) = redirection_guard {
         tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
+    }
+    for problem in paths::problems() {
+        tracing::warn!("{problem}");
     }
     // Crashes also go to crash.log, so they can be looked into after the window is closed.
     linkfuse_engine::crash::install(paths::crash_log_path(), "linkfuse");
@@ -448,9 +481,9 @@ fn pairing_store() -> Result<std::sync::Arc<dyn PairingStore>> {
 /// `linkfuse server pair`: makes this PC's key if needed, shows its public key, asks for the
 /// server's address and key, and saves them in the config file and the pairing record.
 fn pair(cfg_path: Option<PathBuf>, new_key: bool) -> Result<()> {
-    let key_path = paths::tunnel_key_path().context("APPDATA is not set, so there is no place for the key")?;
+    let key_path = paths::tunnel_key_path().context("APPDATA is not set to a plain full path, so there is no place for the key")?;
     // The file the engine reads at the next start: the one given, or the default one.
-    let cfg_path = cfg_path.or_else(paths::config_path).context("APPDATA is not set, so there is no config file")?;
+    let cfg_path = cfg_path.or_else(paths::config_path).context("APPDATA is not set to a plain full path, so there is no config file")?;
     let store = pairing_store()?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
@@ -483,19 +516,21 @@ fn pair_with(
     let server = ask(input, out, "Server address (ip or ip:port, port 443 if left out): ", check_server_address)?;
     let server_key = ask(input, out, "Server's public key (from its install script): ", |t| check_server_key(t, &own))?;
     let cfg = save_pair(cfg_path, server, &server_key)?;
-    store.write(cfg_path, &PairingRecord { server, server_key }).map_err(|e| {
-        // Confirming can't work until the Windows user is found, so the text says what helps.
-        let next = pairing_record::unknown_user_advice(&e.to_string()).map_or_else(
-            || "Run `linkfuse server confirm` in a console started as administrator".to_string(),
-            str::to_string,
-        );
-        anyhow::Error::new(e).context(format!(
-            "saved in {}, but the pairing record could not be saved, so the tunnel stays off. {next}",
-            cfg_path.display()
-        ))
-    })?;
+    store
+        .write(cfg_path, &PairingRecord { server, server_key })
+        .map_err(|e| record_not_saved(e, &format!("saved in {}, but ", cfg_path.display())))?;
     writeln!(out, "\n{}", paired_text(&cfg, cfg_path))?;
     Ok(())
+}
+
+/// The error when the pairing record can't be saved, with what helps. `lead`: what goes before it.
+fn record_not_saved(e: std::io::Error, lead: &str) -> anyhow::Error {
+    // Pairing again can't work until the Windows user is found. For every other error it is
+    // right; confirming isn't, when the record is damaged or holds another server.
+    let next = pairing_record::unknown_user_advice(&e.to_string())
+        .unwrap_or("Pair again with `linkfuse server pair` in a console started as administrator");
+    anyhow::Error::new(e)
+        .context(format!("{lead}the pairing record could not be saved, so the tunnel stays off. {next}"))
 }
 
 /// The pairing as `server pair` and `server confirm` show it: the address and a short
@@ -569,7 +604,7 @@ fn confirm(
     if !answer.is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")) {
         bail!("not confirmed: nothing was saved");
     }
-    store.write(path, &own).context("saving the pairing record")?;
+    store.write(path, &own).map_err(|e| record_not_saved(e, ""))?;
     writeln!(
         out,
         "Confirmed. The tunnel starts with the next whole-system run (linkfuse run --system, or the LinkFuse window)."
@@ -580,7 +615,7 @@ fn confirm(
 /// `linkfuse tunnel status`. `cfg_path`: the config file `cfg` came from.
 fn tunnel_status(cfg: &Config, cfg_path: Option<&Path>) {
     let key = match paths::tunnel_key_path() {
-        None => KeyState::Unusable("APPDATA is not set".into()),
+        None => KeyState::Unusable("APPDATA is not set to a plain full path".into()),
         Some(p) => match tunnel_key::load_key(&p) {
             Ok(None) => KeyState::Missing,
             Ok(Some(pair)) => KeyState::Loaded(pair.public),
@@ -733,6 +768,20 @@ mod tests {
 
     fn row(cells: [&str; 3]) -> [String; 3] {
         cells.map(String::from)
+    }
+
+    #[test]
+    fn rust_log_is_used_and_said() {
+        let default = EnvFilter::from(DEFAULT_LOG_FILTER).to_string();
+        let shown = |rust_log| {
+            let (filter, line) = log_filter(rust_log);
+            (filter.to_string(), line)
+        };
+        const LINE: &str = "RUST_LOG is set: this log may name the addresses programs connect to";
+        assert_eq!(shown(None), (default.clone(), None));
+        assert_eq!(shown(Some("debug")), ("debug".into(), Some(LINE)));
+        // One that can't be read changes nothing, but it is set.
+        assert_eq!(shown(Some("=nonsense=")), (default, Some(LINE)));
     }
 
     #[test]
@@ -1304,9 +1353,9 @@ mod record_tests {
         let text = format!("{err:#}");
         assert!(text.contains("the pairing record could not be saved"), "{text}");
         assert!(text.contains(pairing_record::UNKNOWN_USER_TEXT), "{text}");
-        // It says what helps, not "confirm" (that can't work until the user is found).
+        // It says what helps: confirming or pairing again can't work until the user is found.
         assert!(text.contains(pairing_record::UNKNOWN_USER_ADVICE), "{text}");
-        assert!(!text.contains("server confirm"), "{text}");
+        assert!(!text.contains("server confirm") && !text.contains("server pair"), "{text}");
         assert_eq!(store.read(&cfg_path).expect("read"), None);
         // Confirm: refused before asking, nothing saved.
         let cfg = Config::load(&cfg_path).expect("saved");
@@ -1319,6 +1368,96 @@ mod record_tests {
         // `tunnel status` says the same.
         let state = record_state(&cfg.tunnel, Some(&cfg_path), Some(&store));
         assert!(state.contains(pairing_record::UNKNOWN_USER_TEXT), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store whose record is damaged until one is written, as after a write that broke off.
+    struct Damaged(MemoryStore, std::sync::atomic::AtomicBool);
+
+    const DAMAGED: &str = "damaged: the way out";
+
+    impl PairingStore for Damaged {
+        fn read(&self, config: &Path) -> std::io::Result<Option<PairingRecord>> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, DAMAGED));
+            }
+            self.0.read(config)
+        }
+        fn write(&self, config: &Path, record: &PairingRecord) -> std::io::Result<()> {
+            self.0.write(config, record)?;
+            self.1.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn other_file(&self, config: &Path) -> std::io::Result<Option<PathBuf>> {
+            self.0.other_file(config)
+        }
+    }
+
+    #[test]
+    fn pairing_again_gets_past_a_damaged_record() {
+        let dir = tmp_dir("damaged");
+        let (cfg_path, key_path) = (dir.join("linkfuse.toml"), dir.join("tunnel-key.bin"));
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let cfg = save_pair(&cfg_path, "203.0.113.7:443".parse().expect("addr"), &server).expect("saved");
+        let store = Damaged(MemoryStore::new(), true.into());
+        // Confirm and `tunnel status` say what the store says (the way out is in its text), and
+        // confirm asks and writes nothing.
+        let mut out = Vec::new();
+        let err = confirm(&cfg, Some(&cfg_path), &store, &yes, &mut Cursor::new(b"yes\n".to_vec()), &mut out)
+            .expect_err("damaged");
+        assert!(format!("{err:#}").contains(DAMAGED), "{err:#}");
+        assert!(out.is_empty(), "nothing asked");
+        assert!(store.read(&cfg_path).is_err(), "nothing written");
+        let state = record_state(&cfg.tunnel, Some(&cfg_path), Some(&store));
+        assert!(state.contains(DAMAGED), "{state}");
+        // Pairing again, also with the same server, writes a whole record.
+        let mut input = Cursor::new(format!("203.0.113.7\n{}\n", server.to_base64()).into_bytes());
+        pair_with(&cfg_path, &key_path, false, &store, &yes, &mut input, &mut Vec::new()).expect("paired again");
+        assert_eq!(record_state(&cfg.tunnel, Some(&cfg_path), Some(&store)), "confirmed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store that can't save a record; why.
+    struct CantSave(&'static str);
+
+    impl PairingStore for CantSave {
+        fn read(&self, _: &Path) -> std::io::Result<Option<PairingRecord>> {
+            Ok(None)
+        }
+        fn write(&self, _: &Path, _: &PairingRecord) -> std::io::Result<()> {
+            Err(std::io::Error::other(self.0))
+        }
+        fn other_file(&self, _: &Path) -> std::io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_record_that_cant_be_saved_says_to_pair_again() {
+        // Confirming doesn't help when the write broke off halfway, or the record has another
+        // server. Pairing again always does.
+        let dir = tmp_dir("cant-save");
+        let (cfg_path, key_path) = (dir.join("linkfuse.toml"), dir.join("tunnel-key.bin"));
+        let server = StaticKeypair::from_private([4; 32]).public;
+        let again = "Pair again with `linkfuse server pair` in a console started as administrator";
+        // Until the Windows user is found, pairing again doesn't help either.
+        for (why, advice) in
+            [("access denied", again), (pairing_record::UNKNOWN_USER_TEXT, pairing_record::UNKNOWN_USER_ADVICE)]
+        {
+            let store = CantSave(why);
+            let mut input = Cursor::new(format!("203.0.113.7\n{}\n", server.to_base64()).into_bytes());
+            let paired = pair_with(&cfg_path, &key_path, false, &store, &yes, &mut input, &mut Vec::new());
+            let cfg = Config::load(&cfg_path).expect("saved");
+            let mut input = Cursor::new(b"y\n".to_vec());
+            let confirmed = confirm(&cfg, Some(&cfg_path), &store, &yes, &mut input, &mut Vec::new());
+            for (what, done) in [("pair", paired), ("confirm", confirmed)] {
+                let text = format!("{:#}", done.expect_err("no record"));
+                assert!(text.contains("the pairing record could not be saved, so the tunnel stays off"), "{what}: {text}");
+                assert!(text.contains(advice) && text.contains(why), "{what}: {text}");
+                assert_eq!(text.contains(again), advice == again, "{what}: {text}");
+                assert!(!text.contains("server confirm"), "{what}: {text}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

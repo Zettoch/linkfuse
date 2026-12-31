@@ -144,7 +144,7 @@ impl LinkFuseApp {
 
         widgets::centred(ui, SETTINGS_WIDTH, |ui| {
             ui.label(RichText::new("Settings").font(semibold(22.0)).color(TEXT));
-            let path = paths::config_path().map_or_else(|| "(unknown: %APPDATA% is not set)".into(), |p| p.display().to_string());
+            let path = paths::config_path().map_or_else(|| "(unknown: %APPDATA% is not set to a plain full path)".into(), |p| p.display().to_string());
             ui.label(RichText::new(format!("Saved in {path}")).small().color(TEXT_FAINT));
             ui.add_space(GAP);
 

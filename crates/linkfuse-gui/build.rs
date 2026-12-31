@@ -11,6 +11,9 @@ fn main() {
     if os != "windows" || env != "msvc" {
         return;
     }
+    // Windows takes the DLLs the program is linked to only from its system folder (0x800 is
+    // LOAD_LIBRARY_SEARCH_SYSTEM32). scripts/package-windows.ps1 checks it.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     let bytes = std::fs::read(&ico).unwrap_or_else(|e| panic!("reading {}: {e}", ico.display()));
     let info = linkfuse_icon::res::VersionInfo {
         version: env!("CARGO_PKG_VERSION"),

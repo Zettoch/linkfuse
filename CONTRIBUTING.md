@@ -44,6 +44,7 @@ Some rules that often matter:
 - LinkFuse runs as administrator, but `%APPDATA%` and `%LOCALAPPDATA%` can be changed by any
   program. Read and write files there only through `safe_write` in `linkfuse-core`.
 - Start Windows' own tools by their full path from `hardening::system_dir()`.
+- Don't set a `RUSTFLAGS` variable of your own: it replaces the flags LinkFuse needs (`.cargo/config.toml`).
 - `assets/icons` is generated, and a test compares it: `cargo run -p linkfuse-icongen`.
 - Never add secrets, write access or `pull_request_target` to `ci.yml`: it runs code from anyone.
 - Dependencies come only from crates.io, with a licence that `deny.toml` allows. Fewer is better.

@@ -8,24 +8,97 @@
     whenever it stops, so quitting it first is all that's needed for those. Windows keeps the
     Wintun driver, which other VPN apps (such as WireGuard) use too; docs/guide.md says how to
     remove it if none of them needs it.
+
+.PARAMETER Relaunched
+    Set by the script itself when it starts itself again as administrator.
 #>
+param([switch] $Relaunched)
+# Load PowerShell modules from PowerShell's own folder and Windows' own only. This comes before
+# the first command from a module, and runs again in the run as administrator. PowerShell sets
+# $PSHOME itself, it is not a variable of yours. PowerShell 7 keeps its basic commands there.
+$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules')
+$ownModules = [IO.Path]::Combine($PSHOME, 'Modules')
+if ($ownModules -ine $env:PSModulePath) { $env:PSModulePath = "$ownModules;$env:PSModulePath" }
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 # Windows' own folders are asked from Windows, not read from environment variables: a program
 # running as you can change those for the programs you start later, also as administrator.
-$PowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$system = [Environment]::SystemDirectory
+# A 32-bit program that starts this gets 32-bit PowerShell, which would look in Program Files
+# (x86). Sysnative is the name a 32-bit process has for the 64-bit System32.
+$is32on64 = [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
+if ($is32on64) { $system = [IO.Path]::Combine([IO.Path]::GetDirectoryName($system), 'Sysnative') }
+$PowerShell = [IO.Path]::Combine($system, 'WindowsPowerShell\v1.0\powershell.exe')
+
+# The desktop or Start menu folder of all users ($Name is 'Common Desktop' or 'Common
+# Programs'), or ''. Read from the machine's part of the registry. Only a plain full path of an
+# existing folder counts.
+function Get-SharedFolder([string] $Name) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders')
+    if ($null -eq $key) { return '' }
+    try {
+        $value = $key.GetValue($Name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Dispose()
+    }
+    if ($value -isnot [string] -or $value -notmatch '^[A-Za-z]:\\[^%]*$' -or -not [IO.Directory]::Exists($value)) { return '' }
+    $value
+}
+
+# Versions up to 0.9.2 put the desktop shortcut on your own desktop. Deletes it if LinkFuse's
+# program folder is gone and the shortcut is as LinkFuse made it: it starts the program that was
+# there, with no arguments and no shortcut key. Only for the run without administrator rights.
+function Remove-PersonalShortcut([string] $Desktop, [string] $ProgramFiles) {
+    if (-not ($Desktop -and $ProgramFiles)) { return }
+    $installed = [IO.Path]::Combine($ProgramFiles, 'LinkFuse')
+    $own = [IO.Path]::Combine($Desktop, 'LinkFuse.lnk')
+    if ([IO.Directory]::Exists($installed) -or -not [IO.File]::Exists($own)) { return }
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($own)
+    $exe = [IO.Path]::Combine($installed, 'linkfuse-gui.exe')
+    if ($s.TargetPath -ieq $exe -and -not $s.Arguments -and -not $s.Hotkey) { [IO.File]::Delete($own) }
+}
+
+# For a run that was started as administrator, which leaves your own desktop alone: one line
+# about the older shortcut there.
+function Show-OldShortcut([string] $Desktop) {
+    if (-not $Desktop) { return }
+    $own = [IO.Path]::Combine($Desktop, 'LinkFuse.lnk')
+    if ([IO.File]::Exists($own)) {
+        Write-Host "  You can delete the older shortcut on your own desktop by hand: $own"
+    }
+}
 
 $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    # Run again with administrator rights; this window has nothing more to do.
+    if ($is32on64) {
+        # Go on in the 64-bit PowerShell, in this window. That run asks for administrator rights:
+        # the part of Windows that does so is 64-bit and doesn't know the name Sysnative.
+        & $PowerShell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+        exit $LASTEXITCODE
+    }
+    # Run again with administrator rights. This window waits, then tidies your own desktop.
     try {
-        Start-Process -FilePath $PowerShell -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+        $other = Start-Process -FilePath $PowerShell -Verb RunAs -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Relaunched')
     } catch {
         Write-Host "Not uninstalled: administrator rights were not given ($($_.Exception.Message))" -ForegroundColor Red
         Read-Host 'Press Enter to close' | Out-Null
+        exit
+    }
+    Write-Host 'The uninstall goes on in the other window.'
+    try {
+        $other.WaitForExit()
+        Remove-PersonalShortcut ([Environment]::GetFolderPath('Desktop')) ([Environment]::GetFolderPath('ProgramFiles'))
+    } catch {
+        Write-Host 'A LinkFuse icon may be left on your desktop.'
+        Read-Host 'Press Enter to close' | Out-Null
     }
     exit
+}
+if ($is32on64) {
+    Write-Host 'Not uninstalled: this is 32-bit PowerShell. Double-click uninstall.cmd from Explorer.' -ForegroundColor Red
+    Read-Host 'Press Enter to close' | Out-Null
+    exit 1
 }
 
 # Whether a folder is really a link to another folder (a junction or symbolic link).
@@ -75,14 +148,22 @@ try {
         Unregister-ScheduledTask -TaskPath '\' -TaskName 'LinkFuse' -Confirm:$false
         Write-Host '  removed the startup task (Start when I log in)'
     }
-    $shortcuts = @(
-        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'LinkFuse.lnk'),
-        (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'LinkFuse.lnk')
-    )
-    foreach ($lnk in $shortcuts) {
-        if (Test-Path -LiteralPath $lnk -PathType Leaf) {
-            Remove-Item -LiteralPath $lnk -Force
-            Write-Host "  removed $lnk"
+    # The shortcuts of all users. Your own desktop is for the run without administrator rights.
+    # One that fails doesn't stop the uninstall.
+    foreach ($name in 'Common Desktop', 'Common Programs') {
+        try {
+            $folder = Get-SharedFolder $name
+            if (-not $folder) {
+                Write-Host "  Windows did not name the $name folder: the shortcut there was not looked for" -ForegroundColor Yellow
+                continue
+            }
+            $lnk = [IO.Path]::Combine($folder, 'LinkFuse.lnk')
+            if (Test-Path -LiteralPath $lnk -PathType Leaf) {
+                Remove-Item -LiteralPath $lnk -Force
+                Write-Host "  removed $lnk"
+            }
+        } catch {
+            Write-Host "  the shortcut in the $name folder was not removed: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
     if (Test-Path -LiteralPath $Dest -PathType Container) {
@@ -142,6 +223,7 @@ try {
     } else {
         Write-Host '  kept your settings and data use (in %APPDATA%\LinkFuse)'
     }
+    if (-not $Relaunched) { Show-OldShortcut ([Environment]::GetFolderPath('Desktop')) }
     Write-Host ''
     Write-Host 'LinkFuse is uninstalled.' -ForegroundColor Green
 } catch {

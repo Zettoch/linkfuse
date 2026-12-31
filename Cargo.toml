@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/linkfuse-core", "crates/linkfuse-proxy", "crates/linkfuse-tun", "crates/linkfuse-engine", "crates/linkfuse-cli", "crates/linkfuse-gui", "crates/linkfuse-icon", "crates/linkfuse-icongen", "crates/linkfuse-wire", "crates/linkfuse-server"]
 
 [workspace.package]
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -12,8 +12,9 @@ publish = false
 # Only small, reviewed Windows calls in linkfuse-core may opt out: iface/windows.rs (adapter list,
 # the ICMP ping that measures a game's direct route, an adapter's host settings and its LUID),
 # clock.rs (local date), desktop.rs (taskbar theme), hardening.rs (Redirection Guard, the
-# system folder), procinfo.rs (which program owns a local socket, for the tunnel's app list) and
-# secret.rs (DPAPI: the tunnel key, encrypted for the current Windows user).
+# system folder and Program Files, the environment variables and the DLL search), procinfo.rs
+# (which program owns a local socket, for the tunnel's app list) and secret.rs (DPAPI: the tunnel
+# key, encrypted for the current Windows user).
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 

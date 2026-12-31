@@ -172,7 +172,7 @@ fn save_form_checked(
     // a mode written outside the window). The server and key are only changed by pairing.
     let result = match path {
         Some(p) => settings::save_changes(p, &before, &form.edit),
-        None => Err(anyhow::anyhow!("%APPDATA% is not set")),
+        None => Err(anyhow::anyhow!("%APPDATA% is not set to a plain full path")),
     };
     let mut commands = Vec::new();
     form.message = Some(match result {
@@ -354,7 +354,7 @@ enum StartupAction {
 enum ConfigFile {
     Found,
     Missing,
-    /// There is no place for it (`%APPDATA%` is not set).
+    /// There is no place for it (see `paths::problems`).
     NoPath,
 }
 
@@ -486,7 +486,7 @@ impl LinkFuseApp {
         };
         let config = config_file(paths::config_path().as_deref());
         if config == ConfigFile::NoPath {
-            tracing::warn!("%APPDATA% is not set: no settings file and no first-run setup; starting with the defaults");
+            tracing::warn!("no place for a settings file, so no first-run setup: starting with the defaults");
         }
         let (setup, hidden) = match startup_action(config, opts.tray_only) {
             StartupAction::Start { hidden } => {
@@ -613,7 +613,7 @@ impl LinkFuseApp {
     fn finish_setup(&mut self, ctx: &egui::Context) {
         let Some(setup) = &mut self.setup else { return };
         let save = |s: &Setup| -> anyhow::Result<()> {
-            let path = paths::config_path().context("%APPDATA% is not set")?;
+            let path = paths::config_path().context("%APPDATA% is not set to a plain full path")?;
             setup::save_choices(&path, s)
         };
         let Some(steps) = setup.finish(self.autostart.as_ref(), save) else { return };
@@ -969,7 +969,7 @@ impl LinkFuseApp {
             return; // greyed out while LinkFuse starts or stops
         }
         let result = paths::config_path()
-            .context("%APPDATA% is not set")
+            .context("%APPDATA% is not set to a plain full path")
             .and_then(|path| save_tray_change(&path, action, &self.adapters));
         match result {
             Ok(None) => {}

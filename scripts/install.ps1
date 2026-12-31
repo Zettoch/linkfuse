@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Installs LinkFuse into C:\Program Files\LinkFuse, with shortcuts on the desktop and in the
-    Start menu that start it as administrator.
+    Start menu (for all users) that start it as administrator. A shortcut that version 0.9.2 or
+    older put on your own desktop is deleted after the new one is there.
 
 .DESCRIPTION
     Takes linkfuse-gui.exe, linkfuse.exe, wintun.dll and Wintun's licence from the folder this
@@ -30,26 +31,120 @@
 .PARAMETER CheckOnly
     Runs only that build check (no administrator rights, nothing is copied) and exits with 0 if
     it would install, 1 if it would stop. For trying the check.
+
+.PARAMETER Relaunched
+    Set by the script itself when it starts itself again as administrator.
 #>
-param([switch] $CheckOnly)
+param([switch] $CheckOnly, [switch] $Relaunched)
+# Load PowerShell modules from PowerShell's own folder and Windows' own only. This comes before
+# the first command from a module, and runs again in the run as administrator. PowerShell sets
+# $PSHOME itself, it is not a variable of yours. PowerShell 7 keeps its basic commands there.
+$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules')
+$ownModules = [IO.Path]::Combine($PSHOME, 'Modules')
+if ($ownModules -ine $env:PSModulePath) { $env:PSModulePath = "$ownModules;$env:PSModulePath" }
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $WintunSha256 = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
 # Windows' own folders are asked from Windows, not read from environment variables: a program
 # running as you can change those for the programs you start later, also as administrator.
-$PowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$system = [Environment]::SystemDirectory
+# A 32-bit program that starts this gets 32-bit PowerShell, which would install into Program
+# Files (x86). Sysnative is the name a 32-bit process has for the 64-bit System32.
+$is32on64 = [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
+if ($is32on64) { $system = [IO.Path]::Combine([IO.Path]::GetDirectoryName($system), 'Sysnative') }
+$PowerShell = [IO.Path]::Combine($system, 'WindowsPowerShell\v1.0\powershell.exe')
+
+# The desktop or Start menu folder of all users ($Name is 'Common Desktop' or 'Common
+# Programs'), or ''. Read from the machine's part of the registry. Only a plain full path of an
+# existing folder counts.
+function Get-SharedFolder([string] $Name) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders')
+    if ($null -eq $key) { return '' }
+    try {
+        $value = $key.GetValue($Name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Dispose()
+    }
+    if ($value -isnot [string] -or $value -notmatch '^[A-Za-z]:\\[^%]*$' -or -not [IO.Directory]::Exists($value)) { return '' }
+    $value
+}
+
+# Whether your own desktop is the one of all users: the same folder, or, through a junction,
+# the same LinkFuse.lnk.
+function Test-SameDesktop([string] $Desktop, [string] $SharedDesktop) {
+    if ([IO.Path]::GetFullPath($Desktop).TrimEnd('\') -ieq [IO.Path]::GetFullPath($SharedDesktop).TrimEnd('\')) { return $true }
+    $own = [IO.Path]::Combine($Desktop, 'LinkFuse.lnk')
+    $shared = [IO.Path]::Combine($SharedDesktop, 'LinkFuse.lnk')
+    [IO.File]::Exists($own) -and [IO.File]::Exists($shared) -and
+        [IO.File]::GetCreationTimeUtc($own) -eq [IO.File]::GetCreationTimeUtc($shared) -and
+        [IO.File]::GetLastWriteTimeUtc($own) -eq [IO.File]::GetLastWriteTimeUtc($shared)
+}
+
+# Whether a shortcut is there and complete: without its "run as administrator" flag (0x20 of byte
+# 0x15 in the file, SLDF_RUNAS_USER) it is not.
+function Test-CompleteShortcut([string] $Path) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $bytes.Length -gt 0x15 -and [bool]($bytes[0x15] -band 0x20)
+}
+
+# Versions up to 0.9.2 put the desktop shortcut on your own desktop; it is now on the desktop of
+# all users. Deletes your own one if the shared one is complete and yours is as LinkFuse made it:
+# it starts the installed program, with no arguments and no shortcut key. Only for the run
+# without administrator rights.
+function Remove-PersonalShortcut([string] $Desktop, [string] $SharedDesktop, [string] $ProgramFiles) {
+    if (-not ($Desktop -and $SharedDesktop -and $ProgramFiles)) { return }
+    if (Test-SameDesktop $Desktop $SharedDesktop) { return }
+    $own = [IO.Path]::Combine($Desktop, 'LinkFuse.lnk')
+    if (-not [IO.File]::Exists($own)) { return }
+    if (-not (Test-CompleteShortcut ([IO.Path]::Combine($SharedDesktop, 'LinkFuse.lnk')))) { return }
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($own)
+    $exe = [IO.Path]::Combine($ProgramFiles, 'LinkFuse\linkfuse-gui.exe')
+    if ($s.TargetPath -ieq $exe -and -not $s.Arguments -and -not $s.Hotkey) { [IO.File]::Delete($own) }
+}
+
+# For a run that was started as administrator, which leaves your own desktop alone: one line
+# about the older shortcut there, if it is there and the shared one is complete.
+function Show-OldShortcut([string] $Desktop, [string] $SharedDesktop) {
+    if (-not ($Desktop -and $SharedDesktop)) { return }
+    if (Test-SameDesktop $Desktop $SharedDesktop) { return }
+    $own = [IO.Path]::Combine($Desktop, 'LinkFuse.lnk')
+    if ([IO.File]::Exists($own) -and (Test-CompleteShortcut ([IO.Path]::Combine($SharedDesktop, 'LinkFuse.lnk')))) {
+        Write-Host "  You can delete the older shortcut on your own desktop by hand: $own"
+    }
+}
 
 $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $CheckOnly -and -not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    # Run again with administrator rights; this window has nothing more to do.
+    if ($is32on64) {
+        # Go on in the 64-bit PowerShell, in this window. That run asks for administrator rights:
+        # the part of Windows that does so is 64-bit and doesn't know the name Sysnative.
+        & $PowerShell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+        exit $LASTEXITCODE
+    }
+    # Run again with administrator rights. This window waits, then tidies your own desktop.
     try {
-        Start-Process -FilePath $PowerShell -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+        $other = Start-Process -FilePath $PowerShell -Verb RunAs -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Relaunched')
     } catch {
         Write-Host "Not installed: administrator rights were not given ($($_.Exception.Message))" -ForegroundColor Red
         Read-Host 'Press Enter to close' | Out-Null
+        exit
+    }
+    Write-Host 'The install goes on in the other window.'
+    try {
+        $other.WaitForExit()
+        Remove-PersonalShortcut ([Environment]::GetFolderPath('Desktop')) (Get-SharedFolder 'Common Desktop') ([Environment]::GetFolderPath('ProgramFiles'))
+    } catch {
+        Write-Host 'Your desktop may now show two LinkFuse icons.'
+        Read-Host 'Press Enter to close' | Out-Null
     }
     exit
+}
+if (-not $CheckOnly -and $is32on64) {
+    Write-Host 'Not installed: this is 32-bit PowerShell. Double-click install.cmd from Explorer.' -ForegroundColor Red
+    Read-Host 'Press Enter to close' | Out-Null
+    exit 1
 }
 
 # The first of these (relative to this script's folder) that exists, or $null.
@@ -421,25 +516,50 @@ try {
         throw 'wintun.dll changed while it was being installed; it was removed again. Run this again.'
     }
 
-    # Shortcuts that start LinkFuse as administrator (whole-system mode needs it).
+    # Shortcuts that start LinkFuse as administrator (whole-system mode needs it). Both go in
+    # folders of all users, where only administrators can make files. One that fails doesn't
+    # stop the install.
     $exe = Join-Path $Dest 'linkfuse-gui.exe'
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcuts = @(
-        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'LinkFuse.lnk'),
-        (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'LinkFuse.lnk')
-    )
-    foreach ($lnk in $shortcuts) {
-        $s = $shell.CreateShortcut($lnk)
-        $s.TargetPath = $exe
-        $s.WorkingDirectory = $Dest
-        $s.IconLocation = "$exe,0"
-        $s.Description = 'Combine your internet connections'
-        $s.Save()
-        # "Run as administrator" is flag 0x20 of byte 0x15 in a shortcut file (SLDF_RUNAS_USER).
-        $bytes = [IO.File]::ReadAllBytes($lnk)
-        $bytes[0x15] = $bytes[0x15] -bor 0x20
-        [IO.File]::WriteAllBytes($lnk, $bytes)
-        Write-Host "  shortcut $lnk"
+    $openFrom = @()
+    foreach ($place in @(
+            @{ Folder = 'Common Desktop'; In = 'the desktop folder'; From = 'the desktop' },
+            @{ Folder = 'Common Programs'; In = 'the Start menu'; From = 'the Start menu' })) {
+        # A shortcut that was not there before and is not complete yet.
+        $half = $null
+        try {
+            $folder = Get-SharedFolder $place.Folder
+            if (-not $folder) { throw 'Windows did not say where that folder is.' }
+            $lnk = [IO.Path]::Combine($folder, 'LinkFuse.lnk')
+            $wasThere = [IO.File]::Exists($lnk)
+            $shell = New-Object -ComObject WScript.Shell
+            $s = $shell.CreateShortcut($lnk)
+            $s.TargetPath = $exe
+            $s.WorkingDirectory = $Dest
+            $s.IconLocation = "$exe,0"
+            $s.Description = 'Combine your internet connections'
+            if (-not $wasThere) { $half = $lnk }
+            $s.Save()
+            # "Run as administrator" is flag 0x20 of byte 0x15 in a shortcut file (SLDF_RUNAS_USER).
+            # Save() keeps it in a shortcut that already had it.
+            $bytes = [IO.File]::ReadAllBytes($lnk)
+            if (-not ($bytes[0x15] -band 0x20)) {
+                $bytes[0x15] = $bytes[0x15] -bor 0x20
+                [IO.File]::WriteAllBytes($lnk, $bytes)
+            }
+            $half = $null
+            Write-Host "  shortcut $lnk"
+            $openFrom += $place.From
+        } catch {
+            Write-Host "  the shortcut in $($place.In) was not made or renewed: $(Get-ErrorText $_)" -ForegroundColor Yellow
+            # Without the flag it would not do its job, and it would count as the new one.
+            if ($half -and [IO.File]::Exists($half)) {
+                try { [IO.File]::Delete($half) } catch { Write-Host "  delete the incomplete $half by hand" -ForegroundColor Yellow }
+            }
+        }
+    }
+    if (-not $Relaunched) {
+        # Only a hint: the install goes on if the folders can't be looked at.
+        try { Show-OldShortcut ([Environment]::GetFolderPath('Desktop')) (Get-SharedFolder 'Common Desktop') } catch { }
     }
 
     # The pairing records live under HKLM\SOFTWARE\LinkFuse. Give that key its own permissions,
@@ -538,7 +658,8 @@ try {
         Write-Host '  The pairing was not confirmed. See Settings > Tunnel in LinkFuse.' -ForegroundColor Yellow
     }
     Write-Host ''
-    Write-Host "LinkFuse is installed in $Dest. Open it from the desktop or the Start menu." -ForegroundColor Green
+    $how = if ($openFrom.Count) { "from $($openFrom -join ' or ')" } else { "with $exe" }
+    Write-Host "LinkFuse is installed in $Dest. Open it $how." -ForegroundColor Green
 } catch {
     Write-Host ''
     Write-Host "Not installed: $($_.Exception.Message)" -ForegroundColor Red

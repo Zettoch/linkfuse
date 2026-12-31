@@ -24,7 +24,7 @@ mod widgets;
 use anyhow::{Context, Result};
 use eframe::egui;
 use linkfuse_engine::logfile::LogFile;
-use linkfuse_engine::paths;
+use linkfuse_engine::{DEFAULT_LOG_FILTER, paths};
 use std::sync::Arc;
 
 /// Log times in the user's own time zone (what the clock on the taskbar shows).
@@ -37,7 +37,9 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
 }
 
 fn main() -> Result<()> {
-    // First, before touching any file: don't follow junctions that a non-administrator planted
+    // First: LinkFuse uses only the environment variables it needs.
+    let current_folder = linkfuse_core::hardening::clean_environment();
+    // Then, before touching any file: don't follow junctions that a non-administrator planted
     // (see `hardening`). Logged once the log is open.
     let redirection_guard = linkfuse_core::hardening::enable_redirection_guard();
     // Before anything else (even the log file): if a LinkFuse window is already running, ask it
@@ -63,12 +65,19 @@ fn main() -> Result<()> {
         .with_writer(logbuf::Tee { file, lines: lines.clone() })
         .with_timer(LocalTime)
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| linkfuse_engine::DEFAULT_LOG_FILTER.into()))
+        // Not RUST_LOG: the window can switch to whole-system mode while it runs.
+        .with_env_filter(DEFAULT_LOG_FILTER)
         .init();
     // Crashes go to the log and to crash.log (there is no console to show them).
     linkfuse_engine::crash::install(paths::crash_log_path(), "linkfuse-gui");
+    if let Err(e) = current_folder {
+        tracing::warn!(error = %e, "Windows still looks for DLLs in the current folder too");
+    }
     if let Err(e) = redirection_guard {
         tracing::warn!(error = %e, "Redirection Guard is not available on this version of Windows");
+    }
+    for problem in paths::problems() {
+        tracing::warn!("{problem}");
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -156,7 +156,7 @@ impl DataUse {
 /// Read the history file (on the worker thread). Never writes it.
 fn read_file(today: Date) -> Loaded {
     let (history, problem) = match paths::usage_history_path() {
-        None => (History::default(), Some("%APPDATA% is not set, so there is no history file.".to_string())),
+        None => (History::default(), Some("%APPDATA% is not set to a plain full path, so there is no history file.".to_string())),
         Some(path) => match usage_history::load(&path) {
             // The tunnel's bytes are not a connection (they are counted on the links too).
             Ok(h) => (h.without_tunnel(), None),

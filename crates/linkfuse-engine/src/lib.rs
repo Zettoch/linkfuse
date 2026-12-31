@@ -36,10 +36,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-/// The log filter when `RUST_LOG` isn't set. ipstack, the TCP/IP stack under whole-system mode,
-/// reports harmless races (a late packet for a connection that has just closed) as warnings and
-/// errors. They mean nothing to users, so they stay out of the log unless `RUST_LOG` asks for
-/// them, for example `RUST_LOG=info,ipstack=debug`.
+/// The window's log filter, and the console program's when `RUST_LOG` isn't set (the window doesn't
+/// use that variable). ipstack, the TCP/IP stack under whole-system mode, reports harmless races (a
+/// late packet for a connection that has just closed) as warnings and errors. They mean nothing to
+/// users, so they stay out of the log unless `RUST_LOG` asks the console program for them, for
+/// example `RUST_LOG=info,ipstack=debug`.
 pub const DEFAULT_LOG_FILTER: &str = "info,ipstack=off";
 
 /// Options that aren't part of the config file. The default uses no files at all (for tests);

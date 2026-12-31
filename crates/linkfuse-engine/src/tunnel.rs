@@ -235,7 +235,7 @@ fn load_params(cfg: &TunnelConfig, record: &RecordSource, key_path: Option<&Path
         .map_err(|_| "tunnel.server_key is not a valid public key. Run `linkfuse server pair` again".to_string())?;
     record.confirm(cfg)?;
     let Some(path) = key_path else {
-        return Err("APPDATA is not set, so this PC's tunnel key can't be found".into());
+        return Err("APPDATA is not set to a plain full path, so this PC's tunnel key can't be found".into());
     };
     match tunnel_key::load_key(path) {
         Ok(Some(keypair)) => Ok(TunnelParams { server, server_key, keypair }),
@@ -1138,17 +1138,17 @@ mod tests {
         let dir = tmp_dir("month");
         let history = dir.join("usage-history.toml");
         let today = clock::today();
-        // A finished day of this month (or today itself on the 1st: it is then in "today").
-        let earlier = if today.day > 1 { today.add_days(-1) } else { today };
+        // Yesterday, a finished day: in this month's total, but not on the 1st.
+        let yesterday = today.add_days(-1);
         usage_history::append_day(
             &history,
-            earlier,
+            yesterday,
             &[(usage_history::TUNNEL.to_string(), 700u64), ("phone".to_string(), 9u64)].into_iter().collect(),
         )
         .expect("append");
         let table = LinkTable::new(Config::default());
         let tracker = usage::Tracker::start(&table, today, None, Some(history));
-        let saved = if earlier < today { 700 } else { 0 };
+        let saved = if (yesterday.year, yesterday.month) == (today.year, today.month) { 700 } else { 0 };
         let (e, _) = engine(&paired(TunnelMode::All, &[]), Some(key_in(&dir)), tracker).await;
         let slot = Arc::clone(e.tunnel.slot.as_ref().expect("slot"));
         assert_eq!(e.status().tunnel.expect("tunnel").month_bytes, saved);

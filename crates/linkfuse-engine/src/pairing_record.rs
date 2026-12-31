@@ -95,7 +95,8 @@ pub trait PairingStore: Send + Sync {
     /// The record for the config file at `config`; `None` when there is none.
     fn read(&self, config: &Path) -> io::Result<Option<PairingRecord>>;
     /// Keeps `record` for the config file at `config`, for this Windows user (replaces an older
-    /// one). An error when this user isn't known: a record is never saved without it.
+    /// one). An error when this user isn't known: a record is never saved without it. After any
+    /// other error the record may be damaged: then `read` is an error until a write succeeds.
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()>;
     /// The config file of a record this Windows user has for another config file than
     /// `config`; `None` when there is none. A record without a user (written by a 0.7 build
@@ -269,9 +270,9 @@ const MAX_RECORDS: usize = 1024;
 /// [`record_name`]), with the values `Config` (the config file's full path), `Server`
 /// (`ip:port`), `ServerKey` (base64) and `User` (the Windows user's SID, from
 /// `linkfuse_core::hardening::current_user_sid`). Only administrators can write there; anyone
-/// can read. Tests never touch the real registry or run `whoami`: only the cases that fail
-/// before the registry is opened are tested, with a made-up user lookup
-/// ([`RegistryStore::with_lookup`]).
+/// can read. Tests never touch the real registry or run `whoami`: the cases that fail before
+/// the registry is opened are tested with a made-up user lookup
+/// ([`RegistryStore::with_lookup`]), and how a record is written and read with a key in memory.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct RegistryStore {
@@ -341,9 +342,78 @@ pub(crate) fn reg<T>(r: windows_registry::Result<T>) -> io::Result<T> {
     })
 }
 
+/// The error for a record whose `what` is missing, isn't text or doesn't parse, with the way out.
 #[cfg(windows)]
 fn damaged(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("the pairing record's {what} is damaged"))
+    let text = format!("the pairing record's {what} is damaged; pairing again replaces it");
+    io::Error::new(io::ErrorKind::InvalidData, text)
+}
+
+/// A record's key: the few things [`write_record`] and [`read_record`] do with its values. The
+/// tests have one in memory.
+#[cfg(windows)]
+trait RecordKey {
+    fn get(&self, name: &str) -> io::Result<String>;
+    fn set(&self, name: &str, value: &str) -> io::Result<()>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl RecordKey for windows_registry::Key {
+    fn get(&self, name: &str) -> io::Result<String> {
+        reg(self.get_string(name))
+    }
+
+    fn set(&self, name: &str, value: &str) -> io::Result<()> {
+        reg(self.set_string(name, value))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        reg(self.remove_value(name))
+    }
+}
+
+/// Writes `record` in `key`, for the config file at `config` and the Windows user `user`.
+/// `Server` marks the record as whole: it goes first and comes back last. A write that breaks
+/// off in between leaves a record without it, which [`read_record`] calls damaged, so the tunnel
+/// stays off. It never reads as the older record or as a mix of the two. An error stops the
+/// write at once, and nothing is put back.
+///
+/// Two writes at the same time can leave a mix of two pairings. That is safe: the user confirmed
+/// both, and a server without the private half of the key can't answer.
+#[cfg(windows)]
+fn write_record(key: &impl RecordKey, config: &Path, record: &PairingRecord, user: &str) -> io::Result<()> {
+    let full = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+    match key.remove("Server") {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    key.set("Config", &full.to_string_lossy())?;
+    key.set("ServerKey", &record.server_key.to_base64())?;
+    key.set("User", user)?;
+    key.set("Server", &record.server.to_string())
+}
+
+/// The errors `Key::get_string` gives for a value that isn't text (`ERROR_INVALID_DATA`), and for
+/// text that isn't valid UTF-16 (`ERROR_NO_UNICODE_TRANSLATION`).
+#[cfg(windows)]
+const NOT_TEXT: [i32; 2] = [13, 1113];
+
+/// The record in `key`. A value that is missing, isn't text or doesn't parse is damaged:
+/// LinkFuse didn't write it, or [`write_record`] didn't finish.
+/// `Server` is read first: during a write, a new server never comes with an old key.
+#[cfg(windows)]
+fn read_record(key: &impl RecordKey) -> io::Result<PairingRecord> {
+    let value = |name: &str, what: &str| match key.get(name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(damaged(what)),
+        Err(e) if e.raw_os_error().is_some_and(|code| NOT_TEXT.contains(&code)) => Err(damaged(what)),
+        other => other,
+    };
+    let server = value("Server", "server address")?;
+    let server_key = value("ServerKey", "server key")?;
+    let server = server.parse::<SocketAddr>().map_err(|_| damaged("server address"))?;
+    let server_key = PublicKey::from_base64(&server_key).map_err(|_| damaged("server key"))?;
+    Ok(PairingRecord { server, server_key })
 }
 
 #[cfg(windows)]
@@ -354,34 +424,16 @@ impl PairingStore for RegistryStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        // A record key without its values was not written by LinkFuse (it writes all of them in
-        // one transaction): damaged, like a value that doesn't parse.
-        let value = |name: &str, what: &str| match reg(key.get_string(name)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(damaged(what)),
-            other => other,
-        };
-        let server = value("Server", "server address")?;
-        let server_key = value("ServerKey", "server key")?;
-        let server = server.parse::<SocketAddr>().map_err(|_| damaged("server address"))?;
-        let server_key = PublicKey::from_base64(&server_key).map_err(|_| damaged("server key"))?;
-        Ok(Some(PairingRecord { server, server_key }))
+        read_record(&key).map(Some)
     }
 
-    /// In one registry transaction, so a record is never left half written. Never without this
-    /// Windows user: that is asked first, before the registry is opened.
+    /// Without a registry transaction: on some PCs Windows has those turned off (error 6801).
+    /// The order in [`write_record`] keeps a half-written record from being used. Never without
+    /// this Windows user: that is asked first, before the registry is opened.
     fn write(&self, config: &Path, record: &PairingRecord) -> io::Result<()> {
         let user = self.user.get().map_err(|_| unsaved_without_user())?;
-        let tx = reg(windows_registry::Transaction::new())?;
-        let key = reg(
-            windows_registry::LOCAL_MACHINE.options().read().write().create().transaction(&tx).open(Self::path(config)),
-        )?;
-        let full = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
-        reg(key.set_string("Config", full.to_string_lossy()))?;
-        reg(key.set_string("Server", record.server.to_string()))?;
-        reg(key.set_string("ServerKey", record.server_key.to_base64()))?;
-        reg(key.set_string("User", user))?;
-        drop(key);
-        reg(tx.commit())
+        let key = reg(windows_registry::LOCAL_MACHINE.create(Self::path(config)))?;
+        write_record(&key, config, record, user)
     }
 
     fn other_file(&self, config: &Path) -> io::Result<Option<PathBuf>> {
@@ -641,6 +693,154 @@ mod tests {
             assert_eq!(store.user.get().expect("found"), ME);
         }
         assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- a write without a registry transaction (K99) ----
+
+    /// A record's key in memory. It counts the changes, the first as 1. From number `fails_at` on
+    /// they fail and change nothing. Its values are read as `Key::get_string` reads them. While
+    /// `denied`, reading fails.
+    #[cfg(windows)]
+    #[derive(Default)]
+    struct FakeKey {
+        values: std::cell::RefCell<BTreeMap<String, windows_registry::Value>>,
+        denied: std::cell::Cell<bool>,
+        changes: std::cell::RefCell<Vec<String>>,
+        fails_at: std::cell::Cell<Option<usize>>,
+    }
+
+    #[cfg(windows)]
+    impl FakeKey {
+        fn change(&self, what: String) -> io::Result<()> {
+            self.changes.borrow_mut().push(what);
+            match self.fails_at.get() {
+                Some(n) if self.changes.borrow().len() >= n => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Ok(()),
+            }
+        }
+
+        /// The changes since the last call.
+        fn taken(&self) -> Vec<String> {
+            self.changes.take()
+        }
+    }
+
+    #[cfg(windows)]
+    impl RecordKey for FakeKey {
+        fn get(&self, name: &str) -> io::Result<String> {
+            if self.denied.get() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let value = self.values.borrow().get(name).cloned();
+            reg(value.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?.try_into())
+        }
+
+        fn set(&self, name: &str, value: &str) -> io::Result<()> {
+            self.change(format!("set {name}"))?;
+            self.values.borrow_mut().insert(name.into(), value.into());
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.change(format!("remove {name}"))?;
+            self.values.borrow_mut().remove(name).map(drop).ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+    }
+
+    /// An empty key, and one with an older record: another server, key, file and user.
+    #[cfg(windows)]
+    fn keys_to_write() -> [(FakeKey, Option<PairingRecord>); 2] {
+        let older = PairingRecord { server: "198.51.100.66:8443".parse().expect("addr"), server_key: PublicKey([8; 32]) };
+        let key = FakeKey::default();
+        write_record(&key, copied_file(), &older, SOMEONE_ELSE).expect("written");
+        key.taken();
+        [(FakeKey::default(), None), (key, Some(older))]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_written_record_reads_back() {
+        let record = record_for("203.0.113.9:443");
+        for (key, older) in keys_to_write() {
+            write_record(&key, own_file(), &record, ME).expect("written");
+            assert_eq!(read_record(&key).expect("whole"), record, "over {older:?}");
+            assert_eq!(key.get("Config").expect("config"), own_file().display().to_string());
+            assert_eq!(key.get("User").expect("user"), ME);
+            // `Server` marks the record as whole: it goes first and comes back last.
+            let changes = ["remove Server", "set Config", "set ServerKey", "set User", "set Server"];
+            assert_eq!(key.taken(), changes, "over {older:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_breaks_off_leaves_no_record_to_use() {
+        let record = record_for("203.0.113.9:443");
+        for step in 1..=5 {
+            for (key, older) in keys_to_write() {
+                let before = key.values.borrow().clone();
+                key.fails_at.set(Some(step));
+                let err = write_record(&key, own_file(), &record, ME).expect_err("broken off");
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "the error as it came");
+                assert_eq!(key.taken().len(), step, "it stops at once");
+                let read = read_record(&key);
+                match older {
+                    // `Server` could not be removed: the older record is as it was.
+                    Some(older) if step == 1 => {
+                        assert_eq!(read.expect("the older one"), older);
+                        assert_eq!(*key.values.borrow(), before);
+                    }
+                    _ => {
+                        let err = read.expect_err("never a record");
+                        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "step {step} over {older:?}: {err}");
+                        assert!(err.to_string().contains("damaged"), "{err}");
+                    }
+                }
+                // Pairing again overwrites it.
+                key.fails_at.set(None);
+                write_record(&key, own_file(), &record, ME).expect("written");
+                assert_eq!(read_record(&key).expect("whole"), record, "step {step} over {older:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_damaged_record_names_the_way_out() {
+        // `server confirm` and `tunnel status` show this text and add nothing to it.
+        let key = FakeKey::default();
+        let missing = read_record(&key).expect_err("no values").to_string();
+        assert!(missing.contains("server address is damaged") && missing.contains("pairing again replaces it"), "{missing}");
+        key.set("Server", "203.0.113.9:443").expect("set");
+        let missing = read_record(&key).expect_err("no key").to_string();
+        assert!(missing.contains("server key is damaged") && missing.contains("pairing again replaces it"), "{missing}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_value_of_another_type_is_damaged_and_other_errors_stay() {
+        let record = record_for("203.0.113.9:443");
+        // Text, but not valid UTF-16: half of a pair.
+        let mut half = windows_registry::Value::from([0x00, 0xD8, 0, 0]);
+        half.set_ty(windows_registry::Type::String);
+        for (name, what) in [("Server", "server address"), ("ServerKey", "server key")] {
+            for other in [windows_registry::Value::from(7u32), [1u8, 2].into(), half.clone()] {
+                let key = FakeKey::default();
+                write_record(&key, own_file(), &record, ME).expect("written");
+                key.values.borrow_mut().insert(name.into(), other);
+                let err = read_record(&key).expect_err("not text");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}: {err}");
+                assert_eq!(err.to_string(), damaged(what).to_string());
+                // Pairing again replaces it.
+                write_record(&key, own_file(), &record, ME).expect("written");
+                assert_eq!(read_record(&key).expect("whole"), record, "{name}");
+                // Access denied says nothing about the record.
+                key.denied.set(true);
+                let err = read_record(&key).expect_err("denied");
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+                assert!(!err.to_string().contains("damaged"), "{err}");
+            }
+        }
     }
 
     #[test]

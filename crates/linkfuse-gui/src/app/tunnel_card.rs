@@ -355,7 +355,7 @@ impl PcKey {
     /// opened the pairing fields). A key file that can't be used is never replaced here.
     pub(super) fn look(path: Option<&Path>, create: bool) -> PcKey {
         let Some(path) = path else {
-            return PcKey::Failed("%APPDATA% is not set, so there is no place for this PC's tunnel key.".into());
+            return PcKey::Failed("%APPDATA% is not set to a plain full path, so there is no place for this PC's tunnel key.".into());
         };
         let found = if create { tunnel_key::load_or_create_key(path).map(Some) } else { tunnel_key::load_key(path) };
         match found {
@@ -879,6 +879,8 @@ impl SettingsForm {
             }
         }
         if let Err(e) = store.write(path, &record) {
+            // The write may have broken off halfway: then only pairing again helps.
+            self.tunnel.record = RecordState::look(Some(store), Some(path), &cfg);
             return Err(format!("The pairing record could not be saved: {e}."));
         }
         self.tunnel.record = RecordState::Confirmed;
@@ -984,7 +986,7 @@ impl LinkFuseApp {
                     Ok((server, key)) => {
                         let saved = match paths::config_path() {
                             Some(p) => form.save_pairing(&p, server, &key, store),
-                            None => Err(anyhow::anyhow!("%APPDATA% is not set")),
+                            None => Err(anyhow::anyhow!("%APPDATA% is not set to a plain full path")),
                         };
                         match saved {
                             Ok(tunnel) => {
@@ -1007,7 +1009,7 @@ impl LinkFuseApp {
             TunnelAction::Confirm => {
                 let confirmed = match paths::config_path() {
                     Some(p) => form.confirm_pairing(&p, store),
-                    None => Err("%APPDATA% is not set.".into()),
+                    None => Err("%APPDATA% is not set to a plain full path.".into()),
                 };
                 match confirmed {
                     Ok(tunnel) => {
@@ -2310,6 +2312,73 @@ pub(super) mod tests {
         fn other_file(&self, config: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
             self.0.other_file(config)
         }
+    }
+
+    #[test]
+    fn pairing_again_gets_past_a_damaged_record() {
+        let (dir, path, mut form) = paired_file("damaged");
+        // As after a write that broke off: the record for this file can't be read.
+        let damaged = ReadFails(MemoryStore::for_user(ME), path.clone());
+        form.tunnel.elevated = true;
+        form.tunnel.record = RecordState::look(Some(&damaged), Some(&path), &tunnel_config(&form.saved));
+        assert_eq!(form.tunnel.record, RecordState::Failed("damaged".into()));
+        // The row says so and offers the way out; Confirm is refused.
+        let row = server_row(&form.saved, &form.tunnel.record, true);
+        assert!(row.banner.is_some_and(|b| b.contains("damaged") && b.contains("Pair again")));
+        assert_eq!(row.buttons, [RowButton { label: "Pair again…", action: TunnelAction::OpenPairing, enabled: true }]);
+        assert!(form.confirm_pairing(&path, Some(&damaged)).is_err());
+        assert_eq!(damaged.0.read(&path).expect("read"), None, "nothing written");
+        // Pair writes the record without reading the damaged one.
+        form.tunnel.open_pairing(&form.saved, Some(&dir.join("tunnel-key.bin")));
+        form.save_pairing(&path, "203.0.113.9:443".parse().expect("addr"), &key(4), Some(&damaged)).expect("paired");
+        assert_eq!(form.tunnel.record, RecordState::Confirmed);
+        assert_eq!(pairing_saved_note(&form.tunnel.record), None);
+        assert_eq!(damaged.0.read(&path).expect("read"), Some(saved_record()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store without records whose writes fail. `halfway`: they leave a damaged record.
+    struct WriteFails {
+        halfway: bool,
+        damaged: std::sync::atomic::AtomicBool,
+    }
+
+    impl PairingStore for WriteFails {
+        fn read(&self, _: &Path) -> std::io::Result<Option<PairingRecord>> {
+            if self.damaged.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "damaged"));
+            }
+            Ok(None)
+        }
+        fn write(&self, _: &Path, _: &PairingRecord) -> std::io::Result<()> {
+            self.damaged.store(self.halfway, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn other_file(&self, _: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_confirm_that_cant_be_saved_offers_what_still_works() {
+        let (dir, path, mut form) = paired_file("confirm-fails");
+        form.tunnel.elevated = true;
+        // Nothing was written: Confirm can be tried again. Broken off halfway: only pairing
+        // again helps, so the row must not say "press Confirm".
+        for (halfway, button) in [(false, "Confirm"), (true, "Pair again…")] {
+            let store = WriteFails { halfway, damaged: false.into() };
+            form.tunnel.record = RecordState::look(Some(&store), Some(&path), &tunnel_config(&form.saved));
+            let err = form.confirm_pairing(&path, Some(&store)).expect_err("not saved");
+            assert!(err.contains("could not be saved"), "{err}");
+            let row = server_row(&form.saved, &form.tunnel.record, true);
+            assert_eq!(row.buttons[0].label, button, "halfway={halfway}: {:?}", row.banner);
+        }
+        // After Pair the note says to pair again, never to confirm.
+        let store = WriteFails { halfway: true, damaged: false.into() };
+        form.save_pairing(&path, "203.0.113.9:443".parse().expect("addr"), &key(4), Some(&store)).expect("the file is saved");
+        let note = pairing_saved_note(&form.tunnel.record).expect("a warning");
+        assert!(note.contains("Pair again") && !note.to_lowercase().contains("confirm"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

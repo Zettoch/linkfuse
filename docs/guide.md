@@ -43,12 +43,16 @@ for now.
 `wintun.dll`, copies LinkFuse to `C:\Program Files\LinkFuse`, and makes shortcuts that start it
 as administrator. Program Files on purpose: only administrators can change files there, so no
 other program can replace LinkFuse and get its rights.
+The shortcuts are for all Windows users of the PC. The install removes the old one on your own
+desktop (another Windows user deletes theirs by hand), and its first window stays open until the
+install is done. Started with *Run as administrator*, it only names the old one: delete it by hand.
 
 **Update:** quit LinkFuse (right-click its icon next to the clock, *Quit LinkFuse*) and run
 `install.cmd` of the new version. Your settings and pairing stay.
 
 **Uninstall:** quit LinkFuse and double-click `uninstall.cmd` (in the source, it is in
-`scripts`). It asks before it deletes your settings, data use, tunnel key and logs. The pairing
+`scripts`). Use the one of the installed version or a newer one.
+It asks before it deletes your settings, data use, tunnel key and logs. The pairing
 records go for every Windows user of the PC. Windows keeps the Wintun driver, because other VPN
 apps may use it. If none does, an administrator can remove it: `pnputil /enum-drivers` lists it
 with *Original Name* `wintun.inf`, and `pnputil /delete-driver oemNN.inf` (its *Published Name*)
@@ -366,8 +370,9 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
   when it ends, however it ends. This keeps apps on LinkFuse, but it doesn't stop malware: a program
   that runs under your account can change LinkFuse's settings, and an administrator the filters.
 - `wintun.dll` is loaded only when it is the exact 0.14.1 build signed by WireGuard LLC.
-- The log has no web addresses. It does have your public IP addresses, connection names, and
-  paths of files and programs, which can contain your Windows user name.
+- The log has no web addresses, as long as the variable `RUST_LOG` isn't set for the console program.
+  It does have your public IP addresses, connection names, and paths of files and
+  programs, which can contain your Windows user name.
 - The tunnel key is encrypted for your Windows account. That doesn't stop malware that runs under
   your account.
 
@@ -389,7 +394,9 @@ Found a security problem? Please report it privately: see [SECURITY.md](../SECUR
     for the Windows filter, and pings from one link;
   - `clock.rs`: reads the local time;
   - `desktop.rs`: reads whether the taskbar is light or dark;
-  - `hardening.rs`: turns on Redirection Guard, and finds the system folder;
+  - `hardening.rs`: turns on Redirection Guard, keeps only the environment variables it needs, takes
+    the current folder out of the places Windows looks for DLLs in, and finds the system folder and
+    Program Files;
   - `procinfo.rs`: finds which program owns a connection;
   - `secret.rs`: encrypts and decrypts the tunnel key (DPAPI).
 - Dependencies come only from crates.io, are pinned in `Cargo.lock`, and are checked for known

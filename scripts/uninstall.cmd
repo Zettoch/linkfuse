@@ -1,7 +1,11 @@
 @echo off
 rem Removes LinkFuse (asks for administrator rights). See uninstall.ps1.
 if not exist "%~dp0uninstall.ps1" goto extract
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1"
+rem Windows PowerShell by its usual full path, or below %SystemRoot% if Windows is elsewhere.
+setlocal
+set "PS=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS%" set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1"
 exit /b
 
 :extract

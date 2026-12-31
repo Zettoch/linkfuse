@@ -1,7 +1,119 @@
 //! Protections for a program that runs as administrator.
 
+#[cfg(windows)]
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Keeps only the environment variables LinkFuse needs, sets the ones that name Windows' own
+/// folders from Windows itself, and takes the current folder out of the places Windows looks for
+/// DLLs in. Call it once, first: before the program starts threads. The error says why the current
+/// folder is still one of those places, for the log. Does nothing on other systems.
+pub fn clean_environment() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let current_folder = imp::leave_out_the_current_folder();
+        imp::change_environment(&environment_change(std::env::vars_os().map(|(name, _)| name), system_variables()));
+        // Only now: Windows may use the variables set above to answer.
+        imp::set_environment(&environment_change([], folder_variables()).set);
+        current_folder
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+/// The Program Files folder, asked from Windows itself. `None` when Windows doesn't say, and on
+/// other systems.
+pub fn program_files() -> Option<PathBuf> {
+    imp::program_files()
+}
+
+/// The variables that stay as they are, in any mix of upper and lower case. The user's own folders
+/// and names, facts about the PC, and what the log and the console's colours read.
+#[cfg(windows)]
+const KEPT_VARIABLES: [&str; 20] = [
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "SESSIONNAME",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "RUST_LOG",
+    "NO_COLOR",
+    "TERM",
+];
+
+/// The variables that name the Windows folder and what is in it.
+#[cfg(windows)]
+fn system_variables() -> [(&'static str, Option<OsString>); 7] {
+    let (system, root) = (system_dir(), system_root());
+    // The Windows folder is always on a drive with a letter: `C:`.
+    let drive = root.components().next().map(|drive| drive.as_os_str().to_owned());
+    let mut path = OsString::from(&system);
+    for folder in [root.clone(), system.join("Wbem")] {
+        path.push(";");
+        path.push(folder);
+    }
+    [
+        ("SystemRoot", Some(root.clone().into())),
+        ("windir", Some(root.into())),
+        ("SystemDrive", drive),
+        ("ComSpec", Some(system.join("cmd.exe").into())),
+        ("PATH", Some(path)),
+        ("PATHEXT", Some(".COM;.EXE;.BAT;.CMD".into())),
+        ("DriverData", Some(system.join(r"Drivers\DriverData").into())),
+    ]
+}
+
+/// The variables that name the folders for programs, their data and all users' files.
+#[cfg(windows)]
+fn folder_variables() -> [(&'static str, Option<OsString>); 9] {
+    imp::folder_variables().map(|(name, folder)| (name, folder.map(Into::into)))
+}
+
+/// What [`clean_environment`] changes: first `remove`, then `set`.
+#[cfg(windows)]
+struct EnvironmentChange {
+    remove: Vec<OsString>,
+    set: Vec<(&'static str, OsString)>,
+}
+
+/// The change for an environment with the variables `names`: only [`KEPT_VARIABLES`] and the names
+/// Windows hides (they start with `=`) stay, and `own` is set. One of `own` without a value is
+/// only removed.
+#[cfg(windows)]
+fn environment_change(
+    names: impl IntoIterator<Item = OsString>,
+    own: impl IntoIterator<Item = (&'static str, Option<OsString>)>,
+) -> EnvironmentChange {
+    EnvironmentChange {
+        remove: names.into_iter().filter(|name| !stays(name)).collect(),
+        set: own.into_iter().filter_map(|(name, value)| Some((name, value?))).collect(),
+    }
+}
+
+#[cfg(windows)]
+fn stays(name: &OsStr) -> bool {
+    // A name that isn't valid Unicode is none of LinkFuse's.
+    name.to_str().is_some_and(|n| n.starts_with('=') || is_kept(n))
+}
+
+/// Whether `name` is one of [`KEPT_VARIABLES`].
+#[cfg(windows)]
+fn is_kept(name: &str) -> bool {
+    KEPT_VARIABLES.iter().any(|kept| kept.eq_ignore_ascii_case(name))
+}
 
 /// Turn on Windows' Redirection Guard for this process, so it doesn't follow filesystem
 /// junctions that a non-administrator created. LinkFuse runs as administrator and writes in
@@ -268,14 +380,46 @@ fn is_sid(text: &str) -> bool {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
-    use std::ffi::OsString;
+    use std::ffi::{CStr, CString, OsStr, OsString, c_char};
+    use std::mem::transmute;
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, SetDllDirectoryW};
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::SystemServices::{
         PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY, PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY_0,
     };
     use windows::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX64,
+        FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Public,
+        KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    use windows::core::{GUID, HSTRING, PCSTR, PCWSTR, s, w};
+
+    /// A function of a DLL before it has its own type.
+    type Function = unsafe extern "system" fn() -> isize;
+    type PutWide = unsafe extern "C" fn(name: *const u16, value: *const u16) -> i32;
+    type Put = unsafe extern "C" fn(name: *const c_char, value: *const c_char) -> i32;
+    /// A list of zero-ended texts with null at its end, or null.
+    type Table = *const *const c_char;
+    type FindTable = unsafe extern "C" fn() -> *const Table;
+    #[cfg(test)]
+    type Initialize = unsafe extern "C" fn() -> i32;
+    #[cfg(test)]
+    type Get = unsafe extern "C" fn(name: *const c_char) -> *const c_char;
+    #[cfg(test)]
+    type GetWide = unsafe extern "C" fn(name: *const u16) -> *const u16;
+
+    /// The function `name` of `dll`. `None` when the DLL is not loaded or has none.
+    fn dll_function(dll: PCWSTR, name: PCSTR) -> Option<Function> {
+        // SAFETY: Windows only reads the zero-ended name. Every caller passes a constant of the program.
+        let dll = unsafe { GetModuleHandleW(dll) }.ok()?;
+        // SAFETY: `dll` is a loaded DLL. The ones asked for here are Windows' own C runtimes, which stay
+        // loaded. The name is as above.
+        unsafe { GetProcAddress(dll, name) }
+    }
 
     /// `EnforceRedirectionTrust`, bit 0 of the policy's flags.
     const ENFORCE: u32 = 1;
@@ -307,6 +451,271 @@ mod imp {
         }
         PathBuf::from(OsString::from_wide(&buf[..len]))
     }
+
+    /// Windows doesn't look for DLLs in the current folder from now on.
+    pub fn leave_out_the_current_folder() -> Result<(), String> {
+        // SAFETY: Windows only reads the zero-ended text, which is part of the program.
+        unsafe { SetDllDirectoryW(w!("")) }.map_err(|e| e.to_string())
+    }
+
+    /// Changes the copies of the C runtimes first and Windows' own last, so that one is right whatever
+    /// the runtimes do.
+    pub fn change_environment(change: &super::EnvironmentChange) {
+        let kept: Vec<_> = std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(super::is_kept)).collect();
+        for copy in COPIES.iter().filter_map(RuntimeCopy::find) {
+            for name in &change.remove {
+                // An empty value removes the variable.
+                copy.put(name, OsStr::new(""));
+            }
+            copy.sweep();
+            // The runtime may have given the value of another variable to one that stays (see
+            // `sweep`), so those get their own values again.
+            copy.put_all(&kept);
+            copy.put_all(&change.set);
+        }
+        for name in &change.remove {
+            // SAFETY: on Windows this is safe in any program, also while other threads run.
+            unsafe { std::env::remove_var(name) };
+        }
+        set_in_windows(&kept);
+        set_in_windows(&change.set);
+    }
+
+    /// Sets variables in the copies of the C runtimes, then in Windows' own.
+    pub fn set_environment(set: &[(&'static str, OsString)]) {
+        for copy in COPIES.iter().filter_map(RuntimeCopy::find) {
+            copy.put_all(set);
+        }
+        set_in_windows(set);
+    }
+
+    fn set_in_windows(set: &[(impl AsRef<OsStr>, OsString)]) {
+        for (name, value) in set {
+            // SAFETY: on Windows this is safe in any program, also while other threads run.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+
+    pub fn program_files() -> Option<PathBuf> {
+        known_folder(&FOLDERID_ProgramFiles)
+    }
+
+    /// Where a C runtime of Windows keeps a copy of the environment, for the DLLs that use it: the DLL
+    /// and the names of what LinkFuse uses of it.
+    struct CopyNames {
+        dll: PCWSTR,
+        put_wide: PCSTR,
+        put: PCSTR,
+        /// Gives the place of the narrow copy's table.
+        table: PCSTR,
+        /// `table` is a function that gives the place. Else it is the variable at that place.
+        table_is_function: bool,
+    }
+
+    /// All the copies. They are looked up while the program runs, not linked: the program holds a C
+    /// runtime of its own, whose functions have the same names. (That one has a copy of the environment
+    /// too, but nothing in LinkFuse reads it.)
+    const COPIES: [CopyNames; 3] = [
+        CopyNames {
+            dll: w!("ucrtbase.dll"),
+            put_wide: s!("_wputenv_s"),
+            put: s!("_putenv_s"),
+            table: s!("__p__environ"),
+            table_is_function: true,
+        },
+        // The same DLL has a second copy, for parts of Windows.
+        CopyNames {
+            dll: w!("ucrtbase.dll"),
+            put_wide: s!("_o__wputenv_s"),
+            put: s!("_o__putenv_s"),
+            table: s!("_o___p__environ"),
+            table_is_function: true,
+        },
+        CopyNames {
+            dll: w!("msvcrt.dll"),
+            put_wide: s!("_wputenv_s"),
+            put: s!("_putenv_s"),
+            table: s!("_environ"),
+            table_is_function: false,
+        },
+    ];
+
+    /// One of [`COPIES`], found in the process.
+    struct RuntimeCopy {
+        put_wide: PutWide,
+        put: Put,
+        table: *const Table,
+    }
+
+    /// A C runtime can end the process when it is given a name or value of 32,767 characters or more
+    /// (its `_MAX_ENV`).
+    const MAX_RUNTIME_CHARS: usize = 32_766;
+
+    impl RuntimeCopy {
+        /// `None` when no DLL has loaded that runtime, or a function is missing. A runtime that is loaded
+        /// later makes its copy from Windows' cleaned one.
+        fn find(names: &CopyNames) -> Option<Self> {
+            let (put_wide, put) = (dll_function(names.dll, names.put_wide)?, dll_function(names.dll, names.put)?);
+            let table = dll_function(names.dll, names.table)?;
+            // SAFETY: the types are the functions' own. The one for the table takes nothing and gives the
+            // place where the runtime keeps the table's address. A variable has its own address.
+            unsafe {
+                Some(Self {
+                    put_wide: transmute::<Function, PutWide>(put_wide),
+                    put: transmute::<Function, Put>(put),
+                    table: if names.table_is_function {
+                        transmute::<Function, FindTable>(table)()
+                    } else {
+                        table as *const Table
+                    },
+                })
+            }
+        }
+
+        fn put_all(&self, set: &[(impl AsRef<OsStr>, OsString)]) {
+            for (name, value) in set {
+                self.put(name.as_ref(), value);
+            }
+        }
+
+        fn put(&self, name: &OsStr, value: &OsStr) {
+            let (name, value) = (HSTRING::from(name), HSTRING::from(value));
+            if name.len() > MAX_RUNTIME_CHARS || value.len() > MAX_RUNTIME_CHARS {
+                // Nothing can ask the runtime for the whole of a name that long. It may have a shorter
+                // one in the narrow copy: see `sweep`.
+                return;
+            }
+            // SAFETY: the runtime only reads the two zero-ended texts, which outlive the call and are
+            // short enough (see above), and locks its copy while it changes it. An error is ignored:
+            // the sweep and Windows' own copy, written last, put it right. What `getenv` gave before may
+            // be freed: this runs before the program starts threads, and nothing of the program holds it.
+            // DLLs that other programs put into the process are expected to follow the runtime's rules.
+            unsafe { (self.put_wide)(name.as_ptr(), value.as_ptr()) };
+        }
+
+        /// Removes the variables that don't stay from the narrow copy, by the names that copy has. They
+        /// can differ from Windows' names: in the PC's code page some characters become ASCII ones, and
+        /// U+FF1D becomes `=`, so the name ends there and the rest belongs to the value.
+        fn sweep(&self) {
+            // All names first: each change can move the table.
+            let mut names = Vec::new();
+            // SAFETY: the table's address is null (no copy yet, it will be made from Windows' cleaned
+            // one) or that of a list of zero-ended texts with null at its end. Nothing changes it
+            // meanwhile: this runs before the program starts threads, and a DLL that another program put
+            // into the process has no reason to change it at this moment.
+            unsafe {
+                let mut entry = *self.table;
+                while !entry.is_null() && !(*entry).is_null() {
+                    let text = CStr::from_ptr(*entry).to_bytes();
+                    // `=` as the first character is a part of the name.
+                    let end = text.iter().skip(1).position(|byte| *byte == b'=').map_or(text.len(), |at| at + 1);
+                    names.push(text[..end].to_vec());
+                    entry = entry.add(1);
+                }
+            }
+            for name in names {
+                let stays = std::str::from_utf8(&name).is_ok_and(|name| super::stays(OsStr::new(name)));
+                // Nothing can ask the runtime for a name that is too long.
+                if stays || name.len() > MAX_RUNTIME_CHARS {
+                    continue;
+                }
+                let Ok(name) = CString::new(name) else { continue };
+                // SAFETY: as in `put`.
+                unsafe { (self.put)(name.as_ptr(), c"".as_ptr()) };
+            }
+        }
+    }
+
+    pub fn folder_variables() -> [(&'static str, Option<PathBuf>); 9] {
+        [
+            ("ProgramFiles", &FOLDERID_ProgramFiles),
+            ("ProgramFiles(x86)", &FOLDERID_ProgramFilesX86),
+            ("ProgramW6432", &FOLDERID_ProgramFilesX64),
+            ("CommonProgramFiles", &FOLDERID_ProgramFilesCommon),
+            ("CommonProgramFiles(x86)", &FOLDERID_ProgramFilesCommonX86),
+            ("CommonProgramW6432", &FOLDERID_ProgramFilesCommonX64),
+            ("ProgramData", &FOLDERID_ProgramData),
+            ("ALLUSERSPROFILE", &FOLDERID_ProgramData),
+            ("PUBLIC", &FOLDERID_Public),
+        ]
+        .map(|(name, id)| (name, known_folder(id)))
+    }
+
+    fn known_folder(id: &GUID) -> Option<PathBuf> {
+        // SAFETY: Windows only reads `id`, which outlives the call. On success it gives a
+        // zero-ended path in memory of its own.
+        let text = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+        // SAFETY: `text` is that path, copied here before it is freed below.
+        let path = PathBuf::from(OsString::from_wide(unsafe { text.as_wide() }));
+        // SAFETY: `text` came from the call above, is freed once, and isn't used afterwards.
+        unsafe { CoTaskMemFree(Some(text.0.cast())) };
+        path.is_absolute().then_some(path)
+    }
+
+    /// Whether Windows finds the DLL `name` in the places it looks in.
+    #[cfg(test)]
+    pub fn finds_dll(name: &str) -> bool {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        // SAFETY: Windows only reads the zero-ended name, which outlives the call. The tests ask
+        // for a copy of one of Windows' own DLLs, and the handle is freed once.
+        unsafe { LoadLibraryW(&HSTRING::from(name)).is_ok_and(|dll| FreeLibrary(dll).is_ok()) }
+    }
+
+    /// The copies of the environment the tests look at, in the order of [`COPIES`]: the DLL, and its
+    /// functions that read a variable from the narrow copy and from the one as UTF-16.
+    #[cfg(test)]
+    const READERS: [(PCWSTR, PCSTR, PCSTR); 3] = [
+        (w!("ucrtbase.dll"), s!("getenv"), s!("_wgetenv")),
+        (w!("ucrtbase.dll"), s!("_o_getenv"), s!("_o__wgetenv")),
+        (w!("msvcrt.dll"), s!("getenv"), s!("_wgetenv")),
+    ];
+
+    /// Loads Windows' C runtimes and lets them make their copies of the environment, as DLLs that use
+    /// them do. Changes nothing where there is one.
+    #[cfg(test)]
+    pub fn make_runtime_copies() -> bool {
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        for dll in [w!("ucrtbase.dll"), w!("msvcrt.dll")] {
+            // SAFETY: Windows only reads the zero-ended name, and the DLL stays loaded.
+            if unsafe { LoadLibraryW(dll) }.is_err() {
+                return false;
+            }
+        }
+        // msvcrt.dll makes its copy when it is loaded.
+        [s!("_initialize_narrow_environment"), s!("_o__initialize_narrow_environment")].into_iter().all(|name| {
+            let Some(initialize) = dll_function(w!("ucrtbase.dll"), name) else { return false };
+            // SAFETY: the type is the function's own. It takes nothing and only fills in memory of the
+            // runtime. No other thread of the test's process uses that copy.
+            unsafe { transmute::<Function, Initialize>(initialize)() == 0 }
+        })
+    }
+
+    /// The variable `name` in the narrow copy number `copy`.
+    #[cfg(test)]
+    pub fn runtime_variable(copy: usize, name: &str) -> Option<String> {
+        let (dll, get, _) = READERS[copy];
+        let (name, get) = (CString::new(name).ok()?, dll_function(dll, get)?);
+        // SAFETY: the type is the function's own. The runtime only reads the zero-ended name. It gives
+        // null or a zero-ended text of its own, copied here at once; no other thread of the test's
+        // process changes it.
+        unsafe {
+            let value = transmute::<Function, Get>(get)(name.as_ptr());
+            (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
+        }
+    }
+
+    /// The same in the copy as UTF-16, which the runtime makes at the first use.
+    #[cfg(test)]
+    pub fn runtime_wide_variable(copy: usize, name: &str) -> Option<String> {
+        let (dll, _, get) = READERS[copy];
+        let get = dll_function(dll, get)?;
+        // SAFETY: as in `runtime_variable`.
+        unsafe {
+            let value = PCWSTR(transmute::<Function, GetWide>(get)(HSTRING::from(name).as_ptr()));
+            (!value.is_null()).then(|| String::from_utf16_lossy(value.as_wide()))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -319,6 +728,10 @@ mod imp {
 
     pub fn system_dir() -> PathBuf {
         PathBuf::from(r"C:\Windows\System32")
+    }
+
+    pub fn program_files() -> Option<PathBuf> {
+        None
     }
 }
 
@@ -491,6 +904,226 @@ mod tool_tests {
         assert!(matches!(run_system_tool("no-such-tool.exe", &[], RUN), Err(ToolError::Missing)));
         let run = ToolRun { timeout: Duration::from_millis(300), ..RUN };
         assert!(matches!(run_system_tool("ping.exe", &["-n", "30", "127.0.0.1"], run), Err(ToolError::TooLong)));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod environment_tests {
+    use super::{clean_environment, environment_change, imp, program_files, system_dir, system_root};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    /// Variables LinkFuse has no use for. All made up; the last one begins like one that stays.
+    const UNUSED: [&str; 4] = ["A_MADE_UP_NAME", "Another_Made_Up_Name", "MADE_UP_PATH", "APPDATA2"];
+
+    /// The ones that name Windows' own folders and settings.
+    const OWN: [&str; 16] = [
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "PATH",
+        "PATHEXT",
+        "DriverData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "ProgramData",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+    ];
+
+    /// A name that isn't valid Unicode: half of a surrogate pair.
+    fn odd_name() -> OsString {
+        OsString::from_wide(&[u16::from(b'X'), 0xD800])
+    }
+
+    /// `vars` after the change for them and `own`.
+    fn after(vars: &[(OsString, &str)], own: Vec<(&'static str, Option<OsString>)>) -> BTreeMap<OsString, OsString> {
+        let change = environment_change(vars.iter().map(|(name, _)| name.clone()), own);
+        let mut left: BTreeMap<OsString, OsString> = vars.iter().map(|(n, v)| (n.clone(), v.into())).collect();
+        for name in &change.remove {
+            assert!(left.remove(name).is_some(), "{name:?} is removed once");
+        }
+        left.extend(change.set.into_iter().map(|(name, value)| (name.into(), value)));
+        left
+    }
+
+    #[test]
+    fn only_the_variables_linkfuse_needs_stay() {
+        let mut vars: Vec<(OsString, &str)> = UNUSED.iter().map(|name| (name.into(), "x")).collect();
+        vars.extend([
+            (odd_name(), "x"),
+            ("APPDATA".into(), r"C:\Users\me\AppData\Roaming"),
+            ("LocalAppData".into(), r"C:\Users\me\AppData\Local"),
+            ("rust_log".into(), "info"),
+            ("NO_COLOR".into(), "1"),
+            ("TERM".into(), "xterm"),
+            ("=C:".into(), r"C:\somewhere"),
+        ]);
+        let left = after(&vars, Vec::new());
+        let want: BTreeMap<OsString, OsString> = vars[UNUSED.len() + 1..].iter().map(|(n, v)| (n.clone(), v.into())).collect();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn windows_own_variables_get_windows_own_values() {
+        let vars = [("SYSTEMROOT", r"D:\other"), ("Path", r"D:\other"), ("ProgramFiles", r"D:\other"), ("ProgramData", r"D:\other")]
+            .map(|(name, value)| (name.into(), value));
+        let own = vec![
+            ("SystemRoot", Some(r"C:\Windows".into())),
+            ("PATH", Some(r"C:\Windows\System32".into())),
+            ("ProgramFiles", Some(r"C:\Program Files".into())),
+            // Windows didn't say: gone, not left as it was.
+            ("ProgramData", None),
+        ];
+        let want: [(OsString, OsString); 3] = [
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("PATH".into(), r"C:\Windows\System32".into()),
+            ("ProgramFiles".into(), r"C:\Program Files".into()),
+        ];
+        assert_eq!(after(&vars, own), BTreeMap::from(want));
+    }
+
+    /// Set only for the child process of the test below.
+    const CHILD: &str = "LINKFUSE_TEST_CHILD";
+    /// A DLL that is only in the current folder, and one that is only in a folder on `PATH`.
+    const PROBES: [&str; 2] = ["linkfuse-probe-here.dll", "linkfuse-probe-path.dll"];
+
+    /// `MADE_UP`, but its first letter is not ASCII. The C runtime's copy may hold it as `MADE_UP`.
+    const NOT_ASCII: &str = "\u{ff2d}ADE_UP";
+    /// Lengths of names around the longest one the C runtime takes, 32,766.
+    const LONG: [usize; 3] = [32_766, 32_767, 33_000];
+
+    /// Names with a character that is `=` in the C runtime's copy: there the name ends before it.
+    fn names_that_end_early() -> [String; 4] {
+        [
+            // Nothing is left of this name.
+            "\u{ff1d}LF_FIRST".into(),
+            "LF_PROBE\u{ff1d}C:\\some\\file".into(),
+            format!("LF_LONG\u{ff1d}{}", "L".repeat(33_000)),
+            // The plain name is one that stays.
+            "APPDATA\u{ff1d}C:\\some\\file".into(),
+        ]
+    }
+
+    /// Runs in a process of its own, started by the test below; does nothing without it.
+    #[test]
+    #[ignore = "run by the test below"]
+    fn child_cleans_its_environment_and_prints_it() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        assert!(imp::make_runtime_copies());
+        let show = |when: &str| {
+            println!("{when} found: {:?}", PROBES.map(imp::finds_dll));
+            for copy in 0..3 {
+                for name in ["A_MADE_UP_NAME", "MADE_UP", "LF_PROBE", "LF_LONG", "SystemRoot", "PATH", "PUBLIC", "APPDATA", "NO_COLOR"] {
+                    let short = |value: Option<String>| value.map(|value| value.chars().take(60).collect::<String>());
+                    let (narrow, wide) = (imp::runtime_variable(copy, name), imp::runtime_wide_variable(copy, name));
+                    println!("{when} copy {copy} {name}: {:?} {:?}", short(narrow), short(wide));
+                }
+            }
+        };
+        println!();
+        show("before");
+        println!("first time: {:?}", clean_environment());
+        show("after");
+        println!("program files: {:?}", program_files());
+        for (name, value) in std::env::vars_os() {
+            println!("var {name:?}={value:?}");
+        }
+        println!("second time: {:?}", clean_environment());
+    }
+
+    #[test]
+    fn a_process_that_cleans_its_environment_keeps_only_what_it_needs() {
+        let dir = std::env::temp_dir().join(format!("linkfuse-environment-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let on_path = dir.join("on-path");
+        std::fs::create_dir_all(&on_path).expect("temp folder");
+        for (folder, probe) in [&dir, &on_path].into_iter().zip(PROBES) {
+            std::fs::copy(system_dir().join("version.dll"), folder.join(probe)).expect("a copy of a DLL");
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", "hardening::environment_tests::child_cleans_its_environment_and_prints_it"])
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .current_dir(&dir)
+            .env_clear()
+            .envs(UNUSED.map(|name| (name, "1")))
+            .envs(OWN.map(|name| (name, r"Q:\other")))
+            .env("PATH", &on_path)
+            .env(odd_name(), "1")
+            .env(NOT_ASCII, "1")
+            .envs(LONG.map(|length| ("L".repeat(length), "1")))
+            .envs(names_that_end_early().map(|name| (name, "1")))
+            .env("NO_COLOR", "")
+            .env(CHILD, "1")
+            .env("APPDATA", r"C:\kept\Roaming")
+            .env("localappdata", r"C:\kept\Local")
+            .output()
+            .expect("the child ran");
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+
+        let (system, root) = (system_dir(), system_root());
+        let drive = root.to_str().expect("a plain path")[..2].to_string();
+        let path = format!("{};{};{}", system.display(), root.display(), system.join("Wbem").display());
+        let windows_own = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("Windows sets {name}"));
+        let (programs, common) = (windows_own("ProgramFiles"), windows_own("CommonProgramFiles"));
+        let want = BTreeMap::from([
+            ("APPDATA", r"C:\kept\Roaming".to_string()),
+            ("localappdata", r"C:\kept\Local".into()),
+            ("NO_COLOR", String::new()),
+            ("SystemRoot", root.display().to_string()),
+            ("windir", root.display().to_string()),
+            ("SystemDrive", drive),
+            ("ComSpec", system.join("cmd.exe").display().to_string()),
+            ("PATH", path.clone()),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+            ("DriverData", system.join(r"Drivers\DriverData").display().to_string()),
+            ("ProgramFiles", programs.clone()),
+            ("ProgramFiles(x86)", windows_own("ProgramFiles(x86)")),
+            ("ProgramW6432", programs.clone()),
+            ("CommonProgramFiles", common.clone()),
+            ("CommonProgramFiles(x86)", windows_own("CommonProgramFiles(x86)")),
+            ("CommonProgramW6432", common),
+            ("ProgramData", windows_own("ProgramData")),
+            ("ALLUSERSPROFILE", windows_own("ProgramData")),
+            ("PUBLIC", windows_own("PUBLIC")),
+        ]);
+        let mut want: Vec<String> = want.iter().map(|(name, value)| format!("var {name:?}={value:?}")).collect();
+        let mut left: Vec<&str> = text.lines().filter(|l| l.starts_with("var ")).collect();
+        want.sort_unstable();
+        left.sort_unstable();
+        assert_eq!(left, want);
+        let has = |line: String| assert!(text.lines().any(|l| l == line), "no line {line}\n{text}");
+        has("first time: Ok(())".into());
+        has("second time: Ok(())".into());
+        has(format!("program files: {:?}", Some(&programs)));
+        // Every copy a C runtime of Windows has is the same.
+        let path: String = path.chars().take(60).collect();
+        for copy in 0..3 {
+            has(format!("before copy {copy} A_MADE_UP_NAME: {0:?} {0:?}", Some("1")));
+            has(format!("before copy {copy} SystemRoot: {0:?} {0:?}", Some(r"Q:\other")));
+            for name in ["A_MADE_UP_NAME", "MADE_UP", "LF_PROBE", "LF_LONG"] {
+                has(format!("after copy {copy} {name}: None None"));
+            }
+            has(format!("after copy {copy} SystemRoot: {0:?} {0:?}", Some(&root)));
+            has(format!("after copy {copy} PATH: {0:?} {0:?}", Some(&path)));
+            has(format!("after copy {copy} PUBLIC: {0:?} {0:?}", Some(windows_own("PUBLIC"))));
+            has(format!("after copy {copy} APPDATA: {0:?} {0:?}", Some(r"C:\kept\Roaming")));
+            // The runtimes have no empty values: a variable set to one is not there.
+            has(format!("after copy {copy} NO_COLOR: None None"));
+        }
+        // Neither the current folder nor one on the old PATH is a place to find DLLs in any more.
+        has("before found: [true, true]".into());
+        has("after found: [false, false]".into());
     }
 }
 

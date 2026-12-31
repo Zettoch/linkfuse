@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.9.3 (2027-01-01)
+
+A security update for the Windows app. Please install it soon. Only the PC needs it: the server is the same as
+in 0.9.2. If your server is older than that,
+[update it](https://github.com/Zettoch/linkfuse/blob/master/docs/server.md#update) first.
+
+### Security
+
+- **LinkFuse uses only the few environment variables it needs.** Where Windows' own folders are, it asks
+  Windows itself.
+- **The install and uninstall scripts use only Windows' own commands.** As administrator, they no longer change
+  anything on your own desktop.
+- **The window no longer reads the variable `RUST_LOG`.** The console program still does, and says so in the
+  first line of its log.
+- *Start when I log in* is set for your Windows account's ID, no longer for its name. This counts from the
+  next time you switch it on.
+
+### Changed
+
+- **The desktop icon is now for all Windows users of the PC.** The install removes the old one from your
+  desktop, if it is still as LinkFuse made it. Other users delete theirs by hand, and so do you if you start the
+  install with *Run as administrator*. The install's first window now stays open until the install is done.
+- **To uninstall, use the `uninstall.cmd` of this version or a newer one.** The one of 0.9.2 doesn't know the
+  new icon and leaves it there.
+- LinkFuse uses `%APPDATA%` and `%LOCALAPPDATA%` only when they are plain full paths, such as `C:\...` or
+  `\\server\share\...`. If one is not, LinkFuse has no place for your settings, data use or logs, and the log or the window says so.
+
+### Fixed
+
+- **Pairing works on PCs where Windows' registry transactions are off.** Before, pairing and confirming ended
+  with error 6801 there, and the tunnel stayed off.
+- **LinkFuse no longer needs Microsoft's Visual C++ runtime.** Before, it could not start on a PC without it.
+- **A shortcut that can't be made no longer ends the install half way.** The install goes on and says which one
+  is missing.
+- When a 32-bit program starts the install or uninstall script, the script goes on in 64-bit PowerShell, or
+  stops and says why.
+
+The points under *What is not better* in 0.9.2 still hold.
+
 ## 0.9.2 (2026-12-28)
 
 Fixes only: fewer false alarms about an idle phone, uploads through the HTTP proxy that a site refuses, and
